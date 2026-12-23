@@ -71,8 +71,8 @@ def test_the_core_role_holds_the_api_features_and_the_optional_ones_add_to_it():
     full = pve_access.recipe(None)
     assert set(full['privileges']) - set(r['privileges']) == {
         p for o in full['optional'] for p in o['privileges']}
-    # every privilege the check asks for is in the full role, under the release's name
-    wanted = {privs[0] if len(privs) == 1 else 'VM.GuestAgent.Audit' for privs, _p, _f in conncheck.PRIVILEGE_NEEDS}
+    # every privilege the check asks for is in the full role, under the release's name (PVE 9's comes first)
+    wanted = {privs[0] for privs, _p, _f in conncheck.PRIVILEGE_NEEDS}
     assert set(full['privileges']) == wanted
     assert len(full['privileges']) == len(set(full['privileges']))
 

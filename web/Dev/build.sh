@@ -65,6 +65,7 @@ SRC_FILES=(
     create_modals.js
     settings_modal.js
     worldmap.js
+    esxi_migrate.js
     cloud.js
     cr.js
     cr_views.js
@@ -93,6 +94,15 @@ SRC_FILES=(
     cr_modules.js
     cr_blueprints.js
     cr_images.js
+    cr_ocfs2.js
+    cr_ocfs2_ops.js
+    cr_cetrafs.js
+    cr_create.js
+    cr_esxi.js
+    cr_esxi_runs.js
+    cr_esxi_migrate.js
+    cr_esxi_bulk.js
+    cr_esxi_source.js
     blueprints.js
     dashboard.js
 )

@@ -7,6 +7,10 @@ import logging
 
 def register_blueprints(app):
     """Register all API blueprints with the Flask app."""
+    # MK Dec 2026 (#1133) - the greenlets of the process are counted from the import of
+    # the collector of the host: first here, so those of the loops that start below are
+    # in the count
+    from pegaprox.background import host_status as _host_status  # noqa: F401
     from pegaprox.api.auth import bp as auth_bp
     from pegaprox.api.users import bp as users_bp
     from pegaprox.api.clusters import bp as clusters_bp
@@ -45,12 +49,22 @@ def register_blueprints(app):
     from pegaprox.api.power import bp as power_bp
     from pegaprox.api.dr_drill import bp as dr_drill_bp
     from pegaprox.api.multi_sdn import bp as multi_sdn_bp, start_scanner as start_multi_sdn_scanner
+    from pegaprox.api.multi_sdn_checks import bp as multi_sdn_checks_bp, start_watch as start_evpn_watch
+    # MK Dec 2026 (#1194) - a fabric that exists already: discovered and adopted
+    from pegaprox.api.multi_sdn_adopt import bp as multi_sdn_adopt_bp
     from pegaprox.api.auto_install import bp as auto_install_bp
     from pegaprox.api.ha import bp as ha_bp
+    from pegaprox.api.federation import bp as federation_bp
+    from pegaprox.api.federation_relay import bp as federation_relay_bp
     from pegaprox.api.banners import bp as banners_bp
     from pegaprox.api.whatif import bp as whatif_bp
     from pegaprox.api.timeline import bp as timeline_bp
     from pegaprox.api.changes import bp as changes_bp
+    from pegaprox.api.qnetd import bp as qnetd_bp
+    from pegaprox.api.ocfs2 import bp as ocfs2_bp
+    # MK Dec 2026 - the cetrafs storage plugin, highly experimental (docs/cetrafs.md)
+    from pegaprox.api.cetrafs import bp as cetrafs_bp
+    from pegaprox.api.host_status import bp as host_status_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -90,14 +104,35 @@ def register_blueprints(app):
     app.register_blueprint(power_bp)
     app.register_blueprint(dr_drill_bp)
     app.register_blueprint(multi_sdn_bp)
+    app.register_blueprint(multi_sdn_checks_bp)
+    app.register_blueprint(multi_sdn_adopt_bp)
     app.register_blueprint(auto_install_bp)
     app.register_blueprint(ha_bp)
+    app.register_blueprint(federation_bp)
+    app.register_blueprint(federation_relay_bp)
     app.register_blueprint(banners_bp)
     app.register_blueprint(whatif_bp)
     app.register_blueprint(timeline_bp)
     app.register_blueprint(changes_bp)
+    app.register_blueprint(qnetd_bp)
+    app.register_blueprint(ocfs2_bp)
+    app.register_blueprint(cetrafs_bp)
+    app.register_blueprint(host_status_bp)
 
     # Initialize WebSocket support for realtime blueprint
+    # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every
+    # 30 s: a proxy with nginx's default 60 s read timeout keeps an idle console, and a
+    # browser that went away (laptop lid, NAT drop) is noticed instead of holding its
+    # console until the session ends. simple-websocket hangs up when the pong is not back
+    # by the next ping, so the interval is also how long a stalled hub may take.
+    # max_message_size: a message is put together in memory before a route sees it, and the
+    # console ports took 1 MiB (1009 above it), so one console could fill the memory.
+    # receive_bytes: with a ping interval simple-websocket asks select() before each read,
+    # which does not see what OpenSSL already decrypted - with 4 KiB a paste over that stayed
+    # in OpenSSL until the next ping. One read takes a whole TLS record (16 KiB).
+    app.config.setdefault('SOCK_SERVER_OPTIONS', {'ping_interval': 40,
+                                                  'max_message_size': 1 << 20,
+                                                  'receive_bytes': 65536})
     from pegaprox.api.realtime import sock
     sock.init_app(app)
 
@@ -120,6 +155,13 @@ def register_blueprints(app):
     except Exception as e:
         logging.warning(f"multi_sdn scanner start failed: {e}")
 
+    # MK Dec 2026 - the BGP sessions of the cross-cluster spans verified once, read again
+    # every 15 min on the active, an alert when one that was up goes down (#1154)
+    try:
+        start_evpn_watch()
+    except Exception as e:
+        logging.warning(f"EVPN peer watch start failed: {e}")
+
     # MK May 2026 — SIEM forwarder worker
     try:
         start_siem_worker()
@@ -131,3 +173,15 @@ def register_blueprints(app):
         start_snap_scheduler()
     except Exception as e:
         logging.warning(f"snapshot scheduler start failed: {e}")
+
+    # MK Nov 2026 - the federation's sync and lease workers, only when the federation is
+    # switched on (off by default). A switch later on starts them without a restart
+    try:
+        from pegaprox.core import federation as _fed_core
+        # an inherited identity whose drop failed earlier goes first; until it is gone the
+        # federation stays off here
+        _fed_core.retry_forget()
+        if _fed_core.enabled():
+            _fed_core.start_workers()
+    except Exception as e:
+        logging.warning(f"federation worker start failed: {e}")

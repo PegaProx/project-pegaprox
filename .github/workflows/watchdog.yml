@@ -67,8 +67,8 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          d8878610622cdfc0ad1bad91378e4d1fbbaf2da3ef14aba3a85b21d89220fa22  .github/scripts/watchdog.py
-          923460073469d8adef17dfc5204f709642667433a0738d45dbd1cdcdfce4421f  .github/watchdog/baseline.json
+          b5ab17ce9f664cd8575d34bec60fb14000ea689364127f49f40c32897248d7dd  .github/scripts/watchdog.py
+          2f96f17b5d3e6968c839c7b1422dbe6d705f6394323ebc8e7c299f0b9f71802e  .github/watchdog/baseline.json
           PINS
           then
             echo 'tampered=false' >> "$GITHUB_OUTPUT"
@@ -115,8 +115,8 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          d8878610622cdfc0ad1bad91378e4d1fbbaf2da3ef14aba3a85b21d89220fa22  .github/scripts/watchdog.py
-          923460073469d8adef17dfc5204f709642667433a0738d45dbd1cdcdfce4421f  .github/watchdog/baseline.json
+          b5ab17ce9f664cd8575d34bec60fb14000ea689364127f49f40c32897248d7dd  .github/scripts/watchdog.py
+          2f96f17b5d3e6968c839c7b1422dbe6d705f6394323ebc8e7c299f0b9f71802e  .github/watchdog/baseline.json
           PINS
           then
             echo 'tampered=false' >> "$GITHUB_OUTPUT"
@@ -144,7 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          publishers='apt-repo.yml docker-testing.yml docker.yml release-images.yml sbom.yml'
+          publishers='apt-repo.yml docker-testing.yml docker.yml mirror.yml release-images.yml sbom.yml'
           rc=0
           for wf in $publishers; do
             gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/disable" || rc=1

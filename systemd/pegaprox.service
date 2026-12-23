@@ -25,6 +25,9 @@ Restart=on-failure
 RestartSec=5
 
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+# NS Dec 2026 - the virtual IP of an HA group adds CAP_NET_ADMIN and CAP_NET_RAW through the
+# drop-in pegaprox.service.d/60-virtual-ip.conf, never here (docs/ha-virtual-ip.md). A
+# RestrictAddressFamilies= has to keep AF_NETLINK AF_PACKET, a CapabilityBoundingSet= those two
 PrivateTmp=true
 NoNewPrivileges=true
 

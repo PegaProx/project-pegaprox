@@ -14,6 +14,7 @@ import time
 import pytest
 
 from pegaprox.constants import HA_MIGRATE_SETTLE_SECONDS, HA_MIGRATE_SETTLE_POLL
+import gevent
 
 
 def test_the_settle_window_outlasts_the_reported_gap():
@@ -97,7 +98,7 @@ def _settle(seen_nodes, source, deadline_s, poll_s, now):
 
 
 def test_a_guest_that_moves_late_is_still_counted_as_evacuated(monkeypatch):
-    monkeypatch.setattr(time, 'sleep', lambda *_: None)
+    monkeypatch.setattr(time, 'sleep', lambda *_: gevent.sleep(0))
     clock = {'t': 0.0}
     def now():
         clock['t'] += 3
@@ -109,7 +110,7 @@ def test_a_guest_that_moves_late_is_still_counted_as_evacuated(monkeypatch):
 
 def test_a_guest_that_never_moves_is_still_a_failure(monkeypatch):
     """The window must not turn genuine failures into successes."""
-    monkeypatch.setattr(time, 'sleep', lambda *_: None)
+    monkeypatch.setattr(time, 'sleep', lambda *_: gevent.sleep(0))
     clock = {'t': 0.0}
     def now():
         clock['t'] += 10
@@ -120,7 +121,7 @@ def test_a_guest_that_never_moves_is_still_a_failure(monkeypatch):
 
 def test_the_loop_terminates_even_if_the_lookup_keeps_failing(monkeypatch):
     """A cluster that stops answering must not hang the evacuation forever."""
-    monkeypatch.setattr(time, 'sleep', lambda *_: None)
+    monkeypatch.setattr(time, 'sleep', lambda *_: gevent.sleep(0))
     clock = {'t': 0.0}
     def now():
         clock['t'] += 10

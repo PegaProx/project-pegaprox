@@ -198,9 +198,12 @@ def right_sizing(cluster_id):
     # NS Aug 2026 (AI-pentest) — the metrics history is cluster-wide; filter the per-VM sizing output
     # to VMs the caller can actually read, so a pool-/ACL-scoped user doesn't get every cluster VM's
     # name/node/CPU/mem stats. Admin & cluster-wide are scope-wins (user_can_access_vm returns True).
+    # MK Dec 2026 - one read of the account for the whole history (user_vm_access): per guest
+    # the full gate held the hub 2-10 s for a non-admin at 10k guests
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     _authz_u = build_authz_user(request.session.get('user', ''), request.session)
+    _may_view = user_vm_access(_authz_u, cluster_id, 'vm.view')
     counts = {'oversized_cpu': 0, 'oversized_mem': 0, 'undersized_cpu': 0,
               'undersized_mem': 0, 'idle': 0, 'no_data': 0, 'ok': 0}
     for vmid, e in by_vm.items():
@@ -208,7 +211,7 @@ def right_sizing(cluster_id):
             _vmid_i = int(vmid)
         except (TypeError, ValueError):
             _vmid_i = None
-        if _vmid_i is None or not user_can_access_vm(_authz_u, cluster_id, _vmid_i, 'vm.view'):
+        if _vmid_i is None or not _may_view(_vmid_i):
             continue
         if e['running'] < min_samples or e['samples'] < min_samples or e.get('unreadable'):
             counts['no_data'] += 1
@@ -626,6 +629,10 @@ def long_term_history(cluster_id):
                                 (return every snapshot); >0 = average the
                                 snapshots inside each step-second window
                                 (server-side downsample for long windows).
+
+    MK Dec 2026: a sample (and a node in it) with filled: true was filled
+    from the RRD of Proxmox VE after PegaProx could not poll; a bucket is
+    filled when one of its snapshots was.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -696,7 +703,9 @@ def _history_samples(raw, step):
                 'cpu': ndata.get('cpu', 0),
                 'mem_percent': ndata.get('mem_percent', 0),
             }
-        samples.append({
+            if ndata.get('filled'):
+                nodes[nname]['filled'] = True
+        sample = {
             'ts': ts_unix,
             'cpu_pct': cpu_pct,
             'mem_pct': mem_pct,
@@ -704,7 +713,11 @@ def _history_samples(raw, step):
             'vms_running': totals.get('vms_running'),
             'cts_running': totals.get('cts_running'),
             'nodes': nodes,
-        })
+        }
+        # MK Dec 2026 - filled from the RRD after PegaProx could not poll (metrics_gaps)
+        if cd.get('filled'):
+            sample['filled'] = True
+        samples.append(sample)
 
     # Optional server-side downsample. Useful when asking for 90d / 365d
     # so the response isn't 100k+ points the chart library would choke on.
@@ -738,18 +751,20 @@ def _avg_samples(samples, bucket_ts):
     node_avgs = {}
     for s in samples:
         for nname, nd in (s.get('nodes') or {}).items():
-            slot = node_avgs.setdefault(nname, {'cpu_sum': 0, 'mem_sum': 0, 'count': 0})
+            slot = node_avgs.setdefault(nname, {'cpu_sum': 0, 'mem_sum': 0, 'count': 0, 'filled': False})
             slot['cpu_sum'] += nd.get('cpu', 0) or 0
             slot['mem_sum'] += nd.get('mem_percent', 0) or 0
             slot['count'] += 1
-    nodes_out = {
-        nname: {
+            slot['filled'] = slot['filled'] or bool(nd.get('filled'))
+    nodes_out = {}
+    for nname, slot in node_avgs.items():
+        nodes_out[nname] = {
             'cpu': round(slot['cpu_sum'] / slot['count'], 4),
             'mem_percent': round(slot['mem_sum'] / slot['count'], 2),
         }
-        for nname, slot in node_avgs.items()
-    }
-    return {
+        if slot['filled']:
+            nodes_out[nname]['filled'] = True
+    out = {
         'ts': bucket_ts,
         'cpu_pct': round(cpu, 2),
         'mem_pct': round(mem, 2),
@@ -757,6 +772,9 @@ def _avg_samples(samples, bucket_ts):
         'cts_running': cts,
         'nodes': nodes_out,
     }
+    if any(s.get('filled') for s in samples):
+        out['filled'] = True
+    return out
 
 
 @bp.route('/api/insights/force-snapshot', methods=['POST'])

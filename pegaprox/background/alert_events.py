@@ -3,8 +3,8 @@
 PegaProx Event Alerts - Layer 7
 Failed Proxmox tasks, Ceph health, slow Ceph OSDs, replication, PegaProx's own
 replication jobs past their RPO, stale snapshots, guests without a backup job, ZFS pools
-in trouble, node clocks that drift, guests in a restart loop and a QDevice that is not
-connected.
+in trouble, node clocks that drift, guests in a restart loop, a QDevice that is not
+connected and a QNetd host that is down.
 
 The metric rules in alerts.py compare a number on every tick and send again after each
 cooldown for as long as it stays over the line. The rules here watch a condition: one
@@ -32,6 +32,10 @@ What it reads, per cluster that has such a rule:
     above, kept per guest for RESTART_WINDOW_MAX minutes
   - /cluster/status and /cluster/config/qdevice of each node that can be asked, at most
     every qdevice.FRESH seconds, shared with the QDevice view of the UI (core/qdevice.py)
+  - nothing of the cluster for a QNetd host: the status core/qnetd.py keeps of every host a
+    cluster is attached to, refreshed in the background every qnetd.REFRESH_EVERY
+  - nothing of the cluster for its OCFS2 domains either: the status background/ocfs2_health.py
+    keeps of each, from its own looks every ocfs2_health.INTERVAL
   - /nodes/<n>/ceph/osd, the CRUSH tree with the latencies of every OSD, through one node
     that has Ceph, at most every OSD_EVERY, shared with the Prometheus exporter
   - PegaProx's own replication jobs (cross_cluster_replications, the ones behind the
@@ -68,13 +72,17 @@ except ImportError:  # python < 3.11
 
 EVENT_METRICS = ('task_failed', 'ceph_health', 'replication', 'snapshot_age', 'backup_coverage',
                  'zfs_health', 'clock_drift', 'restart_loop', 'qdevice', 'ceph_osd_latency',
-                 'replication_rpo', 'restore_test_age')
+                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health', 'site_recovery')
 # the rules that leave out the guests tagged like this
 TAGGED_OUT = ('backup_coverage', 'restore_test_age')
 # the rules that have no number to set; a threshold sent along is ignored
-_NO_THRESHOLD = ('task_failed', 'qdevice')
+_NO_THRESHOLD = ('task_failed', 'qdevice', 'qnetd')
 # the rules that read PegaProx's database only: they go on while their cluster is out of reach
-DB_ONLY = ('replication_rpo',)
+# (a QNetd host is no part of the cluster: what is known of it is kept in this process; the
+# OCFS2 status as well, and a domain the loop could not reach reads as unknown there)
+# (site_recovery: the duty to the copies a failover left on this cluster, kept in the plan
+# rows, #806 - most needed while the cluster is the one that is gone)
+DB_ONLY = ('replication_rpo', 'qnetd', 'ocfs2_health', 'site_recovery')
 
 # the fields a matching decision rests on; a rule whose one of these changed starts over
 MATCH_FIELDS = ('metric', 'target_type', 'target_id', 'threshold', 'task_type', 'task_status',
@@ -138,6 +146,9 @@ _THRESHOLDS = {
     'ceph_osd_latency': (100, 5, 10000),  # ms of apply or commit latency
     'replication_rpo': (0, 0, 10080),   # minutes since the last successful run; 0: twice the interval
     'restore_test_age': (30, 1, 365),   # days a guest may go without a restore test that passed
+    'qnetd': (0, 0, 0),                 # nothing to set: reachable and running or not
+    'ocfs2_health': (0, 0, 1),          # 0: critical and warnings, 1: critical only
+    'site_recovery': (1, 0, 60),        # minutes a copy may wait for its fence while its cluster answers
 }
 _SNAPSHOT_TASKS = frozenset(('qmsnapshot', 'qmdelsnapshot', 'qmrollback',
                              'vzsnapshot', 'vzdelsnapshot', 'vzrollback'))
@@ -162,11 +173,15 @@ _coverage = {}    # cid -> (epoch, status, rows or None): the last not-backed-up
 _coverage_locks = {}
 _coverage_guard = threading.Lock()
 _status = {}      # cid -> {source: {'at': epoch, 'ok': bool, 'note': str}} for the diagnostics
+# the sources read on the nodes (pools, clocks, QDevice votes, OSDs): their notes name the
+# nodes they asked, as their alerts do, so the diagnostics show them where a node's alerts go
+NODE_SOURCES = ('zfs', 'clock', 'qdevice', 'ceph_osd')
 _clock = {}       # cid -> the last read_node_clocks() of a cluster, any caller
 _starts = {}      # cid -> {vmid: [epoch of each start or reboot task]}
 _osd = {}         # cid -> {'at': last try, 'node', 'seen', 'absent_until', 'last': the last read (ceph_osds)}
 _osd_locks = {}
 _own_repl = {}    # job id -> (paused at the last look, epoch it was last resumed or 0)
+_sr_answering = {}  # cid -> {object: epoch since the copy is owed while its cluster answers}
 _wall = time.time  # our clock against the nodes'; the tests set it
 
 
@@ -281,6 +296,17 @@ def normalize_rule(rule, data, prev_metric=None):
     other metric only takes notify_resolved from here.
     """
     metric = rule.get('metric')
+    if metric == 'qnetd' or prev_metric == 'qnetd':
+        # the QNetd hosts are an administrator's (api/qnetd.py): so is the rule that watches
+        # them, set up, changed or moved off. It keeps who saved it; it watches only while
+        # that one is an administrator (qnetd_rules_allowed)
+        who = _qnetd_caller()
+        if who is None:
+            return 'only an administrator can set up or change the QNetd host rule'
+        if metric == 'qnetd':
+            rule['qnetd_by'] = who
+    if metric != 'qnetd':
+        rule.pop('qnetd_by', None)
     if 'notify_resolved' in data:
         rule['notify_resolved'] = bool(data.get('notify_resolved'))
     if metric not in TAGGED_OUT:
@@ -336,7 +362,7 @@ def normalize_rule(rule, data, prev_metric=None):
             minutes = _int_in(rule.get('restart_window_minutes'), 1, RESTART_WINDOW_MAX)
         rule['restart_window_minutes'] = minutes or RESTART_WINDOW_DEFAULT
 
-    if metric == 'ceph_health':
+    if metric in ('ceph_health', 'qnetd', 'ocfs2_health', 'site_recovery'):
         rule['target_type'], rule['target_id'] = 'cluster', None
     ttype = rule.get('target_type') or 'cluster'
     tid = rule.get('target_id')
@@ -360,6 +386,64 @@ def normalize_rule(rule, data, prev_metric=None):
         tid = None
     rule['target_type'], rule['target_id'] = ttype, (str(tid).strip() if tid is not None else None)
     return None
+
+
+def _qnetd_caller():
+    """The administrator saving a rule in this request: the account name, or None for
+    anyone else and outside a request. The test of the QNetd routes, with the role
+    require_auth worked out (a token's floored one, a tenant mapping that lowers an
+    admin)."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context():
+            return None
+        session = getattr(request, 'session', None) or {}
+        name = session.get('user')
+        if not isinstance(name, str) or not name:
+            return None
+        from pegaprox.utils.auth import build_authz_user
+        from pegaprox.utils.rbac import acts_as_admin
+        user = dict(build_authz_user(name, session),
+                    effective_role=session.get('effective_role', session.get('role')))
+        return name if acts_as_admin(user) else None
+    except Exception as e:
+        logging.debug(f"[AlertEvents] caller of a qnetd rule unknown: {e}")
+        return None
+
+
+def _is_admin(name):
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        from pegaprox.utils.rbac import acts_as_admin
+        user = get_db().get_user(name)
+    except Exception as e:
+        logging.debug(f"[AlertEvents] user {name!r} unreadable: {e}")
+        return False
+    return bool(user) and user.get('enabled', True) is not False and acts_as_admin(user)
+
+
+def qnetd_rules_allowed(rules, record=None):
+    """`rules` without the qnetd rules no administrator stands behind: one made through
+    POST /api/alerts (alert.manage takes any metric there, normalize_rule never sees it)
+    and one whose administrator is gone or one no more. Such a rule reads no QNetd host
+    and raises nothing; what it had open closes with the orphans."""
+    if not any(r.get('metric') == 'qnetd' for r in rules):
+        return rules
+    known, out = {}, []
+    for r in rules:
+        if r.get('metric') == 'qnetd':
+            who = r.get('qnetd_by')
+            if who not in known:
+                known[who] = _is_admin(who)
+            if not known[who]:
+                if record:
+                    record(r.get('id'), reason='no administrator set this QNetd rule up (or is one any '
+                                               'more): an administrator saves it again',
+                           cluster_id=r.get('cluster_id'), metric='qnetd')
+                continue
+        out.append(r)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1625,8 +1709,15 @@ def _eval_qdevice(rule, seen):
         else:
             state = 'no daemon'
             name = f"QDevice daemon not answering on {node}"
+            # most often a node that came after the setup, which gives it no certificate and no
+            # daemon. Setting it up again only fits an even node count (the setup refuses odd ones)
+            count = len(v['nodes'])
+            way = ("remove the QDevice in PegaProx and set it up again" if count % 2 == 0 else
+                   f"remove the QDevice in PegaProx; Proxmox VE advises against a QDevice for an odd "
+                   f"number of nodes ({count} here)")
             message = (f"Node {node} answers without a QDevice: its corosync-qdevice daemon is not "
-                       f"running, so it does not reach {qnetd}.")
+                       f"running, so it does not reach {qnetd}. If it joined the cluster after the QDevice "
+                       f"was set up, it got neither the certificate nor the daemon: {way}.")
         if lost:
             message += (f" None of the {len(answered)} nodes PegaProx asked is connected: the cluster "
                         f"may have lost the vote of the QDevice.")
@@ -1636,6 +1727,179 @@ def _eval_qdevice(rule, seen):
             'value': 0.0, 'display': state, 'severity': 'critical' if lost else 'warning',
             'details': [('Node', node), ('State', state), ('QNetd host', qnetd),
                         ('Last poll', r.get('last_poll') or '-')],
+        }
+    return p
+
+
+def _eval_qnetd(rule, seen):
+    """One incident per QNetd host this cluster votes through, not one per node: the
+    QDevice rule says which nodes lost it, this one that the host itself is down or its
+    corosync-qnetd stopped. A host without a recent enough read is left as it is; one the
+    cluster no longer hangs on closes without a word. The incident names no host, address
+    or error: anybody with the cluster sees its alerts, the QNetd hosts are an
+    administrator's (Settings > High Availability > QNetd hosts has the rest)."""
+    rows = seen.get('qnetd')
+    if rows is None:
+        return None
+    p = _Pass()
+    p.known = {f"qnetd:{r['qnetd_id']}" for r in rows}
+    for r in rows:
+        obj = f"qnetd:{r['qnetd_id']}"
+        if r['state'] == 'unknown':
+            continue
+        if r['state'] == 'ok':
+            p.fine[obj] = ('Resolved: QNetd host',
+                           'The QNetd host this cluster votes through answers and corosync-qnetd runs again.')
+            continue
+        what = {'down': 'does not answer', 'inactive': 'answers, but corosync-qnetd is not running',
+                'outdated': 'runs a helper older than this PegaProx speaks'}.get(r['state'], 'is not ready')
+        message = (f"The QNetd host this cluster votes through {what}. The cluster keeps quorum while "
+                   f"all its nodes run, but loses the vote of its QDevice. Which host and why: Settings > "
+                   f"High Availability > QNetd hosts.")
+        p.firing[obj] = {
+            'object': obj, 'target_type': 'cluster', 'target_id': None,
+            'target_name': 'QNetd host', 'target_key': '',
+            'name': f"QNetd host {r['state']}", 'message': message,
+            'value': 0.0, 'display': r['state'], 'severity': 'critical' if r['state'] == 'down' else 'warning',
+            'details': [('State', r['state']), ('Last read', r.get('read_at') or '-')],
+        }
+    return p
+
+
+_OCFS2_WHERE_MAX = 6
+
+
+def _ocfs2_where(items):
+    nodes = sorted({i['node'] for i in items if i.get('node')})
+    stores = sorted({i['storage'] for i in items if i.get('storage')})
+    parts = []
+    for label, names in (('storage', stores), ('node', nodes)):
+        if names:
+            shown = ', '.join(names[:_OCFS2_WHERE_MAX]) + (f' and {len(names) - _OCFS2_WHERE_MAX} more'
+                                                          if len(names) > _OCFS2_WHERE_MAX else '')
+            parts.append(f"{label}{'s' if len(names) > 1 else ''} {shown}")
+    return '; '.join(parts)
+
+
+def _eval_ocfs2(rule, seen):
+    """One incident per OCFS2 domain and kind of trouble (the item code), whatever number of
+    nodes or storages it is about; one more while part of the domain cannot be read or its
+    last look is too old. What could not be read keeps every incident of that domain open:
+    only a look that read everything closes one. A domain that is gone closes its incidents
+    without a word. The texts name nodes and storages, never a WWID, path or kernel line:
+    anybody with the cluster sees its alerts."""
+    from pegaprox.background import ocfs2_health
+    rows = seen.get('ocfs2')
+    if rows is None:
+        return None
+    crit_only = _int_in(rule.get('threshold'), 0, 1) == 1
+    p = _Pass()
+    p.known = set()
+    for r in rows:
+        dom = r['domain']
+        label = r.get('display_name') or dom
+        codes = ocfs2_health.ALERT_CODES
+        p.known.update(f"ocfs2:{dom}:{c}" for c in codes)
+        p.known.add(f"ocfs2:{dom}:unknown")
+        if r['state'] == 'pending':
+            continue                      # not looked at yet by this instance: no change either way
+        groups = {}
+        for it in r['items']:
+            if it['code'] in codes and (it['severity'] == 'critical' or not crit_only):
+                groups.setdefault(it['code'], []).append(it)
+        for code, its in sorted(groups.items()):
+            obj = f"ocfs2:{dom}:{code}"
+            crit = any(i['severity'] == 'critical' for i in its)
+            what = ocfs2_health.title(code)
+            where = _ocfs2_where(its)
+            p.firing[obj] = {
+                'object': obj, 'target_type': 'cluster', 'target_id': None,
+                'target_name': f"OCFS2 {label}", 'target_key': '',
+                'name': f"OCFS2 {label}: {what}",
+                'message': f"OCFS2 domain {label}: {what}" + (f" ({where})" if where else '') + '.',
+                'value': float(len(its)), 'display': 'critical' if crit else 'warning',
+                'severity': 'critical' if crit else 'warning',
+                'details': [('Domain', label), ('Found', what)] + ([('Where', where)] if where else []),
+            }
+        unread = r['state'] == 'stale' or bool(r['unknown'])
+        if unread:
+            obj = f"ocfs2:{dom}:unknown"
+            if r['state'] == 'stale':
+                message = (f"PegaProx has no recent status of the OCFS2 domain {label}: its last look is too old "
+                           f"or never happened.")
+            else:
+                where = _ocfs2_where(r['unknown'])
+                parts = sorted({u['what'] for u in r['unknown'] if u.get('what')})
+                message = (f"PegaProx could not read all of the OCFS2 domain {label} ({', '.join(parts[:6])}"
+                           + (f"; {where}" if where else '') + "). Nothing it could not read counts as fine.")
+            p.firing[obj] = {
+                'object': obj, 'target_type': 'cluster', 'target_id': None,
+                'target_name': f"OCFS2 {label}", 'target_key': '',
+                'name': f"OCFS2 {label}: status unknown", 'message': message,
+                'value': float(len(r['unknown']) or 1), 'display': 'unknown', 'severity': 'warning',
+                'details': [('Domain', label), ('State', 'unknown')],
+            }
+            continue
+        for code in codes:
+            obj = f"ocfs2:{dom}:{code}"
+            if obj not in p.firing:
+                p.fine[obj] = (f"Resolved: OCFS2 {label}", f"OCFS2 domain {label}: cleared "
+                               f"({ocfs2_health.title(code)}).")
+        p.fine[f"ocfs2:{dom}:unknown"] = (f"Resolved: OCFS2 {label}",
+                                          f"PegaProx reads all of the OCFS2 domain {label} again.")
+    return p
+
+
+def _eval_site_recovery(rule, seen, now, cid=''):
+    """MK Dec 2026 (#806) - one incident per guest whose copy on this cluster a failover left
+    behind and PegaProx has not fenced: the fence failed, it is owed longer than the
+    threshold while the cluster answers, both copies took writes, or an earlier version's
+    mark waits for an admin to say which copy counts. A copy seen fenced or gone closes it.
+
+    MK Dec 2026 - the threshold counts from when the cluster answers again, not from the
+    failover: the failover is mostly because it did not, and after an hour away its copy was
+    reported on the first tick back, before the fence had its turn. Kept per process
+    (_sr_answering): after a restart the time starts over, an open incident stays open."""
+    rows = seen.get('sr')
+    if rows is None:
+        return None
+    wait = (_int_in(rule.get('threshold'), 0, 60) or 0) * 60
+    p = _Pass()
+    p.known = {f"sr:{r['plan_id']}:{r['vmid']}" for r in rows}
+    before, answering = _sr_answering.get(cid) or {}, {}
+    for r in rows:
+        obj = f"sr:{r['plan_id']}:{r['vmid']}"
+        state = r['fence_state'] or 'owed'
+        if state == 'owed' and r['reachable']:
+            answering[obj] = max(before.get(obj, now), r['owed_since'] or now)
+    _sr_answering[cid] = answering
+    for r in rows:
+        obj = f"sr:{r['plan_id']}:{r['vmid']}"
+        state = r['fence_state'] or 'owed'
+        label = f"{r['vm_name'] or 'guest'} ({r['vmid']})"
+        why = None
+        if r['source_diverged']:
+            why = ('critical', 'ran through the failover: both copies took writes since. PegaProx stopped '
+                               'the copy here; fail back or discard decides which data is kept')
+        elif state == 'failed':
+            why = ('critical', f"could not be fenced: {r['fence_note'] or 'see Site Recovery'}")
+        elif obj in answering and now - answering[obj] >= wait:
+            why = ('critical', 'is not fenced yet although this cluster answers')
+        elif state == 'review':
+            why = ('warning', 'was failed over by an earlier version: say in Site Recovery which copy counts')
+        if why is None:
+            if state in ('fenced', 'gone'):
+                p.fine[obj] = (f"Resolved: {label}", f"The copy of {label} on this cluster is "
+                                                      f"{'fenced' if state == 'fenced' else 'gone'}.")
+            continue
+        p.firing[obj] = {
+            'object': obj, 'target_type': 'cluster', 'target_id': None,
+            'target_name': f"Site Recovery {r['plan_name']}", 'target_key': '',
+            'name': f"Site Recovery {r['plan_name']}: copy of {label} {state}",
+            'message': (f"Recovery plan '{r['plan_name']}' failed {label} over to '{r['target_name']}'. "
+                        f"Its copy on this cluster {why[1]}."),
+            'value': 1.0, 'display': state, 'severity': why[0],
+            'details': [('Plan', r['plan_name']), ('Guest', label), ('Copy here', state)],
         }
     return p
 
@@ -1882,7 +2146,7 @@ def _apply(rule, cid, p, mutes, now):
     db = get_db()
     cur = db.conn.cursor()
     rows = cur.execute(
-        "SELECT id, object_key, current_value, message, severity, target_type, target_name "
+        "SELECT id, object_key, current_value, message, severity, target_type, target_id, target_name "
         "FROM active_alerts WHERE cluster_id = ? AND alert_id = ? AND metric = ? AND resolved_at IS NULL",
         (cid, rid, metric)).fetchall()
     open_rows = {(r['object_key'] or ''): _row(r) for r in rows}
@@ -1928,6 +2192,7 @@ def _apply(rule, cid, p, mutes, now):
                 name, message = p.fine[obj]
                 notices.append(('resolved', {'object': obj, 'name': name, 'message': message,
                                              'target_type': row['target_type'],
+                                             'target_id': row['target_id'],
                                              'target_name': row['target_name'], 'value': 0,
                                              'display': 'resolved', 'severity': 'info'}))
             continue
@@ -1976,6 +2241,9 @@ def _send(rule, cid, notices, settings):
             word = {'firing': 'more alerts', 'resolved': 'more resolved', 'changed': 'more changes'}[kind]
             _deliver(A, rule, cid, cname, kind, {
                 'object': '', 'target_type': 'cluster', 'target_name': cname,
+                # the guests and nodes it stands for: whoever reads it has to see each one
+                'targets': sorted({(c.get('target_type') or 'cluster', str(c.get('target_id') or ''))
+                                   for c in rest}),
                 'name': f"{rule.get('name') or rule.get('metric')}: {len(rest)} {word}",
                 'message': f"{len(rest)} {word} for this rule on {cname}: {names}",
                 'value': len(rest), 'display': len(rest),
@@ -1995,9 +2263,12 @@ def _deliver(A, rule, cid, cname, kind, c, recipients):
         'alert_name': name, 'metric': rule.get('metric'), 'operator': 'event',
         'threshold': rule.get('threshold'), 'current_value': c.get('display', c.get('value')),
         'target_type': c.get('target_type') or 'cluster', 'target_name': c.get('target_name') or cname,
+        'target_id': str(c.get('target_id') or ''),
         'cluster_id': cid, 'severity': sev, 'timestamp': datetime.now().isoformat(),
         'message': c['message'], 'event': kind, 'object': c.get('object', ''),
     }
+    if c.get('targets'):
+        alert_data['targets'] = [list(t) for t in c['targets']]
     stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     rows = [('Rule', rule.get('name') or rule.get('metric')), ('Cluster', cname), ('Time', stamp)]
     rows += list(c.get('details') or [])
@@ -2077,6 +2348,12 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
             p = _eval_restarts(rule, seen, cname, cid, now)
         elif metric == 'qdevice':
             p = _eval_qdevice(rule, seen)
+        elif metric == 'qnetd':
+            p = _eval_qnetd(rule, seen)
+        elif metric == 'ocfs2_health':
+            p = _eval_ocfs2(rule, seen)
+        elif metric == 'site_recovery':
+            p = _eval_site_recovery(rule, seen, now, cid)
         elif metric == 'ceph_osd_latency':
             p = _eval_osds(rule, seen)
         elif metric == 'replication_rpo':
@@ -2110,6 +2387,7 @@ def check_event_alerts(now=None):
     except Exception as e:
         logging.warning(f"[AlertEvents] rules unreadable: {e}")
         return
+    rules = qnetd_rules_allowed(rules, A._record_eval)
     _close_orphans(rules)
     prune_mutes(now)
     by_cluster = {}
@@ -2125,6 +2403,13 @@ def check_event_alerts(now=None):
     for cid, crules in by_cluster.items():
         mgr = cluster_managers.get(cid)
         pve = mgr is not None and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
+        if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 - paused by an admin: none of its rules is looked at, not even the
+            # ones that read the database only - their jobs wait for the cluster as well
+            for r in crules:
+                A._record_eval(r.get('id'), reason=f"cluster '{cid}' is paused",
+                               cluster_id=cid, metric=r.get('metric'))
+            continue
         if not (pve and getattr(mgr, 'is_connected', False)):
             # PegaProx's own replication jobs need nothing of the cluster, and a source
             # cluster out of reach is just when they fall behind
@@ -2152,6 +2437,14 @@ def check_event_alerts(now=None):
             own = {}
             for j in listed:
                 own.setdefault(j['source'], []).append(j)
+
+    watched = sorted({c for c, _m, rs in order if any(r.get('metric') == 'qnetd' for r in rs)})
+    if watched:
+        # what the rules below read was kept by an earlier tick; this one only starts
+        # the background read of the hosts of these clusters that went stale (at most
+        # every qnetd.REFRESH_EVERY), it never waits for a QNetd host
+        from pegaprox.core import qnetd
+        qnetd.kick_refresh(now, cluster_ids=watched)
 
     plans = [(cid, mgr, (seen or {}).get('snapshot_plan') or [])
              for (cid, mgr, _), seen in zip(order, results)]
@@ -2191,6 +2484,31 @@ def check_event_alerts(now=None):
         if seen.get('backup') is not None and any(r.get('metric') == 'backup_coverage'
                                                   and r.get('backup_exclude_tags') for r in crules):
             seen['tags'] = guest_tags(cid, seen.get('resources'))
+        if any(r.get('metric') == 'qnetd' for r in crules):
+            from pegaprox.core import qnetd
+            seen['qnetd'] = qnetd.alert_view(cid, now=now)
+            if seen['qnetd'] is None:
+                _note(cid, 'qnetd', False, 'QNetd attachments unreadable')
+            else:
+                _note(cid, 'qnetd', True, f"{len(seen['qnetd'])} QNetd host(s): "
+                      + (', '.join(r['state'] for r in seen['qnetd']) or 'none attached'))
+        if any(r.get('metric') == 'site_recovery' for r in crules):
+            from pegaprox.background import sr_fence
+            seen['sr'] = sr_fence.alert_view(cid)
+            if seen['sr'] is None:
+                _note(cid, 'site_recovery', False, 'recovery plans unreadable')
+            else:
+                _note(cid, 'site_recovery', True,
+                      f"{sum(1 for r in seen['sr'] if r.get('fence_state') != 'gone')} copy(ies) a failover "
+                      f"left here")
+        if any(r.get('metric') == 'ocfs2_health' for r in crules):
+            from pegaprox.background import ocfs2_health
+            seen['ocfs2'] = ocfs2_health.alert_view(cid, now=now)
+            if seen['ocfs2'] is None:
+                _note(cid, 'ocfs2', False, 'OCFS2 domains unreadable')
+            else:
+                _note(cid, 'ocfs2', True, f"{len(seen['ocfs2'])} OCFS2 domain(s): "
+                      + (', '.join(r['state'] for r in seen['ocfs2']) or 'none'))
         if any(r.get('metric') == 'restore_test_age' for r in crules) and seen.get('guests'):
             seen['restore_marks'] = _restore_marks(cid)
             if 'tags' not in seen and any(r.get('metric') == 'restore_test_age' and r.get('backup_exclude_tags')

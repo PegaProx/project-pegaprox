@@ -103,9 +103,10 @@ def _require_members_access(cluster_ids, mutating=False):
     return None
 
 
-def _sdn_list(mgr, suffix):
+def _sdn_list(mgr, suffix, strict=False):
     """GET a /cluster/sdn/<suffix> collection → (list, err). 501 => SDN not
-    installed on this cluster (err='sdn_not_installed')."""
+    installed on this cluster (err='sdn_not_installed'). strict hands back `data` as
+    the cluster sent it, so a caller can tell an empty list from a null or a dict."""
     try:
         resp = mgr._api_get(f"{_sdn_base(mgr)}/{suffix}", timeout=10)
     except Exception as e:
@@ -115,9 +116,11 @@ def _sdn_list(mgr, suffix):
     if resp.status_code != 200:
         return None, parse_pve_error(resp.text)
     try:
-        return (resp.json().get('data') or []), None
+        data = resp.json().get('data')
     except Exception as e:
         return None, f"bad response: {e}"
+    # MK Dec 2026 (#1194) - the adoption takes a {} or a null for no list, not for an empty one
+    return (data if strict else (data or [])), None
 
 
 def _sdn_post(mgr, suffix, body):
@@ -262,16 +265,75 @@ def _validate_definition(body):
     return defn, None
 
 
-def _controller_body(defn):
+def _member_of(defn, cid):
+    """What was adopted on cluster cid, kept with the definition of an adopted span
+    (api/multi_sdn_adopt.py): {exitnodes, peers}. {} for a span built here, and for a
+    member that was not adopted; what each member holds is its own, and a rebuild from the
+    definition keeps it."""
+    members = defn.get('members') if defn.get('adopted') and isinstance(defn, dict) else None
+    member = members.get(cid) if isinstance(members, dict) else None
+    return member if isinstance(member, dict) else {}
+
+
+# MK Dec 2026 (#1194) - what a snapshot may hold: a node name, an address, a MAC, an MTU.
+# The snapshot is the record's and nobody edits it by hand, but it goes into the body of a
+# request to a cluster all the same, so it is looked at before it does
+_SNAP_NODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')
+_SNAP_MAC_RE = re.compile(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+
+
+def _snapshot_peers(member):
+    """The peers of an adopted member as the body of a controller takes them, or None where
+    the snapshot holds no list of addresses."""
+    peers = member.get('peers') if member else None
+    if not isinstance(peers, list) or not peers:
+        return None
+    try:
+        return [str(ipaddress.ip_address(str(peer))) for peer in peers]
+    except ValueError:
+        return None
+
+
+def _snapshot_exits(member):
+    """The exit nodes of an adopted member as the body of a zone takes them, or None where
+    the snapshot holds no list of node names."""
+    exits = member.get('exitnodes') if member else None
+    if not isinstance(exits, list) or not exits:
+        return None
+    return exits if all(isinstance(e, str) and _SNAP_NODE_RE.match(e) for e in exits) else None
+
+
+def _snapshot_mtu(options):
+    """The MTU of an adopted zone, or None where the snapshot holds none a record can keep."""
+    mtu = options.get('mtu')
+    if isinstance(mtu, bool) or not isinstance(mtu, (int, str)) or not re.fullmatch(r'\d{4,5}', str(mtu).strip()):
+        return None
+    return int(mtu) if 1280 <= int(mtu) <= 65516 else None
+
+
+# MK Dec 2026 (#1194) - the options that are one member's own come from its snapshot
+def _controller_body(defn, cid=None):
     b = {'controller': defn['controller'], 'type': 'evpn', 'asn': defn['asn']}
-    if defn['peers']:
-        b['peers'] = ','.join(defn['peers'])
+    peers = _snapshot_peers(_member_of(defn, cid)) or defn['peers']
+    if peers:
+        b['peers'] = ','.join(peers)
     return b
 
 
-def _zone_body(defn):
-    return {'zone': defn['zone'], 'type': 'evpn',
-            'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+def _zone_body(defn, cid=None):
+    b = {'zone': defn['zone'], 'type': 'evpn',
+         'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+    options = defn.get('zone_options') if defn.get('adopted') and isinstance(defn.get('zone_options'), dict) else {}
+    # MK Dec 2026 (#1194) - the gateway MAC and the MTU of the zone, as they were adopted
+    if isinstance(options.get('mac'), str) and _SNAP_MAC_RE.match(options['mac']):
+        b['mac'] = options['mac']
+    mtu = _snapshot_mtu(options)
+    if mtu is not None:
+        b['mtu'] = mtu
+    exits = _snapshot_exits(_member_of(defn, cid))
+    if exits:
+        b['exitnodes'] = ','.join(exits)
+    return b
 
 
 def _vnet_body(defn):
@@ -376,7 +438,7 @@ def _apply_on_cluster(cid, defn):
     if have_ctrl:
         _step('controller (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn))
+        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn, cid))
         if not _step('controller', ok, e):
             result['error'] = f"controller: {e}"
             return result
@@ -386,7 +448,7 @@ def _apply_on_cluster(cid, defn):
     if have_zone:
         _step('zone (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn))
+        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn, cid))
         if not _step('zone', ok, e):
             result['error'] = f"zone: {e}"
             return result
@@ -538,6 +600,23 @@ def _purge_span_on_cluster(vid, cid, defn):
     return out
 
 
+def _drop_subnets(mgr, name, out):
+    """Delete the subnets of vnet `name` before the vnet itself: Proxmox VE refuses to delete
+    a vnet that still has subnets. MK Dec 2026 (#1194) - what fails is noted in out['errors'];
+    the vnet delete after it then says why it could not go."""
+    subnets, err = _sdn_list(mgr, f"vnets/{name}/subnets")
+    if err:
+        return
+    for sub in subnets if isinstance(subnets, list) else []:
+        sid = str(sub.get('subnet') or '') if isinstance(sub, dict) else ''
+        if not sid:
+            continue
+        # subnet id is "<zone>-<cidr>" and carries a '/', so URL-encode it fully
+        ok, e = _sdn_delete(mgr, f"vnets/{name}/subnets/{quote(sid, safe='')}")
+        if not ok and e and 'does not exist' not in str(e).lower():
+            out['errors'].append(f"subnet {sub.get('cidr') or sid}: {e}")
+
+
 def _teardown_created_on_cluster(cid, defn, created):
     """Delete EXACTLY the objects a just-failed _apply_on_cluster reported it freshly
     created (`created` list of 'controller'/'zone'/'vnet'), in reverse dependency order,
@@ -553,12 +632,16 @@ def _teardown_created_on_cluster(cid, defn, created):
     for label in ('vnet', 'zone', 'controller'):   # reverse dependency order
         if label not in (created or []):
             continue
+        if label == 'vnet':
+            _drop_subnets(mgr, defn['name'], out)
         ok, e = _sdn_delete(mgr, suffix_by[label])
         if ok:
             out['deleted'].append(label)
         elif e and 'does not exist' not in str(e).lower():
             out['errors'].append(f"{label}: {e}")
-    _sdn_apply(mgr)
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
     return out
 
 
@@ -579,7 +662,7 @@ def _get_vnet_lock(vid):
 
 
 def _purge_vnet_only_on_cluster(cid, defn):
-    """Remove ONLY this vnet (and its subnets, which cascade) from ONE cluster, then
+    """Remove ONLY this vnet (its subnets first, PVE refuses otherwise) from ONE cluster, then
     apply — deliberately NOT the zone/controller, which another cross-cluster span on
     the same cluster may share. Used when a cluster is dropped from a span (#612 P3).
     Never raises."""
@@ -588,12 +671,28 @@ def _purge_vnet_only_on_cluster(cid, defn):
     if reason:
         out['errors'].append(reason)
         return out
+    _drop_subnets(mgr, defn['name'], out)
     ok, e = _sdn_delete(mgr, f"vnets/{defn['name']}")
     if ok:
         out['deleted'].append('vnet')
     elif e and 'does not exist' not in str(e).lower():
         out['errors'].append(f"vnet: {e}")
-    _sdn_apply(mgr)
+    # MK Dec 2026 (#1194) - an apply that failed left the vnet running: said, not swallowed
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
+    return out
+
+
+def _purge_adopted_on_cluster(cid, defn):
+    """Remove an ADOPTED span from ONE cluster on a purge: the vnet with its subnets, and
+    not the zone or the controller. On a member of the adoption those were not built through
+    PegaProx and may carry vnets no record knows, so what the records say of sharing says
+    nothing of them. On a member added after the adoption they were built here and are left
+    all the same: the record does not say which member is which, and a zone and a controller
+    without a vnet are no harm. Never raises."""
+    out = _purge_vnet_only_on_cluster(cid, defn)
+    out['kept'] = ['zone (adopted)', 'controller (adopted)']
     return out
 
 
@@ -633,6 +732,19 @@ def _live_status_on_cluster(cid, defn):
         diffs.append(f"tag={v.get('tag')}≠{defn.get('vni')}")
     if str(v.get('alias') or '') != str(defn.get('alias') or ''):
         diffs.append(f"alias='{v.get('alias')}'≠'{defn.get('alias')}'")
+    if defn.get('adopted'):
+        # MK Dec 2026 (#1194) - a span that was adopted is compared with its snapshot too:
+        # the options of the zone, the peers and the subnets, each as that member holds them
+        from pegaprox.api.multi_sdn_adopt import differences
+        lines, unreadable = differences(mgr, defn, cid, vnet=v)
+        diffs += lines
+        if unreadable:
+            # MK Dec 2026 (#1194) - not compared is not alike: said as an error, as a vnet
+            # that could not be read is, and not as in sync. What was found before the read
+            # failed is said with it
+            st['error'] = unreadable
+            st['detail'] = '; '.join(diffs)
+            return st
     st['status'] = 'drift' if diffs else 'in_sync'
     st['detail'] = '; '.join(diffs)
     return st
@@ -829,8 +941,57 @@ def _unknown_check(node_name, reason):
     return {'node': node_name, 'items': items, 'mgmt_ip': None, 'ip_error': reason}
 
 
+# MK Nov 2026 - the check went cluster by cluster and put one probe per online node into the
+# shared request pool at once, where SSH fan-outs go through run_per_node, 8 per cluster. Each
+# probe also looked the node address up inside its SSH budget and again after it, so a slow
+# lookup ran past the 30 s cap and the node showed as a timeout. Now 8 probes per cluster, the
+# clusters side by side, one deadline for the whole request, the address looked up once
+# before the SSH read.
+_PREREQ_PARALLEL = 8        # SSH probes per cluster at once
+_PREREQ_CLUSTERS = 8        # clusters probed side by side
+_PREREQ_NODE_TIMEOUT = 40   # one node: the address lookup and the 20 s SSH read
+_PREREQ_DEADLINE = 90       # the whole check, all clusters
+
+
+def _node_address(mgr, node_name):
+    """The address the SSH read of a node goes to. _pve_node_exec's own cache while it is
+    fresh (its 5 minutes), else one lookup, which goes into that cache so the read takes
+    it from there and does not look it up again."""
+    from pegaprox.utils.ssh import _node_ip_cache
+    key = (getattr(mgr, 'id', None), node_name)
+    hit = _node_ip_cache.get(key)
+    if hit and hit[0] and time.time() - hit[1] < 300:
+        return hit[0]
+    # _get_node_ip also refreshes the stored address. Nodes without a per-node
+    # credential row have no stored address at all, so a stored-only read would
+    # answer nothing on cluster-wide-credential installs.
+    ip = mgr._get_node_ip(node_name)
+    if ip:
+        _node_ip_cache[key] = (ip, time.time())
+    return ip
+
+
 def _check_node_prereqs(mgr, node_name):
     """One node's prerequisite checklist from a single batched SSH call."""
+    # _get_node_ip answers None for a node in backoff, which would read as an address
+    # problem. Say what the SSH read would have said.
+    try:
+        blocked, remaining = mgr._is_node_blocked(node_name)
+    except Exception:
+        blocked = False
+    if blocked:
+        return _unknown_check(node_name, f"node '{node_name}' in circuit-breaker backoff ({remaining}s remaining)")
+
+    # What PegaProx reaches the node on; the UI labels it as the management
+    # address so nobody mistakes it for the EVPN underlay address.
+    try:
+        mgmt_ip = _node_address(mgr, node_name)
+    except Exception:
+        mgmt_ip = None
+    if not mgmt_ip:
+        # the SSH read would only look for it again and fail the same way
+        return _unknown_check(node_name, f"cannot resolve reachable IP for node '{node_name}'")
+
     out, err = _ssh_read(mgr, node_name, _PREREQ_SCRIPT)
     if err:
         # Node unreachable / circuit breaker / SSH timeout
@@ -854,18 +1015,40 @@ def _check_node_prereqs(mgr, node_name):
                       'detail': raw[:60] if raw else 'no data',
                       'fix_hint': fix_hint})
 
-    # What PegaProx reaches the node on; the UI labels it as the management
-    # address so nobody mistakes it for the EVPN underlay address. _get_node_ip
-    # also refreshes the stored address; nodes without a per-node credential
-    # row have no stored address at all, so a stored-only read would answer
-    # nothing on cluster-wide-credential installs.
-    try:
-        mgmt_ip = mgr._get_node_ip(node_name)
-    except Exception:
-        mgmt_ip = None
+    return {'node': node_name, 'items': items, 'mgmt_ip': mgmt_ip, 'ip_error': None}
 
-    return {'node': node_name, 'items': items, 'mgmt_ip': mgmt_ip,
-            'ip_error': None if mgmt_ip else 'IP not discovered'}
+
+def _probe_node(mgr, node_name):
+    """_check_node_prereqs within its own time limit, so one hanging node holds its slot
+    no longer than that. A probe that fails says so; only one that ran out of time is a
+    timeout."""
+    from gevent import Timeout
+    try:
+        with Timeout(_PREREQ_NODE_TIMEOUT, False):
+            return _check_node_prereqs(mgr, node_name)
+        return _unknown_check(node_name, 'timeout')
+    except Exception as e:
+        logging.warning(f"[MultiSDN] prerequisite check of {node_name} failed: {e}")
+        return _unknown_check(node_name, f'error: {str(e)[:160] or type(e).__name__}')
+
+
+def _probe_cluster(mgr, end):
+    """(node map, {node: check}) of one member, or why there is none. Only online nodes
+    get an SSH round-trip, _PREREQ_PARALLEL at a time; one whose turn comes after `end`
+    is not probed (None)."""
+    try:
+        # mgr.nodes is a cached property: {node_name: info_dict}
+        node_map = getattr(mgr, 'nodes', None) or {}
+        online = [name for name, d in node_map.items()
+                  if isinstance(d, dict) and d.get('status') == 'online']
+        left = end - time.monotonic()
+        if not online or left <= 0:
+            return node_map, {}
+        return node_map, run_per_node({n: (lambda nn: _probe_node(mgr, nn)) for n in online},
+                                      max_concurrent=_PREREQ_PARALLEL, timeout=left, whole=True)
+    except Exception as e:
+        logging.warning(f"[MultiSDN] prerequisite check of a cluster failed: {e}")
+        return f'error: {str(e)[:160] or type(e).__name__}'
 
 
 @bp.route('/api/multi-sdn/prerequisites', methods=['POST'])
@@ -895,22 +1078,27 @@ def check_prerequisites():
     if deny:
         return deny
 
-    from pegaprox.utils.concurrent import run_concurrent_dict
     results, node_ips, errors = [], {}, []
+    members = {}
     for cid in cluster_ids:
         mgr, reason = _resolve_member(cid)
         if reason:
             errors.append({'cluster_id': cid, 'reason': reason})
-            continue
+        else:
+            members[cid] = mgr
+    # every member's probes end by `end`, the few seconds more are for handing them back
+    end = time.monotonic() + _PREREQ_DEADLINE
+    probes = run_per_node({cid: (lambda c: _probe_cluster(members[c], end)) for cid in members},
+                          max_concurrent=_PREREQ_CLUSTERS, timeout=_PREREQ_DEADLINE + 5,
+                          whole=True) if members else {}
 
+    for cid, mgr in members.items():
+        got = probes.get(cid)
+        if not isinstance(got, tuple):
+            errors.append({'cluster_id': cid, 'reason': got or 'timeout'})
+            continue
+        node_map, probed = got
         cluster_name = getattr(getattr(mgr, 'config', None), 'name', None) or str(cid)
-        # mgr.nodes is a cached property: {node_name: info_dict}; only online
-        # nodes get an SSH round-trip, offline ones are answered from here
-        node_map = getattr(mgr, 'nodes', None) or {}
-        online = [name for name, d in node_map.items()
-                  if isinstance(d, dict) and d.get('status') == 'online']
-        tasks = {n: (lambda nn=n: _check_node_prereqs(mgr, nn)) for n in online}
-        probed = run_concurrent_dict(tasks, timeout=30) if tasks else {}
         for node_name in node_map:
             info = node_map.get(node_name) or {}
             if probed.get(node_name) is not None:
@@ -924,6 +1112,10 @@ def check_prerequisites():
             if check.get('mgmt_ip'):
                 # key by cluster id: two clusters can carry the same name
                 node_ips[f'{cid}:{node_name}'] = check['mgmt_ip']
+
+    # MK Dec 2026 - kept per cluster for the runbook of a span built on them (#1154)
+    from pegaprox.api.multi_sdn_checks import keep_prereqs
+    keep_prereqs(results, errors, request.session.get('user', ''))
 
     ok_count = sum(1 for r in results if all(i['status'] in ('ok', 'warn') for i in r['items']))
     return jsonify({
@@ -1008,6 +1200,16 @@ def validate_multi_vnet():
     return jsonify({'ok': reachable and not has_conflicts, 'defn': defn, 'plan': plan})
 
 
+def _name_taken(name, row):
+    """409 for a create whose vnet name is held already. MK Dec 2026 - the record is named
+    by its id only to a caller who may see it, as the list shows it (every member cluster):
+    the name is unique over all tenants, the record of another one's span is not theirs."""
+    body = {'error': f"a cross-cluster vnet named '{name}' already exists"}
+    if _caller_can_access_all(_row_to_dict(row).get('member_clusters', [])):
+        body['existing_id'] = dict(row).get('id')
+    return jsonify(body), 409
+
+
 @bp.route('/api/multi-sdn/vnets', methods=['POST'])
 @require_auth(perms=['sdn.manage', 'admin.settings'])
 def create_multi_vnet():
@@ -1027,6 +1229,14 @@ def create_multi_vnet():
     if denied:
         return denied
     atomic = body.get('atomic', True) is not False
+
+    # MK Dec 2026 - a name this instance already holds is refused before anything goes to
+    # the clusters. The check under the name lock after the fan-out was the only one: a
+    # second span of that name built its vnet on the members, and then got 409 with nothing
+    # recorded of what it built. That one stays for two creates racing the same name.
+    dup = get_db().query_one('SELECT * FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
+    if dup:
+        return _name_taken(defn['name'], dup)
 
     # --- pre-flight: every member must be reachable, SDN-installed, conflict-free.
     # A create must not build a partial/inconsistent span, so bail before writing.
@@ -1091,10 +1301,9 @@ def create_multi_vnet():
     now = datetime.now().isoformat()
     db = get_db()
     with _get_vnet_lock('name:' + defn['name']):
-        dup = db.query_one('SELECT id FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
+        dup = db.query_one('SELECT * FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
         if dup:
-            return jsonify({'error': f"a cross-cluster vnet named '{defn['name']}' already exists",
-                            'existing_id': dict(dup).get('id')}), 409
+            return _name_taken(defn['name'], dup)
         db.execute('''
             INSERT INTO multi_cluster_vnets
             (id, name, alias, zone, vni, asn, vrf_vxlan, controller, peers,
@@ -1133,13 +1342,19 @@ def reapply_multi_vnet(vid):
     defn = rec.get('desired_state') or {}
     if not defn:
         return jsonify({'error': 'record has no stored definition'}), 500
-
     prev = rec.get('per_cluster_status', {})
     # 'in_sync' (from a drift scan) is as healthy as 'applied' — don't re-apply it and
     # trigger a needless cluster-wide reload. Only members that are actually off get redone.
     todo = [c for c in members if (prev.get(c) or {}).get('status') not in ('applied', 'in_sync')]
     if not todo:
         todo = members  # allow a full re-apply if everything already applied
+    # MK Nov 2026 - every member that is written again: none may be a cluster this
+    # instance holds no federation lease on. A member left alone is not asked
+    from pegaprox.api.federation import refuse_unleased
+    for _cid in todo:
+        refused = refuse_unleased(_cid, f'cluster {_cid}')
+        if refused:
+            return refused
     results = run_per_node(
         {cid: (lambda c=cid: _apply_on_cluster(c, defn)) for cid in todo},
         max_concurrent=8, timeout=180) or {}
@@ -1163,7 +1378,9 @@ def reapply_multi_vnet(vid):
 def delete_multi_vnet(vid):
     """Remove the aggregate record. Default only forgets our bookkeeping and leaves
     the SDN objects on the clusters intact; ?purge=1 ALSO tears the vnet/zone/
-    controller down on every member (delete fan-out + apply)."""
+    controller down on every member (delete fan-out + apply). Of a span that was
+    adopted (api/multi_sdn_adopt.py) the vnet alone: its zone and its controller
+    were not built here, and vnets no record knows may be in the zone."""
     db = get_db()
     row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
     if not row:
@@ -1177,7 +1394,11 @@ def delete_multi_vnet(vid):
     purged = {}
     if purge:
         defn = rec.get('desired_state') or {}
-        if defn:
+        if defn.get('adopted'):
+            # MK Dec 2026 (#1194) - a zone and a controller that were adopted were not built
+            # here, and vnets no record knows may be in the zone: the purge takes the vnet
+            purged = {c: _purge_adopted_on_cluster(c, defn) for c in members}
+        elif defn:
             # SECURITY (pentest 2026-07-25): purge the vnet on every member, but only
             # tear down that member's zone/controller when no OTHER span on the same
             # cluster still shares them — otherwise a full-delete purge would collapse
@@ -1375,6 +1596,9 @@ def _persist_members(db, vid, defn, new_members, per_cluster, user):
     (kept honest), and per_cluster_status; refresh the rollup + updated_at."""
     new_defn = dict(defn)
     new_defn['member_clusters'] = new_members
+    # MK Dec 2026 (#1194) - the snapshot of a member that left goes with it
+    if isinstance(new_defn.get('members'), dict):
+        new_defn['members'] = {c: m for c, m in new_defn['members'].items() if c in new_members}
     now = datetime.now().isoformat()
     db.execute('UPDATE multi_cluster_vnets SET member_clusters = ?, desired_state = ?, '
                'per_cluster_status = ?, status = ?, updated_at = ? WHERE id = ?',

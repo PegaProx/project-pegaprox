@@ -514,6 +514,33 @@ def get_user_effective_role(user: dict, tenant_id: str = None) -> str:
         return tenant_perms[tenant_id].get('role', user.get('role', ROLE_VIEWER))
     return user.get('role', ROLE_VIEWER)
 
+
+def get_acting_role(user: dict, tenant_id: str = None) -> str:
+    """The role a caller is told it holds in `tenant_id` (/api/me/permissions, /api/me/tenants).
+
+    A session user: get_user_effective_role. An API token acts with its own role, of
+    what its owner holds there (_token_permissions), so the answer is the owner's role
+    in that tenant where that role grants nothing the token's role does not, and the
+    token's role otherwise. Roles are compared by what they grant, so this covers a
+    custom role on either side; the builtins nest, so for them it is the lower one.
+    get_user_effective_role cannot answer for a token: it reads the owner's tenant
+    override before any role, and the record of an API token still carries the owner's
+    tenant_permissions.
+    """
+    if not user.get('_token_owner_capped'):
+        return get_user_effective_role(user, tenant_id)
+    if not tenant_id:
+        tenant_id = user.get('tenant_id', DEFAULT_TENANT_ID)
+    token_role = user.get('effective_role') or ROLE_VIEWER
+    owner = {k: v for k, v in user.items() if k not in ('effective_role', '_token_owner_capped')}
+    held = get_user_effective_role(owner, tenant_id)
+    if held == token_role:
+        return token_role
+
+    def _grants(role):
+        return set(get_role_permissions_for_user({'role': role}, _tenant_defining_role(role, tenant_id)))
+    return held if _grants(held) <= _grants(token_role) else token_role
+
 def invalidate_tenants_cache():
     """sec (audit): tenants_db is the cache get_user_clusters reads, and it was only ever
     populated (`if not tenants_db`) — never invalidated. So removing a cluster from a tenant
@@ -672,7 +699,7 @@ def filter_clusters_for_user(clusters: dict, user: dict) -> dict:
 
 
 def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk_gb=0, force=False,
-                       counted=None):
+                       counted=None, observe=False):
     """#502 — sum a tenant's current resource usage across its clusters and decide
     whether adding (add_cores, add_mem_gb, add_vms, add_disk_gb) would exceed its quota.
     Returns {'ok', 'enforce', 'violations', 'usage', 'quota'}. FAIL-OPEN: any error
@@ -687,7 +714,11 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
     (the boot disk of a VM, the rootfs of a container), and what an earlier check let
     through that the cluster does not show yet is counted on top (the holds below, under
     'pending' in the answer). counted: a dict to fill with {cluster: {vmid: footprint}} of
-    the clusters that were read."""
+    the clusters that were read.
+
+    MK Dec 2026 - observe=True for a display: the holds are counted as they stand and none
+    is retired. Only a check that places holds under quota_tenant_lock may retire them,
+    else a display that sampled the cluster before a hold was placed could end it early."""
     try:
         global tenants_db
         # NS #502 — always refresh: the cached global goes stale after a quota edit,
@@ -722,6 +753,8 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
             # a cluster that did not answer cannot show that a held guest arrived
             rows = None if getattr(vms, 'unavailable', False) is True else {}
             for vm in (vms or []):
+                if not counts_as_guest(vm):
+                    continue
                 fp = guest_footprint(vm, alloc)
                 used_vms += 1
                 used_cores += fp['cores']
@@ -734,7 +767,10 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
                         pass
             if rows is not None:
                 seen[cid] = rows
-        pending = _pending_usage(tenant_id, seen)
+        # MK Dec 2026 - only a check under the tenant's lock retires holds, whatever the
+        # caller passed: a display that read the guests before a hold was placed (no lock,
+        # no observe=True) ended that hold early, and the growth behind it went uncounted
+        pending = _pending_usage(tenant_id, seen, retire=not observe and _holds_quota_lock(tenant_id))
         used_vms += pending['vms']
         used_cores += pending['cores']
         used_mem += pending['memory_gb']
@@ -801,6 +837,17 @@ def _num(v):
         return 0.0
 
 
+def counts_as_guest(row):
+    """True for a row of the guest list that is a tenant's VM or container. Templates the
+    hoster keeps for deploys are nobody's guests, and the XCP-ng and ESXi managers put their
+    hosts into the same list, which counted each host as a VM with all its cores and memory.
+    A row without a type still counts, as before: undercounting is the side a quota must
+    not err on. MK Dec 2026"""
+    if not isinstance(row, dict):
+        return False
+    return row.get('type') in (None, 'qemu', 'lxc') and row.get('template') not in (1, '1', True)
+
+
 def guest_footprint(row, alloc=None):
     """{cores, memory_gb, disk_gb} of a guest as check_tenant_quota counts it, from a
     /cluster/resources row (maxcpu, maxmem, maxdisk). maxdisk is the boot disk of a VM and
@@ -824,6 +871,11 @@ _DISK_ALLOC_RETRY = 60
 _disk_alloc_cache = {}      # (cluster id, id(manager)) -> (read at, {vmid: GB} or None)
 
 
+class _PartialAllocations(dict):
+    """{vmid: GB} of the storage lists that answered when another did not: a lower bound
+    for each guest, never taken for a whole read."""
+
+
 def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
     """{vmid: GB} of the volumes each guest has on the cluster's storages (every disk of a
     VM, every mount point of a container, detached ones too), from the storage content
@@ -837,21 +889,29 @@ def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
     now = time.time()
     if hit and now - hit[0] < max_age:
         return hit[1]
+    lower = {}
     try:
-        got = _read_disk_allocations(mgr)
+        got = _read_disk_allocations(mgr, lower)
     except Exception as e:
         logging.debug(f"[quota] storage contents of {cluster_id} unreadable: {e}")
         got = None
     if got is None:
         # the last good answer beats none; asked again in a minute, not on every check
         got = hit[1] if hit else None
+        # MK Dec 2026 - with no whole read yet, what the lists that answered hold is still
+        # on the storages: a lower bound beats maxdisk alone, and it never stands in for a
+        # whole read later
+        if (got is None or isinstance(got, _PartialAllocations)) and lower:
+            got = _PartialAllocations(lower)
         _disk_alloc_cache[key] = (now - max_age + _DISK_ALLOC_RETRY, got)
         return got
     _disk_alloc_cache[key] = (now, got)
     return got
 
 
-def _read_disk_allocations(mgr):
+def _read_disk_allocations(mgr, lower=None):
+    """{vmid: GB}, None when not every storage list answered; then lower (a dict) gets the
+    sums of the lists that did."""
     base = f"https://{mgr.host}:{mgr.api_port}/api2/json"
     r = mgr._api_get(f"{base}/cluster/resources", params={'type': 'storage'}, timeout=15)
     if getattr(r, 'status_code', None) != 200:
@@ -885,6 +945,12 @@ def _read_disk_allocations(mgr):
     from pegaprox.utils.concurrent import run_per_node
     got = run_per_node({f'{n}/{s}': (lambda _k, n=n, s=s: _content(n, s)) for n, s in lists},
                        max_concurrent=8, timeout=60)
+    # MK Dec 2026 - a storage whose list did not answer counted as empty, and the smaller sum
+    # was kept for the whole TTL: without every list the read did not answer, and the last
+    # whole one stands (guest_disk_allocations)
+    whole = len(got) >= len(lists) and all(got.get(f'{n}/{s}') is not None for n, s in lists)
+    if not whole and lower is None:
+        return None
     vols = {}
     for where, items in got.items():
         for v in (items or []):
@@ -899,6 +965,9 @@ def _read_disk_allocations(mgr):
     out = {}
     for vmid, gb in vols.values():
         out[vmid] = out.get(vmid, 0.0) + gb
+    if not whole:
+        lower.update(out)
+        return None
     return out
 
 
@@ -928,19 +997,32 @@ def raw_guest_config(got):
     return raw if isinstance(raw, dict) else cfg
 
 
-def property_string(value, default_key):
-    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1' and
-    'file=x,ssd=1' are the same drive"""
+def property_string(value, default_key, aliases=()):
+    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1',
+    'ssd=1,x' and 'file=x,ssd=1' are the same drive. MK Dec 2026 - as parse_property_string
+    reads it: a part without '=' is the default key's wherever it stands, not only first, and
+    an alias (a drive's volume= for file=) is that key too. Where PVE refuses a string for
+    two of them, the first one counts here."""
     main, opts = None, {}
-    for i, part in enumerate(str(value if value is not None else '').split(',')):
+    for part in str(value if value is not None else '').split(','):
         if '=' in part:
             k, v = part.split('=', 1)
             opts[k.strip()] = v.strip()
-        elif i == 0 and part.strip():
+        elif part.strip() and main is None:
             main = part.strip()
-    if main is None:
-        main = opts.pop(default_key, None)
+    for key in (default_key, *aliases):
+        if main is None:
+            main = opts.pop(key, None)
     return main, opts
+
+
+def drive_property(key, value):
+    """(volume, {option: value}) of a drive or mount point value: the volume bare or as file=
+    (volume=) in any part on a VM, as volume= on a container (rootfs, mpN). The quota, the
+    create's storage check and the OCFS2 fill check read a drive with this one"""
+    if str(key).startswith(('mp', 'rootfs')):
+        return property_string(value, 'volume')
+    return property_string(value, 'file', aliases=('volume',))
 
 
 def memory_mb(value, default=512):
@@ -960,7 +1042,7 @@ def drive_new_gb(key, value):
     key = str(key)
     if not QUOTA_DISK_KEY_RE.fullmatch(key):
         return 0.0
-    vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+    vol, opts = drive_property(key, value)
     if not vol or opts.get('media') == 'cdrom':
         return 0.0
     m = _NEW_VOLUME_RE.fullmatch(vol)
@@ -1066,6 +1148,15 @@ def quota_tenant_lock(tenant_id):
     return lk
 
 
+def _holds_quota_lock(tenant_id):
+    """Whether this thread (greenlet) holds the tenant's quota lock. False when unsure."""
+    lk = _quota_tenant_locks.get(tenant_id)
+    try:
+        return bool(lk is not None and lk._is_owned())
+    except Exception:
+        return False
+
+
 def quota_hold(tenant_id, cluster_id, adds, vmids=(), grow=False, base=None, ttl=None,
                key=None, alive=None):
     """Hold what an operation adds to a tenant until the cluster shows it. vmids: where it
@@ -1115,20 +1206,22 @@ def quota_release_key(key):
             _quota_holds.pop(tok, None)
 
 
-def _pending_usage(tenant_id, seen):
+def _pending_usage(tenant_id, seen, retire=True):
     """What the tenant's holds add to what check_tenant_quota read. seen: {cluster: {vmid:
-    footprint}} of the clusters it read; a cluster it could not read keeps its holds."""
+    footprint}} of the clusters it read; a cluster it could not read keeps its holds.
+    retire=False: a hold that is done is left out of the sum but stays."""
     tot = {d: 0.0 for d in _HOLD_DIMS}
     now = time.time()
+    drop = _quota_holds.pop if retire else (lambda *a: None)
     for tok, h in list(_quota_holds.items()):
         if h['tenant'] != tenant_id:
             continue
         if h['until'] < now:
-            _quota_holds.pop(tok, None)
+            drop(tok, None)
             continue
         try:
             if h['alive'] is not None and not h['alive']():
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         except Exception:
             pass
@@ -1138,7 +1231,7 @@ def _pending_usage(tenant_id, seen):
             if h['grow']:
                 fp = rows.get(next(iter(h['vmids'])))
                 if fp is None:
-                    _quota_holds.pop(tok, None)          # the guest went
+                    drop(tok, None)          # the guest went
                     continue
                 # what of the growth the guest does not show yet
                 add = {d: max(0.0, h['base'][d] + h['adds'][d] - _num(fp.get(d)))
@@ -1149,7 +1242,7 @@ def _pending_usage(tenant_id, seen):
                 share = len(left) / float(h['total'] or 1)
                 add = {d: h['adds'][d] * share for d in _HOLD_DIMS}
             if not any(add.values()):
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         for d in _HOLD_DIMS:
             tot[d] += add[d]
@@ -1238,7 +1331,109 @@ ACL_INHERITED_VM_PERMISSIONS = ('vm.view', 'vm.start', 'vm.stop', 'vm.restart', 
                                 'vm.snapshot', 'vm.migrate', 'vm.clone', 'vm.config', 'vm.backup')
 
 
-def acl_grants_user(acl, username: str) -> bool:
+def acl_row_groups(acl) -> list:
+    """The directory groups a VM-ACL row grants its VM to, as stored. MK Dec 2026 (#635)"""
+    named = acl.get('groups') if isinstance(acl, dict) else None
+    if not isinstance(named, (list, tuple)):
+        return []
+    return [g for g in named if isinstance(g, str) and g.strip()]
+
+
+def _request_memo(name: str):
+    """A dict on Flask's request global, made on first use; None outside a request, where
+    nothing is memoised. It lives for one request and is never shared with another."""
+    try:
+        from flask import g, has_request_context
+        if not has_request_context():
+            return None
+        memo = getattr(g, name, None)
+        if memo is None:
+            memo = {}
+            setattr(g, name, memo)
+        return memo
+    except Exception:
+        return None
+
+
+def _group_names(groups) -> tuple:
+    """The groups an account dict carries, as a key: sorted, text only."""
+    return tuple(sorted(g for g in (groups or ()) if isinstance(g, str)))
+
+
+# the memos one request keeps of what it read for the authorization of its calls
+_REQUEST_AUTHZ_MEMOS = ('_acl_group_keys_memo', '_acl_group_scope_memo', '_acl_scoped_memo',
+                        '_pool_perms_memo')
+
+
+def forget_request_authz_memos():
+    """Drop what this request has kept of group memberships, ACL scopes and pool grants.
+
+    MK Dec 2026 - for a request that lives on and asks again: an open console is one request
+    for hours and checks the account every 30 s. Its first check kept the groups the account
+    had then, so a member the directory dropped kept the console of the group's VM, and a
+    pool grant revoked kept it as well. Every other request asks once and ends. (#635)"""
+    for name in _REQUEST_AUTHZ_MEMOS:
+        memo = _request_memo(name)
+        if memo:
+            memo.clear()
+
+
+class _GroupsUnread:
+    """A memo entry: the groups of the account did not read in this request."""
+    __slots__ = ('error',)
+
+    def __init__(self, error):
+        self.error = error
+
+
+def acl_group_keys(username: str, groups=None) -> frozenset:
+    """The spellings a group named on a VM-ACL row is matched against for `username`: the
+    groups its last sign-in stored (plus `groups`, the ones an in-flight account carries),
+    lowercased, each as stored and by its bare name - the matching the pool grants use.
+
+    MK Dec 2026 - one indexed read of the account row, memoised for the request like
+    _pool_perms_for, so a loop over the ACL rows of a cluster asks it once. Raises when the
+    row cannot be read: whoever asks knows whether that has to mean "no grant" or "confined".
+    A failed read is kept for the request as well: a list asked it again per guest, and every
+    gate of the request gives the same answer that way. The next request reads again. (#635)"""
+    if not username:
+        return frozenset()
+    key = (username, _group_names(groups))
+    memo = _request_memo('_acl_group_keys_memo')
+    if memo is not None and key in memo:
+        hit = memo[key]
+        if isinstance(hit, _GroupsUnread):
+            raise LookupError(f"the directory groups of '{username}' did not read in this "
+                              f"request: {hit.error}")
+        return hit
+    try:
+        keys = frozenset(get_db().directory_group_keys(username, list(key[1])))
+    except Exception as e:
+        if memo is not None:
+            memo[key] = _GroupsUnread(e)
+        raise
+    if memo is not None:
+        memo[key] = keys
+    return keys
+
+
+def acl_group_keys_for(rows, username: str, groups=None) -> frozenset:
+    """acl_group_keys when one of the ACL rows `rows` names a group, else the empty set
+    without reading anything. Raises as acl_group_keys does."""
+    if not username or not any(acl_row_groups(a) for a in rows):
+        return frozenset()
+    return acl_group_keys(username, groups)
+
+
+def _row_names_a_group_of(acl, username, group_keys=None) -> bool:
+    named = acl_row_groups(acl)
+    if not named or not username:
+        return False
+    keys = acl_group_keys(username) if group_keys is None else group_keys
+    return any(g.strip().lower() in keys for g in named)
+
+
+def acl_grants_user(acl, username: str, group_keys=None) -> bool:
     """Does this one VM-ACL row grant `username` access?
 
     Nine places asked this question and one of them asked it differently:
@@ -1251,11 +1446,42 @@ def acl_grants_user(acl, username: str) -> bool:
     Note this is the *membership* question. The narrower "is this caller confined
     to specific VMs" question in user_can_access_vm deliberately counts explicit
     names only - a wildcard row confines nobody - and is left alone.
+
+    MK Dec 2026 - a row may name directory groups as well, matched against the
+    groups the account's last sign-in stored as a pool grant on a group is. group_keys:
+    those spellings when the caller has them already (acl_group_keys_for); without them
+    they are read when the row names a group, and a failed read raises. (#635)
     """
     if not isinstance(acl, dict):
         return False
     members = acl.get('users') or []
-    return username in members or '*' in members
+    if username in members or '*' in members:
+        return True
+    return _row_names_a_group_of(acl, username, group_keys)
+
+
+def acl_names_user(acl, username: str, group_keys=None) -> bool:
+    """Whether the row names the account itself or one of its groups: the confinement
+    question. The '*' wildcard names nobody. MK Dec 2026 (#635)"""
+    if not isinstance(acl, dict) or not username:
+        return False
+    if username in (acl.get('users') or []):
+        return True
+    return _row_names_a_group_of(acl, username, group_keys)
+
+
+class _AclSnapshot(_Snapshot):
+    """The VM-ACL snapshot, with the clusters one of whose rows names a directory group.
+
+    MK Dec 2026 - worked out once per load (the cache keeps it for the TTL), so the per-guest
+    gate on a cluster without a group row reads no group and looks at no row for one. (#635)"""
+    __slots__ = ('group_clusters',)
+
+    def __init__(self, *args, unavailable=False, **kwargs):
+        super().__init__(*args, unavailable=unavailable, **kwargs)
+        self.group_clusters = frozenset(
+            cid for cid, rows in self.items()
+            if isinstance(rows, dict) and any(acl_row_groups(a) for a in rows.values()))
 
 
 def load_vm_acls() -> dict:
@@ -1268,6 +1494,7 @@ def load_vm_acls() -> dict:
         "cluster_id": {
             "100": {  # vmid
                 "users": ["user1", "user2"],  # users with access
+                "groups": ["Team-Web"],  # directory groups with access (#635)
                 "permissions": ["vm.view", "vm.console"],  # specific perms
                 "inherit_role": true  # use user's role permissions
             }
@@ -1276,18 +1503,28 @@ def load_vm_acls() -> dict:
     """
     try:
         db = get_db()
-        return _Snapshot(db.get_all_vm_acls())
+        return _AclSnapshot(db.get_all_vm_acls())
     except Exception as e:
         logging.error(f"Failed to load VM ACLs from database: {e}")
         # Legacy fallback
         if os.path.exists(VM_ACLS_FILE):
             try:
                 with open(VM_ACLS_FILE, 'r') as f:
-                    return _Snapshot(json.load(f))
+                    return _AclSnapshot(json.load(f))
             except Exception:
                 pass
     # NOT an empty ACL table - we do not know what the ACLs are.
     return _Snapshot(unavailable=True)
+
+
+def cluster_names_groups(acls, cluster_id: str) -> bool:
+    """Whether a VM-ACL row of the cluster names a directory group: the flag the load set, so
+    the answer costs no scan; a mapping a caller built itself is looked through instead."""
+    flagged = getattr(acls, 'group_clusters', None)
+    if flagged is not None:
+        return cluster_id in flagged
+    rows = acls.get(cluster_id) or {}
+    return isinstance(rows, dict) and any(acl_row_groups(a) for a in rows.values())
 
 
 def save_vm_acls(acls: dict):
@@ -1653,6 +1890,95 @@ def invalidate_vm_acls_cache():
     global _vm_acls_cache, _vm_acls_cache_time
     _vm_acls_cache = None
     _vm_acls_cache_time = 0
+    # MK Dec 2026 - and what this request worked out from the old rows: a write in the
+    # request is read by the next check of the same request (#635)
+    for name in ('_acl_group_scope_memo', '_acl_scoped_memo'):
+        memo = _request_memo(name)
+        if memo:
+            memo.clear()
+
+def _group_keys_or_unread(rows, user: dict, cluster_id: str):
+    """(keys, unread): acl_group_keys_for over `rows` for the account, a failed read told apart
+    as unread rather than raised. Unread, a row naming a group grants nothing to anyone it does
+    not name itself, and every account counts as confined on the cluster. rows None: a row of
+    the cluster is known to name a group, the keys are read without a look. MK Dec 2026 (#635)"""
+    username = user.get('username', '')
+    try:
+        if rows is None:
+            return acl_group_keys(username, user.get('groups')), False
+        return acl_group_keys_for(rows, username, user.get('groups')), False
+    except Exception as e:
+        logging.error(f"[VM-ACL] directory groups of '{username}' unread - the rows naming "
+                      f"groups on {cluster_id} grant nothing and confine: {e}")
+        return frozenset(), True
+
+
+# MK Dec 2026 - the per-guest gate asked the two below once per guest: one look over every
+# row of the cluster for a group and one for the guests naming the account. On 10k rows that
+# was ~8 ms a call, paid again for each guest of a list. Memoised for the request, keyed by
+# cluster and account and held to the snapshot they came from (a reload, or a write in the
+# request, is a new one), and a cluster without a group row skips the group part. (#635)
+
+def _scope_key(cluster_id: str, user: dict) -> tuple:
+    return (cluster_id, user.get('username', ''), _group_names(user.get('groups')))
+
+
+def _acl_group_scope(acls, cluster_id: str, user: dict):
+    """(keys, unread) of _group_keys_or_unread for the cluster's rows, without a look at them
+    when the load found no group on the cluster."""
+    key = _scope_key(cluster_id, user)
+    memo = _request_memo('_acl_group_scope_memo')
+    hit = memo.get(key) if memo is not None else None
+    if hit is not None and hit[0] is acls:
+        return hit[1]
+    if cluster_names_groups(acls, cluster_id):
+        out = _group_keys_or_unread(None, user, cluster_id)
+    else:
+        out = (frozenset(), False)
+    if memo is not None:
+        memo[key] = (acls, out)
+    return out
+
+
+def _acl_scoped_vmids(acls, cluster_id: str, user: dict) -> frozenset:
+    """The guests of the cluster whose row names the account, itself or through one of its
+    groups ('*' names nobody): the guests an account a row confines keeps. A row that is no
+    mapping raises, as the look it replaces did."""
+    key = _scope_key(cluster_id, user)
+    memo = _request_memo('_acl_scoped_memo')
+    hit = memo.get(key) if memo is not None else None
+    if hit is not None and hit[0] is acls:
+        return hit[1]
+    username = user.get('username', '')
+    gkeys, _ = _acl_group_scope(acls, cluster_id, user)
+    rows = acls.get(cluster_id) or {}
+    if gkeys:
+        out = frozenset(int(v) for v, a in rows.items()
+                        if (username in (a.get('users') or []) or _row_names_a_group_of(a, username, gkeys))
+                        and str(v).lstrip('-').isdigit())
+    else:
+        out = frozenset(int(v) for v, a in rows.items()
+                        if username in (a.get('users') or []) and str(v).lstrip('-').isdigit())
+    if memo is not None:
+        memo[key] = (acls, out)
+    return out
+
+
+def denied_outright(user: dict, permission: str) -> bool:
+    """Whether the account's own denials take `permission` away, whatever grants it.
+
+    MK Dec 2026 - get_user_permissions subtracts the denials from the role, and an ACL row or a
+    pool grant never asked: an account with vm.stop denied stopped every guest a row or a pool
+    named it on, through the routes that ask the per-VM gate alone (power, console), while the
+    snapshot routes kept the denial at their role gate. An addition never un-forbids. The
+    denials are the ones get_user_permissions reads for the account's own tenant: its global
+    ones, and those of an override for that tenant."""
+    denied = set(user.get('denied_permissions') or ())
+    tp = (user.get('tenant_permissions') or {}).get(user.get('tenant_id', DEFAULT_TENANT_ID))
+    if isinstance(tp, dict):
+        denied.update(tp.get('denied') or ())
+    return permission in denied
+
 
 def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permission: str = 'vm.view', vm_type: str = None) -> bool:
     """Check if user can access a specific VM
@@ -1675,6 +2001,9 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
     # restricted token doesn't get the admin VM bypass below
     if acts_as_admin(user):
         return True
+    # a denial wins over the ACL row and the pool grant below as it does over the role
+    if denied_outright(user, permission):
+        return False
 
     username = user.get('username', '')
     acls = get_vm_acls()
@@ -1688,7 +2017,9 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
 
     # LW: Debug logging to help troubleshoot ACL issues
     logging.debug(f"[VM-ACL] Checking access for user={username}, cluster={cluster_id}, vmid={vmid}, perm={permission}")
-    logging.debug(f"[VM-ACL] Available ACLs for cluster: {list(acls.get(cluster_id, {}).keys())}")
+    # MK Dec 2026 - the count, not the keys: the f-string built and printed the vmid of every
+    # row on each call whatever the log level, ~1 ms a guest on 10k rows (#635)
+    logging.debug(f"[VM-ACL] ACL rows on the cluster: {len(acls.get(cluster_id) or {})}")
     
     # check VM-specific acl
     cluster_acls = acls.get(cluster_id, {})
@@ -1698,8 +2029,17 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
         allowed_users = vm_acl.get('users', [])
         logging.debug(f"[VM-ACL] VM {vmid} ACL found, allowed users: {allowed_users}")
         
+        # MK Dec 2026 - or one of the account's directory groups, read only for a row
+        # that names a group (#635)
+        named = acl_grants_user(vm_acl, username, frozenset())
+        if not named and acl_row_groups(vm_acl):
+            _gk, _unread = _group_keys_or_unread([vm_acl], user, cluster_id)
+            if _unread:
+                # the row may name them through a group, and then it alone decides this guest
+                return False
+            named = _row_names_a_group_of(vm_acl, username, _gk)
         # MK: If user is in the ACL whitelist, check their ACL permissions
-        if acl_grants_user(vm_acl, username):
+        if named:
             if vm_acl.get('inherit_role', True):
                 # inherit_role=True: FULL VM access (start, stop, console, etc.)
                 # This means "this user has access to this VM"
@@ -1792,8 +2132,10 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
     # decision consistent with get_user_vms() (what the portal uses to decide what to SHOW).
     # Without it a portal user could substitute a foreign vmid on the console and reach a VM
     # outside their grant. Explicit membership only ('*' grants are handled at the top gate).
-    acl_scoped = set(int(v) for v, a in cluster_acls.items()
-                     if username in (a.get('users') or []) and str(v).lstrip('-').isdigit())
+    # a row naming one of their groups confines them as one naming them does, and
+    # groups that could not be read confine as well; both once per request (#635)
+    groups_unread = _acl_group_scope(acls, cluster_id, user)[1]
+    acl_scoped = _acl_scoped_vmids(acls, cluster_id, user)
     scoped_vms = set(acl_scoped)
     # a user with ANY explicit per-resource grant (a VM-ACL row OR a pool permission) is confined
     # to their granted resources — even when live pool membership can't be resolved to concrete
@@ -1814,8 +2156,8 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
         _req_vmid = int(vmid)
     except (ValueError, TypeError):
         _req_vmid = None   # non-numeric vmid → out-of-scope for a scoped user (fail closed), no raise
-    if (acl_scoped or has_pool_grant) and _req_vmid not in scoped_vms:
-        logging.debug(f"[VM-ACL] {username} is ACL/pool-scoped on {cluster_id}; VM {vmid} not in {sorted(scoped_vms)} → deny {permission}")
+    if (acl_scoped or has_pool_grant or groups_unread) and _req_vmid not in scoped_vms:
+        logging.debug(f"[VM-ACL] {username} is ACL/pool-scoped on {cluster_id}; VM {vmid} not among its {len(scoped_vms)} → deny {permission}")
         return False
     result = has_permission(user, permission)
     logging.debug(f"[VM-ACL] Fallback to general permission check for {permission}: {result}")
@@ -1892,6 +2234,9 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
     once, rather than at each of its five grant points — the #941 follow-up was a lesson
     in what happens when a guard is added to the path you happened to read instead of to
     the place every path passes through.
+
+    user_vm_access gives the same answer for many guests at once: a branch added to either
+    goes into the other.
     """
     if not _user_can_access_vm_uncapped(user, cluster_id, vmid, permission, vm_type):
         return False
@@ -1901,6 +2246,158 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
                       f"does not carry it")
         return False
     return True
+
+
+def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm_type: str = None) -> bool:
+    """Whether an ACL row or a pool grant of the account carries `permission` on this guest,
+    leaving its role aside. For a route whose role permission is another name than the one a
+    grant carries (backup now asks backup.create of the role, a grant carries vm.backup):
+    the grant alone is enough there, as user_can_access_vm lets it be on the guest. The row
+    naming the account decides before the pool, a denial and the token ceiling hold. MK Dec 2026"""
+    if not user or acts_as_admin(user):
+        return False
+    if denied_outright(user, permission) or not _within_token_role(user, permission):
+        return False
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        return False
+    row = (acls.get(cluster_id) or {}).get(str(vmid))
+    # MK Dec 2026 - the row naming the account or '*' first: that answer needs no group, and
+    # a failed read of the groups took it away as well (#635)
+    named = bool(row) and acl_grants_user(row, username, frozenset())
+    if not named and acl_row_groups(row):
+        try:
+            named = _row_names_a_group_of(row, username, acl_group_keys(username, user.get('groups')))
+        except Exception as e:
+            # the row may name them through a group and then decides alone: no answer is no
+            logging.error(f"[VM-ACL] directory groups of '{username}' unread on {cluster_id}/{vmid}: {e}")
+            return False
+    if named:
+        if row.get('inherit_role', True):
+            return permission in ACL_INHERITED_VM_PERMISSIONS
+        return permission in (row.get('permissions') or [])
+    try:
+        pool_id = get_vm_pool_cached(cluster_id, vmid, vm_type)
+        if not pool_id:
+            return False
+        perms = _pool_perms_for(cluster_id, username, user.get('groups', [])).get(pool_id) or []
+    except Exception as e:
+        logging.error(f"[POOL-PERM] grant of {username} on {cluster_id}/{vmid} unread: {e}")
+        return False
+    return 'pool.admin' in perms or permission in perms
+
+
+def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
+    """user_can_access_vm for many guests of one cluster. Returns allowed(vmid, vm_type=None),
+    which gives that function's answer for each guest (allowed.everything, where it is set:
+    the answer is yes for every one of them); what does not depend on the guest
+    (the ACL rows naming the account, its pool grants, tenant clusters, role and token
+    ceiling) is read once here, so a guest costs a few dict lookups.
+
+    MK Nov 2026 - the stream's 'resources' filter asked user_can_access_vm guest by guest, four
+    or five SQL statements each, and one non-admin stream on a 10k-guest cluster held the hub
+    2.5 to 5 s per frame. Build it once per frame and account; never keep it longer, a revoked
+    grant has to take effect on the next frame. The two have to stay alike branch for branch
+    (tests/test_user_vm_access.py holds one against the other): a change there goes here."""
+    if not user:
+        return lambda vmid, vm_type=None: False
+    # the ceiling depends on the token's role alone, so it decides for every guest at once
+    if not _within_token_role(user, permission):
+        return lambda vmid, vm_type=None: False
+    if acts_as_admin(user):
+        return lambda vmid, vm_type=None: True
+    if denied_outright(user, permission):
+        return lambda vmid, vm_type=None: False
+
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        logging.error(f"[VM-ACL] ACL store unavailable - denying {permission} for "
+                      f"'{username}' on every guest of {cluster_id}")
+        return lambda vmid, vm_type=None: False
+    cluster_acls = acls.get(cluster_id, {})
+    # a row that is no mapping (only the legacy JSON fallback hands one over) made
+    # user_can_access_vm raise on its guest for anyone: a store that did not load, not no row
+    unreadable = any(not isinstance(a, dict) for a in cluster_acls.values())
+    # MK Dec 2026 - the account's directory groups, when a row names a group. Unread,
+    # a row naming a group decides its guest as no, and the account counts as confined (#635)
+    gkeys, groups_unread = _acl_group_scope(acls, cluster_id, user)
+    # a guest whose own row names the account (or '*', or one of its groups) is decided by
+    # that row and nothing else
+    by_row = {}
+    for key, vm_acl in cluster_acls.items():
+        if not isinstance(vm_acl, dict) or not vm_acl:
+            continue
+        if acl_grants_user(vm_acl, username, gkeys):
+            if vm_acl.get('inherit_role', True):
+                by_row[key] = permission in ACL_INHERITED_VM_PERMISSIONS
+            else:
+                by_row[key] = permission in vm_acl.get('permissions', [])
+        elif groups_unread and acl_row_groups(vm_acl):
+            by_row[key] = False
+    if unreadable:
+        # MK Dec 2026 - a readable row naming the account still decides its own guest, as in
+        # user_can_access_vm, which reads that row before anything else; every other answer
+        # depends on the unreadable row and is no
+        logging.error(f"[VM-ACL] an ACL row of {cluster_id} is unreadable - denying {permission} "
+                      f"for '{username}' on every guest of {cluster_id} its own row does not grant")
+        return lambda vmid, vm_type=None: by_row.get(str(vmid)) is True
+
+    # a grant table that could not be read skips the pool step and confines below
+    pool_unread = False
+    try:
+        pool_perms = _pool_perms_for(cluster_id, username, user.get('groups', [])) or {}
+    except Exception as e:
+        logging.error(f"[POOL-PERM] Error checking pool permission: {e}")
+        pool_perms, pool_unread = {}, True
+    granting_pools = {pid for pid, perms in pool_perms.items()
+                      if perms and ('pool.admin' in perms or permission in perms
+                                    or permission in ('vm.view', 'pool.view'))}
+    membership = {}
+    if granting_pools:
+        try:
+            membership = get_pool_membership_cache(cluster_id)
+        except Exception as e:
+            logging.error(f"[POOL-PERM] Error checking pool permission: {e}")
+
+    # the role-wide fall-through: False for no guest, True for all, or the vmids it covers
+    tenant_clusters = get_user_clusters(user, include_pools=False)
+    if portal_only_holds(user) or (tenant_clusters is not None and cluster_id not in tenant_clusters):
+        rest = False
+    elif not has_permission(user, permission):
+        rest = False
+    else:
+        acl_scoped = _acl_scoped_vmids(acls, cluster_id, user)
+        has_pool_grant = pool_unread or any(p for p in pool_perms.values())
+        rest = acl_scoped if (acl_scoped or has_pool_grant or groups_unread) else True
+        if has_pool_grant and not pool_unread:
+            try:
+                rest = acl_scoped | get_user_pool_vmids(user, cluster_id, _perms=pool_perms)
+            except Exception as e:
+                logging.error(f"[VM-ACL] pool-scope lookup failed for {username}@{cluster_id}: {e} → fail closed")
+
+    def allowed(vmid, vm_type=None):
+        decided = by_row.get(str(vmid))
+        if decided is not None:
+            return decided
+        if granting_pools:
+            if vm_type:
+                pool_id = membership.get(f"{vmid}:{vm_type}")
+            else:
+                pool_id = membership.get(f"{vmid}:qemu") or membership.get(f"{vmid}:lxc")
+            if pool_id and pool_id in granting_pools:
+                return True
+        if isinstance(rest, bool):
+            return rest
+        try:
+            return int(vmid) in rest
+        except (ValueError, TypeError):
+            return False
+    # True for any vmid at all (no row of the account takes one away and the role covers the
+    # rest): a caller with many guests can keep them all without asking guest by guest
+    allowed.everything = rest is True and all(by_row.values())
+    return allowed
 
 
 def get_user_vms(user: dict, cluster_id: str) -> list:
@@ -1926,9 +2423,18 @@ def get_user_vms(user: dict, cluster_id: str) -> list:
         return None
     
     # collect VMs user has access to
+    try:
+        gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups'))
+    except Exception as e:
+        # MK Dec 2026 - the rows naming the account or '*' need no group and stay; never None
+        # ("no restriction") on a read that failed (#635)
+        logging.error(f"[VM-ACL] directory groups of '{username}' unread - only the VMs granted "
+                      f"by name listed on {cluster_id}: {e}")
+        return [int(vmid) for vmid, acl in cluster_acls.items()
+                if acl_grants_user(acl, username, frozenset())]
     allowed_vms = []
     for vmid, acl in cluster_acls.items():
-        if acl_grants_user(acl, username):
+        if acl_grants_user(acl, username, gkeys):
             allowed_vms.append(int(vmid))
     
     return allowed_vms if allowed_vms else None
@@ -1939,6 +2445,11 @@ def get_user_vms(user: dict, cluster_id: str) -> list:
 # Similar to Proxmox VM ACLs but for VMware VMs
 # Security fix: Prevent unauthorized VM operations
 # =============================================================================
+
+# what an ESXi ACL row that inherits hands out
+ACL_INHERITED_VMWARE_PERMISSIONS = ('vmware.vm.view', 'vmware.vm.power', 'vmware.vm.manage',
+                                    'vmware.vm.snapshot', 'vmware.vm.migrate', 'vmware.vm.console')
+
 
 def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission: str = 'vmware.vm.view') -> bool:
     """Check if user can access a specific VMware VM
@@ -1961,19 +2472,45 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
     
     Returns:
         bool: True if user has access, False otherwise
+
+    MK Dec 2026 - the decision lives in vmware_vm_access, which a list asks once for all of
+    its guests; one guest is the same question asked for one. (#635)
     """
+    return vmware_vm_access(user, vmware_id, permission)(vm_id)
+
+
+def vmware_vm_access(user: dict, vmware_id: str, permission: str = 'vmware.vm.view'):
+    """user_can_access_vmware_vm for many guests of one ESXi server: returns allowed(vm_id).
+    What does not depend on the guest (the tenant gate, the rows naming the account, its
+    groups, its role) is worked out once here.
+
+    MK Dec 2026 - the lists asked user_can_access_vmware_vm guest by guest, and each call
+    looked through every row of the server for the ones naming the account (twice since a row
+    may name a group): quadratic in the guests of a server. A denial on the account and the
+    role of an API token hold as they do on a cluster: a row naming the account's group
+    handed vmware.vm.manage to a token minted for migrating only, and the migration's
+    "remove the source" asks exactly that. (#635)"""
+    def no(vm_id):
+        return False
+    if not user:
+        return no
+    # the ceiling depends on the token's role alone, as in user_vm_access
+    if not _within_token_role(user, permission):
+        return no
     # NS Aug 2026 (Aikido pentest) — effective_role (token-scoped) wins over the stored role,
     # exactly like the Proxmox twin user_can_access_vm above; otherwise an admin-owned but
     # viewer-scoped API token gets the full-admin VMware VM bypass here.
     if acts_as_admin(user):
-        return True
+        return lambda vm_id: True
+    if denied_outright(user, permission):
+        return no
 
     username = user.get('username', '')
     acls = get_vm_acls()
     if acls_unavailable(acls):
         logging.error(f"[VM-ACL] ACL store unavailable - denying {permission} for "
-                      f"'{username}' on vmware:{vmware_id}/{vm_id}")
-        return False
+                      f"'{username}' on the guests of vmware:{vmware_id}")
+        return no
 
     # Gate on the VMware server's tenant reach BEFORE anything else. NS Jul 2026 (CodeAnt BOLA)
     # added this for the no-ACL fallback only: the general role permission previously granted ANY
@@ -1999,47 +2536,74 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
     except Exception as _e:
         logging.error(f"[VMWARE-ACL] tenant gate could not run for {vmware_id}, denying "
                       f"{permission} for '{username}': {_e}")
-        return False
+        return no
     if _linked and _uc is not None and not any(c in _uc for c in _linked):
         logging.debug(f"[VMWARE-ACL] {username} cannot reach any linked cluster of "
                       f"{vmware_id} - deny {permission}")
-        return False
+        return no
 
     # VMware ACLs are stored under vmware_id as the cluster key
-    vmware_acls = acls.get(f'vmware:{vmware_id}', {})
-    vm_acl = vmware_acls.get(str(vm_id), {})
-    
-    if vm_acl:
-        # one definition of what a row grants, wildcard included (acl_grants_user)
-        if acl_grants_user(vm_acl, username):
-            if vm_acl.get('inherit_role', True):
-                # inherit_role=True: FULL VM access
-                vmware_permissions = ['vmware.vm.view', 'vmware.vm.power', 'vmware.vm.manage', 
-                                     'vmware.vm.snapshot', 'vmware.vm.migrate', 'vmware.vm.console']
-                return permission in vmware_permissions
-            else:
-                # inherit_role=False: use ONLY the VM-specific permissions
-                vm_perms = vm_acl.get('permissions', [])
-                return permission in vm_perms
-    
+    key = f'vmware:{vmware_id}'
+    vmware_acls = acls.get(key) or {}
+    # a row naming a group of the account grants and confines here as on a cluster. Groups
+    # that cannot be read: a row naming a group decides its guest as no, and the account
+    # counts as confined to the rows naming it (as user_vm_access has it)
+    gkeys, groups_unread = _acl_group_scope(acls, key, user)
+    # a guest whose own row names the account (or '*', or one of its groups) is decided by
+    # that row and nothing else
+    by_row = {}
     # MK Aug 2026 (sec-report, symplasson) — mirror the Proxmox user_can_access_vm scope-wins
     # guard: a user EXPLICITLY scoped to specific VMware VMs via a vmware:<id> ACL must stay
     # confined to those VMs, not inherit every VM on the server once their tenant reaches a
     # linked cluster. Without this the tenant gate above only stops cross-tenant reach, never
     # per-VM scope, so a scoped user could substitute a foreign vm_id (power/config/delete/…).
-    scoped_ids = [str(v) for v, a in vmware_acls.items() if username in (a.get('users') or [])]
-    if scoped_ids and str(vm_id) not in scoped_ids:
-        logging.debug(f"[VMWARE-ACL] {username} is VMware-ACL-scoped on {vmware_id}; VM {vm_id} not in {scoped_ids} → deny {permission}")
-        return False
-
+    scoped_ids = set()
+    unreadable = False
+    for v, vm_acl in vmware_acls.items():
+        if not isinstance(vm_acl, dict):
+            # only the legacy JSON fallback hands one over: a store that did not load
+            unreadable = True
+            continue
+        if not vm_acl:
+            continue
+        if acl_grants_user(vm_acl, username, gkeys):
+            if vm_acl.get('inherit_role', True):
+                # inherit_role=True: FULL VM access
+                by_row[str(v)] = permission in ACL_INHERITED_VMWARE_PERMISSIONS
+            else:
+                # inherit_role=False: use ONLY the VM-specific permissions
+                by_row[str(v)] = permission in (vm_acl.get('permissions') or [])
+        elif groups_unread and acl_row_groups(vm_acl):
+            by_row[str(v)] = False
+        if acl_names_user(vm_acl, username, gkeys):
+            scoped_ids.add(str(v))
+    if unreadable:
+        logging.error(f"[VMWARE-ACL] an ACL row of {vmware_id} is unreadable - denying {permission} "
+                      f"for '{username}' on every guest its own row does not grant")
+        return lambda vm_id: by_row.get(str(vm_id)) is True
+    confined = bool(scoped_ids) or groups_unread
     # No VM-specific ACL - use general permissions (now tenant-gated + scope-confined)
-    return has_permission(user, permission)
+    role_grants = has_permission(user, permission)
+
+    def allowed(vm_id):
+        decided = by_row.get(str(vm_id))
+        if decided is not None:
+            return decided
+        if confined and str(vm_id) not in scoped_ids:
+            logging.debug(f"[VMWARE-ACL] {username} is VMware-ACL-scoped on {vmware_id}; VM {vm_id} "
+                          f"not among its {len(scoped_ids)} → deny {permission}")
+            return False
+        return role_grants
+    return allowed
 
 
 # =============================================================================
 # ROLE TEMPLATES - MK jan 2026
 # MK: preset roles for common use cases
 # LW: updated jan 2026 - tenant_admin was missing some perms
+# MK Dec 2026 - every per-VM backup route asks vm.backup on top of its backup.* permission
+# (backup now, restore, delete, the PBS restores). The templates that are there to back up
+# carried backup.create without it, and a role made from them backed up nothing.
 # =============================================================================
 
 ROLE_TEMPLATES = {
@@ -2091,7 +2655,7 @@ ROLE_TEMPLATES = {
         'name': 'Tenant User',
         'description': 'Basic VM stuff - start/stop/console',
         'permissions': [
-            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot',
+            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view',
@@ -2131,7 +2695,7 @@ ROLE_TEMPLATES = {
         'name': 'Backup Operator', 
         'description': 'Backups only - for backup admins',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'storage.view', 'storage.upload',
             'backup.view', 'backup.create', 'backup.restore', 'backup.delete', 'backup.schedule', 'backup.config',
         ]
@@ -2140,7 +2704,7 @@ ROLE_TEMPLATES = {
         'name': 'Storage Administrator',
         'description': 'Storage + backup management',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload', 'storage.delete', 'storage.config', 'storage.create', 'storage.download',
@@ -2204,7 +2768,7 @@ ROLE_TEMPLATES = {
         'description': 'Dev access - own VMs + snapshots',
         'permissions': [
             'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console',
-            'vm.snapshot', 'vm.clone', 'vm.config',
+            'vm.snapshot', 'vm.clone', 'vm.config', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload',

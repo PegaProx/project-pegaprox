@@ -11,19 +11,24 @@ VMs using the existing cross-cluster migration infrastructure.
 """
 
 import time
+import uuid
 import logging
 import threading
 from datetime import datetime
 
 from pegaprox.globals import cluster_managers
 from pegaprox.core.db import get_db
-from pegaprox.core import ha, transfer_net
+from pegaprox.core import ha, migration_tunnel, transfer_net
 from pegaprox.utils.audit import log_audit
 
 logger = logging.getLogger('pegaprox.xclb')
 
 _xclb_thread = None
 _xclb_running = False
+
+
+# guests site recovery holds where they are that one pass passes over before it gives up
+HELD_CAP = 50
 
 
 def compute_cluster_score(manager):
@@ -66,54 +71,18 @@ def _pick_node(manager, highest=True):
         return None
 
 
-def _token_cleanup_thread(target_mgr, source_mgr, token_name, task_upid, vmid, vm_type):
-    """Monitor migration task, then delete temp token.
-    MK: Same approach as vms.py cross-cluster migration cleanup.
-    """
-    max_wait, poll_interval = 7200, 15
-    min_wait = 120  # NS: 2 min for automated LB (shorter than manual's 5 min)
-    elapsed = 0
-    logger.info(f"[XCLB-CLEANUP] Monitoring {task_upid} for {vm_type}/{vmid}...")
-
-    while elapsed < max_wait:
-        try:
-            tasks = source_mgr.get_tasks(limit=100)
-            found = False
-            for t in tasks:
-                if t and t.get('upid') == task_upid:
-                    found = True
-                    status = t.get('status', '')
-                    if status and status != 'running':
-                        level = 'info' if status == 'OK' else 'warning'
-                        getattr(logger, level)(f"[XCLB-CLEANUP] {vmid} ended: {status}")
-                        time.sleep(30)
-                        target_mgr.delete_api_token(token_name)
-                        return
-                    break
-            # task scrolled out of list after min_wait -> assume done
-            if not found and elapsed > min_wait:
-                logger.info(f"[XCLB-CLEANUP] Task gone after {elapsed}s, assuming done")
-                target_mgr.delete_api_token(token_name)
-                return
-        except Exception as e:
-            logger.warning(f"[XCLB-CLEANUP] Poll error: {e}")
-        time.sleep(poll_interval)
-        elapsed += poll_interval
-
-    logger.warning(f"[XCLB-CLEANUP] Timeout after {max_wait}s, deleting token anyway")
-    try:
-        target_mgr.delete_api_token(token_name)
-    except Exception:
-        pass
-
-
 def run_cross_cluster_balance_check(group):
     """Core logic: compare cluster scores within a group, migrate if needed.
     NS: Intentionally conservative - one VM per cycle, dry_run default on.
-    """
+    A cluster enrolled in the federation migrates only while this instance
+    holds a live lease on it (the worker lease check)."""
     # a standby migrates nothing, from the loop or from the manual trigger
     if not ha.is_active():
         return
+    # the worker lease check: the federation lease - a balance move is a write on the
+    # source. Nothing is asked while the federation is off
+    from pegaprox.core import federation as _fed
+    _fed_on = _fed.enabled()
     group_id = group['id']
     group_name = group.get('name', group_id)
     threshold = group.get('cross_cluster_threshold', 30)
@@ -132,6 +101,9 @@ def run_cross_cluster_balance_check(group):
     scored = []
     for r in rows:
         mgr = cluster_managers.get(r['id'])
+        if _fed_on and not _fed.worker_takes_writes_for(r['id']):
+            logging.info(f"[LB] cluster {r['id']} is enrolled without a live lease here - skipped")
+            continue
         if not mgr:
             continue
         score = compute_cluster_score(mgr)
@@ -163,23 +135,62 @@ def run_cross_cluster_balance_check(group):
 
     # 5. find source/target nodes
     source_node = _pick_node(hi_mgr, highest=True)
-    target_node = _pick_node(lo_mgr, highest=False)
-    if not source_node or not target_node:
+    if not source_node:
         logger.warning("[XCLB] Could not determine source/target nodes")
         return
+    # MK Nov 2026 - the least loaded cluster, or the next one up when Proxmox VE would refuse
+    # the move into it: a PVE 9.3 source and an older target cluster (core/migration_tunnel.py).
+    # It refuses in the task only, so every interval made a token and a failed task there
+    # MK Dec 2026 - not the copy of a failed-over guest, nor the one left at its source: such a
+    # guest stays and the next candidate is asked for. It ended the pass, and every pass after
+    # it stopped on the same guest while the others ranked behind it
+    from pegaprox.background.sr_fence import move_refusal
+    from pegaprox.core import ocfs2_fill
+    held = []
+    vm = None
+    for lo_cid, lo_mgr, lo_score in scored[:-1]:
+        if hi_score - lo_score <= threshold:
+            break
+        target_node = _pick_node(lo_mgr, highest=False)
+        if not target_node:
+            logger.warning("[XCLB] Could not determine source/target nodes")
+            return
 
-    # 6. find migration candidate on source
-    # sec/correctness (audit): this passed source_node as its OWN target. Two gates inside
-    # find_migration_candidate then evaluated against the node the guest is already on, so
-    # neither could ever refuse: a guest with a plb_pin tag matched its own node and got picked
-    # to be moved off the pin, and the "does the target have this storage" check asked our own
-    # cluster about our own node and always said yes. target_mgr sends the storage lookup to
-    # the cluster that will actually receive the guest.
-    vm = hi_mgr.find_migration_candidate(source_node, target_node,
-                                         include_containers=include_containers,
-                                         target_mgr=lo_mgr)
+        # 6. find migration candidate on source
+        # sec/correctness (audit): this passed source_node as its OWN target. Two gates inside
+        # find_migration_candidate then evaluated against the node the guest is already on, so
+        # neither could ever refuse: a guest with a plb_pin tag matched its own node and got picked
+        # to be moved off the pin, and the "does the target have this storage" check asked our own
+        # cluster about our own node and always said yes. target_mgr sends the storage lookup to
+        # the cluster that will actually receive the guest.
+        while True:
+            vm = hi_mgr.find_migration_candidate(source_node, target_node, exclude_vmids=list(held),
+                                                 include_containers=include_containers,
+                                                 target_mgr=lo_mgr)
+            if not vm:
+                break
+            _sr = move_refusal(hi_cid, vm.get('vmid'))
+            if not _sr:
+                break
+            logger.info(f"[XCLB] Group '{group_name}': {vm.get('type', 'qemu')}/{vm.get('vmid')} stays - {_sr}")
+            held.append(vm.get('vmid'))
+            if len(held) >= HELD_CAP:
+                vm = None
+                break
+        if not vm:
+            logger.info(f"[XCLB] No migration candidate on {hi_cid}/{source_node}")
+            return
+        why = migration_tunnel.refusal(hi_mgr, source_node, vm.get('type', 'qemu'), lo_mgr, target_node)
+        if not why:
+            # MK Dec 2026 - not onto an OCFS2 datastore of the target at its fill limit: the
+            # next cluster of the group is asked, as for a migration tunnel it would refuse
+            why = ocfs2_fill.remote_refusal(hi_mgr, source_node, vm.get('vmid'), vm.get('type', 'qemu'),
+                                            lo_cid, target_storage)
+        if not why:
+            break
+        logger.warning(f"[XCLB] Group '{group_name}': not to {lo_cid} - {why}")
+        vm = None
     if not vm:
-        logger.info(f"[XCLB] No migration candidate on {hi_cid}/{source_node}")
         return
 
     vmid = vm.get('vmid')
@@ -191,13 +202,18 @@ def run_cross_cluster_balance_check(group):
     if not ha.confirm_step(f'cross-cluster balancing of {vmid}'):
         return
 
-    # 7. create temp API token on target cluster
-    token_name = f"xclb-{group_id[:8]}-{vmid}"
-    token = lo_mgr.create_api_token(token_name)
+    # 7. create temp API token on target cluster, one per migration: VMIDs repeat across
+    # clusters and a guest still moving can be picked again, and a token of the same name
+    # is replaced, which revoked the one a running migration authenticates with
+    token_name = f"xclb-{group_id[:8]}-{vmid}-{uuid.uuid4().hex[:6]}"
+    # MK Nov 2026 - paced: a target that makes it over a password login of its account sent
+    # one at every interval while its directory was down, each a failed login on PVE's side
+    token = lo_mgr.create_api_token(token_name, expire=transfer_net.token_expiry(), paced=True)
     if not token.get('success'):
         logger.error(f"[XCLB] Token creation failed on {lo_cid}: {token.get('error')}")
         return
 
+    started = False
     try:
         # 8. get fingerprint + build endpoint
         # MK Oct 2026 - at the target node's transfer address when lo has a transfer network
@@ -227,25 +243,28 @@ def run_cross_cluster_balance_check(group):
 
         if result.get('success'):
             task_upid = result.get('task')
+            # spawn token cleanup thread (its delete comes later and asks at its exit); the
+            # token is its own from here, the except below leaves it to the running task
+            started = True
+            threading.Thread(
+                target=ha.as_job(transfer_net.drop_token_when_done, f'token cleanup for {vmid}'),
+                args=(lo_mgr, hi_mgr, token_name, task_upid, f'{vm_type}/{vmid}'),
+                daemon=True
+            ).start()
             log_audit('system', 'xclb.migrate',
                       f"Cross-cluster LB: Migrated {vm_type}/{vmid} ({vm_name}) "
                       f"from {hi_cid} to {lo_cid} (group:{group_id})")
-            # spawn token cleanup thread (its delete comes later and asks at its exit)
-            threading.Thread(
-                target=ha.as_job(_token_cleanup_thread, f'token cleanup for {vmid}'),
-                args=(lo_mgr, hi_mgr, token_name, task_upid, vmid, vm_type),
-                daemon=True
-            ).start()
         else:
             logger.error(f"[XCLB] Migration failed: {result.get('error')}")
             lo_mgr.delete_api_token(token_name)
 
     except Exception as e:
         logger.error(f"[XCLB] Error during migration: {e}")
-        try:
-            lo_mgr.delete_api_token(token_name)
-        except Exception:
-            pass
+        if not started:
+            try:
+                lo_mgr.delete_api_token(token_name)
+            except Exception:
+                pass
 
     # 10. update last run timestamp
     try:

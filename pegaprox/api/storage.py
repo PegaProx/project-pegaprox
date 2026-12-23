@@ -6,7 +6,7 @@ import json
 import time
 import logging
 from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117 tainted-log sanitiser
-from pegaprox.utils.sanitization import redact_url, redact_secrets
+from pegaprox.utils.sanitization import redact_url, redact_secrets, url_without_login
 from pegaprox.models.tasks import ssh_port_of
 import threading
 import uuid
@@ -293,6 +293,22 @@ def disconnect_esxi_host(cluster_id, host_id):
     except Exception as e:
         logging.warning(f"[ESXI] Error removing storage: {e}")
     
+    # the row goes too: save_esxi_config only upserts, so a row left behind is loaded again at restart
+    db = None
+    try:
+        db = get_db()
+        db.conn.execute('DELETE FROM esxi_storages WHERE name = ?', (host_id,))
+        db.conn.commit()
+    except Exception as e:
+        logging.warning(f"[ESXI] Could not delete {host} from the database: {e}")
+        # a DELETE left open on this connection would go through with the next commit
+        if db is not None:
+            try:
+                db.conn.rollback()
+            except Exception as rb:
+                logging.warning(f"[ESXI] Could not roll the removal of {host} back: {rb}")
+        return jsonify({'error': 'Failed to remove the ESXi host from the database'}), 500
+
     # remove from our config either way
     del esxi_storages[cluster_id][host_id]
     save_esxi_config()
@@ -614,11 +630,96 @@ def _member_stats(members, rows, node):
 
 def _spread(stats):
     """(imbalance, fullest, emptiest) over the usable members; (None, None, None) with fewer
-    than two of them, which is no figure at all rather than 0 points."""
+    than two of them, which is no figure at all rather than 0 points. MK Dec 2026 - an OCFS2
+    member at its fill limit, of unknown level or kept from taking disks by its domain is no
+    target (core/ocfs2_fill.py); it may still be the one disks leave."""
+    from pegaprox.core import ocfs2_fill
     usable = sorted((s for s in stats if s.get('usable')), key=lambda s: s['usage_percent'], reverse=True)
     if len(usable) < 2:
         return None, None, None
-    return usable[0]['usage_percent'] - usable[-1]['usage_percent'], usable[0], usable[-1]
+    targets = [s for s in usable[1:] if ocfs2_fill.target_ok(s)]
+    if not targets:
+        return None, None, None
+    return usable[0]['usage_percent'] - targets[-1]['usage_percent'], usable[0], targets[-1]
+
+
+def _ocfs2_members(cluster_id, stats):
+    """The members with what OCFS2 adds to them: the fill level counting the local alloc
+    windows, the limit and whether they take disks. Members on no OCFS2 datastore stay as they
+    are; nothing is read for a cluster without one."""
+    from pegaprox.core import ocfs2_fill
+    from pegaprox.background import ocfs2_aio
+    if not stats or not ocfs2_aio.ocfs2_storages(cluster_id):
+        return stats
+    lv = ocfs2_fill.levels(None, cluster_id)
+    return [ocfs2_fill.member_view(cluster_id, m, lv) for m in stats]
+
+
+def _over_limit(stats):
+    """(source, target): the fullest usable OCFS2 member at its fill limit and the emptiest
+    member that takes disks and is emptier than it, else (None, None). A member as full as the
+    locked one or fuller gets nothing from it: that only moves the shortage, past any threshold
+    of the group. Such a locked member stays as it is; the status item fill_locked names it."""
+    from pegaprox.core import ocfs2_fill
+    full = sorted((s for s in stats if s.get('usable') and (s.get('ocfs2') or {}).get('locked')),
+                  key=lambda s: s['usage_percent'], reverse=True)
+    for src in full:
+        others = _shed_targets(stats, src)
+        if others:
+            return src, others[0]
+    return None, None
+
+
+def _shed_targets(stats, src, like=None):
+    """The members a disk off `src`, a member over its OCFS2 fill limit, may go to: usable,
+    taking disks and emptier than it, the emptiest first. With `like` (the target _over_limit
+    gave) only those whose guests are the same as for that one (_local_node)."""
+    from pegaprox.core import ocfs2_fill
+    out = sorted((s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)
+                  and s['usage_percent'] < src['usage_percent']), key=lambda s: s['usage_percent'])
+    if like is not None:
+        out = [s for s in out if _local_node(src, s) == _local_node(src, like)]
+    return out
+
+
+def _shed_target(source, targets, disk_size):
+    """MK Dec 2026 - the emptiest of `targets` that a disk of disk_size bytes off `source`
+    fits on and leaves emptier than the source (_sheds_to), and that its own OCFS2 limit lets
+    take it; None when none does. The emptiest member may have less room than a fuller but
+    larger one: only trying that one left the disk where it was."""
+    from pegaprox.core import ocfs2_fill
+    for t in targets:
+        if ocfs2_fill.balance_allows(t, max(int(disk_size or 0), 0)) and _sheds_to(source, t, disk_size):
+            return t
+    return None
+
+
+def _level_after(member, adds):
+    """The level in percent `member` would have with `adds` bytes more (fewer when negative),
+    counted as its usage_percent is: on OCFS2 with what its nodes hold back. None without
+    figures."""
+    o = member.get('ocfs2') or {}
+    if isinstance(o.get('size'), int) and o['size'] > 0 and isinstance(o.get('used'), int):
+        return 100.0 * (o['used'] + (o.get('reserve') or 0) + adds) / o['size']
+    total, used = member.get('total'), member.get('used')
+    if isinstance(total, (int, float)) and total > 0 and isinstance(used, (int, float)):
+        return 100.0 * (used + adds) / total
+    return None
+
+
+def _sheds_to(source, target, disk_size):
+    """Whether a disk of disk_size bytes leaving `source`, a member over its OCFS2 fill limit,
+    may go to `target`: it fits in what is free there, and the target with it stays emptier
+    than the source without it. ocfs2_fill.balance_allows still holds an OCFS2 target to its
+    own limit. A disk whose size cannot be read (None) stays: as 0 bytes it would fit anywhere."""
+    if disk_size is None:
+        return False
+    size = max(int(disk_size), 0)
+    free = target.get('avail')
+    if not isinstance(free, (int, float)) or size >= free:
+        return False
+    to, left = _level_after(target, size), _level_after(source, -size)
+    return to is not None and left is not None and to < left
 
 
 def _shared_member(name, rows, online):
@@ -994,7 +1095,8 @@ def get_storage_cluster_status(cluster_id, sc_id):
     if error:
         return error
     
-    # Find the storage cluster config    sc_config = None
+    # Find the storage cluster config
+    sc_config = None
     with _storage_config_lock:
         if cluster_id in storage_clusters_config:
             for sc in storage_clusters_config[cluster_id].get('clusters', []):
@@ -1023,16 +1125,23 @@ def get_storage_cluster_status(cluster_id, sc_id):
             # Cache storage stats for 30 seconds
             _storage_cache.set(cluster_id, cache_key, cached, ttl_seconds=30)
         storage_stats, read_error = cached
+        storage_stats = _ocfs2_members(cluster_id, storage_stats)
         
         # Calculate imbalance within this storage cluster, over the members that could be read
         imbalance, source_storage, target_storage = _spread(storage_stats)
+        # MK Dec 2026 - an OCFS2 member over its fill limit sheds disks whatever the spread says
+        over, to = _over_limit(storage_stats)
+        shed_to = []
+        if over is not None:
+            source_storage, target_storage = over, to
+            shed_to = _shed_targets(storage_stats, over, like=to)
         
         # Generate recommendations if imbalance exceeds threshold
         recommendations = []
         threshold = sc_config.get('threshold', 20)
         max_recommendations = _bounded_worker_int(request.args.get('max_recommendations', 10), 10, 1, 100)
         
-        if imbalance is not None and imbalance > threshold and sc_config.get('enabled', True):
+        if (over is not None or (imbalance is not None and imbalance > threshold)) and sc_config.get('enabled', True):
             local_node = _local_node(source_storage, target_storage)
             
             # Try to get VM list from cache
@@ -1047,7 +1156,7 @@ def get_storage_cluster_status(cluster_id, sc_id):
                         'name': sc_config['name'],
                         'enabled': sc_config.get('enabled', True),
                         'storages': storage_stats,
-                        'imbalance': round(imbalance, 1),
+                        'imbalance': round(imbalance, 1) if imbalance is not None else None,
                         'threshold': threshold,
                         'tolerance': sc_config.get('tolerance', 5),
                         'recommendations': [],
@@ -1138,18 +1247,19 @@ def get_storage_cluster_status(cluster_id, sc_id):
                     
                     # Check disk is on source storage (must be in this storage cluster)
                     if value.startswith(source_storage['storage'] + ':'):
-                        disk_size = 0
-                        if 'size=' in value:
-                            try:
-                                size_match = value.split('size=')[1].split(',')[0]
-                                if 'G' in size_match:
-                                    disk_size = float(size_match.replace('G', '')) * 1024**3
-                                elif 'M' in size_match:
-                                    disk_size = float(size_match.replace('M', '')) * 1024**2
-                                elif 'T' in size_match:
-                                    disk_size = float(size_match.replace('T', '')) * 1024**4
-                            except:
-                                pass
+                        from pegaprox.core import ocfs2_fill
+                        read = ocfs2_fill.size_of(value)
+                        disk_size = read or 0
+                        dest = target_storage
+                        if over is not None:
+                            # off a member over its limit: to the emptiest member it fits on and
+                            # leaves the emptier of the two; none for a disk without a size to tell
+                            dest = _shed_target(source_storage, shed_to, read)
+                            if dest is None:
+                                continue
+                        # a move that would take an OCFS2 target past its fill limit is no recommendation
+                        elif not ocfs2_fill.balance_allows(target_storage, disk_size):
+                            continue
                         
                         rec = {
                             'type': 'move_disk',
@@ -1159,10 +1269,12 @@ def get_storage_cluster_status(cluster_id, sc_id):
                             'vm_status': vm_status,
                             'disk': key,
                             'source': source_storage['storage'],
-                            'target': target_storage['storage'],
+                            'target': dest['storage'],
                             'disk_size': disk_size,
                             'movable': True,
-                            'reason': f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {target_storage['storage']} ({target_storage['usage_percent']}%)"
+                            'reason': (f"Over its OCFS2 fill limit: {source_storage['storage']} "
+                                       f"({source_storage['usage_percent']}%) → {dest['storage']}" if over
+                                       else f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {dest['storage']} ({dest['usage_percent']}%)")
                         }
                         if vm_type == 'lxc' and vm_status == 'running':
                             rec.update(movable=False, blocked='ct_running', blocked_reason=CT_RUNNING_REASON)
@@ -1286,6 +1398,21 @@ def execute_storage_migration(cluster_id):
         if vm_type == 'lxc' and vm_status == 'running':
             return jsonify({'error': f'Container {vmid} is running: {CT_RUNNING_REASON}'}), 409
 
+        # MK Dec 2026 - nothing onto an OCFS2 datastore that this disk would take past its fill limit
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type, {disk: target_storage})
+        if fill:
+            return jsonify({'error': fill, 'code': ocfs2_fill.LOCK_CODE}), 409
+
+        # MK Nov 2026 - onto OCFS2 a running drive must not be on io_uring, and the moved one
+        # gets aio once the move is through
+        from pegaprox.background import ocfs2_aio
+        onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, target_storage)
+        if onto_ocfs2:
+            refusal = ocfs2_aio.live_copy_refusal(manager, cluster_id, vm_node, vmid, target_storage, [disk])
+            if refusal:
+                return jsonify({'error': refusal}), 409
+
         # Execute disk move, the source is deleted after it
         move_path, move_data = _move_call(vm_type, vm_node, vmid, disk, target_storage)
         move_url = f"https://{host}:{port}/api2/json{move_path}"
@@ -1297,6 +1424,8 @@ def execute_storage_migration(cluster_id):
             user = request.session.get('user', 'unknown')
             log_audit(user, 'storage_balancing.disk_moved',
                       f"Moved {disk} of {_guest_word(vm_type, vmid)} to {target_storage}")
+            if onto_ocfs2:
+                ocfs2_aio.follow(cluster_id, result.get('data'), vmid, [disk], 'disk move')
             
             return jsonify({
                 'success': True,
@@ -1397,6 +1526,7 @@ def get_storage_balancing_stats(cluster_id):
 
 def run_auto_storage_balance():
     """background worker for auto storage balancing - LW Dec 2025"""
+    from pegaprox.background import ocfs2_aio
     logging.info("Auto-balance worker started")
     
     while True:
@@ -1488,9 +1618,17 @@ def run_auto_storage_balance():
                             # Cache for 60 seconds
                             _storage_cache.set(cluster_id, cache_key, cached, ttl_seconds=60)
                         storage_stats, read_error = cached
+                        storage_stats = _ocfs2_members(cluster_id, storage_stats)
                         
                         # Calculate imbalance, over the members that could be read and are up
                         imbalance, source, target = _spread(storage_stats)
+                        # MK Dec 2026 - an OCFS2 member over its fill limit sheds one disk per check,
+                        # whatever the spread (core/ocfs2_fill.py)
+                        over, to = _over_limit(storage_stats)
+                        shed_to = []
+                        if over is not None:
+                            source, target = over, to
+                            shed_to = _shed_targets(storage_stats, over, like=to)
                         if imbalance is None:
                             # said once, not at every check of the group
                             if active_key not in _unbalanceable_groups:
@@ -1503,7 +1641,7 @@ def run_auto_storage_balance():
                         
                         # NS: tolerance deadband to prevent storage ping-pong
                         effective_threshold = sc.get('threshold', 20) + sc.get('tolerance', 5)
-                        if imbalance is None or imbalance <= effective_threshold:
+                        if over is None and (imbalance is None or imbalance <= effective_threshold):
                             # Update last run time
                             with _storage_config_lock:
                                 # Re-find the cluster in case it changed
@@ -1692,23 +1830,52 @@ def run_auto_storage_balance():
                                     continue
                                 
                                 if value.startswith(source_storage + ':'):
+                                    # nothing that takes an OCFS2 target past its fill limit, read right
+                                    # before the move; an unknown level skips this disk, not the loop
+                                    from pegaprox.core import ocfs2_fill
+                                    dest, dest_storage = target, target_storage
+                                    if over is not None:
+                                        # off a member over its limit, to the emptiest member it fits on
+                                        # and leaves the emptier of the two; a disk without a size to
+                                        # tell stays
+                                        dest = _shed_target(source, shed_to, ocfs2_fill.size_of(value))
+                                        if dest is None:
+                                            continue
+                                        dest_storage = dest['storage']
+                                    elif not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
+                                        continue
+                                    fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type,
+                                                                     {key: dest_storage})
+                                    if fill:
+                                        logging.info(f"Auto-balance: {key} of VM {vmid} stays: {fill}")
+                                        continue
+                                    # a running drive on io_uring is not copied onto OCFS2 (core of it in
+                                    # background/ocfs2_aio.py); the next guest may go instead
+                                    onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, dest_storage)
+                                    if onto_ocfs2:
+                                        refusal = ocfs2_aio.live_copy_refusal(manager, cluster_id, vm_node, vmid,
+                                                                              dest_storage, [key])
+                                        if refusal:
+                                            logging.info(f"Auto-balance: {key} of VM {vmid} stays: {refusal}")
+                                            continue
+
                                     # Execute migration
                                     if not _api_rate_limiter.acquire(cluster_id, timeout=5):
                                         break
                                     
-                                    move_path, move_data = _move_call(vm_type, vm_node, vmid, key, target_storage)
+                                    move_path, move_data = _move_call(vm_type, vm_node, vmid, key, dest_storage)
                                     move_url = f"https://{host}:{port}/api2/json{move_path}"
 
                                     # it deletes the source: not from a leader that lost its lease (#625)
-                                    if not ha.confirm_step(f'moving {key} of {vmid} to {target_storage}'):
+                                    if not ha.confirm_step(f'moving {key} of {vmid} to {dest_storage}'):
                                         break
                                     move_response = manager._create_session().post(move_url, data=move_data, timeout=10)
                                     
                                     if move_response.status_code == 200:
                                         guest = _guest_word(vm_type, vmid)
-                                        logging.info(f"Auto-balance: Migrated {key} of {guest} from {source_storage} to {target_storage}")
+                                        logging.info(f"Auto-balance: Migrated {key} of {guest} from {source_storage} to {dest_storage}")
                                         log_audit('system', 'storage_balancing.auto_migrate',
-                                                 f"Auto-migrated {key} of {guest} from {source_storage} to {target_storage}")
+                                                 f"Auto-migrated {key} of {guest} from {source_storage} to {dest_storage}")
 
                                         # Track migration
                                         with _migration_lock:
@@ -1721,6 +1888,10 @@ def run_auto_storage_balance():
                                                 'active': True,
                                                 'started': datetime.now().isoformat()
                                             })
+
+                                        if onto_ocfs2:
+                                            ocfs2_aio.follow(cluster_id, move_response.json().get('data'), vmid,
+                                                             [key], 'disk move')
 
                                         # Don't touch this VM again in the same cycle
                                         actively_migrating_vmids.add(vmid)
@@ -1836,6 +2007,21 @@ def create_storage(cluster_id):
             if missing:
                 return jsonify({'error': f'Missing required fields for {storage_type}: {", ".join(missing)}'}), 400
         
+        # MK Dec 2026 - cetrafs (highly experimental in PegaProx) is a directory storage on a
+        # mount PegaProx keeps on the nodes (POST .../storage/cetrafs/datastores). A storage of
+        # the upstream plugin's type is not made from here: backup tools refuse custom types
+        if str(storage_type).lower() == 'cetrafs':
+            return jsonify({'error': 'PegaProx adds cetrafs as a directory storage it mounts itself: use '
+                                     'POST /api/clusters/<cluster_id>/storage/cetrafs/datastores. A storage of the '
+                                     'cetrafs plugin type is not added from PegaProx',
+                            'error_code': 'cetrafs_use_datastores'}), 400
+        # an id a cetrafs add works on: its entry comes from that add, which never takes over
+        # one it did not create
+        from pegaprox.api import cetrafs as cetrafs_api
+        if cetrafs_api.changing(cluster_id) == storage_id:
+            return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
+                                     f"is done", 'code': 'cetrafs_datastore_busy'}), 409
+
         # Build Proxmox-compatible request data
         # Proxmox expects form-data, and 'type' must be included
         pve_data = {}
@@ -1940,7 +2126,26 @@ def update_storage(cluster_id, storage_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+    # MK Dec 2026 - checked and sent under the datastore mark of the cluster, as the delete: a
+    # cetrafs add that makes this id a datastore cannot come between the check and the PUT
+    try:
+        from pegaprox.api import cetrafs as cetrafs_api
+    except Exception as e:
+        logging.warning(f"cetrafs state of {_sl(cluster_id)} unreadable, storage not changed: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'changed'}), 503
+    try:
+        with cetrafs_api.StorageChange(cluster_id):
+            refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {})
+            if refused:
+                return refused
+            return _update_storage_held(manager, cluster_id, storage_id)
+    except cetrafs_api.Busy:
+        return jsonify({'error': 'A cetrafs datastore change of this cluster is running; try again once it '
+                                 'is done', 'code': 'cetrafs_datastore_busy'}), 409
+
+
+def _update_storage_held(manager, cluster_id, storage_id):
     try:
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/storage/{storage_id}"
@@ -1986,6 +2191,58 @@ def update_storage(cluster_id, storage_id):
         return jsonify({'error': safe_error(e, 'Failed to update storage')}), 500
 
 
+# what the mounts of a cetrafs datastore depend on: its units mount it on exactly these nodes at
+# /mnt/pve/<id>, and is_mountpoint keeps Proxmox VE from writing below a mount that is not there
+_CETRAFS_KEPT = frozenset(('nodes', 'path', 'is_mountpoint', 'shared', 'mkdir', 'create-base-path',
+                           'create-subdirs', 'content-dirs'))
+
+
+def _cetrafs_update_refused(manager, cluster_id, storage_id, data):
+    """The answer that refuses a generic change of a cetrafs datastore, or None: a datastore
+    PegaProx keeps can be disabled and get other content types or options, never other nodes,
+    path or mount check (MK Dec 2026). Asked under the datastore mark of the cluster, so no
+    cetrafs add or remove runs meanwhile."""
+    try:
+        from pegaprox.core import cetrafs_state
+        cetra = storage_id in cetrafs_state.managed(cluster_id)
+    except Exception as e:
+        logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not changed: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'changed'}), 503
+    if not cetra:
+        return None
+    wanted = {k for k, v in (data.items() if isinstance(data, dict) else ()) if v is not None and v != ''}
+    dropped = {k.strip() for k in str((data or {}).get('delete') or '').split(',') if k.strip()}
+    touched = sorted((wanted | dropped) & _CETRAFS_KEPT)
+    if not touched or _cetrafs_shaped(manager, storage_id) is False:
+        return None
+    return jsonify({'error': f"Storage '{storage_id}' is a cetrafs datastore PegaProx manages: its units mount it on "
+                             f"its nodes at /mnt/pve/{storage_id}, so {', '.join(touched)} stay as the add set them. "
+                             f"To give it other nodes, remove it in the cetrafs block of Datacenter > Storage and add "
+                             f"it again.", 'code': 'CETRAFS_DATASTORE', 'fields': touched}), 409
+
+
+def _cetrafs_shaped(manager, storage_id):
+    """Whether the storage still has the shape of a cetrafs datastore (a directory storage on
+    /mnt/pve/<id>): False when Proxmox VE lists another shape or no such storage at all, None
+    when its list could not be read (the guard then holds)."""
+    try:
+        r = manager._create_session().get(
+            f"https://{manager.host}:{manager.api_port}/api2/json/storage", timeout=10)
+        if r.status_code != 200:
+            return None
+        listed = (r.json() or {}).get('data')
+        if not isinstance(listed, list):
+            return None
+    except Exception:
+        return None
+    # not listed at all: the storage went, the row outlived it
+    e = next((x for x in listed if isinstance(x, dict) and x.get('storage') == storage_id), None)
+    if e is None:
+        return False
+    return e.get('type') == 'dir' and str(e.get('path') or '').rstrip('/') == f'/mnt/pve/{storage_id}'
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/storage/<storage_id>', methods=['DELETE'])
 @require_auth(perms=["storage.delete"])
 def delete_storage(cluster_id, storage_id):
@@ -1999,14 +2256,64 @@ def delete_storage(cluster_id, storage_id):
     if _cerr:
         return _cerr
 
+    # MK Nov 2026 - an OCFS2 datastore PegaProx manages goes through its own removal, which
+    # unmounts it on every node first; the storage entry deleted alone leaves it mounted
+    try:
+        from pegaprox.core import ocfs2_state
+        managed = any(s['storeid'] == storage_id for d in ocfs2_state.list_domains(cluster_id)
+                      for s in d['datastores'])
+    except Exception as e:
+        logging.warning(f"OCFS2 datastores of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is an OCFS2 datastore could not be read; nothing was deleted'}), 503
+    if managed:
+        return jsonify({'error': f"Storage '{storage_id}' is an OCFS2 datastore PegaProx manages. Remove it in the "
+                                 f"OCFS2 datastores panel: that unmounts it on every node first, while deleting the "
+                                 f"storage entry alone leaves it mounted.", 'code': 'OCFS2_DATASTORE'}), 409
+
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+
+    # MK Dec 2026 - the same for a cetrafs datastore PegaProx added (core/cetrafs_state.py): its
+    # units stay mounted and mount it again at every boot when only the entry goes. What is
+    # checked and the delete itself happen under the datastore mark of the cluster: no cetrafs
+    # add or remove starts meanwhile, and while one runs (or a node step of one is not back)
+    # the delete waits. Whatever cannot be told refuses
+    try:
+        from pegaprox.api import cetrafs as cetrafs_api
+        from pegaprox.core import cetrafs_state
+    except Exception as e:
+        logging.warning(f"cetrafs state of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'deleted'}), 503
+    try:
+        with cetrafs_api.StorageChange(cluster_id):
+            return _delete_storage_held(manager, cluster_id, storage_id, cetrafs_state)
+    except cetrafs_api.Busy:
+        return jsonify({'error': 'A cetrafs datastore change of this cluster is running; try again once it '
+                                 'is done', 'code': 'cetrafs_datastore_busy'}), 409
+
+
+def _delete_storage_held(manager, cluster_id, storage_id, cetrafs_state):
+    try:
+        cetra = storage_id in cetrafs_state.managed(cluster_id)
+    except Exception as e:
+        logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'deleted'}), 503
+    if cetra and _cetrafs_shaped(manager, storage_id) is not False:
+        return jsonify({'error': f"Storage '{storage_id}' is a cetrafs datastore PegaProx manages. Remove it in the "
+                                 f"cetrafs block of Datacenter > Storage: that unmounts it on every node and takes "
+                                 f"its units away first, while deleting the storage entry alone leaves it mounted.",
+                        'code': 'CETRAFS_DATASTORE'}), 409
+    if cetra:
+        # the row outlived its datastore: the storage of that id now is something else
+        cetrafs_state.forget(cluster_id, storage_id)
+
     try:
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/storage/{storage_id}"
-        
+
         response = manager._create_session().delete(url, timeout=10)
         
         if response.status_code == 200:
@@ -2208,7 +2515,7 @@ def rescan_storage(cluster_id, storage_id):
                             # Try to connect via SSH
                             # its commands ask the transport guard of an automatic group (#625)
                             from pegaprox.utils.ssh_security import secure_ssh_client, persist_host_keys
-                            ssh = secure_ssh_client(paramiko)
+                            ssh = secure_ssh_client(paramiko, cluster_id=cluster_id)
 
                             connect_kwargs = {
                                 'hostname': node_host,
@@ -2269,30 +2576,47 @@ def rescan_storage(cluster_id, storage_id):
                                     
                                     # 1b. Multipath reconfigure (if multipath is installed)
                                     # This updates multipath maps after SCSI rescan
+                                    # MK Nov 2026 - one WWID per map, counted here. `grep -c mpath`
+                                    # found 0 maps on a node whose maps are named by WWID or alias,
+                                    # and printed a second 0 when it found none at all
                                     stdin, stdout, stderr = ssh.exec_command(
                                         'if command -v multipathd >/dev/null 2>&1; then '
-                                        '  multipathd reconfigure 2>/dev/null && '
-                                        '  sleep 1 && '
-                                        '  multipathd show maps 2>/dev/null | grep -c mpath || echo 0; '
+                                        '  multipathd reconfigure >/dev/null 2>&1; rc=$?; '
+                                        '  sleep 1; '
+                                        '  multipathd show maps raw format "%w" 2>/dev/null || rc=$?; '
+                                        '  exit $rc; '
                                         'else echo "no_multipath"; fi',
                                         timeout=30
                                     )
                                     mp_output = _read_capped(stdout).strip()
                                     mp_exit_code = stdout.channel.recv_exit_status()
                                     if mp_output != "no_multipath":
+                                        mp_maps = [ln.strip() for ln in mp_output.splitlines() if ln.strip()]
+                                        # multipathd answers a list of no maps with the one line "ok"
+                                        if mp_maps == ['ok']:
+                                            mp_maps = []
                                         node_result['actions'].append({
                                             'action': 'multipath_reconfigure',
                                             'status': 'success' if mp_exit_code == 0 else 'partial',
-                                            'maps_count': mp_output if mp_output.isdigit() else None,
+                                            'maps_count': len(mp_maps) if mp_exit_code == 0 else None,
                                             'ssh': True
                                         })
                                     
                                     # 1c. Resize multipath devices (for LUN expansion)
+                                    # read line by line: a map name never goes through word
+                                    # splitting or a glob of the shell. The whole list first,
+                                    # as a lone "ok" is no map but multipathd's empty answer.
+                                    # Every map counts, not only the last one of the loop.
+                                    # MK Dec 2026 - and a list that could not be read is a
+                                    # failed resize, not a node without maps
                                     stdin, stdout, stderr = ssh.exec_command(
                                         'if command -v multipathd >/dev/null 2>&1; then '
-                                        '  for map in $(multipathd show maps raw format "%n" 2>/dev/null); do '
-                                        '    multipathd resize map "$map" 2>/dev/null; '
-                                        '  done && echo "resized"; '
+                                        '  maps=$(multipathd show maps raw format "%n" 2>/dev/null) || exit $?; '
+                                        '  [ "$maps" != ok ] || maps=; '
+                                        '  printf "%s\\n" "$maps" | { rc=0; while IFS= read -r map; do '
+                                        '    [ -n "$map" ] || continue; '
+                                        '    multipathd resize map "$map" 2>/dev/null || rc=1; '
+                                        '  done; exit $rc; } && echo "resized"; '
                                         'else echo "no_multipath"; fi',
                                         timeout=60
                                     )
@@ -2342,14 +2666,18 @@ def rescan_storage(cluster_id, storage_id):
                                         'ssh': True
                                     })
                                 
-                                ssh.close()
-                                
                             except Exception as ssh_err:
                                 node_result['actions'].append({
                                     'action': 'ssh_connect',
                                     'status': 'failed',
                                     'error': str(ssh_err)[:100]
                                 })
+                            finally:
+                                # a command that raised (refused, timed out) left it connected
+                                try:
+                                    ssh.close()
+                                except Exception:
+                                    pass
                     except Exception as e:
                         node_result['actions'].append({
                             'action': 'deep_scan',
@@ -2634,6 +2962,10 @@ def download_template(cluster_id):
         storage = data.get('storage')
         template = data.get('template')
         target_node = data.get('node')
+        # MK Nov 2026 - the node goes into the API path as it comes: a node name only
+        from pegaprox.utils.sanitization import validate_hostname
+        if target_node and not (isinstance(target_node, str) and validate_hostname(target_node)):
+            return jsonify({'error': 'Invalid node name'}), 400
         
         if not storage:
             return jsonify({'error': 'Storage is required'}), 400
@@ -2711,10 +3043,10 @@ def get_node_storage_content(cluster_id, node, storage):
         content_type = request.args.get('content', '')
         
         url = f"https://{host}:{port}/api2/json/nodes/{node}/storage/{storage}/content"
-        if content_type:
-            url += f"?content={content_type}"
-        
-        resp = manager._create_session().get(url, timeout=30)
+        # MK Nov 2026 - a parameter, not URL text: written in, an '&' in the filter added
+        # parameters of its own and a '#' cut off what came after it
+        params = {'content': content_type} if content_type else None
+        resp = manager._create_session().get(url, params=params, timeout=30)
 
         if resp.status_code == 200:
             data = resp.json().get('data', [])
@@ -2824,7 +3156,8 @@ def download_from_url(cluster_id, node, storage):
         from pegaprox.utils.url_security import resolve_and_pin_url, SsrfError
         try:
             # sec (audit): tls_verified=False pins the resolved IP for https too (defense-in-depth vs
-            # DNS-rebind), matching the sibling ISO-download path in vms.py; PVE still cert-verifies.
+            # DNS-rebind), matching the sibling ISO-download path in vms.py. That path also turns
+            # PVE's certificate check off (below), which a pinned https URL needs anyway.
             url = resolve_and_pin_url(url, allowed_schemes=('https', 'http'), tls_verified=False)
         except SsrfError as _ssrf:
             return jsonify({'error': f'URL rejected by SSRF guard: {_ssrf}'}), 400
@@ -2836,7 +3169,12 @@ def download_from_url(cluster_id, node, storage):
             'filename': filename,
             'content': content
         }
-        
+
+        # the host is the pinned IP now, and no mirror's certificate names that, so PVE
+        # would refuse every https download; same rule as download_iso_from_url in vms.py
+        if url.startswith('https://'):
+            download_data['verify-certificates'] = 0
+
         if checksum:
             # Format: algorithm:hash (e.g., sha256:abc123...)
             if ':' in checksum:
@@ -2844,7 +3182,8 @@ def download_from_url(cluster_id, node, storage):
                 download_data['checksum-algorithm'] = algo
                 download_data['checksum'] = hash_value
         
-        logging.info(f"Downloading {_sl(redact_url(url))} as {_sl(filename)} to {_sl(storage)}")
+        # the login comes off by structure, a blank in the password would end it early in redact_url
+        logging.info(f"Downloading {_sl(redact_url(url_without_login(url)))} as {_sl(filename)} to {_sl(storage)}")
         resp = manager._create_session().post(download_url, data=download_data, timeout=60)
         
         if resp.status_code == 200:
@@ -3103,8 +3442,9 @@ def delete_backup_job(cluster_id, job_id):
         #
         # ...but _authz_backup_targets is the WRITE gate: it short-circuits only on admin and then
         # rejects every all=1/pool/exclude job. Applied unconditionally it 403s an unconfined
-        # tenant_admin deleting the cluster-wide job PVE creates by default, and locks out
-        # backup_operator entirely (that template has backup.delete but not vm.backup). The read
+        # tenant_admin deleting the cluster-wide job PVE creates by default, and locks out a
+        # backup_operator role entirely (one made from that template before Dec 2026 has
+        # backup.delete but not vm.backup). The read
         # sibling above hit this exact wall and narrowed to caller_is_scoped; do the same here
         # instead of repeating it. An unconfined owning-tenant caller keeps the route.
         from pegaprox.api.helpers import caller_is_scoped as _cis

@@ -39,6 +39,8 @@
                 if (!c || !c.id) return;
                 const name = clusterLabel(c);
                 const base = { cid: c.id, cname: name };
+                // LW Dec 2026 - paused by an admin: not connected on purpose, which is no alert
+                if (c.paused === true) return;
                 if (c.connected === false) {
                     out.push({ ...base, sev: 'critical', kind: 'disconnected', at: x.listAt || null, basis: 'list',
                                detail: c.connection_error || '' });

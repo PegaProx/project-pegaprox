@@ -37,6 +37,12 @@ ACCESS_PORT=5000
 INTERACTIVE=true
 DOWNLOAD_OFFLINE=true
 
+# A port from 1 to 65535 as $((...)) reads it as well: no leading zero, which makes 0443 an
+# octal 291 there and 08080 no number at all
+is_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]
+}
+
 # ============================================================================
 # Parse Arguments
 # ============================================================================
@@ -44,6 +50,12 @@ for arg in "$@"; do
     case $arg in
         --port=*)
             ACCESS_PORT="${arg#*=}"
+            # NS Nov 2026 - checked like the port typed at the prompt: a word went into $((...))
+            # further down, where bash evaluates it as an expression
+            if ! is_port "$ACCESS_PORT"; then
+                echo "Invalid port: --port takes a number from 1 to 65535" >&2
+                exit 1
+            fi
             ;;
         --no-interactive)
             INTERACTIVE=false
@@ -181,6 +193,22 @@ main() {
                 mkdir -p "$INSTALL_DIR/systemd"
                 cp "$SCRIPT_DIR/systemd/pegaprox-witness.service" "$INSTALL_DIR/systemd/"
             fi
+            # the QNetd helper: install.sh copies it root-owned from here, and an ssh QNetd
+            # host gets this copy (docs/qdevice.md)
+            if [ -d "$SCRIPT_DIR/packaging/qnetd" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/qnetd"
+                cp "$SCRIPT_DIR/packaging/qnetd/"* "$INSTALL_DIR/packaging/qnetd/"
+            fi
+            # the OCFS2 node scripts PegaProx sends to the nodes of a shared datastore
+            if [ -d "$SCRIPT_DIR/packaging/ocfs2" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/ocfs2"
+                cp "$SCRIPT_DIR/packaging/ocfs2/"* "$INSTALL_DIR/packaging/ocfs2/"
+            fi
+            # the cetrafs node scripts PegaProx sends to the nodes of a cetrafs datastore
+            if [ -d "$SCRIPT_DIR/packaging/cetrafs" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/cetrafs"
+                cp "$SCRIPT_DIR/packaging/cetrafs/"* "$INSTALL_DIR/packaging/cetrafs/"
+            fi
             # NS Oct 2026 (#1134): the plugins never came along from a checkout. A re-run
             # replaces their code and keeps each plugin's config.json
             if [ -d "$SCRIPT_DIR/plugins" ] && [ -f "$SCRIPT_DIR/packaging/plugins/sync_plugins.py" ]; then
@@ -269,9 +297,8 @@ main() {
     fi
     if [ "$PY_MINOR" -ge 14 ]; then
         echo -e "${YELLOW}WARNING: Python $PY_VER is newer than what PegaProx is tested on (3.10–3.13).${NC}"
-        echo -e "${YELLOW}Known issue on 3.14: SSH/VNC WebSocket subprocesses may fail to bind${NC}"
-        echo -e "${YELLOW}cleanly (issue #388). If you hit a console-not-working bug, downgrade to${NC}"
-        echo -e "${YELLOW}python3.12 (Ubuntu 24.04 default) or python3.13 and run deploy.sh again.${NC}"
+        echo -e "${YELLOW}If you hit a bug that looks version related, downgrade to python3.12${NC}"
+        echo -e "${YELLOW}(Ubuntu 24.04 default) or python3.13 and run deploy.sh again.${NC}"
         if [ -t 0 ] && [ -z "$DEPLOY_FORCE_PY" ]; then
             read -r -p "Continue anyway? [y/N] " _ans
             case "$_ans" in
@@ -352,7 +379,7 @@ main() {
                     ;;
                 3)
                     read -p "Enter port (1-65535): " CUSTOM_PORT < /dev/tty
-                    if [[ "$CUSTOM_PORT" =~ ^[0-9]+$ ]] && [ "$CUSTOM_PORT" -ge 1 ] && [ "$CUSTOM_PORT" -le 65535 ]; then
+                    if is_port "$CUSTOM_PORT"; then
                         ACCESS_PORT=$CUSTOM_PORT
                         break
                     else
@@ -366,7 +393,7 @@ main() {
         done
     fi
 
-    echo -e "${GREEN}✓ Using ports: $ACCESS_PORT (Web), $((ACCESS_PORT+1)) (VNC), $((ACCESS_PORT+2)) (SSH)${NC}"
+    echo -e "${GREEN}✓ Using port: $ACCESS_PORT (web UI and consoles; $((ACCESS_PORT+1))/$((ACCESS_PORT+2)) answer consoles for older setups)${NC}"
     [ "$ACCESS_PORT" -lt 1024 ] && echo -e "${CYAN}  (privileged ports via CAP_NET_BIND_SERVICE)${NC}"
 
     # Create systemd service
@@ -391,6 +418,8 @@ RestartSec=5
 
 # Allow binding to privileged ports (443, 80)
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+# The virtual IP of an HA group adds CAP_NET_ADMIN and CAP_NET_RAW through the drop-in
+# pegaprox.service.d/60-virtual-ip.conf, which a redeploy leaves alone (docs/ha-virtual-ip.md)
 
 # Minimal security
 PrivateTmp=true
@@ -567,13 +596,12 @@ finally:
 
     if [ "$ACCESS_PORT" = 443 ]; then
         echo -e "  Web Interface: ${CYAN}${BOLD}https://${CURRENT_IP}${NC}"
-        echo -e "  VNC WebSocket: ${CYAN}https://${CURRENT_IP}:444${NC}"
-        echo -e "  SSH WebSocket: ${CYAN}https://${CURRENT_IP}:445${NC}"
     else
         echo -e "  Web Interface: ${CYAN}${BOLD}https://${CURRENT_IP}:${ACCESS_PORT}${NC}"
-        echo -e "  VNC WebSocket: ${CYAN}https://${CURRENT_IP}:$((ACCESS_PORT+1))${NC}"
-        echo -e "  SSH WebSocket: ${CYAN}https://${CURRENT_IP}:$((ACCESS_PORT+2))${NC}"
     fi
+    # the consoles moved onto the main port; the two after it still serve them for older setups
+    echo -e "  Consoles:      over the same port (also on $((ACCESS_PORT+1)) and $((ACCESS_PORT+2)) for older"
+    echo -e "                 proxies and firewall rules, PEGAPROX_LEGACY_CONSOLE_PORTS=0 closes them)"
 
     echo ""
     echo -e "${YELLOW}💡 Tip: Check for updates in PegaProx Web UI${NC}"

@@ -9,6 +9,10 @@ gate their own Create button.
 The runtime tests drive the built bundle against the fake server of tests/test_ha_ui.py in
 headless Chromium and skip where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
@@ -53,8 +57,13 @@ def test_both_create_buttons_wait_for_a_password_or_a_key():
     rule = m.group(1)
     for part in ('!isQemu', '!config.password', "(config.ssh_public_keys || '').trim()"):
         assert part in rule, (part, rule)
-    gated = re.findall(r"disabled=\{loading \|\| \(!isQemu && !config\.template\) \|\| ctNeedsCredential\}\s*"
-                       r"title=\{ctNeedsCredential \? t\('ctCredentialRequired'\) : undefined\}", modal)
+    # MK Dec 2026 - one reason for a greyed out Create (createWhy), the template first, then the
+    # credential, then a password PVE refuses or a confirmation that differs
+    why = re.search(r"const createWhy = ([^;]+);", modal)
+    assert why, 'createWhy is not defined'
+    assert re.search(r"!config\.template \? t\('ctTemplateRequired'\)\s*: ctNeedsCredential \? t\('ctCredentialRequired'\)",
+                     why.group(1)), why.group(1)
+    gated = re.findall(r"disabled=\{loading \|\| !!createWhy\}\s*title=\{createWhy \|\| undefined\}", modal)
     assert len(gated) == 2, gated     # the Corporate and the Modern footer
     assert "disabled={loading || (!isQemu && !config.template)}" not in modal
 
@@ -127,7 +136,7 @@ def _create_button(page):
         'xpath=following-sibling::button[1]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_create_waits_for_a_password_or_a_key(open_app, layout):
     app = open_app(layout)
     page = _open_wizard(app, layout)
@@ -147,12 +156,15 @@ def test_runtime_create_waits_for_a_password_or_a_key(open_app, layout):
 
     _step(page, 'Back', 4)
     password.fill('chosen-root-pw')
+    # typed twice, as PVE asks for it
+    page.locator('input[data-create-pw-confirm]').fill('chosen-root-pw')
     assert hint.count() == 0
     _step(page, 'Next', 4)
     assert not create.is_disabled() and create.get_attribute('title') is None
 
     _step(page, 'Back', 4)
     password.fill('')
+    page.locator('input[data-create-pw-confirm]').fill('')
     keys.fill('   \n  ')
     assert hint.count() == 1             # blanks are no key
     _step(page, 'Next', 4)

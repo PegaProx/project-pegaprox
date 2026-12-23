@@ -37,6 +37,7 @@ from pegaprox.constants import (
 from pegaprox import globals as g
 from pegaprox.api import register_blueprints
 from pegaprox.utils.auth import BODY_DEADLINE_ENVIRON
+from pegaprox.utils.realtime import fd_budget
 
 
 def get_allowed_origins():
@@ -180,6 +181,28 @@ def create_app():
             if request.path.startswith('/api/ha/peer/'):
                 from pegaprox.api.ha import signed_member_call
                 peer_call = signed_member_call()
+            # MK Nov 2026 - the same for a federation member's signed call: a lease round
+            # and the sync come from one member address. Switched off (the default), no
+            # call is a member's and none is checked
+            if request.path.startswith('/api/federation/peer/'):
+                from pegaprox.core import federation as _fed_core
+                if _fed_core.enabled():
+                    if request.path in ('/api/federation/peer/relay',
+                                        '/api/federation/peer/relay/upload',
+                                        '/api/federation/peer/relay/stream'):
+                        # a relayed request is judged by its headers, under its own domain;
+                        # the budgets per sending site stand in for the address limit
+                        from pegaprox.core import federation_relay as _fed_relay
+                        peer_call = _fed_relay.header_verdict(request)[0] in ('member', 'busy')
+                    else:
+                        from pegaprox.api.federation import request_fed_peer
+                        peer_call = request_fed_peer()[0] == 'member'
+            # and a relayed request run here: the outer call was counted against its site's
+            # budgets, and the address it carries is the user's at that site, for the audit.
+            # Counted against it, a member could spend the window of any address here
+            from pegaprox.utils.auth import RELAY_ENVIRON
+            if request.environ.get(RELAY_ENVIRON):
+                peer_call = True
             if not peer_call and not any(request.path.startswith(p) for p in skip_paths):
                 # the portal_only hook below looks API tokens up only for a counted request
                 request.environ['pegaprox.rate_counted'] = True
@@ -430,6 +453,9 @@ def create_app():
         # background the sandbox changes nothing.
         if response.mimetype == 'image/svg+xml':
             csp += "; sandbox"
+        # MK Nov 2026 - so is an answer another site of the federation gave (linked mode)
+        elif request.environ.get('pegaprox.fed_relayed'):
+            csp += "; sandbox"
         response.headers['Content-Security-Policy'] = csp
 
         # LW: Mar 2026 - only trust X-Forwarded-Proto from trusted proxies
@@ -454,6 +480,15 @@ def create_app():
 
     # Register all API blueprints
     register_blueprints(app)
+    # MK Nov 2026 - linked mode: a cluster path with another site's cluster id goes to the
+    # relay route (core/federation_relay.py). A WSGI wrapper, not a request hook, installed
+    # inside the lease fast path below; with the federation off it moves no path
+    from pegaprox.core import federation_relay as _fed_relay
+    app.wsgi_app = _fed_relay.RemotePaths(app.wsgi_app)
+    # MK Nov 2026 (#352) - a console upgrade whose Connection header lost its `upgrade`
+    # token on the way gets it back before routing, as the console ports did it
+    from pegaprox.utils.ws_lenient import LenientUpgrade
+    app.wsgi_app = LenientUpgrade(app.wsgi_app)
 
     # MK Oct 2026 - portal_only on the routes require_auth does not guard. require_auth holds
     # the account on every route behind it, with the record it loads anyway; the rest find
@@ -471,6 +506,67 @@ def create_app():
         from pegaprox.utils.auth import portal_only_request_refusal
         return portal_only_request_refusal(
             look_up_tokens=bool(request.environ.get('pegaprox.rate_counted')))
+
+    # MK Nov 2026 - the arguments of the cluster and PBS routes go into the API path of the
+    # cluster as they are, in every route that takes one. One that holds what no name there
+    # holds (sanitization.odd_route_argument) is refused here, before any route asks the
+    # cluster with it and before a standby hands the call on.
+    _ARG_LABELS = {'node': 'node name', 'node_name': 'node name', 'storage': 'storage name',
+                   'storage_name': 'storage name', 'storage_id': 'storage name',
+                   'snapname': 'snapshot name', 'vm_type': 'guest type', 'vmtype': 'guest type'}
+
+    def _request_names():
+        """The query string, an urlencoded form and a JSON object of the request. A multipart
+        body is left out: parsing it here would spool a whole upload before require_auth has
+        looked at the caller, and the one cluster route that takes one checks its node."""
+        out = [request.args]
+        # MK Nov 2026 - the same goes for any body on that route: it may be as large as an
+        # upload (validate_request), and a JSON or form body sent to it was read here whole,
+        # from a client nobody had signed in yet. Only what an API call may carry, with its
+        # length told up front
+        if (request.max_content_length or 0) > _default_max and \
+                (request.content_length is None or request.content_length > _default_max):
+            return out
+        if request.mimetype == 'application/x-www-form-urlencoded':
+            request.get_data(cache=True)    # parsed from the cached bytes, a standby forwards them
+            out.append(request.form)
+        elif request.is_json:
+            # silent covers a ValueError only: a body nested too deep raised a RecursionError
+            # here, a 500 before require_auth had looked at the caller. It is no object then,
+            # and the route answers for it as before
+            try:
+                body = request.get_json(silent=True)
+            except (RecursionError, ValueError):
+                body = None
+            if isinstance(body, dict):
+                out.append(body)
+        return out
+
+    @app.before_request
+    def refuse_odd_route_arguments():
+        rule = request.url_rule
+        if rule is None or not request.view_args:
+            return None
+        on_cluster = rule.rule.startswith('/api/clusters/')
+        if not on_cluster and not rule.rule.startswith('/api/pbs/'):
+            return None
+        from pegaprox.utils.sanitization import odd_route_argument, odd_request_name
+        name = odd_route_argument(rule.rule, request.view_args)
+        label = None if name is None else _ARG_LABELS.get(name, name.replace('_', ' '))
+        if label is None and rule.rule.startswith('/api/clusters/<cluster_id>/'):
+            # MK Nov 2026 - and the names a cluster route takes from the query string or the
+            # body (sanitization.NAME_VALUE_LABELS), which reach the API path the same way
+            label = odd_request_name(*_request_names())
+        if label is None:
+            return None
+        if on_cluster:
+            # an XCP-ng pool and an ESXi host name their hosts freely ('xen host #1') and
+            # put no argument into a URL path. Looked up only here: a standby refuses its
+            # consoles before anything asks the cluster registry
+            mgr = g.cluster_managers.get(request.view_args.get('cluster_id'))
+            if mgr is not None and getattr(mgr, 'cluster_type', 'proxmox') in ('xcpng', 'esxi'):
+                return None
+        return jsonify({'error': f'Invalid {label}'}), 400
 
     # MK Sep 2026 (#625) - a standby takes its configuration from the active instance
     # and would lose a local change at the next sync, so it refuses writes. With the
@@ -600,6 +696,10 @@ def create_app():
             return None
         path = request.path
         if not path.startswith('/api/') or path.startswith('/api/ha/') or path in _STANDBY_WRITABLE:
+            return None
+        # a federation member's call to this host is answered here, never forwarded: a
+        # standby answers 503 FED_STANDBY itself (api/federation._peer_or_refuse)
+        if path.startswith('/api/federation/peer/'):
             return None
         if (request.method, rule) in _STANDBY_LOCAL_WRITES:
             return None
@@ -735,8 +835,21 @@ def create_app():
     # call, and they answered 400 or 500 with the guard's own words. The caller hears what
     # the write gate says instead: 503 HA_NO_LEASE, try again. A 2xx for what did go out
     # and a 503 of the route's own stay as they are.
+    #
+    # MK Nov 2026 - the same for a write the federation refused at its exit: this
+    # instance holds no live lease on the enrolled cluster it went to. The route answered
+    # whatever its failed cluster call made of it; the caller hears 409 FED_NO_LEASE. One
+    # environ lookup, no federation call, when nothing was refused.
     @app.after_request
     def say_no_lease_after_a_refused_write(response):
+        if 400 <= response.status_code < 600:
+            from pegaprox.core.federation import FED_REFUSED_ENVIRON
+            refused = request.environ.get(FED_REFUSED_ENVIRON)
+            if refused:
+                from pegaprox.api.federation import lease_refusal
+                resp, status = lease_refusal(refused[0])
+                resp.status_code = status
+                return resp
         if 400 <= response.status_code < 600 and response.status_code != 503:
             from pegaprox.core import ha
             if request.environ.get(ha.GUARD_REFUSED_ENVIRON):
@@ -748,11 +861,17 @@ def create_app():
 
     # and the same for a refusal that no route caught on its way up
     from pegaprox.core.ha import NoLease
+    from pegaprox.core.federation import LeaseRefused
 
     @app.errorhandler(NoLease)
     def refused_at_the_exit(e):
         from pegaprox.api.ha import guard_refusal
         return guard_refusal()
+
+    @app.errorhandler(LeaseRefused)
+    def refused_by_the_federation(e):
+        from pegaprox.api.federation import lease_refusal
+        return lease_refusal(e.cluster_id)
 
     # the lease calls of automatic failover, answered before Flask where Flask would
     # answer them with 200 anyway (_LeaseFastPath). It takes the hooks as they are now,
@@ -790,10 +909,11 @@ _LENGTH_RE = re.compile(r'[0-9]{1,9}')
 # done above or cannot apply (refuse_writes_on_standby lets /api/ha/ through,
 # count_around_a_read and tell_the_members_about_a_write look at other methods and paths,
 # say_no_lease_after_a_refused_write at a refusal of an exit, and these send through none;
-# hold_portal_only_accounts holds an account, and a call carrying one goes to Flask below)
+# hold_portal_only_accounts holds an account, and a call carrying one goes to Flask below;
+# refuse_odd_route_arguments looks at the cluster and PBS routes only)
 _STOOD_IN_FOR = {
     'before': ('validate_request', 'check_ip_whitelist', 'hold_portal_only_accounts',
-               'refuse_writes_on_standby', 'count_around_a_read'),
+               'refuse_odd_route_arguments', 'refuse_writes_on_standby', 'count_around_a_read'),
     'after': ('compress_response', 'add_security_headers', 'tell_the_members_about_a_write',
               'say_no_lease_after_a_refused_write', '_say_we_hold_the_key'),
 }
@@ -1332,6 +1452,14 @@ def _unloadable(cert_file, key_file):
         return e
 
 
+def _tls_server_context(cert_file, key_file):
+    """The context of the HTTPS listener, with the pair loaded."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert_file, key_file)
+    return ctx
+
+
 def _generate_self_signed(cert_file, key_file, domain, app_name):
     from OpenSSL import crypto
     key = crypto.PKey()
@@ -1354,6 +1482,43 @@ def _generate_self_signed(cert_file, key_file, domain, app_name):
     # Write each to a temp file, fsync, then rename over the target.
     _write_atomic(key_file, crypto.dump_privatekey(crypto.FILETYPE_PEM, key), 0o600)
     _write_atomic(cert_file, crypto.dump_certificate(crypto.FILETYPE_PEM, cert), 0o644)
+
+
+def _acme_renewal_check():
+    """One round of the ACME renewal thread. A renewal is written to the audit log like
+    one from the settings page, and production logs at WARNING, so a renewed pair that
+    a listener did not take up is said at that level."""
+    from pegaprox.api.helpers import load_server_settings, acme_dns_config_from_settings
+    settings = load_server_settings()
+    domain = settings.get('domain')
+    if not (settings.get('acme_enabled') and domain):
+        return
+    from pegaprox.core.acme import check_and_renew, get_cert_info
+    # renew INTO the dir the TLS listener loads from (config/ssl). The old heuristic
+    # wrote to the retired <root>/ssl, so a renewed cert was issued but never served.
+    renewed = check_and_renew(
+        domain, settings.get('acme_email', ''),
+        SSL_DIR, staging=settings.get('acme_staging', False),
+        directory_url=settings.get('acme_directory_url', ''),
+        challenge_type=settings.get('acme_challenge_type') or 'http-01',
+        dns_provider=settings.get('acme_dns_provider') or 'manual',
+        dns_config=acme_dns_config_from_settings(settings)
+    )
+    if not renewed:
+        return
+    from pegaprox.utils.audit import log_audit
+    from pegaprox.utils.served_pair import serves, load_error
+    expires = (get_cert_info(SSL_DIR) or {}).get('expires', '?')
+    if serves(SSL_CERT_FILE) is False:
+        error = load_error(SSL_CERT_FILE)
+        todo = f"it does not load: {error}" if error else "restart PegaProx to serve it"
+        logging.warning(f"[ACME] Certificate for {domain} renewed (expires {expires}), but the "
+                        f"previous one is still served, {todo}")
+        log_audit('system', 'settings.acme_renewed',
+                  f"Certificate renewed for {domain}, expires {expires}. Not served yet, {todo}")
+    else:
+        logging.info(f"[ACME] Certificate for {domain} renewed and served, expires {expires}")
+        log_audit('system', 'settings.acme_renewed', f"Certificate renewed for {domain}, expires {expires}")
 
 
 def _write_atomic(path, data, mode):
@@ -1474,6 +1639,19 @@ def _start_managers(config, only=None):
     for cluster_id, cluster_data in config.items():
         config_obj = PegaProxConfig(cluster_data)
         ctype = cluster_data.get('cluster_type', 'proxmox')
+        if config_obj.paused:
+            # MK Dec 2026 - paused by an admin: listed like any other, never started. What
+            # skips a cluster that is not connected skips this one too
+            from pegaprox.core.manager import hold_paused
+            if ctype == 'xcpng':
+                from pegaprox.core.xcpng import XcpngManager
+                manager = XcpngManager(cluster_id, config_obj)
+            else:
+                manager = PegaProxManager(cluster_id, config_obj)
+            hold_paused(manager)
+            g.cluster_managers[cluster_id] = manager
+            print(f"Cluster {cluster_data['name']} is paused - its manager is not started")
+            continue
         if ctype == 'xcpng':
             from pegaprox.core.xcpng import XcpngManager
             manager = XcpngManager(cluster_id, config_obj)
@@ -1514,6 +1692,12 @@ def _start_managers(config, only=None):
 
 def main(debug_mode=False):
     """Main entry point - starts PegaProx server."""
+    # MK Dec 2026 - the two capabilities of the group's virtual IP come in as ambient ones
+    # (the systemd drop-in, the compose override), which every program started from here
+    # would inherit: ssh, scp, qemu-img, pip. They stay with this process and go to none of
+    # those. Before the first thread: each thread has its own set (core/ha_vip_net.py)
+    from pegaprox.core import ha_vip_net
+    ha_vip_net.hold_back_from_children()
     from pegaprox.utils.auth import (load_users, load_sessions, backfill_initialized_marker,
                                      initialization_state, INIT_UNINITIALIZED, INIT_UNKNOWN,
                                      INIT_NO_ACCOUNTS, SETUP_REOPEN_FILE)
@@ -1582,6 +1766,11 @@ def main(debug_mode=False):
     except ha.HaError as e:
         print(f"\n[FATAL] {e}\n")
         sys.exit(1)
+    # MK Dec 2026 - the group's virtual IP this config directory added before a crash or a
+    # restart is still on its interface until its lifetime ends: it goes first, before this
+    # process could act in any role (core/ha_vip.py). Only what its note lists
+    from pegaprox.core import ha_vip
+    ha_vip.boot_cleanup()
 
     if debug_mode:
         print("=" * 50)
@@ -1592,11 +1781,11 @@ def main(debug_mode=False):
     print("\nChecking optional libraries...")
     missing_libs = []
     try:
-        import websockets
-        print("  ✓ websockets (VNC/SSH console)")
+        import websocket
+        print("  ✓ websocket-client (VNC console and VM terminal)")
     except ImportError:
-        missing_libs.append('websockets')
-        print("  ✗ websockets - VNC/SSH console will NOT work!")
+        missing_libs.append('websocket-client')
+        print("  ✗ websocket-client - VNC console and VM terminal will NOT work!")
 
     try:
         import paramiko
@@ -1604,6 +1793,17 @@ def main(debug_mode=False):
     except ImportError:
         missing_libs.append('paramiko')
         print("  ✗ paramiko - SSH features disabled")
+
+    # MK Dec 2026 - the post-quantum key exchanges, offered first where this host has them
+    from pegaprox.utils.pq_kex import key_exchange_status, startup_lines
+    try:
+        _kx = key_exchange_status()
+    except Exception as e:  # a diagnostic, never a reason not to start
+        _kx = None
+        print(f"  ⚠ key exchange status could not be read: {e}")
+    if _kx is not None:
+        for _line in startup_lines(_kx):
+            print(_line)
 
     GEVENT_AVAILABLE = False
     try:
@@ -1657,6 +1857,10 @@ def main(debug_mode=False):
                       f"version is installed")
             elif _r.get('action') == 'no-backend':
                 print(f"  ⚠ sqlcipher3 not installed - {_db_name} stays plain (field-level encryption still active)")
+            elif _r.get('action') == 'failed':
+                # the database is as it was and opens plain, the log has the reason
+                print(f"  ⚠ {_db_name} could not be encrypted and stays plain for now (see the [DBCRYPTO] "
+                      f"error in the log), the next start tries again")
     except RuntimeError as _e:
         # corrupt / unknown-key — refuse to start
         print(f"\n[FATAL] {_e}\n")
@@ -1700,8 +1904,8 @@ def main(debug_mode=False):
 
     # Init audit log
     print("Initializing audit log...")
-    load_audit_log()
-    print(f"Loaded {len(g.audit_log)} audit entries (retention: {AUDIT_RETENTION_DAYS} days)")
+    n_audit = load_audit_log()
+    print(f"Loaded {n_audit} audit entries (retention: {AUDIT_RETENTION_DAYS} days)")
 
     # Load sessions
     print("Loading sessions...")
@@ -1799,11 +2003,37 @@ def main(debug_mode=False):
     start_restore_test_thread()
     print("Started restore test schedule thread")
 
+    # the OCFS2 domains every 5 minutes, one probe per node; only the active looks
+    from pegaprox.background.ocfs2_health import start_ocfs2_health_thread
+    start_ocfs2_health_thread()
+    print("Started OCFS2 status thread")
+
+    # aio=native on the guest disks of the OCFS2 datastores; only the active writes
+    from pegaprox.background.ocfs2_aio import start_ocfs2_aio_thread
+    start_ocfs2_aio_thread()
+    print("Started OCFS2 aio thread")
+
     # MAC addresses, notes and configured IPs for the search; the loop itself only reads
     # where users are served
     from pegaprox.background.guest_index import start_guest_index_thread
     start_guest_index_thread()
     print("Started guest search index thread")
+
+    # MK Dec 2026 (#1132) - the SMART values of every disk as a history, a pass every
+    # smart_history_interval minutes on the active while an admin has switched it on
+    from pegaprox.background.smart_history import start_smart_history_thread
+    start_smart_history_thread()
+    print("Started SMART history thread")
+
+    # MK Dec 2026 (#1133) - the values of this host and of this process, a sample a minute in
+    # every role: a standby too, for the status shows every member of an HA group. A thread
+    # that cannot be had must not keep the app from starting: the values stay unset then
+    try:
+        from pegaprox.background.host_status import start_host_status_thread
+        start_host_status_thread()
+        print("Started host status thread")
+    except Exception as e:
+        logging.warning(f"Host status thread failed to start: {e}")
 
     # a PBS that was not up when its manager connected is tried again (#1156). On a
     # standby without the live view there is no PBS manager, and the loop idles
@@ -1830,6 +2060,13 @@ def main(debug_mode=False):
         from pegaprox.api.plugins import start_plugin_backgrounds
         start_plugin_backgrounds()
 
+        # MK Dec 2026 - classic Corporate is gone with 1.6: its accounts and its interface lock
+        # move to Corporate Redesigned. Asked right before it writes, as recover_orphan_runs
+        # does; a standby takes them with the next sync, and until then reads them as the redesign
+        if ha.is_active():
+            from pegaprox.core.db import get_db
+            get_db().retire_classic_corporate()
+
     # #625: pulls from the active on a standby, watches the peer on an active,
     # idles while unpaired
     ha.start_loop()
@@ -1852,27 +2089,10 @@ def main(debug_mode=False):
         time.sleep(30)  # wait for server to fully start
         while True:
             try:
-                _settings = load_server_settings()
-                if _settings.get('acme_enabled') and _settings.get('domain'):
-                    from pegaprox.core.acme import check_and_renew
-                    # #725 (nvaert1986) — renew INTO the dir the TLS listener loads
-                    # from (config/ssl). The old heuristic wrote to the retired
-                    # <root>/ssl, so a renewed cert was issued but never served.
-                    _ssl = SSL_DIR
-                    _challenge_type = _settings.get('acme_challenge_type') or 'http-01'
-                    _dns_provider = _settings.get('acme_dns_provider') or 'manual'
-                    renewed = check_and_renew(
-                        _settings['domain'], _settings.get('acme_email', ''),
-                        _ssl, staging=_settings.get('acme_staging', False),
-                        directory_url=_settings.get('acme_directory_url', ''),
-                        challenge_type=_challenge_type,
-                        dns_provider=_dns_provider,
-                        dns_config=acme_dns_config_from_settings(_settings)
-                    )
-                    if renewed:
-                        logging.info("[ACME] Certificate renewed, restart required for new cert")
+                _acme_renewal_check()
             except Exception as e:
-                logging.debug(f"[ACME] Renewal check error: {e}")
+                # at debug level a production start never showed this
+                logging.warning(f"[ACME] Renewal check error: {e}")
             time.sleep(86400)  # check once per day
 
     threading.Thread(target=acme_renewal_loop, daemon=True).start()
@@ -1940,20 +2160,19 @@ def main(debug_mode=False):
     # to warn and fall through to plain HTTP on the port that was supposed to be TLS.
     ssl_context = _resolve_ssl_context(reverse_proxy, domain, app_name)
 
-    # Start HTTP redirect server if SSL is enabled (not needed behind reverse proxy)
-    http_redirect_port = server_settings.get('http_redirect_port', 0)
-    if http_redirect_port == 0:
-        http_redirect_port = 80 if os.geteuid() == 0 else -1
-    http_redirect_port = int(os.environ.get('PEGAPROX_HTTP_PORT', http_redirect_port))
+    # Start the extra HTTP redirect port if SSL is enabled (not needed behind reverse proxy).
+    # Plain HTTP on the TLS port itself is redirected whatever this says.
+    http_redirect_port = -1
+    if ssl_context and not reverse_proxy:
+        http_redirect_port = _resolve_http_redirect_port(server_settings.get('http_redirect_port'), port)
 
-    if ssl_context and http_redirect_port > 0 and not reverse_proxy:
+    if http_redirect_port > 0:
         redirect_thread = threading.Thread(
             target=_start_http_redirect,
             args=(bind_host, http_redirect_port, port, domain),
             daemon=True
         )
         redirect_thread.start()
-        print(f"Started additional HTTP -> HTTPS redirect on port {http_redirect_port}")
 
     # Determine workers
     # MK 2026-05-31 (v2) — auto-scale with CPU, no hardcoded cap.
@@ -1990,7 +2209,7 @@ def main(debug_mode=False):
 
     if use_gevent == 'gevent' or (use_gevent == 'auto' and GEVENT_AVAILABLE):
         if GEVENT_AVAILABLE:
-            _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, http_redirect_port)
+            _start_gevent_server(app, bind_host, port, ssl_context, domain, workers)
             return
 
     # Fallback to Flask development server
@@ -1998,58 +2217,117 @@ def main(debug_mode=False):
     print("WARNING: Not recommended for production!")
     print("Install gevent for better performance: pip install gevent")
 
-    vnc_ws_port = port + 1
-    ssh_ws_port = port + 2
+    # the consoles are routes of this app now; the dev server serves them on this port,
+    # whole frames only with the patch (#945.5). No legacy console ports here.
+    _forget_console_script()
+    try:
+        from pegaprox.utils.ws_sendall import apply_sendall_patch
+        apply_sendall_patch()
+    except Exception as _e:
+        logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
 
-    # Start VNC/SSH WebSocket servers
-    _start_console_servers(bind_host, port, ssl_context)
+    # the group's virtual IP here as well, on threads (core/ha_vip.py), and given up on a
+    # stop the way the gevent server does it: first, before the server goes
+    from pegaprox.core import ha_vip
+    released = []
 
-    if ssl_context:
-        print(f"HTTPS on https://{bind_host}:{port}")
-        app.run(host=bind_host, port=port, debug=False, ssl_context=ssl_context, threaded=True)
-    else:
-        print(f"HTTP on http://{bind_host}:{port}")
-        app.run(host=bind_host, port=port, debug=False, threaded=True)
-
-
-def _start_console_servers(bind_host, port, ssl_context):
-    """Start VNC and SSH WebSocket servers on port+1 and port+2.
-
-    Returns the SSH WebSocket subprocess (a Popen) so the caller can terminate it on
-    shutdown. The VNC server is a daemon thread and needs no handle; the SSH server is a
-    long-running asyncio subprocess that would otherwise outlive us. (#780)"""
-    vnc_ws_port = port + 1
-    ssh_ws_port = port + 2
+    def _stop_dev_server(signum, frame):
+        # nothing but the delete in the handler; the lines follow once the server is gone
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(0)
 
     try:
-        from pegaprox.api.vms import start_vnc_websocket_server, start_ssh_websocket_server
-    except ImportError as e:
-        print(f"WARNING: Console WebSocket servers not available: {e}")
-        return None
+        signal.signal(signal.SIGINT, _stop_dev_server)
+        signal.signal(signal.SIGTERM, _stop_dev_server)
+    except ValueError:
+        # not on the main thread: what it holds ends with its kernel lifetime
+        pass
+    ha_vip.start()
+    try:
+        if ssl_context:
+            print(f"HTTPS on https://{bind_host}:{port}")
+            from pegaprox.utils.served_pair import ServedPair
+            app.run(host=bind_host, port=port, debug=False, threaded=True,
+                    ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
+        else:
+            print(f"HTTP on http://{bind_host}:{port}")
+            app.run(host=bind_host, port=port, debug=False, threaded=True)
+    finally:
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        ha_vip.say_released(released, 'shutting down')
 
-    # NS Feb 2026 - asyncio/websockets creates IPv6-only socket for '::' (#95)
-    # Use '' so asyncio binds to ALL interfaces (creates both IPv4 + IPv6 listeners)
-    console_host = '' if bind_host == '::' else bind_host
 
-    # MK Feb 2026 - start each server independently so one failure doesn't block the other
-    ssh_proc = None
-    for name, start_fn, ws_port in [
-        ("VNC", start_vnc_websocket_server, vnc_ws_port),
-        ("SSH", start_ssh_websocket_server, ssh_ws_port),
-    ]:
+# MK Nov 2026 - the consoles (VNC, node shell, VM terminal) are routes of the main port.
+# port+1 and port+2 used to be servers of their own, an asyncio one and a subprocess; they
+# stay as listeners of this same app for proxies, firewalls and federation peers that still
+# send consoles there, and answer nothing but the console paths. Each has a request pool of
+# its own, so a flood there leaves the main port alone. PEGAPROX_LEGACY_CONSOLE_PORTS=0
+# turns them off.
+_CONSOLE_PATHS = re.compile(r'/api/clusters/[^/]+/(?:vms/[^/]+/(?:qemu|lxc)/\d+/'
+                            r'(?:vncwebsocket|termwebsocket)|nodes/[^/]+/shellws)')
+_LEGACY_NOTE_EVERY = 3600.0
+
+
+def _forget_console_script():
+    """Delete the script the SSH console server of older versions wrote and ran on port+2
+    (.ssh_ws_server.py, in the package's api folder, CONFIG_DIR or the temp folder). Only
+    a plain file of our own: nothing follows a link, and another user's file in the shared
+    temp folder stays where it is."""
+    import stat
+    import tempfile
+    from pegaprox.constants import CONFIG_DIR
+    api_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'api')
+    for folder in (api_dir, CONFIG_DIR, tempfile.gettempdir()):
+        path = os.path.join(folder or '.', '.ssh_ws_server.py')
         try:
-            if ssl_context:
-                result = start_fn(ws_port, ssl_cert=ssl_context[0], ssl_key=ssl_context[1], host=console_host)
-            else:
-                result = start_fn(ws_port, host=console_host)
-            # only the SSH server hands back a live subprocess
-            if name == "SSH" and result is not None:
-                ssh_proc = result
-        except Exception as e:
-            print(f"ERROR: {name} WebSocket server (port {ws_port}) failed to start: {e}")
-            logging.error(f"{name} WebSocket server startup failed: {e}", exc_info=True)
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                os.unlink(path)
+                logging.info(f"[console] removed {path}, the SSH console server is gone")
+        except OSError:
+            pass
 
-    return ssh_proc
+
+def legacy_console_ports_on():
+    return os.environ.get('PEGAPROX_LEGACY_CONSOLE_PORTS', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
+
+
+_CONSOLES_ONLY_BODY = b'Not Found - this port only answers consoles\n'
+
+
+class _ConsolePathsOnly:
+    """The WSGI app of a legacy console port: a websocket upgrade (a GET) of a console path
+    goes to the app, anything else gets a 404 - a plain GET there would spend its console
+    token on the 426 of the HTTP route (fullmatch: a '$' would also take a path ending in a newline,
+    which gevent decodes from %0A). Says once an hour per port and client that something
+    still uses it."""
+
+    def __init__(self, wsgi_app, port):
+        self.wsgi_app = wsgi_app
+        self.port = port
+        self._noted = {}
+
+    def __call__(self, environ, start_response):
+        if (environ.get('REQUEST_METHOD') != 'GET'
+                or 'websocket' not in str(environ.get('HTTP_UPGRADE', '')).lower()
+                or not _CONSOLE_PATHS.fullmatch(environ.get('PATH_INFO') or '')):
+            body = _CONSOLES_ONLY_BODY
+            start_response('404 Not Found', [('Content-Type', 'text/plain'),
+                                             ('Content-Length', str(len(body)))])
+            return [body]
+        peer = environ.get('REMOTE_ADDR') or '?'
+        now = time.monotonic()
+        if now - self._noted.get(peer, -_LEGACY_NOTE_EVERY) >= _LEGACY_NOTE_EVERY:
+            if len(self._noted) > 256:
+                self._noted.clear()
+            self._noted[peer] = now
+            logging.info(f"[console] a console from {peer} came in on legacy port {self.port}; "
+                         "consoles are served on the main port now - point the proxy or "
+                         "firewall there (PEGAPROX_LEGACY_CONSOLE_PORTS=0 turns this port off)")
+        return self.wsgi_app(environ, start_response)
 
 
 def _test_ipv6_available():
@@ -2086,8 +2364,265 @@ def _host_for_location(host_value):
     return hv.rsplit(':', 1)[0] if ':' in hv else hv
 
 
+# what a port below 1024 takes, in the log and in http_redirect_state
+_NEEDS_PORT_PRIVILEGE = 'needs root or CAP_NET_BIND_SERVICE'
+
+# where _may_bind_port80 looks; tests point these at files of their own
+_PROC_STATUS = '/proc/self/status'
+_UNPRIVILEGED_PORT_START = '/proc/sys/net/ipv4/ip_unprivileged_port_start'
+_CAP_NET_BIND_SERVICE = 10
+
+
+def _may_bind_port80():
+    """Whether this process may open port 80: as root, with CAP_NET_BIND_SERVICE in its
+    effective set (the systemd units of the deb, deploy.sh and the appliances hand it over
+    as an ambient capability), or where the kernel lets anyone have it (Docker sets
+    ip_unprivileged_port_start to 0 inside a container)."""
+    if os.geteuid() == 0:
+        return True
+    try:
+        with open(_PROC_STATUS) as fh:
+            for line in fh:
+                if line.startswith('CapEff:'):
+                    if int(line.split()[1], 16) >> _CAP_NET_BIND_SERVICE & 1:
+                        return True
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open(_UNPRIVILEGED_PORT_START) as fh:
+            return int(fh.read().strip()) <= 80
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_http_redirect_port(setting, https_port):
+    """The extra plain-HTTP port to open next to the TLS one, or -1 for none.
+
+    -1 or nothing stored: none. 0 (auto): 80 where _may_bind_port80() says it can be
+    opened, otherwise none and one line in the log. Anything above: that port, unless it is
+    https_port itself. PEGAPROX_HTTP_PORT, when set, wins over the setting.
+
+    MK Nov 2026 - auto looked at the uid only, and the deb, deploy.sh, the appliances
+    and the Docker image all run as the pegaprox user, so 0 meant the same as -1
+    there although the units allow port 80. A PEGAPROX_HTTP_PORT that is no number
+    stopped the start.
+    """
+    raw = os.environ.get('PEGAPROX_HTTP_PORT', '').strip()
+    if raw:
+        try:
+            setting = int(raw)
+        except ValueError:
+            print(f"WARNING: PEGAPROX_HTTP_PORT={raw!r} is not a port number, ignoring it")
+    try:
+        wanted = -1 if setting is None else int(setting)
+    except (TypeError, ValueError):
+        wanted = -1
+    if wanted == 0 and _may_bind_port80():
+        wanted = 80
+    elif wanted == 0:
+        try:
+            import pwd
+            user = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            user = f'uid {os.geteuid()}'
+        print(f"HTTP redirect auto: port 80 not available for user {user} "
+              f"({_NEEDS_PORT_PRIVILEGE}), HTTP on port {https_port} still redirects")
+        g.HTTP_REDIRECT_STATE.update(extra_port=80, extra_error=_NEEDS_PORT_PRIVILEGE)
+        return -1
+    if wanted > 65535:
+        print(f"WARNING: HTTP redirect port {wanted} is out of range, no extra port opened")
+        return -1
+    # MK Nov 2026 - the TLS port itself: the extra listener took it first, the main one then
+    # stopped the start with "Address already in use", and plain HTTP there redirects anyway
+    if wanted == https_port:
+        print(f"HTTP redirect port {wanted} is the HTTPS port, which redirects plain HTTP "
+              f"itself, no extra port opened")
+        return -1
+    return wanted if wanted > 0 else -1
+
+
+def _read_request_head(sock, limit=8192):
+    """A plain-HTTP request head, read up to its blank line under one deadline.
+
+    Both redirect listeners read through this: the plain branch of the TLS port and the
+    extra port. The deadline is PEGAPROX_HEADER_TIMEOUT for the whole head (below, with the
+    other server timeouts), the one the TLS side gets in _IdleTimeoutMixin; each recv waits
+    5 s at most. With 5 s per recv alone, a byte every 4 s held a pool slot for hours.
+    Returns the text, which is '' when the client closed without sending anything, or None
+    once the deadline has passed.
+
+    MK Nov 2026 - a blank line of LF alone ends it too (printf 'GET / HTTP/1.0\\n\\n' | nc).
+    Such a head never showed CRLF CRLF, and the next recv ran out without an answer.
+    """
+    until = time.monotonic() + _HEADER_TIMEOUT if _HEADER_TIMEOUT > 0 else None
+    data = b''
+    while b'\r\n\r\n' not in data and b'\n\n' not in data and len(data) < limit:
+        left = 5.0 if until is None else min(5.0, until - time.monotonic())
+        if left <= 0:
+            return None
+        sock.settimeout(left)
+        chunk = sock.recv(1024)
+        if not chunk:
+            break
+        data += chunk
+    return data.decode('utf-8', errors='ignore')
+
+
+def _port_number(value):
+    """value as a TCP port, 1-65535, or None"""
+    value = (value or '').strip()
+    if not re.fullmatch(r'[0-9]{1,5}', value):
+        return None
+    port = int(value)
+    return port if 0 < port <= 65535 else None
+
+
+def _port_of_host(host_value):
+    """The port a Host header names ("name:8443", "[2001:db8::10]:8443"), or None."""
+    hv = (host_value or '').strip()
+    if hv.startswith('['):
+        if not _host_for_location(hv):
+            return None
+        rest = hv.partition(']')[2]
+    elif hv.count(':') == 1:
+        rest = hv[hv.index(':'):]
+    else:
+        return None
+    return _port_number(rest[1:]) if rest.startswith(':') else None
+
+
+def _http_reply(status, body='', location=None):
+    head = f"HTTP/1.1 {status}\r\n"
+    if location:
+        head += f"Location: {location}\r\n"
+    data = body.encode()
+    if data:
+        head += "Content-Type: text/plain\r\n"
+    return (head + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
+
+
+def _plain_http_reply(request, addr, https_port, domain='', same_port=False):
+    """The answer to one plain-HTTP request head, for both redirect listeners: the plain
+    branch of the TLS port (`same_port`) and the extra port.
+
+    An ACME token it asks for, a 301 to the HTTPS port, or a 400 for a trusted proxy that
+    says its client spoke HTTPS already. There is nothing to redirect that one to, and
+    closing without a word showed up as a 502 at the proxy.
+
+    MK Nov 2026 - X-Forwarded-Proto and X-Forwarded-Port count only from a trusted proxy
+    (loopback, PEGAPROX_TRUSTED_PROXIES or the trusted_proxies setting), the port only as
+    a number. The redirect followed an X-Forwarded-Port from anyone, a value that was no
+    number ended it without an answer, and on the TLS port X-Forwarded-Proto https from
+    anyone closed the connection.
+    """
+    # a line may end in LF alone, as pywsgi takes it on the TLS side (_read_request_head)
+    lines = [l.rstrip('\r') for l in re.split(r'\r?\n\r?\n', request, maxsplit=1)[0].split('\n')]
+    parts = lines[0].split(' ')
+    path = parts[1].replace('\r', '').replace('\n', '') if len(parts) >= 2 else '/'
+    # MK Nov 2026 - only a path goes after the host. A target that starts with an at sign
+    # made the Location https://host:5000@other.host/x, which names other.host. The absolute
+    # form of a client that takes us for a proxy keeps its path, any other target is /.
+    if not path.startswith('/'):
+        m = re.match(r'[A-Za-z][A-Za-z0-9+.-]*://[^/]*(/.*)?$', path)
+        path = (m.group(1) if m else None) or '/'
+
+    # MK: Mar 2026 - serve ACME challenges on port 80 instead of redirecting
+    # MK Nov 2026 - on the TLS port as well: with port 80 forwarded to it, the redirect went
+    # to :5000, and Let's Encrypt follows a redirect only to port 80 or 443. The answer is
+    # public anyway, an unknown token is redirected like any other path.
+    if path.startswith('/.well-known/acme-challenge/'):
+        from pegaprox.core.acme import get_challenge_response
+        key_auth = get_challenge_response(path.split('/')[-1])
+        if key_auth:
+            return _http_reply('200 OK', key_auth)
+
+    host_value, fwd_proto, fwd_port = None, '', ''
+    for line in lines[1:]:
+        low = line.lower()
+        if low.startswith('host:'):
+            if host_value is None:
+                host_value = line.split(':', 1)[1]
+        elif low.startswith('x-forwarded-proto:'):
+            fwd_proto = line.split(':', 1)[1].strip().lower()
+        elif low.startswith('x-forwarded-port:'):
+            fwd_port = line.split(':', 1)[1]
+
+    from pegaprox.utils.audit import _is_trusted_proxy
+    trusted = bool(addr) and _is_trusted_proxy(addr[0])
+    if trusted and fwd_proto == 'https':
+        return _http_reply('400 Bad Request', 'Plain HTTP here only redirects to HTTPS, and '
+                                              'X-Forwarded-Proto says the client used HTTPS already.\n')
+
+    # NS Jul 2026 (CodeAnt http-response-splitting) - the Host header is untrusted; reject
+    # non-hostname chars before it can reach the Location header. A configured domain wins.
+    host = _host_for_location(host_value) or 'localhost'
+    if not re.match(r'^[A-Za-z0-9._\-\[\]:]+$', host):
+        host = 'localhost'
+    if domain:
+        host = domain.rsplit(':', 1)[0] if ':' in domain and not domain.startswith('[') else domain
+
+    # MK Nov 2026 - on the TLS port, the port in the Host header is the one the client reached
+    # this listener through (docker -p 8443:5000, a port forward), so HTTPS is there as well.
+    # The extra port is no such port and sends the client to the TLS port.
+    port = _port_number(fwd_port) if trusted else None
+    if port is None and same_port:
+        port = _port_of_host(host_value)
+    port = port or https_port
+    location = f'https://{host}{path}' if port == 443 else f'https://{host}:{port}{path}'
+    return _http_reply('301 Moved Permanently', location=location)
+
+
+def _answer_plain_http(client, addr, https_port, domain='', same_port=False):
+    """Read one plain-HTTP request head from `client`, send what _plain_http_reply says, close."""
+    try:
+        request = _read_request_head(client)
+        if request is None:
+            return
+        client.settimeout(5.0)
+        client.sendall(_plain_http_reply(request, addr, https_port, domain, same_port))
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+# clients the extra redirect port serves at once; the next one waits in the backlog
+_REDIRECT_CLIENTS = 64
+
+
+def _refuse_plain_http(client):
+    """MK Dec 2026 - the plain-HTTP branch of a legacy console port with TLS: the 404 of
+    _ConsolePathsOnly, read and answered like the redirect of the main port. It sent that
+    redirect (and an ACME token) before, on a port that answers consoles only."""
+    try:
+        if _read_request_head(client) is None:
+            return
+        client.settimeout(5.0)
+        client.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n'
+                       b'Content-Length: %d\r\nConnection: close\r\n\r\n' % len(_CONSOLES_ONLY_BODY)
+                       + _CONSOLES_ONLY_BODY)
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def _start_http_redirect(bind_host, http_redirect_port, https_port, domain):
-    """Start a simple HTTP server that redirects to HTTPS using raw sockets"""
+    """Start a simple HTTP server that redirects to HTTPS using raw sockets
+
+    MK Nov 2026 - it answered one client after the other with a 5 s timeout on each, so
+    three connections that sent nothing held the next redirect back for 15 s, and its one
+    recv(4096) lost the Host of a head that came in two segments. Each client now gets a
+    thread of its own, a greenlet under gevent, at most _REDIRECT_CLIENTS at a time, and
+    its head is read the way the TLS port reads it (_read_request_head).
+    """
     try:
         use_ipv6 = ':' in bind_host
         af = socket.AF_INET6 if use_ipv6 else socket.AF_INET
@@ -2098,105 +2633,51 @@ def _start_http_redirect(bind_host, http_redirect_port, https_port, domain):
         sock.bind((bind_host, http_redirect_port))
         sock.listen(100)
         sock.settimeout(1.0)
-
-        print(f"HTTP redirect server listening on port {http_redirect_port}")
-
-        while True:
-            try:
-                client, addr = sock.accept()
-                client.settimeout(5.0)
-                try:
-                    request = client.recv(4096).decode('utf-8', errors='ignore')
-                    path = '/'
-                    if request:
-                        first_line = request.split('\r\n')[0]
-                        parts = first_line.split(' ')
-                        if len(parts) >= 2:
-                            path = parts[1].replace('\r', '').replace('\n', '')
-
-                    # MK: Mar 2026 - serve ACME challenges on port 80 instead of redirecting (#96)
-                    if path.startswith('/.well-known/acme-challenge/'):
-                        acme_token = path.split('/')[-1]
-                        from pegaprox.core.acme import get_challenge_response
-                        challenge_resp = get_challenge_response(acme_token)
-                        if challenge_resp:
-                            http_resp = (
-                                f"HTTP/1.1 200 OK\r\n"
-                                f"Content-Type: text/plain\r\n"
-                                f"Content-Length: {len(challenge_resp)}\r\n"
-                                f"Connection: close\r\n"
-                                f"\r\n"
-                                f"{challenge_resp}"
-                            )
-                            client.sendall(http_resp.encode())
-                            client.close()
-                            continue
-
-                    host_header = ''
-                    fwd_proto = ''
-                    fwd_port = ''
-                    for line in request.split('\r\n'):
-                        low = line.lower()
-                        if low.startswith('host:'):
-                            host_header = _host_for_location(line.split(':', 1)[1])
-                        elif low.startswith('x-forwarded-proto:'):
-                            fwd_proto = line.split(':', 1)[1].strip().lower()
-                        elif low.startswith('x-forwarded-port:'):
-                            fwd_port = line.split(':', 1)[1].strip()
-
-                    # behind reverse proxy with SSL termination? skip redirect (#125)
-                    from pegaprox.utils.audit import _is_trusted_proxy
-                    if fwd_proto == 'https' and _is_trusted_proxy(addr[0]):
-                        continue
-
-                    # NS Jul 2026 (CodeAnt http-response-splitting) — host_header is untrusted;
-                    # strip CR/LF + reject non-hostname chars before it can reach the Location header.
-                    import re as _re
-                    redirect_host = (host_header or 'localhost').split('/')[0].strip()
-                    if not _re.match(r'^[A-Za-z0-9._\-\[\]:]+$', redirect_host):
-                        redirect_host = 'localhost'
-                    if domain:
-                        if ':' in domain and not domain.startswith('['):
-                            redirect_host = domain.rsplit(':', 1)[0]
-                        else:
-                            redirect_host = domain
-
-                    port = int(fwd_port) if fwd_port else https_port
-                    if port == 443:
-                        redirect_url = f'https://{redirect_host}{path}'
-                    else:
-                        redirect_url = f'https://{redirect_host}:{port}{path}'
-
-                    response = (
-                        f"HTTP/1.1 301 Moved Permanently\r\n"
-                        f"Location: {redirect_url}\r\n"
-                        f"Content-Length: 0\r\n"
-                        f"Connection: close\r\n"
-                        f"\r\n"
-                    )
-                    client.sendall(response.encode())
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
-            except socket.timeout:
-                continue
-            except Exception as e:
-                if 'Bad file descriptor' not in str(e):
-                    logging.debug(f"HTTP redirect accept error: {e}")
-                continue
     except PermissionError:
-        print(f"WARNING: Cannot bind to port {http_redirect_port} (requires root). HTTP redirect not available.")
+        print(f"WARNING: Cannot bind to port {http_redirect_port} ({_NEEDS_PORT_PRIVILEGE}). "
+              f"HTTP redirect not available on it.")
+        g.HTTP_REDIRECT_STATE.update(extra_port=http_redirect_port, extra_error=_NEEDS_PORT_PRIVILEGE)
+        return
     except OSError as e:
-        if 'Address already in use' in str(e):
-            print(f"WARNING: Port {http_redirect_port} already in use. HTTP redirect not available.")
+        if e.errno == errno.EADDRINUSE:
+            print(f"WARNING: Port {http_redirect_port} already in use. HTTP redirect not available on it.")
+            why = 'already in use'
         else:
             print(f"WARNING: HTTP redirect server failed: {e}")
+            why = e.strerror or str(e)
+        g.HTTP_REDIRECT_STATE.update(extra_port=http_redirect_port, extra_error=why)
+        return
     except Exception as e:
         print(f"WARNING: HTTP redirect server failed: {e}")
+        g.HTTP_REDIRECT_STATE.update(extra_port=http_redirect_port, extra_error=str(e) or 'failed')
+        return
+
+    print(f"HTTP redirect server listening on port {http_redirect_port}")
+    g.HTTP_REDIRECT_STATE.update(extra_port=http_redirect_port, extra_error='')
+    slots = threading.BoundedSemaphore(_REDIRECT_CLIENTS)
+
+    def serve(client, addr):
+        try:
+            _answer_plain_http(client, addr, https_port, domain)
+        finally:
+            slots.release()
+
+    while True:
+        try:
+            client, addr = sock.accept()
+        except socket.timeout:
+            continue
+        except Exception as e:
+            if 'Bad file descriptor' not in str(e):
+                logging.debug(f"HTTP redirect accept error: {e}")
+            continue
+        slots.acquire()
+        try:
+            threading.Thread(target=serve, args=(client, addr), daemon=True).start()
+        except Exception as e:
+            slots.release()
+            client.close()
+            logging.debug(f"HTTP redirect client not served: {e}")
 
 
 def _create_listener(bind_host, port_num):
@@ -2244,6 +2725,31 @@ _BODY_TIMEOUT = float(os.environ.get('PEGAPROX_BODY_TIMEOUT', '30'))
 # and the answer: how long a client may take none of it (_IdleTimeoutMixin._sendall)
 _SEND_TIMEOUT = float(os.environ.get('PEGAPROX_SEND_TIMEOUT', '60'))
 _SEND_SLICE = 64 * 1024
+# MK Nov 2026 - and the wait for the next request held a slot all along. A connection is
+# one greenlet of the pool from accept to close, so each browser held the five or so
+# sockets it keeps alive between two polls, and 64 slots were full at about eleven users:
+# gevent stopped accepting for everybody. A connection that served a request now waits for
+# the next one outside the pool and takes a slot again when the request line is in
+# (_IdleTimeoutMixin.read_requestline), as a new connection would. The keep-alive window
+# above still ends the wait. This many may wait outside at once, a descriptor and a TLS
+# session each; past it a connection waits in its slot as before, and 0 keeps every one
+# there.
+def _idle_connection_budget():
+    # a typo here must not keep the instance from starting, as with the console budgets
+    try:
+        return max(0, int(os.environ.get('PEGAPROX_MAX_IDLE_CONNECTIONS') or fd_budget(8)))
+    except ValueError:
+        logging.warning("PEGAPROX_MAX_IDLE_CONNECTIONS is no number, using the default")
+        return fd_budget(8)
+
+
+_MAX_IDLE_CONNECTIONS = _idle_connection_budget()
+_idle_out = None       # gevent Group of the connections waiting outside the pool
+# and each kept the database connection its requests opened, two descriptors and about
+# 0.4 MB: 2000 of them were 0.8 GB, for a client that never signed in. Past this many
+# waiting, one gives its database connection up (reopening it costs a few ms of the hub
+# on the next request), below it keeps it as before
+_IDLE_WITH_DB = 256
 
 
 class _BodyTimedOut(TimeoutError):
@@ -2331,6 +2837,52 @@ class _BodyDeadline:
             pass
 
 
+# MK Nov 2026 - a flask-sock route hands its connection back to pywsgi when it returns, and
+# simple-websocket's reader can still be waiting on it then (for the client's answer to our
+# close frame, say). pywsgi ends a connection by closing the raw descriptor under the gevent
+# socket, past the reader's watcher, and libev aborts the whole process when it meets that
+# watcher ("I/O watcher with invalid fd found in epoll_ctl"). So the handler waits for the
+# reader before the connection is pywsgi's again, and no request is read after a websocket.
+_WS_SERVER_ENVIRON = 'pegaprox.simple_websocket'
+_WS_SETTLE_TIMEOUT = 2.0
+
+
+def _note_websocket_servers():
+    """simple_websocket.Server puts itself in its request's environ. Idempotent."""
+    try:
+        import simple_websocket
+    except Exception:
+        return False
+    server = simple_websocket.Server
+    if getattr(server, '_pegaprox_noted', False):
+        return True
+    original_init = server.__init__
+
+    def _init(self, environ, *args, **kwargs):
+        original_init(self, environ, *args, **kwargs)
+        environ[_WS_SERVER_ENVIRON] = self
+
+    server.__init__ = _init
+    server._pegaprox_noted = True
+    return True
+
+
+def _settle_websocket(ws, timeout=_WS_SETTLE_TIMEOUT):
+    """Until simple-websocket's reader is done with the socket. A client that never answers
+    our close gets the socket closed by gevent, which hands the waiting reader an error
+    before the descriptor goes."""
+    reader = getattr(ws, 'thread', None)
+    if reader is None:
+        return
+    reader.join(timeout=timeout)
+    if reader.is_alive():
+        try:
+            ws.sock.close()
+        except Exception:
+            pass
+        reader.join(timeout=1.0)
+
+
 class _IdleTimeoutMixin:
     """Bound the idle wait for the next request line, the header read after it, the
     body of a request nobody has signed in for yet, and each write of the answer.
@@ -2347,6 +2899,7 @@ class _IdleTimeoutMixin:
     _header_timeout = _HEADER_TIMEOUT
     _body_timeout = _BODY_TIMEOUT
     _send_timeout = _SEND_TIMEOUT
+    _max_idle = _MAX_IDLE_CONNECTIONS
 
     def get_environ(self):
         env = super().get_environ()
@@ -2362,6 +2915,15 @@ class _IdleTimeoutMixin:
             self.wsgi_input = clock
             env[BODY_DEADLINE_ENVIRON] = clock
         return env
+
+    def run_application(self):
+        try:
+            return super().run_application()
+        finally:
+            ws = (self.environ or {}).get(_WS_SERVER_ENVIRON)
+            if ws is not None:
+                self.close_connection = True
+                _settle_websocket(ws)
 
     def handle_one_response(self):
         try:
@@ -2414,6 +2976,8 @@ class _IdleTimeoutMixin:
         return None
 
     def read_request(self, raw_requestline):
+        # before the clock: the wait for a slot is not the client's
+        self._back_into_the_pool()
         to = self._header_timeout
         if not to or to <= 0:
             return super().read_request(raw_requestline)
@@ -2430,7 +2994,57 @@ class _IdleTimeoutMixin:
         finally:
             t.close()
 
+    def _wait_out_of_the_pool(self):
+        """Before the next request line of a connection that served one: its slot goes back
+        to the pool while the client takes its time, unless _max_idle connections wait
+        outside already. The first request keeps the slot it was accepted with."""
+        global _idle_out
+        if not self.__dict__.get('_kept_alive'):
+            self._kept_alive = True
+            return
+        # an HA member renews its lease on a kept-alive connection many times a second, a
+        # federation member asks for its lease votes every ten seconds and waits five for
+        # them: those keep their slot as before, so a pool full of slow requests never holds
+        # up a renewal. Only once one was answered, a forged call waits outside like the
+        # rest. Not the relayed calls of a member, they come on as many connections as it
+        # likes (core/federation_relay.py). The vote's path is federation.LEASE_PATH
+        path = str(getattr(self, 'path', '') or '')
+        if getattr(self, 'code', None) == 200 and (
+                path.startswith('/api/ha/peer/')
+                or path.split('?', 1)[0] == '/api/federation/peer/lease-vote'):
+            return
+        import gevent
+        import gevent.pool
+        from pegaprox.utils.realtime import _leave_request_pool
+        if _idle_out is None:
+            _idle_out = gevent.pool.Group()
+        # a Group lets go of a connection that ends without another request by itself
+        if len(_idle_out) < self._max_idle and _leave_request_pool():
+            _idle_out.add(gevent.getcurrent())
+            if len(_idle_out) > _IDLE_WITH_DB:
+                try:
+                    from pegaprox.core.db import get_db
+                    get_db().release_connection()
+                except Exception:
+                    logging.debug("could not release the database connection of an idle "
+                                  "connection", exc_info=True)
+
+    def _back_into_the_pool(self):
+        """A request line came in: a slot again, waiting while the pool is full as a new
+        connection waits to be accepted. Counts as waiting outside until it has one."""
+        pool = getattr(getattr(self, 'server', None), 'pool', None)
+        if pool is None:
+            return
+        import gevent
+        from pegaprox.utils.realtime import _rejoin_request_pool
+        _rejoin_request_pool(pool)
+        if _idle_out is not None:
+            _idle_out.discard(gevent.getcurrent())
+
     def read_requestline(self):
+        # MK Nov 2026 - out of the request pool while a kept-alive connection waits, see
+        # _MAX_IDLE_CONNECTIONS; read_request takes a slot again
+        self._wait_out_of_the_pool()
         to = self._idle_timeout
         if not to or to <= 0:
             return super().read_requestline()          # disabled → old unbounded behaviour
@@ -2491,7 +3105,7 @@ def _should_bypass_gevent_upgrade(app, environ):
         return False
 
 
-def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, http_redirect_port=-1):
+def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
     """Start production server with Gevent."""
     from gevent.pywsgi import WSGIServer
 
@@ -2505,6 +3119,8 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, htt
         apply_sendall_patch()
     except Exception as _e:
         logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
+    if not _note_websocket_servers():
+        logging.warning("[ws-patch] simple-websocket not found, a websocket's end is not waited for")
 
     # NS: Suppress noisy errors from bots/scanners/disconnects
     import logging as log_module
@@ -2722,8 +3338,9 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, htt
     class DualProtocolWSGIServer(QuietWSGIServer):
         """WSGI Server that detects HTTP vs HTTPS and redirects HTTP to HTTPS"""
 
-        def __init__(self, *args, redirect_domain=None, **kwargs):
+        def __init__(self, *args, redirect_domain=None, consoles_only=False, **kwargs):
             self._redirect_domain = redirect_domain
+            self._consoles_only = consoles_only
             super().__init__(*args, **kwargs)
 
         def wrap_socket_and_handle(self, client_socket, address):
@@ -2734,8 +3351,12 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, htt
                 # #777 — bound the pre-request wait: a client that opens the socket but never
                 # sends a byte would otherwise park here holding a pool slot until TCP gives up.
                 # Drop it after the keep-alive idle window (None = disabled = old blocking behaviour).
+                # MK Nov 2026 - by the handshake timeout, as on a port without the check. Every
+                # TLS port runs it now, and the keep-alive window held a silent socket 75 s
+                # instead of 30. A real client sends its hello right after connecting.
                 import gevent as _gv
-                _pk = _KEEPALIVE_IDLE_TIMEOUT if _KEEPALIVE_IDLE_TIMEOUT > 0 else None
+                _pk = (_HANDSHAKE_TIMEOUT if _HANDSHAKE_TIMEOUT > 0
+                       else _KEEPALIVE_IDLE_TIMEOUT if _KEEPALIVE_IDLE_TIMEOUT > 0 else None)
                 try:
                     with _gv.Timeout(_pk):
                         first_byte = client_socket.recv(1, socket.MSG_PEEK)
@@ -2773,88 +3394,12 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, htt
                     pass
 
         def _handle_http_redirect(self, client_socket, address):
-            """Send HTTP 301 redirect to HTTPS version"""
-            try:
-                # NS Oct 2026 (#997) - the 5s was per recv, so a byte every 4s held this
-                # pool slot for hours. One deadline for the whole request head, the same
-                # PEGAPROX_HEADER_TIMEOUT the TLS side gets in _IdleTimeoutMixin.
-                until = time.monotonic() + _HEADER_TIMEOUT if _HEADER_TIMEOUT > 0 else None
-                request_data = b''
-                while b'\r\n\r\n' not in request_data and len(request_data) < 8192:
-                    left = 5.0 if until is None else min(5.0, until - time.monotonic())
-                    if left <= 0:
-                        return
-                    client_socket.settimeout(left)
-                    chunk = client_socket.recv(1024)
-                    if not chunk:
-                        break
-                    request_data += chunk
-
-                request = request_data.decode('utf-8', errors='ignore')
-                path = '/'
-                if request:
-                    first_line = request.split('\r\n')[0]
-                    parts = first_line.split(' ')
-                    if len(parts) >= 2:
-                        path = parts[1].replace('\r', '').replace('\n', '')
-
-                host = self._redirect_domain or 'localhost'
-                for line in request.split('\r\n'):
-                    if line.lower().startswith('host:'):
-                        host = _host_for_location(line.split(':', 1)[1])
-                        break
-
-                # NS Jul 2026 (CodeAnt http-response-splitting) — the Host header is untrusted;
-                # reject non-hostname chars before it can reach the Location header (open-redirect
-                # / header injection). A configured _redirect_domain (below) always wins.
-                import re as _re
-                if not _re.match(r'^[A-Za-z0-9._\-\[\]:]+$', host or ''):
-                    host = 'localhost'
-
-                if self._redirect_domain:
-                    d = self._redirect_domain
-                    if ':' in d and not d.startswith('['):
-                        host = d.rsplit(':', 1)[0]
-                    else:
-                        host = d
-
-                # NS: #125 - respect proxy headers so we don't redirect to internal port
-                fwd_proto = ''
-                fwd_port = ''
-                for line in request.split('\r\n'):
-                    lower = line.lower()
-                    if lower.startswith('x-forwarded-proto:'):
-                        fwd_proto = line.split(':', 1)[1].strip().lower()
-                    elif lower.startswith('x-forwarded-port:'):
-                        fwd_port = line.split(':', 1)[1].strip()
-
-                if fwd_proto == 'https':
-                    # already behind SSL-terminating proxy, don't redirect
-                    return
-
-                port = int(fwd_port) if fwd_port else self.server_port
-                if port == 443:
-                    redirect_url = f'https://{host}{path}'
-                else:
-                    redirect_url = f'https://{host}:{port}{path}'
-
-                response = (
-                    f"HTTP/1.1 301 Moved Permanently\r\n"
-                    f"Location: {redirect_url}\r\n"
-                    f"Content-Type: text/html\r\n"
-                    f"Content-Length: 0\r\n"
-                    f"Connection: close\r\n"
-                    f"\r\n"
-                )
-                client_socket.settimeout(5.0)
-                client_socket.sendall(response.encode())
-            except Exception:
-                pass
-            finally:
-                try:
-                    client_socket.close()
-                except Exception:
-                    pass
+            """Send HTTP 301 redirect to HTTPS version, under one deadline for the head"""
+            if self._consoles_only:
+                _refuse_plain_http(client_socket)
+                return
+            _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
+                               same_port=True)
 
     # Server args - add WebSocket handler if available
     # MK 2026-05-31 — actually wire `workers` into the request-handler pool.
@@ -2875,61 +3420,99 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers, htt
         class _IdleTimeoutHandler(_IdleTimeoutMixin, _BaseWSGIHandler):
             pass
 
-    server_kwargs = {'log': None, 'spawn': _RequestPool(workers), 'handler_class': _IdleTimeoutHandler}
+    # MK Nov 2026 - a console leaves its pool once it is signed in (utils/realtime.py)
+    from pegaprox.utils.realtime import register_request_pool
+    request_pool = _RequestPool(workers)
+    register_request_pool(request_pool)
+    server_kwargs = {'log': None, 'spawn': request_pool, 'handler_class': _IdleTimeoutHandler}
 
     is_ipv6_bind = ':' in bind_host
 
+    ssl_ctx = None
     if ssl_context:
         print(f"HTTPS on https://{bind_host}:{port}", flush=True)
-        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ssl_ctx.load_cert_chain(ssl_context[0], ssl_context[1])
-        # NS: http_redirect_port == -1 disables ALL http→https redirect (#125)
-        # including the dual-protocol detection on the main port
-        if http_redirect_port < 0:
-            http_server = QuietWSGIServer(
-                _create_listener(bind_host, port), app,
-                ssl_context=ssl_ctx,
-                **server_kwargs
-            )
-        else:
-            http_server = DualProtocolWSGIServer(
-                _create_listener(bind_host, port), app,
-                ssl_context=ssl_ctx,
-                redirect_domain=domain,
-                **server_kwargs
-            )
+        # the context follows cert.pem/key.pem, a renewal is served without a restart
+        # (pegaprox/utils/served_pair.py)
+        from pegaprox.utils.served_pair import ServedPair
+        ssl_ctx = ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context
+        # MK Nov 2026 - plain HTTP on this port is always answered with a redirect.
+        # http_redirect_port -1 used to switch this check off too, and with -1 being the
+        # default every plain request got a reset, a trusted proxy with X-Forwarded-Proto
+        # included. TLS clients see no difference: a Cloudflare tunnel of type HTTPS with
+        # No TLS Verify is served here as before. -1 now only means no extra port.
+        http_server = DualProtocolWSGIServer(
+            _create_listener(bind_host, port), app,
+            ssl_context=ssl_ctx,
+            redirect_domain=domain,
+            **server_kwargs
+        )
+        g.HTTP_REDIRECT_STATE['same_port'] = port
     else:
         print(f"HTTP on http://{bind_host}:{port}", flush=True)
         print("WARNING: Running without HTTPS - noVNC console may not work!", flush=True)
         http_server = QuietWSGIServer(_create_listener(bind_host, port), app, **server_kwargs)
 
-    # Start VNC/SSH WebSocket servers. The SSH one hands back its subprocess so the
-    # shutdown path can stop it; the VNC server is a daemon thread and needs no handle.
-    ssh_ws_proc = _start_console_servers(bind_host, port, ssl_context)
+    # the legacy console ports, see _ConsolePathsOnly
+    _forget_console_script()
+    legacy_servers = []
+    if legacy_console_ports_on():
+        for extra in (port + 1, port + 2):
+            if extra > 65535:
+                continue
+            extra_kwargs = dict(server_kwargs, spawn=_RequestPool(max(16, workers // 4)))
+            register_request_pool(extra_kwargs['spawn'])
+            try:
+                if ssl_context:
+                    extra_server = DualProtocolWSGIServer(
+                        _create_listener(bind_host, extra), _ConsolePathsOnly(app, extra),
+                        ssl_context=ssl_ctx, redirect_domain=domain, consoles_only=True, **extra_kwargs)
+                else:
+                    extra_server = QuietWSGIServer(_create_listener(bind_host, extra),
+                                                   _ConsolePathsOnly(app, extra), **extra_kwargs)
+                extra_server.start()
+                legacy_servers.append(extra_server)
+            except Exception as e:
+                print(f"WARNING: legacy console port {extra} not available ({e}); consoles "
+                      f"still open on {port}", flush=True)
+        if legacy_servers:
+            print(f"Consoles on port {port}; legacy console port(s) "
+                  f"{', '.join(str(x.server_port) for x in legacy_servers)} answer consoles only",
+                  flush=True)
+    else:
+        print(f"Consoles on port {port} only (PEGAPROX_LEGACY_CONSOLE_PORTS=0)", flush=True)
 
     # Handle graceful shutdown (#780 / #784)
     def signal_handler(signum, frame):
         print("\nShutting down gracefully...")
-        # terminate() sends SIGTERM and returns immediately, so it is safe from the hub's
-        # signal callback. The SSH WebSocket server is a separate process sitting on an
-        # endless asyncio Future — nothing else ever stops it, so it survived us and got
-        # reparented to init.
-        if ssh_ws_proc is not None and ssh_ws_proc.poll() is None:
-            try:
-                ssh_ws_proc.terminate()
-            except Exception:
-                pass
         # gevent runs signal handlers inside the hub greenlet, and http_server.stop()
         # blocks on pool.join() — illegal there, which is the BlockingSwitchOutError that
         # made a systemd stop exit 1. Defer it to its own greenlet and bound the join so a
         # long-lived SSE or WebSocket connection cannot hold shutdown open. serve_forever()
         # returns once stop() sets the stop event, so there is no sys.exit() to make here.
         from gevent import spawn
+        # MK Dec 2026 - the group's virtual IP goes first, on the hub and without waiting for
+        # anything: the next leader may claim it the moment this one is gone. The log and
+        # audit lines follow in a greenlet of their own
+        from pegaprox.core import ha_vip
+        gone = ha_vip.release_now('shutting down', audit=False)
+        if gone:
+            spawn(ha_vip.say_released, gone, 'shutting down')
+        for extra_server in legacy_servers:
+            spawn(lambda srv=extra_server: srv.stop(timeout=2))
         spawn(lambda: http_server.stop(timeout=10))
+
+    # MK Dec 2026 - the group's virtual IP (core/ha_vip.py; off until an admin sets one),
+    # started before the handlers: starting it yields to the hub, and a stop() that a
+    # SIGTERM queued in that gap would be undone when serve_forever binds its listener
+    from pegaprox.core import ha_vip
+    ha_vip.start()
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
     print("SSL/WebSocket errors (bots, scanners, disconnects) are suppressed")
     http_server.serve_forever()
+    # MK Nov 2026 - consoles, SSE streams and idle connections left the pool, so the stop()
+    # above did not end them; they end here, as when their clients go away
+    from pegaprox.utils.realtime import end_out_of_pool
+    end_out_of_pool(timeout=2)

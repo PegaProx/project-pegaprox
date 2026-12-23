@@ -5,6 +5,10 @@ server of tests/test_ha_ui.py, here with a small change-plan API of its own. The
 Playwright is not installed. Modern, Corporate and the cloud layout; the drift view shows a
 "planned" badge on a deviation inside an approved plan.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -22,7 +26,7 @@ def _read(*parts):
         return fh.read()
 
 
-def test_every_key_the_view_uses_is_in_all_nine_languages():
+def test_every_key_the_view_uses_is_in_all_ten_languages():
     src = _read('web', 'src', 'translations.js')
     dash = _read('web', 'src', 'dashboard.js')
     start = dash.index('const CHG_KINDS')
@@ -33,7 +37,7 @@ def test_every_key_the_view_uses_is_in_all_nine_languages():
     used.discard('chgBlocked')   # the stem of the two keys named above
     assert len(used) >= 45, sorted(used)
     for key in sorted(used):
-        assert len(re.findall(rf'^\s*{key}:', src, re.M)) == 9, key
+        assert len(re.findall(rf'^\s*{key}:', src, re.M)) == 10, key
 
 
 def test_the_new_text_has_no_dash():
@@ -336,7 +340,7 @@ DRIFT = {
 }
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_planned_deviation_shows_the_plan_and_keeps_its_category(open_app, layout):
     app = open_app(layout=layout, extra=DRIFT)
     page = app.page

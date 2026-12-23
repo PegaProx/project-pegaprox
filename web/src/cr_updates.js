@@ -390,9 +390,18 @@
 
         // --- the dialog shell: the pattern of CrSbMoveDialog (portal, focus in and back, Tab kept, Escape) ---
 
+        // a part deep in the body puts its action buttons into the footer through CrUpdFoot, so the
+        // state of a flow stays where it is and its Start still sits bottom right
+        const CrUpdFootCtx = createContext(null);
+        function CrUpdFoot({ children }) {
+            const slot = useContext(CrUpdFootCtx);
+            return slot ? ReactDOM.createPortal(children, slot) : children;
+        }
+
         function CrUpdDialog({ id, title, sub, busy, onCancel, footer, children, wide, sticky }) {
             const { t } = useTranslation();
             const ref = useRef(null);
+            const [slot, setSlot] = useState(null);
             const back = useRef(typeof document !== 'undefined' ? document.activeElement : null);
             const [titleId] = useState(() => `cr-upd-dlg-${++crPanelSeq}`);
             useEffect(() => {
@@ -427,8 +436,8 @@
                                 <span className="cr-ico" aria-hidden="true"><Icons.X /></span>
                             </button>
                         </header>
-                        <div className="cr-sb-dbody">{children}</div>
-                        <footer className="cr-sp-foot cr-sb-dfoot">{footer}</footer>
+                        <div className="cr-sb-dbody"><CrUpdFootCtx.Provider value={slot}>{children}</CrUpdFootCtx.Provider></div>
+                        <footer className="cr-sp-foot cr-sb-dfoot">{footer}<span className="cr-upd-foot-slot" ref={setSlot} /></footer>
                     </div>
                 </div>,
                 document.body
@@ -538,11 +547,36 @@
 
         // --- the rolling update: the run panel --------------------------------------------------------
 
-        function CrUpdRun({ run, view, t, canAct, canReboot, busy, err, onContinue, onAnyway, onCancel, onDismiss, onHistory }) {
+        // LW Dec 2026 - a run held for an OCFS2 domain (paused_reason ocfs2). Continue looks again; two
+        // holds can also be accepted for the node: a datastore still busy at the reboot (the other nodes
+        // wait for its eviction) and a domain left with fewer than 3 nodes, which wants the node typed.
+        // Any other code the server refuses to take, whatever is sent
+        const CR_UPD_OCFS2_ACCEPT = ['ocfs2_busy', 'ocfs2_domain_small'];
+        function crUpdOcfs2Hold(r) {
+            if (!r || r.status !== 'paused' || r.paused_reason !== 'ocfs2') return null;
+            const d = r.paused_details && typeof r.paused_details === 'object' ? r.paused_details : {};
+            const code = typeof d.code === 'string' ? d.code : '';
+            const node = (typeof d.node === 'string' && d.node) || (typeof r.current_node === 'string' && r.current_node) || '';
+            const accept = CR_UPD_OCFS2_ACCEPT.includes(code) && !!node;
+            return { code, node, message: typeof d.message === 'string' ? d.message : '', accept, typed: accept && code === 'ocfs2_domain_small' };
+        }
+        // the body of the resume that accepts it, or null while the typed name is not the node's
+        // LW Dec 2026 - hold: the node and code of the hold the dialog showed, for the server to hold it
+        // against the pause of the moment; a run held elsewhere since is no hold this accepts
+        function crUpdOcfs2Accept(hold, typed) {
+            if (!hold || !hold.accept) return null;
+            const shown = { node: hold.node, code: hold.code };
+            if (!hold.typed) return { accept_ocfs2_risk: true, hold: shown };
+            return String(typed || '').trim() === hold.node ? { accept_ocfs2_risk: true, typed: [hold.node], hold: shown } : null;
+        }
+
+        // quorumExtra: what stands next to Continue anyway while the run is held for its quorum
+        function CrUpdRun({ run, view, t, canAct, canReboot, busy, err, onContinue, onAnyway, onAcceptOcfs2, onCancel, onDismiss, onHistory, quorumExtra }) {
             const r = run;
             const d = r.paused_details && typeof r.paused_details === 'object' ? r.paused_details : null;
             const node = (d && d.node) || r.current_node || '-';
             const reason = r.status === 'paused' ? (r.paused_reason || '') : '';
+            const ocHold = crUpdOcfs2Hold(r);
             const quorumText = () => {
                 if (!d) return '';
                 if (d.reason === 'status_unreadable') return t('rollQuorumUnread').replace('{node}', node);
@@ -552,6 +586,10 @@
                     .replace('{expected}', String(d.expected ?? '-')).replace('{needed}', String(d.needed ?? '-'));
             };
             const undone = (item) => {
+                // LW Dec 2026 - pending: the node leaves maintenance through its OCFS2 rejoin job, nothing to do by hand
+                if (item.kind === 'maintenance' && item.pending && item.job) {
+                    return t('rollRunUndoneMaintRejoin').replace('{node}', item.node || '-').replace('{job}', String(item.job));
+                }
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
@@ -630,6 +668,13 @@
                                         )}
                                         <p className="cr-muted">{t('rollQuorumHint').replace('{node}', node)}</p>
                                     </>
+                                ) : reason === 'ocfs2' ? (
+                                    <>
+                                        <p data-cr-upd-ocfs2={ocHold.code || 'unknown'}>{crFill(t('rollingPausedOcfs2'), { node })}</p>
+                                        {ocHold.message ? <p data-cr-upd-paused-msg="">{crDash(ocHold.message)}</p>
+                                            : <p className="cr-muted">{d ? t('crUpdPausedNoText') : t('crUpdPausedHidden')}</p>}
+                                        <p className="cr-muted">{t(ocHold.accept ? (ocHold.typed ? 'rollingOcfs2SmallHint' : 'rollingOcfs2BusyHint') : 'rollingOcfs2Hint')}</p>
+                                    </>
                                 ) : d && d.message ? (
                                     <p data-cr-upd-paused-msg="">{crDash(d.message)}</p>
                                 ) : (
@@ -660,6 +705,13 @@
                                 <CrButton icon={<Icons.AlertTriangle />} onClick={onAnyway} disabled={!canAct || needsReboot || busy} data-cr-upd-act="anyway"
                                     title={!canAct ? t('crUpdWhyPerm') : needsReboot ? t('crUpdWhyRebootPerm') : undefined}>
                                     {t('rollQuorumContinueAnyway')}
+                                </CrButton>
+                            )}
+                            {r.status === 'paused' && reason === 'quorum' && quorumExtra}
+                            {ocHold && ocHold.accept && onAcceptOcfs2 && (
+                                <CrButton icon={<Icons.AlertTriangle />} onClick={onAcceptOcfs2} disabled={!canAct || needsReboot || busy} data-cr-upd-act="ocfs2-accept"
+                                    title={!canAct ? t('crUpdWhyPerm') : needsReboot ? t('crUpdWhyRebootPerm') : undefined}>
+                                    {t(ocHold.typed ? 'rollingAcceptOcfs2Small' : 'rollingAcceptOcfs2Risk')}
                                 </CrButton>
                             )}
                             <CrButton variant="danger" icon={<Icons.X />} onClick={onCancel} disabled={!canAct || busy} data-cr-upd-act="cancel"
@@ -719,11 +771,14 @@
             const [chosen, setChosen] = useState([]);
             const [channels, setChannels] = useState(null);
             const [ha, setHa] = useState(null);
+            const [ocfs2, setOcfs2] = useState(null);
+            const [ocfs2Pkgs, setOcfs2Pkgs] = useState(false);
             const [busy, setBusy] = useState(false);
             const [err, setErr] = useState('');
             const set = (k, v) => setO(p => ({ ...p, [k]: v }));
             // what the dialog reads when it opens: the evacuation plan (classic), the alert channels (classic)
-            // and, for an account that may see it, the Proxmox HA resources for the advisory
+            // and, for an account that may see it, the Proxmox HA resources for the advisory and the
+            // OCFS2 status (the background's cache, it asks no node) for the package option
             const plan = useEvacPlan(`${API_URL}/clusters/${encodeURIComponent(cid)}/updates/rolling/plan`, pve);
             useEffect(() => {
                 let gone = false;
@@ -735,8 +790,16 @@
                 if (pve && holds('ha.view')) {
                     crDcGet(authFetch, `${API_URL}/clusters/${encodeURIComponent(cid)}/proxmox-ha/resources`).then(r => { if (!gone) setHa(r); });
                 }
+                if (pve && holds('storage.view')) {
+                    crDcGet(authFetch, `${API_URL}/clusters/${encodeURIComponent(cid)}/ocfs2/status`).then(r => { if (!gone) setOcfs2(r); });
+                }
                 return () => { gone = true; };
             }, []);
+            // offered only where it can run: OCFS2 on, and a domain PegaProx manages. Anywhere else
+            // (or unread) the run goes without it, which is also its default
+            const ocfs2Body = ocfs2 && ocfs2.state === 'ok' ? ocfs2.body : null;
+            const offerPkgs = !!(ocfs2Body && ocfs2Body.switches && ocfs2Body.switches.enabled === true
+                && Array.isArray(ocfs2Body.domains) && ocfs2Body.domains.some(x => x && x.managed === true));
             const byName = Object.fromEntries(rows.map(r => [r.name, r]));
             const list = order.filter(n => byName[n]);
             const selected = list.filter(n => picked[n] && selectable(byName[n]));
@@ -766,6 +829,7 @@
                     ceph_health_gate: o.ceph_health_gate, notify_channels: chosen.slice(),
                     migrate_templates: !!(mt && !o.skip_evacuation), relax_anti_affinity: !!(ra && !o.skip_evacuation),
                     node_order: selected.slice(),
+                    ...(offerPkgs ? { ocfs2_packages: !!ocfs2Pkgs } : {}),
                 };
                 const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/updates/rolling`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -878,6 +942,12 @@
                                         <option value="degraded">{crDash(t('cephGateDegraded'))}</option>
                                         <option value="strict">{crDash(t('cephGateStrict'))}</option>
                                     </select>
+                                </label>
+                            )}
+                            {offerPkgs && (
+                                <label className="cr-upd-opt">
+                                    <input type="checkbox" checked={ocfs2Pkgs} onChange={e => setOcfs2Pkgs(e.target.checked)} data-cr-upd-opt="ocfs2_packages" />
+                                    <span><span className="cr-strong">{t('rollingOcfs2Packages')}</span><span className="cr-upd-hint">{t('rollingOcfs2PackagesHint')}</span></span>
                                 </label>
                             )}
                             {pve && (
@@ -1758,6 +1828,14 @@
             };
             const cont = () => write('POST', '/updates/rolling/resume');
             const anyway = () => { setDlg(null); write('POST', '/updates/rolling/resume', { accept_quorum_risk: true }); };
+            // the hold as it was when the dialog opened; a run that moved on in between is the
+            // server's to refuse (400), nothing here guesses
+            const acceptOcfs2 = (hold, typed) => {
+                const body = crUpdOcfs2Accept(hold, typed);
+                if (!body) return;
+                setDlg(null);
+                write('POST', '/updates/rolling/resume', body);
+            };
             const cancel = () => { setDlg(null); write('DELETE', '/updates/rolling'); };
 
             // LW Nov 2026 - the classic Dismiss: the server drops the finished run (it stays in the history).
@@ -2013,11 +2091,16 @@
                         <CrUpdSchedCard sched={sched} t={t} canEdit={mayUpdate} why={whyUpdate} onEdit={() => setDlg({ kind: 'schedule' })} onHistory={canView ? goHistory : null} />
                     </div>
 
+                    {/* LW Dec 2026 - Set up QDevice at the quorum gate, as the classic update manager offers it:
+                        no QDevice and an even node count, then the plain Continue passes the gate */}
                     {showRun && (
                         <CrUpdRun run={r} view={view} t={t} canAct={mayUpdate} canReboot={canReboot} busy={act.busy} err={act.err}
                             onContinue={cont} onAnyway={() => setDlg({ kind: 'anyway', node: (r.paused_details && r.paused_details.node) || r.current_node || '-' })}
+                            onAcceptOcfs2={() => setDlg({ kind: 'ocfs2', hold: crUpdOcfs2Hold(r) })}
                             onCancel={() => setDlg({ kind: 'cancel' })} onHistory={canView ? goHistory : null}
-                            onDismiss={dismiss} />
+                            onDismiss={dismiss}
+                            quorumExtra={<QdeviceQuorumButton cr clusterId={cid} clusterName={clusterLabel(c)}
+                                held={r.paused_details} onChanged={() => readStatus()} />} />
                     )}
 
                     <CrTabs id="upd" label={t('updateManager')} tabs={tabs} active={tabId} onChange={pickTab} />
@@ -2097,7 +2180,42 @@
                             <p className="cr-upd-text">{dlg.kind === 'cancel' ? t('crUpdCancelText') : crDash(t('rollQuorumContinueConfirm').replace('{node}', dlg.node))}</p>
                         </CrUpdDialog>
                     )}
+                    {dlg && dlg.kind === 'ocfs2' && dlg.hold && dlg.hold.accept && (
+                        <CrUpdOcfs2Dialog hold={dlg.hold} onCancel={() => setDlg(null)} onAccept={acceptOcfs2} />
+                    )}
                 </div>
+            );
+        }
+
+        // LW Dec 2026 - accepting an OCFS2 hold for one node. A busy datastore is a yes or no; a domain
+        // below 3 nodes asks for the node name first, so the accept never lands on the wrong node
+        function CrUpdOcfs2Dialog({ hold, onCancel, onAccept }) {
+            const { t } = useTranslation();
+            const [typed, setTyped] = useState('');
+            const ready = !!crUpdOcfs2Accept(hold, typed);
+            const label = t(hold.typed ? 'rollingAcceptOcfs2Small' : 'rollingAcceptOcfs2Risk');
+            return (
+                <CrUpdDialog id="ocfs2" title={label} onCancel={onCancel}
+                    footer={(
+                        <>
+                            <CrButton onClick={onCancel} data-cr-upd-cancel="">{t('crUpdBack')}</CrButton>
+                            <CrButton variant="danger" icon={<Icons.AlertTriangle />} disabled={!ready}
+                                onClick={() => onAccept(hold, typed)} data-cr-upd-confirm="ocfs2">
+                                {label}
+                            </CrButton>
+                        </>
+                    )}>
+                    <p className="cr-upd-text">{crFill(t(hold.typed ? 'rollingAcceptOcfs2SmallConfirm' : 'rollingAcceptOcfs2Confirm'), { node: hold.node })}</p>
+                    {hold.message && <p className="cr-upd-text cr-muted">{crDash(hold.message)}</p>}
+                    {hold.typed && (
+                        <label className="cr-nn-typename" data-cr-upd-ocfs2-typed="">
+                            <span>{crFill(t('rollingOcfs2TypeNode'), { node: hold.node })}</span>
+                            <input type="text" className="cr-input cr-nc-mono-input" value={typed} autoComplete="off" spellCheck={false}
+                                aria-label={crFill(t('rollingOcfs2TypeNode'), { node: hold.node })}
+                                onChange={e => setTyped(e.target.value)} data-cr-upd-ocfs2-typed-input="" />
+                        </label>
+                    )}
+                </CrUpdDialog>
             );
         }
 

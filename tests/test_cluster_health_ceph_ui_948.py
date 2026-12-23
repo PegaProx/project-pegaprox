@@ -12,12 +12,18 @@ in English and German. They skip where Playwright is not installed. The route is
 tests/test_cluster_health_ceph_948.py.
 NS Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
 import pytest
 
 from test_ha_ui import CLUSTER, SSE_TOKEN, VM, NODE_METRICS, _App, _FakeServer, _classes, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYS = ('clusterHealthCephCap', 'clusterHealthCephUnknown', 'clusterHealthCephSilent')
@@ -48,16 +54,16 @@ def _shared_read():
 @pytest.mark.parametrize('key', KEYS)
 def test_every_new_string_is_in_every_language_once(key):
     found = len(re.findall(rf'^\s*{key}:', _read('web', 'src', 'translations.js'), re.M))
-    assert found == 9, f'{key} is in {found} of 9 language blocks - the UI would show the key'
+    assert found == 10, f'{key} is in {found} of 10 language blocks - the UI would show the key'
 
 
 def test_both_keys_are_used_and_the_placeholders_survive_translation():
     used = set(re.findall(r"t\('(clusterHealthCeph[A-Za-z]*)'\)", _widget()))
     assert used == set(KEYS)
     values = re.findall(r"^\s*clusterHealthCephCap: '(.*)',$", _read('web', 'src', 'translations.js'), re.M)
-    assert len(values) == 9 and all('{cap}' in v and '{status}' in v for v in values), values
+    assert len(values) == 10 and all('{cap}' in v and '{status}' in v for v in values), values
     silent = re.findall(r"^\s*clusterHealthCephSilent: '(.*)',$", _read('web', 'src', 'translations.js'), re.M)
-    assert len(silent) == 9 and all('{cap}' in v for v in silent), silent
+    assert len(silent) == 10 and all('{cap}' in v for v in silent), silent
 
 
 def test_no_em_dash_in_what_this_change_added():
@@ -255,6 +261,7 @@ def test_runtime_a_ceph_gone_silent_holds_it_at_good(open_app):
     assert 'No current Ceph status' not in text
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_pill_and_card_share_one_request(open_app):
     app = open_app(health=(200, _body(UNKNOWN)), layout='corporate')
     card = _card(app, 'corporate')

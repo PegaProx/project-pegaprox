@@ -56,6 +56,7 @@ FAMILY_LABELS = {
     'NET': 'Netze und Kommunikation',
     'DER': 'Detektion und Reaktion',
     'CON': 'Konzeption und Vorgehensweise',
+    'ORP': 'Organisation und Personal',
     # ANSSI-BP-028 section codes (French) — used by Diffusion Restreinte + RGS
     'materiel': 'Configuration matérielle',
     'noyau': 'Configuration du noyau Linux',
@@ -965,7 +966,7 @@ REMEDIATION = {
     },
     'ssh_crypto': {
         'summary': 'Restrict SSH to strong ciphers, KEX algorithms and MACs only.',
-        'how_to_fix': 'Append to /etc/ssh/sshd_config (or drop into /etc/ssh/sshd_config.d/): KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org; Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com; MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com. Reload sshd.',
+        'how_to_fix': 'Set these once in the global section of /etc/ssh/sshd_config, above its first Match block and ahead of any Include that sets them (sshd keeps the first value it reads, so a drop-in read earlier wins; a Match block cannot hold them and sshd -t refuses one that does), replacing any earlier line of the same name: KexAlgorithms with the post-quantum hybrids `ssh -Q kex` lists first, e.g. on OpenSSH 9.9 and later, when `ssh -Q kex` lists mlkem768x25519-sha256, KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org (OpenSSH 8.5 to 9.8: sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org); Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com; MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com. Check with sshd -t and sshd -T | grep kexalgorithms, then reload sshd.',
     },
     'ssh_perms': {
         'summary': 'sshd_config and host keys must be 0600 owned by root:root.',

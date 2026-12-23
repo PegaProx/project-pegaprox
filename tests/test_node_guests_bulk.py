@@ -61,7 +61,9 @@ def test_startall_takes_the_stopped_guests_and_no_template(api, seed):
     assert args == ('pve1', 'startall', [101, 200])
     assert kw == {'target': None, 'maxworkers': 1, 'with_local_disks': False}
     rows = _audit(seed, 'node.guests_started')
-    assert rows == [('root', 'node.guests_started', 'Node pve1: start 2 guest(s) (101, 200) [cluster_1]', 'cluster_1')]
+    # asked for: Proxmox VE starts each guest in a task of its own (start_tasks follows the node's)
+    assert rows == [('root', 'node.guests_started', 'Node pve1: start requested for 2 guest(s) (101, 200) [cluster_1]',
+                     'cluster_1')]
 
 
 def test_stopall_takes_the_running_guests(api, seed):
@@ -129,7 +131,9 @@ def test_a_refusal_of_proxmox_is_passed_on_without_an_audit_entry(api, seed):
 @pytest.mark.parametrize('body,error', [
     ({}, 'Target node is required'),
     ({'target': 'pve1'}, 'The target is the node itself'),
-    ({'target': '../pve2'}, 'Target node is required'),
+    # a value that would not stay one path segment is refused by the request hook first
+    ({'target': '../pve2'}, 'Invalid target name'),
+    ({'target': 'pve 2'}, 'Target node is required'),
     ({'target': 'pve9'}, 'pve9 is no node of this cluster'),
     ({'target': 'pve3'}, 'pve3 is not online'),
     ({'target': 'pve2', 'maxworkers': 0}, 'maxworkers is a number from 1 to 16'),

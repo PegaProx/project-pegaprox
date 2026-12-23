@@ -12,6 +12,10 @@ its tooltip, and the rollback toast names the controls that came back only in pa
 Runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_hardening_custom_profiles_ui.py, for the modern and the corporate layout. NS Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -157,7 +161,7 @@ def test_the_new_key_is_in_every_language_once_and_in_front_of_the_pinned_chain(
     starts = [(m.start(), m.group(1)) for m in re.finditer(r'^            ([a-z]{2}): \{$', src, re.M)]
     ends = [s for s, _ in starts[1:]] + [len(src)]
     blocks = {lang: src[s:e] for (s, lang), e in zip(starts, ends)}
-    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it'}
+    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru'}
     texts = set()
     for lang, block in blocks.items():
         found = re.findall(r"^ {16}hardenNoopCount: '([^'\n]*)',$", block, re.M)
@@ -170,7 +174,7 @@ def test_the_new_key_is_in_every_language_once_and_in_front_of_the_pinned_chain(
         banner = block.find('the banners of a group that fails over automatically')
         if banner >= 0:
             assert block.index('hardenNoopCount:') < banner, lang
-    assert len(texts) == 9      # translated, not English copied into the other blocks
+    assert len(texts) == 10      # translated, not English copied into the other blocks
     assert 'hardenNoopCount' in _read('web', 'index.html')
 
 
@@ -191,13 +195,13 @@ def test_the_partial_rollback_key_is_in_every_language_next_to_its_neighbour():
         banner = block.find('the banners of a group that fails over automatically')
         if banner >= 0:
             assert block.index('hardenRollbackPartialCount:') < banner, lang
-    assert len(starts) == 9 and len(texts) == 9
+    assert len(starts) == 10 and len(texts) == 10
     assert 'hardenRollbackPartialCount' in _read('web', 'index.html')
 
 
 # --- runtime -----------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_check_ticks_no_control_that_changes_nothing(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -225,7 +229,7 @@ def test_runtime_a_check_ticks_no_control_that_changes_nothing(open_app, layout)
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_toast_counts_only_real_successes(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -244,7 +248,7 @@ def test_runtime_the_toast_counts_only_real_successes(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_cluster_that_is_not_pve_says_why_once(open_app, layout):
     app = open_app(layout, refuse=True)
     page = app.page
@@ -261,7 +265,7 @@ def test_runtime_a_cluster_that_is_not_pve_says_why_once(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_tab_takes_the_noop_controls_from_the_server(open_app, layout):
     # a server that marks core_dumps noop and net_protocols not: the tab follows the server
     swapped = [dict(c, noop=c['id'] == 'core_dumps') for c in CATALOG]
@@ -280,7 +284,7 @@ def test_runtime_the_tab_takes_the_noop_controls_from_the_server(open_app, layou
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_server_without_the_noop_field_gets_the_old_list(open_app, layout):
     app = open_app(layout, catalog=CATALOG)
     page = app.page
@@ -296,7 +300,7 @@ def test_runtime_a_server_without_the_noop_field_gets_the_old_list(open_app, lay
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_failed_badge_carries_the_reason(open_app, layout):
     app = open_app(layout, hold='journald')
     page = app.page
@@ -327,7 +331,7 @@ def test_runtime_the_failed_badge_carries_the_reason(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_partial_rollback_is_named_in_the_toast(open_app, layout):
     app = open_app(layout)
     page = app.page

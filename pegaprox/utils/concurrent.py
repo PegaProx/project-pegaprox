@@ -72,6 +72,24 @@ def yield_to_hub():
         sleep(0.001)
 
 
+def clock_now():
+    """Bring the loop's clock up to now before a wait with a timeout. MK Dec 2026 - gevent
+    times a timer from when its loop last read the clock, and a greenlet that ran plain
+    Python for a while never let it read again: a fan-out after such a stretch got a timeout
+    that had already run out by that much and came back empty (seen on a busy CI runner,
+    where the stretch was a few seconds of test setup)."""
+    try:
+        from gevent._hub_local import get_hub_if_exists
+    except ImportError:
+        return
+    hub = get_hub_if_exists()
+    if hub is not None:
+        try:
+            hub.loop.update_now()
+        except Exception:
+            pass
+
+
 class HubTurns:
     """yield_to_hub() from a loop at most every `every` seconds: a step costs a clock read,
     a turn a millisecond, so a loop of a thousand quick steps does not pay a second for it
@@ -109,6 +127,7 @@ def run_concurrent(tasks: list, timeout: float = 30.0) -> list:
             greenlets = [GEVENT_POOL.spawn(task) for task in tasks]
             # Wait for all with timeout
             from gevent import joinall
+            clock_now()
             joinall(greenlets, timeout=timeout)
 
             # Capture whatever finished within `timeout` (an unfinished greenlet isn't
@@ -241,6 +260,7 @@ def run_per_node(node_callables, max_concurrent=8, timeout=120, whole=False):
                     # bind node name into the closure so the callable receives it
                     jobs[node] = pool.spawn(_run_node_safe, node, fn)
             from gevent import joinall
+            clock_now()
             joinall(list(jobs.values()), timeout=max(end - time.monotonic(), 0) if whole else timeout)
             # #777 — NB: deliberately NOT reaping stragglers here. run_per_node uses a LOCAL,
             # bounded pool (not the shared GEVENT_POOL that caused the outage), so a straggler
@@ -294,102 +314,3 @@ def _run_node_safe(node, fn):
     except Exception as e:
         logging.debug(f"_run_node_safe[{node}] exception: {e}")
         return None
-
-
-# ============================================
-# asyncio <-> gevent interop for the in-process console (noVNC) proxy — MK Aug 2026 (#740)
-# ============================================
-#
-# The VNC console runs an asyncio websocket server inside the gevent worker. Under
-# monkey.patch_all() on Python >= 3.13, two things break: websockets.serve() never binds, and the
-# offloaded PVE socket calls (asyncio.to_thread) never deliver, so the handshake burns
-# VNC_PVE_CONNECT_TIMEOUT instead of connecting. These helpers work around both; all no-ops when
-# gevent isn't patched in, and py<=3.12 (which binds and offloads natively) is left untouched.
-
-def gevent_to_thread(fn, *args, **kwargs):
-    """asyncio.to_thread that actually delivers under gevent. The executor worker asyncio.to_thread
-    relies on is a greenlet under monkey.patch_all(), and the loop only observes the finished future
-    when an unrelated timer wakes it. Run fn in a greenlet and hand the result back via
-    call_soon_threadsafe, which does wake the loop. Same awaitable contract; straight through to the
-    stdlib when gevent isn't patched in."""
-    import asyncio
-    if not GEVENT_PATCHED:
-        return asyncio.to_thread(fn, *args, **kwargs)
-
-    import gevent
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-
-    def _run():
-        try:
-            result = fn(*args, **kwargs)
-        except BaseException as exc:  # relayed to the awaiter, not swallowed
-            loop.call_soon_threadsafe(lambda e=exc: future.done() or future.set_exception(e))
-        else:
-            loop.call_soon_threadsafe(lambda v=result: future.done() or future.set_result(v))
-
-    gl = gevent.spawn(_run)
-    # a caller that times out / is cancelled must not leave the blocking call running behind it
-    future.add_done_callback(lambda f: gl.kill(block=False) if f.cancelled() else None)
-    return future
-
-
-_TO_THREAD_INSTALLED = False
-
-
-def install_gevent_to_thread():
-    """Point asyncio.to_thread at gevent_to_thread process-wide — the same trick gevent uses on
-    socket/threading, so every console call site is covered without being touched. Gated to Python
-    3.13+, where the executor path is actually broken; py<=3.12 delivers natively and is left alone.
-    Idempotent, no-op without gevent. Call once after monkey.patch_all()."""
-    global _TO_THREAD_INSTALLED
-    import sys
-    if _TO_THREAD_INSTALLED or not GEVENT_PATCHED or sys.version_info < (3, 13):
-        return False
-    import asyncio
-    asyncio.to_thread = gevent_to_thread
-    _TO_THREAD_INSTALLED = True
-    logging.info("[console] asyncio.to_thread routed through gevent (executor path unreliable under "
-                 "monkey-patched threading on Python >= 3.13)")
-    return True
-
-
-def gevent_listen_socket(host, port, backlog=100):
-    """A bound, non-blocking listening socket built from the ORIGINAL (un-patched) socket, ready to
-    hand to websockets.serve(sock=...). Works around websockets.serve() not binding under gevent on
-    Python >= 3.13. An empty host binds dual-stack IPv6 (also serving IPv4), matching asyncio's
-    bind-all default; a given host resolves its own family."""
-    import socket
-    try:
-        from gevent.monkey import get_original
-        sock_cls = get_original('socket', 'socket')
-    except Exception:
-        sock_cls = socket.socket
-
-    if not host:
-        try:
-            sock = sock_cls(socket.AF_INET6, socket.SOCK_STREAM)
-            try:
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            except OSError:
-                pass
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(('', port))
-        except OSError:
-            try:
-                sock.close()
-            except Exception:
-                pass
-            sock = sock_cls(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(('0.0.0.0', port))
-    else:
-        family = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][0]
-        sock = sock_cls(family, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-
-    sock.listen(backlog)
-    sock.setblocking(False)
-    return sock
-

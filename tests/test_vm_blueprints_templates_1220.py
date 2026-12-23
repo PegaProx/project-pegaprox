@@ -394,14 +394,16 @@ def test_an_unreadable_template_config_is_no_go(lab, no_thread):
 
 
 def test_a_caller_who_may_not_clone_the_template_is_refused(api, seed, lab, db, no_thread):
+    # a viewer may not start what it deploys either (vm.start, as for a create): start=False
+    # keeps this about the clone
     vic = api.as_user(seed.user('vic', role='viewer', permissions=['vm.create']))
-    r = _deploy(vic, lab.linux, vmid=150, template_vmid=9100)
+    r = _deploy(vic, lab.linux, vmid=150, template_vmid=9100, start=False)
     assert r.status_code == 400 and r.get_json()['field'] == 'template_vmid', r.get_json()
     assert 'clone' in r.get_json()['error'] and no_thread == []
     # nor through the template the blueprint remembers
     db.conn.execute("INSERT INTO blueprint_templates VALUES (?, 'c1', 9100, 'root', '2026-11-08')", (lab.linux,))
     db.conn.commit()
-    assert _deploy(vic, lab.linux, vmid=150).status_code == 400 and no_thread == []
+    assert _deploy(vic, lab.linux, vmid=150, start=False).status_code == 400 and no_thread == []
 
 
 def test_a_confined_caller_deploys_no_template(api, seed, lab, no_thread):

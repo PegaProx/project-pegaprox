@@ -41,7 +41,16 @@ _DROPPED = 0
 # demand, on a box whose job is to keep clusters running. Count the bytes as well and stop
 # at whichever bound is reached first. 64 MB is roomy for the real traffic (a syslog line
 # is a couple of hundred bytes, so this is ~300k of them) and survivable on a small VM.
-_QUEUE_MAX_BYTES = int(os.environ.get('PEGAPROX_SYSLOG_QUEUE_MB', '64')) * 1024 * 1024
+# 0 or less turns the byte ceiling off. Read at import (reports.py imports this module), so
+# a value that is no whole number means 64 rather than a server that does not start.
+def _queue_max_mb():
+    try:
+        return int(os.environ.get('PEGAPROX_SYSLOG_QUEUE_MB', '').strip() or 64)
+    except ValueError:
+        return 64
+
+
+_QUEUE_MAX_BYTES = _queue_max_mb() * 1024 * 1024
 _QUEUE_BYTES = 0
 _QUEUE_BYTES_LOCK = threading.Lock()
 
@@ -118,6 +127,62 @@ def _flush_batch(batch):
             pass
 
 
+def _bytes_in_use(cur):
+    """The pages that hold data. The free ones are part of the file but get reused, so
+    they do not count against the cap."""
+    pages = int(cur.execute("PRAGMA page_count").fetchone()[0])
+    free = int(cur.execute("PRAGMA freelist_count").fetchone()[0])
+    return (pages - free) * int(cur.execute("PRAGMA page_size").fetchone()[0])
+
+
+def _fold_fts_deletes(conn):
+    """Merge the FTS5 index until nothing is left to merge, so the entries of deleted rows
+    give their pages back. Each step is its own transaction and a waiting flush gets in
+    between. False when it could not finish."""
+    # a step writes about 2000 pages, so this is twice what the whole file could need
+    steps = _bytes_in_use(conn.cursor()) // (4 * 1024 * 1024) + 8
+    try:
+        for _ in range(steps):
+            before = conn.total_changes
+            conn.execute("INSERT INTO logs_fts(logs_fts, rank) VALUES('merge', -2000)")
+            conn.commit()
+            if conn.total_changes - before < 2:     # FTS5: fewer than 2 means no work left
+                return True
+    except dbcrypto.OperationalError as e:
+        logging.warning(f"[Syslog] FTS merge after the size cap failed: {e}")
+    return False
+
+
+# MK Dec 2026 - rows one prune transaction deletes at most, and the pause after it. A delete
+# here fires the FTS trigger per row (about 150 us a row), and the hourly prune took an hour
+# of ingest in one statement (1.08M rows at 300 msg/s, 164 s) while no batch was written:
+# the ingest queue (20000) overflowed after about 67 s and every message past it was lost.
+# The prune runs beside the flushes now (_drain_loop) and lets them in between its slices.
+_PRUNE_SLICE = 2000
+_PRUNE_PAUSE_S = 0.05
+
+
+def _delete_in_slices(conn, select_ids, params=(), most=None):
+    """DELETE FROM logs WHERE id IN (select_ids LIMIT n), one committed slice after another,
+    until it takes nothing or `most` rows went. Returns the rows deleted."""
+    cur = conn.cursor()
+    gone = 0
+    while True:
+        n = _PRUNE_SLICE if most is None else min(_PRUNE_SLICE, most - gone)
+        if n <= 0:
+            break
+        cur.execute(f"DELETE FROM logs WHERE id IN ({select_ids} LIMIT ?)", tuple(params) + (n,))
+        took = cur.rowcount
+        conn.commit()
+        if took <= 0:
+            break
+        gone += took
+        if took < n:
+            break
+        time.sleep(_PRUNE_PAUSE_S)
+    return gone
+
+
 def _prune_old_logs():
     """S1: delete syslog rows older than the retention window (off-hub). The
     receiver only ever INSERTs, so without this syslog.db grows unbounded on the
@@ -135,9 +200,7 @@ def _prune_old_logs():
         conn = _open_db(timeout=30)
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM logs WHERE timestamp < ?", (cutoff,))
-            n = cur.rowcount
-            conn.commit()
+            n = _delete_in_slices(conn, "SELECT id FROM logs WHERE timestamp < ?", (cutoff,))
             if n and n > 0:
                 logging.info(f"[Syslog] retention prune: deleted {n} rows older than {days}d")
 
@@ -152,6 +215,12 @@ def _prune_old_logs():
             # on a server that is by then short of disk, which is the worst possible
             # moment. The freed pages are reused, so the file stops GROWING, which is
             # what actually matters here.
+            #
+            # MK Nov 2026 - which is also why the file size cannot be the measure: once
+            # the file has been over the cap it stays there, and every hourly run deleted
+            # another 70% of the table for nothing. Measure the pages in use instead. With
+            # FTS5 those only come back after a merge (a delete is a marker in a new index
+            # segment), so fold the deletes into the index before measuring again.
             try:
                 from pegaprox.api.helpers import load_server_settings as _lss
                 _max_mb = int(_lss().get('syslog_max_db_mb', 2048) or 2048)
@@ -159,28 +228,33 @@ def _prune_old_logs():
                 _max_mb = 2048
             if _max_mb > 0:
                 _limit = _max_mb * 1024 * 1024
-                for _round in range(12):
-                    try:
-                        _size = os.path.getsize(DB_FILE)
-                    except OSError:
+                _fts = cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                   "AND name = 'logs_fts'").fetchone() is not None
+                # the rows the retention delete took are still in the FTS index: fold them in
+                # first, or the cap measures them as well and drops too many of the live ones
+                if _fts and n and n > 0 and _bytes_in_use(cur) > _limit:
+                    _fold_fts_deletes(conn)
+                for _round in range(3):
+                    _used = _bytes_in_use(cur)
+                    if _used <= _limit:
                         break
-                    if _size <= _limit:
-                        break
-                    # oldest 10% by id, which is insertion order
                     cur.execute("SELECT COUNT(*) FROM logs")
                     _total = cur.fetchone()[0] or 0
-                    if _total < 1000:
+                    if _total <= 1000:
                         break          # nothing left worth deleting; the file is bloat
-                    cur.execute("DELETE FROM logs WHERE id IN "
-                                "(SELECT id FROM logs ORDER BY id LIMIT ?)",
-                                (max(1000, _total // 10),))
-                    _gone = cur.rowcount
-                    conn.commit()
+                    # the oldest rows (by id, which is insertion order) that hold the excess
+                    # at the average row size, down to 90% of the cap so the next hours fit
+                    # without another round. In slices of _PRUNE_SLICE rows, each its own
+                    # transaction, so the flushes get in between.
+                    _drop = min(_total - 1000, int(_total * (1 - _limit * 0.9 / _used)) + 1)
+                    _gone = _delete_in_slices(conn, "SELECT id FROM logs ORDER BY id", most=_drop)
                     logging.warning(
-                        f"[Syslog] size cap: {_size // (1024*1024)}MB exceeds "
+                        f"[Syslog] size cap: {_used // (1024*1024)}MB in use exceeds "
                         f"{_max_mb}MB, dropped the {_gone} oldest rows")
                     if not _gone:
                         break
+                    if _fts and not _fold_fts_deletes(conn):
+                        break          # the measure would still count the deleted rows
         finally:
             try:
                 conn.close()
@@ -188,6 +262,27 @@ def _prune_old_logs():
                 pass
     except Exception as e:
         logging.debug(f"[Syslog] retention prune failed: {e}")
+
+
+# MK Dec 2026 - the prune under way, for the process and not per drain: turning syslog off
+# and on started a new drain with a marker of its own while the old drain's prune still ran,
+# and both spent the same size-cap budget. Taken before the prune thread starts and given
+# back when it ends, or right away when it could not be started (then it is due again)
+_prune_lock = threading.Lock()
+_prune_busy = []
+
+
+def _claim_prune():
+    with _prune_lock:
+        if _prune_busy:
+            return False
+        _prune_busy.append(1)
+        return True
+
+
+def _release_prune():
+    with _prune_lock:
+        _prune_busy.clear()
 
 
 def _drain_loop():
@@ -205,7 +300,20 @@ def _drain_loop():
         else:
             fn(*args)
 
-    last_prune = 0.0   # 0 → prune shortly after start, then hourly
+    # MK Dec 2026 - None: prune shortly after start, then hourly. It was 0.0, measured against
+    # the monotonic clock, which counts from the boot: on a host up for less than an hour the
+    # first prune waited for the hour to pass
+    last_prune = None
+
+    def _prune_job():
+        # beside the flushes, never two at once (_claim_prune)
+        try:
+            _offhub(_prune_old_logs)
+        except Exception as e:
+            logging.debug(f"[Syslog] prune error: {e}")
+        finally:
+            _release_prune()
+
     while not _stop_event.is_set():
         batch = []
         try:
@@ -224,9 +332,13 @@ def _drain_loop():
                 # tying the budget to it would let one stuck flush stall ingestion.
                 _release_queue_bytes(batch)
                 _offhub(_flush_batch, (batch,))
-            if time.monotonic() - last_prune > 3600:
+            if (last_prune is None or time.monotonic() - last_prune > 3600) and _claim_prune():
+                try:
+                    threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
+                except Exception:
+                    _release_prune()
+                    raise
                 last_prune = time.monotonic()
-                _offhub(_prune_old_logs)
         except Exception as e:
             logging.debug(f"[Syslog] drain error: {e}")
             time.sleep(0.5)

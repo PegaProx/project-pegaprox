@@ -17,6 +17,7 @@ import pytest
 
 from test_alert_events import _store, routes  # noqa: F401
 from test_connection_check import PATH, _fake, runs  # noqa: F401
+import gevent
 
 ROOT = os.path.join(os.path.dirname(__file__), '..')
 
@@ -52,7 +53,7 @@ def test_a_whole_float_threshold_still_counts():
 def test_the_xcpng_update_says_it_rebooted_and_whether_the_host_came_back(monkeypatch, online):
     import pegaprox.core.xcpng as xcpng
     from pegaprox.models.tasks import UpdateTask
-    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: gevent.sleep(0))
     out = types.SimpleNamespace(read=lambda *a: b'', channel=types.SimpleNamespace(recv_exit_status=lambda: 0))
     sent = []
     ssh = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (sent.append(cmd), (None, out, out))[1],

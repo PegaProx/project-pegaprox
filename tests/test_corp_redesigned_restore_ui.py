@@ -320,9 +320,10 @@ def test_runtime_the_weekly_run_in_progress_shows_the_guest_in_flight_and_the_qu
 # --- the writes, as the classic panel sends them -------------------------------------------------
 
 def _classic_defaults_body(app):
-    """The body the classic panel sends for the same edits (Corporate classic, same fake)."""
+    """The body the classic panel sends for the same edits (Modern draws it, same fake; classic
+    Corporate did too until 1.6 retired it)."""
     page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
     page.locator('[data-rtest-tab]').first.click()
     page.locator('[data-rtest-field="rto"]').first.wait_for(timeout=8000)
@@ -336,7 +337,7 @@ def _classic_defaults_body(app):
 
 
 def test_runtime_the_defaults_are_edited_in_place_and_save_the_classic_body(open_app):
-    classic = _classic_defaults_body(open_app(layout='corporate'))
+    classic = _classic_defaults_body(open_app(layout='modern'))
     app = open_app()
     page = _tab(app)
     sec = page.locator('[data-cr-nc-sec="rt-defaults"]')

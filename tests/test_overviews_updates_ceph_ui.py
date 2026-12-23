@@ -68,7 +68,7 @@ def _ceph_panel():
 @pytest.mark.parametrize('key', KEYS)
 def test_every_new_string_is_in_every_language_once(key):
     found = len(re.findall(rf'^\s*{key}:', _read('web', 'src', 'translations.js'), re.M))
-    assert found == 9, f'{key} is in {found} of 9 language blocks - the UI would show the key'
+    assert found == 10, f'{key} is in {found} of 10 language blocks - the UI would show the key'
 
 
 def test_every_new_key_is_used_and_nothing_uses_a_missing_one():
@@ -77,19 +77,19 @@ def test_every_new_key_is_used_and_nothing_uses_a_missing_one():
     # and what the panels borrow is in every language as well
     tr = _read('web', 'src', 'translations.js')
     for key in set(re.findall(r"t\('([A-Za-z]+)'\)", _panels())) - set(KEYS):
-        assert len(re.findall(rf'^\s*{key}:', tr, re.M)) >= 9, key
+        assert len(re.findall(rf'^\s*{key}:', tr, re.M)) >= 10, key
 
 
 def test_placeholders_survive_translation():
     tr = _read('web', 'src', 'translations.js')
     for key, phs in PLACEHOLDERS.items():
         values = re.findall(rf'^\s*{key}: "(.*)",$', tr, re.M)
-        assert len(values) == 9 and all(ph in v for v in values for ph in phs), (key, values)
+        assert len(values) == 10 and all(ph in v for v in values for ph in phs), (key, values)
 
 
 def test_no_em_dash_in_what_this_change_added():
     dash = _read('web', 'src', 'dashboard.js')
-    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section) => {', 'onAutoInstall=')
+    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section, focus) => {', 'onAutoInstall=')
     for block in (_panels(), wiring, _block(_read('web', 'src', 'datacenter.js'), 'function DatacenterTab(', 'const [loading')):
         assert '\u2014' not in block and '\u2013' not in block, block[:120]
     tr = _read('web', 'src', 'translations.js')
@@ -133,7 +133,7 @@ def test_both_are_on_the_overview_in_both_layouts_and_open_their_place():
     assert body.count("<PendingUpdatesOverview clusters={clusters} onOpen={openIn('settings', 'updates')} />") == 2
     assert body.count("<CephOverview clusters={clusters} onOpen={openIn('datacenter', 'ceph')} />") == 2
     dash = _read('web', 'src', 'dashboard.js')
-    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section) => {', 'onAutoInstall=')
+    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section, focus) => {', 'onAutoInstall=')
     assert "setDatacenterSection(tab === 'datacenter' ? section : null);" in wiring and 'setActiveTab(tab);' in wiring
     assert '<div className="lg:col-span-2" data-update-manager>' in dash
     assert 'initialSection={datacenterSection} onSectionShown={() => setDatacenterSection(null)}' in dash
@@ -312,6 +312,25 @@ def test_runtime_the_pending_updates_of_every_host(open_app, layout):
 
 
 @pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_a_backup_server_names_the_clusters_it_belongs_to(open_app, layout):
+    # #1420 - one linked to no cluster is checked with each and belongs to none: no cluster name,
+    # and not the rolling update of the cluster that read it last
+    hosts = [dict(h) for h in UPDATES['hosts']]
+    hosts[4]['linked_clusters'] = ['c1']
+    hosts.append(dict(_h('c1', 'Testi', 'pbs', 'backup-shared', 0, pbs_id='p2'), linked_clusters=[]))
+    app = open_app(layout=layout, updates=(200, dict(UPDATES, hosts=hosts)))
+    page = app.page
+    _on(app, 'updates')
+    assert _cells(page, 'c1:pbs:p2')[0] == '-'
+    assert _cells(page, 'c1:pbs:p1')[0] == 'Testi (Vienna) rolling update running'
+    # the filter goes by what the cell says
+    page.locator('[data-updates-overview-search]').fill('vienna')
+    page.wait_for_timeout(200)
+    assert 'c1:pbs:p2' not in _rows(page) and 'c1:pbs:p1' in _rows(page)
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_sort_and_filter_the_updates(open_app, layout):
     app = open_app(layout=layout)
     page = app.page
@@ -349,7 +368,9 @@ def test_runtime_every_host_up_to_date(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+# classic Corporate opened its Settings section the same way until 1.6 retired it; Corporate
+# Redesigned opens its Updates tab (tests/test_corp_redesigned_updates_ui.py)
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_row_opens_the_update_manager_of_its_cluster(open_app, layout):
     app = open_app(layout=layout, extra={('GET', '/api/clusters/c1/updates/status'): (200, {'success': True})})
     page = app.page

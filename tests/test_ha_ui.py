@@ -22,7 +22,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'web', 'src')
-LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it']
+LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 
 
 def _read(*parts):
@@ -1280,7 +1280,7 @@ def test_one_ha_standby_branch_in_the_dashboard_authfetch(dash):
     # the caller's own error toast with the same words replaces the first (review: a
     # dropped copy took a retry's failure off the screen with the first toast's timer)
     toast = _block(dash, 'const addToast = (message, type = ', '};')
-    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type }]' in toast
+    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type, sticky }]' in toast
     assert 'prev.some(' not in toast
 
 
@@ -1424,7 +1424,7 @@ def test_the_corporate_detail_view_leaves_the_node_alone_on_a_standby():
 
 def test_the_sidebar_leaves_cluster_changes_to_the_active(dash):
     heading = dash[dash.index("<h2 className=\"text-sm font-semibold text-gray-400 uppercase tracking-wider\">{t('clusters')}</h2>"):]
-    heading = heading[:heading.index('{clusters.length === 0 ? (')]
+    heading = heading[:heading.index('{allClusters.length === 0 ? (')]
     assert '{isAdmin && !haReadOnly && (' in heading
     item = _block(dash, 'function ClusterSidebarItem(', 'function TopologyView(')
     assert 'const { haReadOnly } = useAuth();' in item
@@ -1881,11 +1881,12 @@ def test_esxi_pbs_and_the_add_buttons_stay_on_the_active(dash):
     # the way to the settings of an ESXi server that refuses its password, too (#1142)
     at = dash.index('<button onClick={() => openVmwareEdit(selectedVMware)} data-esxi-error-edit')
     assert "{vmwareError?.code === 'UPSTREAM_AUTH' && isAdmin && !haReadOnly && (" in dash[at - 160:at]
-    for head in ('const vmwarePowerAction = async (vmId, action) => {',
+    # asked: the ESXi page of Corporate Redesigned asked in a dialog of its own, the guard comes first all the same
+    for head in ('const vmwarePowerAction = async (vmId, action, asked = false) => {',
                  'const vmwareSnapshotAction = async (vmId, action, data = {}) => {',
                  'const toggleVMwareDRS = async (vmwId, clusterId, enabled, automation) => {',
                  'const toggleVMwareHA = async (vmwId, clusterId, enabled) => {',
-                 'const handleDeleteVMware = async (vmwId) => {'):
+                 'const handleDeleteVMware = async (vmwId, asked = false) => {'):
         _guarded_before(_block(dash, head, '\n            };'), 'confirm(', 'authFetch(', 'setVmwareActionLoading(')
     # every power button, list and detail, and the HA/DRS switches sit behind the flag
     for call in ("onClick={() => vmwarePowerAction(vm.vm || vm.vm_id || vm.id, 'start')}",
@@ -1954,8 +1955,80 @@ def test_the_snapshot_overview_deletes_only_for_who_may_and_reads_the_answer(das
         assert fail < body.index("'success')")
         assert 'snapDeleteError(data, ' in body[fail:body.index("'success')")]
     bulk = _block(dash, 'const deleteSelectedSnapshots = async (clusterId) => {', '\n            };')
-    assert bulk.index('return;\n', bulk.index('if (!res || !res.ok) {')) < bulk.index('setSelectedSnaps({});')
+    # the selection stays for a retry: cleared only on the path of an answer that names no
+    # failure (#1347: also not after an answer that deleted some and names the others)
+    assert bulk.count('setSelectedSnaps({});') == 1
+    ok = bulk.index('} else {', bulk.index('if (!res || !res.ok) {'))
+    named = bulk.index("if (data.errors && data.errors.length) {\n"
+                       "                            addToast(data.errors.join('; '), 'error');", ok)
+    assert named < bulk.index('} else if (stillHere()) setSelectedSnaps({});', named)
     assert '`${data.deleted ?? chosen.length} snapshot(s) deleted`' in bulk
+
+
+def test_a_snapshot_delete_answered_after_a_cluster_switch_stays_out_of_the_new_overview(dash):
+    """#1347: the delete's answer can take a minute. Read again for the cluster it was sent
+    in, the list landed in the overview of the cluster opened meanwhile, with the rows still
+    selected, and the next Delete selected sent them to the first cluster."""
+    bulk = _block(dash, 'const deleteSelectedSnapshots = async (clusterId) => {', '\n            };')
+    assert 'const stillHere = () => selectedClusterRef.current?.id === clusterId;' in bulk
+    skip = bulk.index('if (!stillHere()) {\n'
+                      '                    setSelectedSnaps(prev => withoutSnaps(prev, chosen));\n'
+                      '                    return;\n'
+                      '                }')
+    assert skip > bulk.index('setSnapsDeleting(false);')
+    assert bulk.count('await fetchGlobalSnapshots(') == 1 and bulk.index('await fetchGlobalSnapshots(') > skip
+    one = _block(dash, 'const deleteGlobalSnapshot = async (snap, clusterId) => {', '\n            };')
+    assert one.count('fetchGlobalSnapshots(') == 1
+    assert 'if (selectedClusterRef.current?.id === clusterId) await fetchGlobalSnapshots(clusterId, ' in one
+    # a slow read of the list itself writes nothing once another cluster is open
+    read = _block(dash, 'const fetchGlobalSnapshots = async (clusterId = null, filterDate = null) => {', '\n            };')
+    assert 'const elsewhere = () => clusterId && selectedClusterRef.current?.id !== clusterId;' in read
+    for setter in ('setGlobalSnapshots(data.snapshots', 'setSnapshotsReadErr({ why: [d', 'setSnapshotsReadErr({ why: err'):
+        at = read.index(setter)
+        assert read.rindex('if (elsewhere()) return;', 0, at) > read.rindex('await ', 0, at), setter
+    # and a switch drops the selection with the list
+    assert 'setGlobalSnapshots([]);\n                setSelectedSnaps({});' in dash
+
+
+def test_a_snapshot_delete_still_running_in_proxmox_is_not_said_to_be_deleted_or_failed(dash):
+    """#1347: the server answers a delete it started and did not see end under 'started'
+    (202 when none was seen gone): the toast says it still runs in Proxmox."""
+    note = _block(dash, 'const snapStartedNote = (started) => {', '\n            };')
+    assert "t('snapDelStillRunning').replace('{n}', running)" in note
+    assert "t('snapDelResultUnread').replace('{n}', unread)" in note
+    bulk = _block(dash, 'const deleteSelectedSnapshots = async (clusterId) => {', '\n            };')
+    assert "if (data.deleted || !started.length) addToast(`${data.deleted ?? chosen.length} snapshot(s) deleted`, 'success');" in bulk
+    assert "if (started.length) addToast(snapStartedNote(started), 'warning');" in bulk
+    assert 'if (started.length) setSelectedSnaps(prev => withoutSnaps(prev, started));' in bulk
+    one = _block(dash, 'const deleteGlobalSnapshot = async (snap, clusterId) => {', '\n            };')
+    assert ("if (started.length) addToast(snapStartedNote(started), 'warning');\n"
+            "                    else addToast('Snapshot deleted', 'success');") in one
+    blocks = _blocks()
+    for lang in LANGS:
+        for key in ('snapDelStillRunning', 'snapDelResultUnread', 'snapDelNoAnswer'):
+            line = re.search(r'^ {16}' + key + r': "([^"]+)",$', blocks[lang], re.M)
+            assert line and '{n}' in line.group(1) and 'Proxmox' in line.group(1), (lang, key)
+
+
+def test_a_snapshot_delete_proxmox_did_not_answer_is_not_said_to_have_started(dash):
+    """#1347: a DELETE Proxmox did not answer comes back under 'started' as 'unanswered'. A
+    ReadTimeout is all the server has of it, and urllib3 raises that also for a TLS handshake
+    that hung before the DELETE went out: it may or may not have started, and the toast said
+    'started in Proxmox, result not read' of it."""
+    note = _block(dash, 'const snapStartedNote = (started) => {', '\n            };')
+    assert "const silent = started.filter(s => s.state === 'unanswered').length;" in note
+    assert 'const unread = started.length - running - silent;' in note
+    assert "silent ? t('snapDelNoAnswer').replace('{n}', silent) : ''" in note
+    # the 'started' toast counts only the deletes the server saw start
+    assert "t('snapDelResultUnread').replace('{n}', unread)" in note and 'started.length - running)' not in note
+    blocks = _blocks()
+    en = re.search(r'^ {16}snapDelNoAnswer: "([^"]+)",$', blocks['en'], re.M).group(1)
+    assert 'no answer from Proxmox' in en and 'may or may not have started' in en and 'started in' not in en, en
+    for lang in LANGS:
+        said = {key: re.search(r'^ {16}' + key + r': "([^"]+)",$', blocks[lang], re.M).group(1)
+                for key in ('snapDelResultUnread', 'snapDelNoAnswer')}
+        assert said['snapDelNoAnswer'] != said['snapDelResultUnread'], lang
+        assert said['snapDelNoAnswer'].count('{n}') == 1, lang
 
 
 def test_a_failed_action_puts_the_old_status_back(dash):
@@ -2058,8 +2131,10 @@ def test_compliance_stays_a_reading_tab_on_a_standby(dash):
     # holds() decides this tab (and the sub tabs of it, with the change plans' request button),
     # whether a standby offers a console on the active, the console entries of a member
     # that opens them itself, whether the Corporate Redesigned dashboard reads the audit trail,
-    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can())
-    assert len(re.findall(r'\bholds\(', dash)) == 12
+    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can()),
+    # and what its ESXi page reads: the runs of the host (for every tab, and of every host for All migrations),
+    # the snapshots of a guest and the ESXi events of the audit log
+    assert len(re.findall(r'\bholds\(', dash)) == 16
     assert 'const onActiveItems = (permission, search, disabled = false) => !holds(permission) ? [] : [{' in dash
     assert 'const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));' in dash
     drift = _function(dash, 'DriftTab')
@@ -2080,7 +2155,7 @@ def test_the_admin_buttons_of_the_report_tabs_follow_the_flag(dash, component, f
 
 def test_automation_reports_and_settings_leave_acting_to_the_active(dash):
     """info: the acting controls haReadOnly reaches cheaply."""
-    auto = dash[dash.index("{automationSubTab === 'schedules' && ("):dash.index("{automationSubTab === 'snapshots' && (")]
+    auto = dash[dash.index("{automationSubTab === 'schedules' && !selectedCluster?.fed && ("):dash.index("{automationSubTab === 'snapshots' && (")]
     for opener in ("onClick={() => { setEditingSchedule(null); setShowScheduleModal(true); }}",
                    "setEditingAlert(null);  // #618", "onClick={() => setShowAffinityModal(true)}",
                    "onClick={() => { setEditingScript(null); setShowScriptModal(true); }}",
@@ -2178,14 +2253,17 @@ def _wait_for_call(app, call, seconds=3):
 
 @pytest.mark.parametrize('role', ['standby', 'active'])
 def test_runtime_the_corporate_header_leaves_cluster_changes_to_the_active(open_app, role):
+    # the header of Corporate Redesigned since 1.6 retired classic Corporate, which an account on
+    # 'corporate' opens now
     app = open_app(role=role, layout='corporate', clusters=[CLUSTER], resources=[VM])
     page = app.page
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('.corp-content-header').first.wait_for(timeout=5000)
+    head = '[data-cr-objhead="cluster"]'
+    page.locator(head).first.wait_for(timeout=5000)
     page.wait_for_timeout(300)
-    titles = set(page.evaluate('() => Array.from(document.querySelectorAll(".corp-content-header button"))'
+    titles = set(page.evaluate('(head) => Array.from(document.querySelectorAll(head + " button"))'
                                '.filter(b => b.offsetParent !== null)'
-                               '.map(b => (b.getAttribute("title") || b.innerText || "").trim())'))
+                               '.map(b => (b.getAttribute("title") || b.innerText || "").trim())', head))
     changes = {'Rename Cluster', 'Re-configure Cluster', 'Delete Cluster'}
     if role == 'standby':
         assert not changes & titles, titles
@@ -2216,7 +2294,7 @@ def test_runtime_esxi_and_the_add_buttons_on_a_standby(open_app, role):
     page.wait_for_timeout(300)
     detail = _labels(page)
     assert bool(detail & ESXI_POWER) != standby, sorted(detail & ESXI_POWER)
-    # the more-actions menu (rename, clone, migrate, delete) is in the page, shown on hover
+    # Migrate to Proxmox is a button of the guest's header, rename, clone and delete open from its gear
     assert (page.get_by_text('Migrate to Proxmox').count() == 0) == standby
     page.locator('button', has_text='Snapshots').first.click()
     page.wait_for_timeout(200)
@@ -4069,7 +4147,8 @@ def test_the_panel_speaks_the_serving_contract(panel):
 
 OLD_CONSOLE_CLAUSE = {'de': 'Konsolen öffnen sich immer', 'en': 'consoles always open', 'zh': '控制台始终',
                       'pl': 'konsole zawsze', 'fr': r"consoles s\'ouvrent toujours", 'es': 'consolas siempre',
-                      'pt': 'consoles sempre', 'ko': '콘솔은 항상', 'it': 'console si aprono sempre'}
+                      'pt': 'consoles sempre', 'ko': '콘솔은 항상', 'it': 'console si aprono sempre',
+                      'ru': 'консоли всегда открываются'}
 
 
 def test_the_serving_strings_say_no_em_dash():
@@ -4424,8 +4503,11 @@ def test_a_console_entry_in_the_menu_asks_what_the_account_holds(dash):
     assert spice[:spice.index('\n')].endswith('disabled: !isRunning, console: true }] : []),')
     assert len(re.findall(r'console: true', raw)) == 3
     menu = _block(dash, 'const buildContextMenuItems = ', 'while (out.length')
-    assert '.filter(menuAllows);' in menu and 'item.submenu.filter(menuAllows);' in menu
+    assert 'raw.filter(allows);' in menu and 'item.submenu.filter(allows);' in menu
     assert 'can(i.perm)' not in menu
+    # a guest's entries ask its guest permissions, and a console entry there skips the standby rule too
+    guest = _block(dash, 'const guestAllows = (vm, fallback = menuAllows) => (i) => {', 'const buildContextMenuItems = ')
+    assert 'return has && (i.console || !haReadOnly || haReadPermission(i.perm));' in guest
     # only on a member that serves users are they in the menu at all; elsewhere the way to
     # the active stands in their place
     assert "...(haConsolesElsewhere ? onActiveItems('node.shell', '', !online) : [" in raw
@@ -4846,7 +4928,8 @@ INTRO = ('Run up to four PegaProx instances as one group. One is the leader: it 
 # what the old texts said about every standby, in each language
 READ_ONLY = {'de': ('schreibgeschützt', 'nur lesend'), 'en': ('read-only', 'read only'), 'zh': ('只读',),
              'pl': ('tylko do odczytu', 'tylko odczyt'), 'fr': ('lecture seule',), 'es': ('solo lectura',),
-             'pt': ('somente leitura', 'somente para leitura'), 'ko': ('읽기 전용',), 'it': ('sola lettura',)}
+             'pt': ('somente leitura', 'somente para leitura'), 'ko': ('읽기 전용',), 'it': ('sola lettura',),
+             'ru': ('только для чтения', 'только чтение')}
 KIND_KEYS = ('pgHaRoleDescLeader', 'pgHaRoleDescActive', 'pgHaRoleDescStandby', 'pgHaForwardPausedServing',
              'pgHaManagersServing', 'pgHaPromoteLeader', 'pgHaPromoteLeaderDesc', 'pgHaPromoteLeaderSyncFailed')
 KIND_REWORDED = ('pgHaIntro', 'pgHaLiveView', 'pgHaLiveViewHint', 'pgHaLiveViewSaved', 'pgHaForwardWrites',

@@ -15,6 +15,10 @@ pegaprox/api/clusters.py does. A server from before S6 sends none of the new key
 the settings then look the way they did.
 LW
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -23,6 +27,8 @@ import pytest
 
 from test_ha_ui import (BASE, CLUSTER, LANGS, NODE_METRICS, PASSWORD, _App, _FakeServer, _block,  # noqa: F401
                         _blocks, _classes, _function, _read, _toasts, browser)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 NODES = ('pve1', 'pve2')
 HA_CLUSTER = dict(CLUSTER, ha_enabled=True)
@@ -233,7 +239,7 @@ class _NodeHaServer(_FakeServer):
             self.unsafe = False
         if fencing is not None:
             self.fencing = fencing
-        return 200, {'message': 'HA-Konfiguration gespeichert', 'status': self.ha_status()}
+        return 200, {'message': 'HA settings saved', 'status': self.ha_status()}
 
     def agent_check(self):
         if self.check_refusal:
@@ -305,7 +311,7 @@ class _NodeHaServer(_FakeServer):
                              **(self.disable or {}))
         if method == 'POST' and sub == '/enable':
             self.ha_enabled = True
-            return 200, {'message': 'High Availability aktiviert', 'status': self.ha_status()}
+            return 200, {'message': 'High availability enabled', 'status': self.ha_status()}
         return 404, {'error': 'not mocked'}
 
     def handle(self, route):
@@ -1412,6 +1418,7 @@ def test_runtime_an_old_server_renders_the_settings_as_before(open_node_app, ins
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_corporate_shows_the_same_settings(open_node_app):
     """Modern and Corporate share the modal: the parts are there in Corporate as well."""
     app = open_node_app(layout='corporate', unsafe=True, versions={'pve1': 2, 'pve2': 1}, fencing=IPMI_PVE1,

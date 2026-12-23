@@ -8,6 +8,19 @@
         // Sep 2025: Major refactor to support both QEMU and LXC properly
 
         // IP Set entries sub-component for VM Firewall
+        // LW Dec 2026 - the warning of a snapshot just taken (one inside a qcow2 on OCFS2): in the
+        // language of the page when the answer names it by its code, else the server's sentence.
+        // It goes in a toast that stays until it is closed: a snapshot that can cost writes is not
+        // something to read in three seconds
+        function snapshotWarningText(done, t) {
+            if (!done || typeof done !== 'object') return '';
+            const p = done.warning_params && typeof done.warning_params === 'object' ? done.warning_params : null;
+            if (done.warning_code === 'ocfs2_snapshot_in_qcow2' && p && Array.isArray(p.storages) && p.storages.length) {
+                return t('ocfs2SnapshotInQcow2').replace('{vmid}', () => String(p.vmid ?? '')).replace('{storages}', () => p.storages.map(String).join(', '));
+            }
+            return typeof done.warning === 'string' ? done.warning : '';
+        }
+
         function IpsetEntries({ clusterId, vm, ipsetName, authFetch, onRefresh, t, addToast }) {
             const [entries, setEntries] = useState([]);
             const [loading, setLoading] = useState(true);
@@ -386,6 +399,58 @@
                 return <p className="text-xs text-gray-500 flex items-center gap-2"><Icons.Info className="w-3.5 h-3.5" />{t('pveRootViaLogin')}</p>;
             }
             return null;
+        }
+
+        // LW Nov 2026 - smbios1 of a VM, read and written like the PVE GUI does (Parser.js
+        // parseQemuSmbios1 / printQemuSmbios1). qemu-server takes only [A-Za-z0-9+/]+={0,2} in a
+        // value, so every value but the uuid goes base64-encoded and base64=1 says so.
+        const SMBIOS1_FIELDS = ['uuid', 'manufacturer', 'product', 'version', 'serial', 'sku', 'family'];
+        const smbiosB64Encode = (text) => {
+            let bin = '';
+            new TextEncoder().encode(text).forEach(b => { bin += String.fromCharCode(b); });
+            return btoa(bin);
+        };
+        const smbiosB64Decode = (value) => {
+            try {
+                return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(value), c => c.charCodeAt(0)));
+            } catch (e) {
+                return value;  // not base64 after all, show it as it is
+            }
+        };
+
+        function parseSmbios1(raw) {
+            const out = Object.fromEntries(SMBIOS1_FIELDS.map(k => [k, '']));
+            let base64 = false;
+            String(raw || '').split(',').forEach(part => {
+                const i = part.indexOf('=');
+                if (i < 0) return;
+                const key = part.slice(0, i).trim();
+                const value = part.slice(i + 1).trim();
+                if (key === 'base64') base64 = /^(1|on|yes|true)$/i.test(value);
+                else if (SMBIOS1_FIELDS.includes(key)) out[key] = value;
+            });
+            if (base64) {
+                SMBIOS1_FIELDS.forEach(k => { if (k !== 'uuid' && out[k]) out[k] = smbiosB64Decode(out[k]); });
+            }
+            return out;
+        }
+
+        // every value that is set, the uuid as it is, the rest encoded; base64=1 when one is
+        function smbios1Value(fields) {
+            const parts = [];
+            let base64 = false;
+            SMBIOS1_FIELDS.forEach(k => {
+                const value = String(fields?.[k] ?? '');
+                if (value === '') return;
+                if (k === 'uuid') {
+                    parts.push(`uuid=${value}`);
+                } else {
+                    base64 = true;
+                    parts.push(`${k}=${smbiosB64Encode(value)}`);
+                }
+            });
+            if (base64) parts.push('base64=1');
+            return parts.join(',');
         }
 
         // LW Oct 2026 - the VirtIO RNG of a VM. PVE keeps it as rng0 =
@@ -861,6 +926,9 @@
             const [backupLoading, setBackupLoading] = useState(false);
             const [showCreateBackup, setShowCreateBackup] = useState(false);
             const [showRestoreBackup, setShowRestoreBackup] = useState(null);
+            // LW Nov 2026 - over this guest (the VMID field holds its own), and whether a backup of
+            // another guest may replace it, which Proxmox VE 9.3 refuses unless told
+            const [restoreIdentity, setRestoreIdentity] = useState({ over: true, allow: false, refused: false });
             const [verifyingBackup, setVerifyingBackup] = useState(null);
             const [verifyResults, setVerifyResults] = useState({});
             // File-restore browser states
@@ -1376,7 +1444,7 @@
             const fetchHardwareOptions = async () => {
                 try {
                     // LW Nov 2026 - from this VM's cluster, not from the first one registered
-                    const response = await authFetch(`${API_URL}/hardware-options?cluster_id=${encodeURIComponent(clusterId)}`);
+                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/hardware-options`);
                     if (response && response.ok) {
                         setHardwareOptions(await response.json());
                     }
@@ -1653,6 +1721,10 @@
                         );
                         if (response && response.ok) {
                             addToast(`${t('snapshotCreated') || 'Snapshot created'}: '${snapname}'`);
+                            // LW Dec 2026 - on OCFS2 the answer warns when the snapshot lands inside the qcow2
+                            const done = await response.json().catch(() => null);
+                            const warn = snapshotWarningText(done, t);
+                            if (warn) addToast(warn, { type: 'warning', sticky: true });
                             setShowCreateSnapshot(false);
                             await fetchSnapshots();
                         } else if (response) {
@@ -1778,7 +1850,7 @@
                 setBackupLoading(false);
             };
             
-            const handleRestoreBackup = async (volid, targetVmid, storage, startAfter) => {
+            const handleRestoreBackup = async (volid, targetVmid, storage, startAfter, allowOtherGuest) => {
                 // LW: confirmation before restore - learned this the hard way lol
                 if (!confirm(t('confirmRestore') || `Really restore this backup? ${targetVmid === vm.vmid ? 'VM will be overwritten!' : ''}`)) return;
                 
@@ -1789,7 +1861,8 @@
                         {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ volid, target_vmid: targetVmid, storage, start: startAfter })
+                            body: JSON.stringify({ volid, target_vmid: targetVmid, storage, start: startAfter,
+                                                   ...(allowOtherGuest ? { allow_identity_mismatch: true } : {}) })
                         }
                     );
                     if (response && response.ok) {
@@ -1798,6 +1871,7 @@
                         setShowRestoreBackup(null);
                     } else if (response) {
                         const err = await response.json();
+                        if (restoreRefusedOtherGuest(err.error, err.code)) setRestoreIdentity(r => ({ ...r, refused: true }));
                         addToast(err.error || 'Restore failed', 'error');
                     }
                 } catch (error) {
@@ -2673,7 +2747,7 @@
                 const storageType = storageList.find(s => s.storage === storageName)?.type;
                 if (!storageType) return ['raw', 'qcow2'];
                 switch (storageType) {
-                    case 'dir': case 'nfs': case 'cifs': case 'glusterfs': case 'btrfs':
+                    case 'dir': case 'nfs': case 'cifs': case 'glusterfs': case 'btrfs': case 'cetrafs':
                         return ['raw', 'qcow2'];
                     case 'lvm': case 'lvmthin':
                     case 'zfspool': case 'zfs': case 'rbd': case 'iscsi': case 'iscsidirect':
@@ -2781,50 +2855,18 @@
                                                         )}
                                                         
                                                         {(() => {
-                                                            // Parse existing smbios1 value
-                                                            const smbiosRaw = getValue('options', 'smbios1') || '';
-                                                            const parseSmbios = (raw) => {
-                                                                const result = { uuid: '', manufacturer: '', product: '', version: '', serial: '', sku: '', family: '' };
-                                                                if (!raw) return result;
-                                                                raw.split(',').forEach(part => {
-                                                                    const [key, ...valueParts] = part.split('=');
-                                                                    const value = valueParts.join('='); // Handle values with = in them
-                                                                    if (key && result.hasOwnProperty(key)) {
-                                                                        result[key] = value || '';
-                                                                    }
-                                                                });
-                                                                return result;
-                                                            };
+                                                            // the values as text: a value the PVE GUI wrote comes base64 (base64=1)
+                                                            const smbios = parseSmbios1(getValue('options', 'smbios1'));
                                                             
-                                                            const smbios = parseSmbios(smbiosRaw);
-                                                            
-                                                            // Sanitize for Proxmox SMBIOS - only A-Za-z0-9, learned the hard way that underscores dont work either
-                                                            const sanitizeSmbios = (value) => {
-                                                                if (!value) return '';
-                                                                return value
-                                                                    .replace(/\s+/g, '')  // Remove spaces
-                                                                    .replace(/[^A-Za-z0-9]/g, '');  // Remove ALL other chars including underscores
-                                                            };
-                                                            
-                                                            const buildSmbios = (newValues) => {
-                                                                const parts = [];
-                                                                Object.entries(newValues).forEach(([key, value]) => {
-                                                                    if (value && value.trim()) {
-                                                                        // UUID is special - don't sanitize
-                                                                        const finalValue = key === 'uuid' ? value : sanitizeSmbios(value);
-                                                                        if (finalValue) {
-                                                                            parts.push(`${key}=${finalValue}`);
-                                                                        }
-                                                                    }
-                                                                });
-                                                                return parts.join(',');
-                                                            };
-                                                            
+                                                            // what is typed stays as typed, the writer encodes it the way PVE takes it
                                                             const updateSmbios = (field, value) => {
                                                                 const newSmbios = { ...smbios, [field]: value };
-                                                                const encoded = buildSmbios(newSmbios);
-                                                                handleChange('options', 'smbios1', encoded || null);
+                                                                handleChange('options', 'smbios1', smbios1Value(newSmbios) || null);
                                                             };
+                                                            
+                                                            // a preset keeps the uuid and goes through the same writer
+                                                            const applySmbiosPreset = (values) => handleChange('options', 'smbios1', smbios1Value({ uuid: smbios.uuid, ...values }));
+                                                            const presetSerial = (prefix) => prefix + Math.random().toString(36).substr(2, 8).toUpperCase();
                                                             
                                                             const generateUuid = () => {
                                                                 return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
@@ -2845,8 +2887,8 @@
                                                                     </div>
                                                                     
                                                                     {/* Format hint */}
-                                                                    <p className="text-[10px] text-yellow-500/70">
-                                                                        ⚠️ {t('smbiosFormatHint') || 'Only letters and numbers allowed (A-Za-z0-9)'}
+                                                                    <p className="text-[10px] text-gray-500">
+                                                                        {t('smbiosFormatHint') || 'Any text is allowed. Like the Proxmox VE GUI, PegaProx stores the values base64-encoded (base64=1).'}
                                                                     </p>
                                                                     
                                                                     <div className="grid grid-cols-2 gap-3">
@@ -2860,9 +2902,6 @@
                                                                                 placeholder="e.g. Dell"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.manufacturer && sanitizeSmbios(smbios.manufacturer) !== smbios.manufacturer && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.manufacturer)}</p>
-                                                                            )}
                                                                         </div>
                                                                         
                                                                         {/* Product */}
@@ -2875,9 +2914,6 @@
                                                                                 placeholder="e.g. PowerEdgeR740"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.product && sanitizeSmbios(smbios.product) !== smbios.product && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.product)}</p>
-                                                                            )}
                                                                         </div>
                                                                         
                                                                         {/* Version */}
@@ -2890,9 +2926,6 @@
                                                                                 placeholder="e.g. v1"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.version && sanitizeSmbios(smbios.version) !== smbios.version && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.version)}</p>
-                                                                            )}
                                                                         </div>
                                                                         
                                                                         {/* Serial */}
@@ -2905,9 +2938,6 @@
                                                                                 placeholder="e.g. ABC123"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.serial && sanitizeSmbios(smbios.serial) !== smbios.serial && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.serial)}</p>
-                                                                            )}
                                                                         </div>
                                                                         
                                                                         {/* SKU */}
@@ -2920,9 +2950,6 @@
                                                                                 placeholder="e.g. SKU12345"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.sku && sanitizeSmbios(smbios.sku) !== smbios.sku && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.sku)}</p>
-                                                                            )}
                                                                         </div>
                                                                         
                                                                         {/* Family */}
@@ -2935,9 +2962,6 @@
                                                                                 placeholder="e.g. Server"
                                                                                 className="w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm"
                                                                             />
-                                                                            {smbios.family && sanitizeSmbios(smbios.family) !== smbios.family && (
-                                                                                <p className="text-[10px] text-yellow-400 mt-0.5">↑ {sanitizeSmbios(smbios.family)}</p>
-                                                                            )}
                                                                         </div>
                                                                     </div>
                                                                     
@@ -2946,64 +2970,47 @@
                                                                         <div className="p-3 bg-black/50 rounded-lg border border-proxmox-border">
                                                                             <label className="block text-[10px] text-gray-500 mb-1">{t('preview') || 'Preview'} (smbios1):</label>
                                                                             <code className="text-xs text-green-400 font-mono break-all">
-                                                                                {buildSmbios(smbios)}
+                                                                                {smbios1Value(smbios)}
                                                                             </code>
                                                                         </div>
                                                                     )}
                                                                     
-                                                                    {/* Quick presets - using only safe characters (A-Za-z0-9) */}
+                                                                    {/* Quick presets */}
                                                                     <div className="pt-2 border-t border-proxmox-border">
                                                                         <label className="block text-xs text-gray-400 mb-2">{t('presets') || 'Quick Presets'}</label>
                                                                         <div className="flex flex-wrap gap-2">
                                                                             <button
-                                                                                onClick={() => {
-                                                                                    const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                    handleChange('options', 'smbios1', `${base}manufacturer=Dell,product=PowerEdgeR740,version=v1,serial=DELL${Math.random().toString(36).substr(2, 8).toUpperCase()},family=Server`);
-                                                                                }}
+                                                                                onClick={() => applySmbiosPreset({ manufacturer: 'Dell', product: 'PowerEdgeR740', version: 'v1', serial: presetSerial('DELL'), family: 'Server' })}
                                                                                 className="px-2 py-1 bg-proxmox-card border border-proxmox-border rounded text-xs text-gray-400 hover:text-white hover:bg-proxmox-border"
                                                                             >
                                                                                 Dell Server
                                                                             </button>
                                                                             <button
-                                                                                onClick={() => {
-                                                                                    const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                    handleChange('options', 'smbios1', `${base}manufacturer=HP,product=ProLiantDL380,version=v1,serial=MXQ${Math.random().toString(36).substr(2, 8).toUpperCase()},family=Server`);
-                                                                                }}
+                                                                                onClick={() => applySmbiosPreset({ manufacturer: 'HP', product: 'ProLiantDL380', version: 'v1', serial: presetSerial('MXQ'), family: 'Server' })}
                                                                                 className="px-2 py-1 bg-proxmox-card border border-proxmox-border rounded text-xs text-gray-400 hover:text-white hover:bg-proxmox-border"
                                                                             >
                                                                                 HP Server
                                                                             </button>
                                                                             <button
-                                                                                onClick={() => {
-                                                                                    const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                    handleChange('options', 'smbios1', `${base}manufacturer=Lenovo,product=ThinkPadX1,version=v1,serial=PF${Math.random().toString(36).substr(2, 8).toUpperCase()},family=ThinkPad`);
-                                                                                }}
+                                                                                onClick={() => applySmbiosPreset({ manufacturer: 'Lenovo', product: 'ThinkPadX1', version: 'v1', serial: presetSerial('PF'), family: 'ThinkPad' })}
                                                                                 className="px-2 py-1 bg-proxmox-card border border-proxmox-border rounded text-xs text-gray-400 hover:text-white hover:bg-proxmox-border"
                                                                             >
                                                                                 Lenovo Laptop
                                                                             </button>
                                                                             <button
                                                                                 onClick={async () => {
-                                                                                    // NS: fetch smbios settings from cluster config
-                                                                                    const sanitize = (v) => (v || '').replace(/\s+/g, '').replace(/[^A-Za-z0-9]/g, '');
+                                                                                    // NS: fetch smbios settings from cluster config, the values the node daemon writes
+                                                                                    let settings = { manufacturer: 'Proxmox', product: 'PegaProxManagment', version: 'v1', family: 'ProxmoxVE' };
                                                                                     try {
                                                                                         const res = await authFetch(`${API_URL}/clusters/${clusterId}/smbios-autoconfig`);
-                                                                                        const settings = res?.ok ? await res.json() : {};
-                                                                                        const mfg = sanitize(settings.manufacturer) || 'Proxmox';
-                                                                                        const prod = sanitize(settings.product) || 'PegaProxManagment';
-                                                                                        const ver = sanitize(settings.version) || 'v1';
-                                                                                        const fam = sanitize(settings.family) || 'ProxmoxVE';
-                                                                                        const timestamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(2, 14);
-                                                                                        const randomPart = Math.floor(Math.random() * 9000 + 1000);
-                                                                                        const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                        handleChange('options', 'smbios1', `${base}manufacturer=${mfg},product=${prod},version=${ver},serial=PVE${timestamp}${randomPart},family=${fam}`);
+                                                                                        if (res?.ok) settings = { ...settings, ...(await res.json()) };
                                                                                     } catch (e) {
                                                                                         // fallback to defaults
-                                                                                        const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                        const timestamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(2, 14);
-                                                                                        const randomPart = Math.floor(Math.random() * 9000 + 1000);
-                                                                                        handleChange('options', 'smbios1', `${base}manufacturer=Proxmox,product=PegaProxManagment,version=v1,serial=PVE${timestamp}${randomPart},family=ProxmoxVE`);
                                                                                     }
+                                                                                    const timestamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(2, 14);
+                                                                                    const randomPart = Math.floor(Math.random() * 9000 + 1000);
+                                                                                    applySmbiosPreset({ manufacturer: settings.manufacturer, product: settings.product, version: settings.version,
+                                                                                                        serial: `PVE${timestamp}${randomPart}`, family: settings.family });
                                                                                 }}
                                                                                 className="px-2 py-1 bg-proxmox-orange/20 border border-proxmox-orange/50 rounded text-xs text-proxmox-orange hover:bg-proxmox-orange/30"
                                                                                 title={t('applySmbiosFromClusterConfig') || 'Apply SMBIOS settings from cluster configuration'}
@@ -3011,10 +3018,7 @@
                                                                                 🦄 PegaProx
                                                                             </button>
                                                                             <button
-                                                                                onClick={() => {
-                                                                                    const base = smbios.uuid ? `uuid=${smbios.uuid},` : '';
-                                                                                    handleChange('options', 'smbios1', `${base}manufacturer=Microsoft,product=VirtualMachine,version=HyperV,serial=0000000000000000,family=VirtualMachine`);
-                                                                                }}
+                                                                                onClick={() => applySmbiosPreset({ manufacturer: 'Microsoft', product: 'VirtualMachine', version: 'HyperV', serial: '0000000000000000', family: 'VirtualMachine' })}
                                                                                 className="px-2 py-1 bg-proxmox-card border border-proxmox-border rounded text-xs text-gray-400 hover:text-white hover:bg-proxmox-border"
                                                                             >
                                                                                 Hyper-V
@@ -3704,7 +3708,6 @@
                                                                 checked={getValue('hardware', 'numa') == 1}
                                                                 onChange={(v) => handleChange('hardware', 'numa', v)}
                                                                 needsRestart={true}
-                                                                t={t}
                                                             />
                                                         </div>
                                                         <div></div>
@@ -4592,7 +4595,7 @@
                                                                         <Icons.FolderOpen />
                                                                     </button>
                                                                     <button
-                                                                        onClick={() => setShowRestoreBackup(backup)}
+                                                                        onClick={() => { setRestoreIdentity({ over: true, allow: false, refused: false }); setShowRestoreBackup(backup); }}
                                                                         disabled={backupLoading}
                                                                         className="p-2 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 transition-colors disabled:opacity-50"
                                                                         title={t('restore') || 'Restore'}
@@ -4883,6 +4886,7 @@
                                                                     type="number"
                                                                     id="restore-vmid"
                                                                     defaultValue={vm.vmid}
+                                                                    onChange={e => setRestoreIdentity(r => ({ ...r, over: String(e.target.value) === String(vm.vmid) }))}
                                                                     className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                                                 />
                                                                 <p className="text-xs text-yellow-400 mt-1">
@@ -4912,6 +4916,10 @@
                                                                     {t('startAfterRestore') || 'Start after restore'}
                                                                 </label>
                                                             </div>
+                                                            {restoreIdentity.over && (
+                                                                <RestoreOtherGuestOption checked={restoreIdentity.allow} refused={restoreIdentity.refused}
+                                                                    onChange={v => setRestoreIdentity(r => ({ ...r, allow: v }))} />
+                                                            )}
                                                             <div className="flex gap-2 justify-end pt-2">
                                                                 <button
                                                                     onClick={() => setShowRestoreBackup(null)}
@@ -4924,7 +4932,8 @@
                                                                         const targetVmid = parseInt(document.getElementById('restore-vmid').value);
                                                                         const storage = document.getElementById('restore-storage').value;
                                                                         const startAfter = document.getElementById('restore-start').checked;
-                                                                        handleRestoreBackup(showRestoreBackup.volid, targetVmid, storage, startAfter);
+                                                                        handleRestoreBackup(showRestoreBackup.volid, targetVmid, storage, startAfter,
+                                                                                            restoreIdentity.over && restoreIdentity.allow);
                                                                     }}
                                                                     disabled={backupLoading}
                                                                     className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50"
@@ -5089,7 +5098,7 @@
                                                                     className="w-full px-3 py-2 bg-proxmox-darker border border-proxmox-border rounded-lg text-white text-sm"
                                                                 >
                                                                     <option value="">{t('selectCluster') || 'Select cluster...'}</option>
-                                                                    {allClusters.filter(c => c.id !== clusterId && c.connected).map(c => (
+                                                                    {allClusters.filter(c => c.id !== clusterId && c.connected && !c.fed).map(c => (
                                                                         <option key={c.id} value={c.id}>{clusterLabel(c)}</option>
                                                                     ))}
                                                                 </select>
@@ -5417,8 +5426,9 @@
                                                                     <tbody>
                                                                         {(!fwRules || fwRules.length === 0) ? (
                                                                             <tr><td colSpan="11" className="p-8 text-center text-gray-500">{(crFail.firewall || {}).rules != null && isCorpRedesigned ? t('crVmNotRead') : (t('noFirewallRules') || 'No firewall rules configured')}</td></tr>
-                                                                        ) : (Array.isArray(fwRules) ? fwRules : []).map((rule, idx) => (
-                                                                            <tr key={idx} className="border-t border-proxmox-border hover:bg-proxmox-dark/50">
+                                                                        ) : (Array.isArray(fwRules) ? fwRules : []).map((rule, idx) => { const problems = fwRuleProblems(rule); return (
+                                                                            <React.Fragment key={idx}>
+                                                                            <tr className="border-t border-proxmox-border hover:bg-proxmox-dark/50" data-fw-rule={rule.pos}>
                                                                                 <td className="p-3 text-gray-400">{rule.pos}</td>
                                                                                 <td className="p-3">
                                                                                     <span className={`px-2 py-0.5 rounded text-xs ${
@@ -5442,7 +5452,7 @@
                                                                                 <td className="p-3 font-mono text-xs text-gray-300">{rule.source || '-'}</td>
                                                                                 <td className="p-3 font-mono text-xs text-gray-300">{rule.dest || '-'}</td>
                                                                                 <td className="p-3 text-gray-300">{rule.proto || '-'}</td>
-                                                                                <td className="p-3 font-mono text-xs text-gray-300">{rule.dport || '-'}</td>
+                                                                                <td className="p-3 font-mono text-xs text-gray-300">{rule.dport || rule['icmp-type'] || '-'}</td>
                                                                                 <td className="p-3">
                                                                                     <button
                                                                                         onClick={async () => {
@@ -5457,15 +5467,16 @@
                                                                                                         r.pos === rule.pos ? { ...r, enable: rule.enable ? 0 : 1 } : r
                                                                                                     ));
                                                                                                 } else {
-                                                                                                    const err = await res.json().catch(() => ({}));
-                                                                                                    addToast(err.error || `Failed to toggle rule (HTTP ${res?.status || '?'})`, 'error');
+                                                                                                    const err = await res?.json().catch(() => ({}));
+                                                                                                    addToast(PegaProxApiErrors.said(err, `Failed to toggle rule (HTTP ${res?.status || '?'})`), 'error');
                                                                                                 }
                                                                                             } catch (e) { addToast(`Network error: ${e.message || e}`, 'error'); }
                                                                                         }}
-                                                                                        className={`w-8 h-5 rounded-full transition-colors ${rule.enable ? 'bg-green-500' : 'bg-gray-600'}`}
+                                                                                        className={`w-8 h-5 rounded-full transition-colors ${problems.length ? 'bg-red-500/80' : rule.enable ? 'bg-green-500' : 'bg-gray-600'}`}
                                                                                     >
                                                                                         <div className={`w-4 h-4 rounded-full bg-white transition-transform ${rule.enable ? 'translate-x-3.5' : 'translate-x-0.5'}`}></div>
                                                                                     </button>
+                                                                                    {problems.length > 0 && <div className="mt-1"><FwRuleInvalidBadge problems={problems} /></div>}
                                                                                 </td>
                                                                                 <td className="p-3 text-gray-500 text-xs max-w-32 truncate">{rule.comment || ''}</td>
                                                                                 <td className="p-3">
@@ -5488,7 +5499,15 @@
                                                                                     </button>
                                                                                 </td>
                                                                             </tr>
-                                                                        ))}
+                                                                            {problems.length > 0 && (
+                                                                                <tr className="bg-red-500/5" data-fw-invalid-why={rule.pos}>
+                                                                                    <td colSpan="11" className="px-3 pb-2 text-xs text-red-400">{t('fwRuleSkipped')} {problems.join('; ')}
+                                                                                        <div className="text-gray-400" data-fw-invalid-fix="">{t('fwRuleInvalidFix')}</div>
+                                                                                    </td>
+                                                                                </tr>
+                                                                            )}
+                                                                            </React.Fragment>
+                                                                        ); })}
                                                                     </tbody>
                                                                 </table>
                                                             </div>
@@ -6000,18 +6019,21 @@
                                                                                 <option value="tcp">TCP</option>
                                                                                 <option value="udp">UDP</option>
                                                                                 <option value="icmp">ICMP</option>
+                                                                                <option value="icmpv6">ICMPv6</option>
                                                                                 <option value="sctp">SCTP</option>
                                                                             </select>
                                                                         </div>
                                                                         <div>
-                                                                            <label className="text-sm text-gray-400 mb-1 block">Dest. Port</label>
+                                                                            <label className="text-sm text-gray-400 mb-1 block">{fwIcmpTypes(newFwRule.proto) ? t('fwIcmpType') : 'Dest. Port'}</label>
                                                                             <input
                                                                                 type="text"
                                                                                 value={newFwRule.dport || ''}
                                                                                 onChange={e => setNewFwRule(p => ({...p, dport: e.target.value}))}
-                                                                                placeholder="e.g. 22, 80, 443"
+                                                                                placeholder={fwIcmpTypes(newFwRule.proto) ? t('fwIcmpTypePlaceholder') : 'e.g. 22, 80, 443'}
+                                                                                list={fwIcmpTypes(newFwRule.proto) ? 'vm-fw-icmp-types' : undefined}
                                                                                 className="w-full bg-proxmox-dark border border-proxmox-border rounded-lg p-2"
                                                                             />
+                                                                            <FwIcmpTypeHint proto={newFwRule.proto} dport={newFwRule.dport} listId="vm-fw-icmp-types" />
                                                                         </div>
                                                                     </div>
                                                                     <div className="grid grid-cols-2 gap-4">
@@ -6071,7 +6093,7 @@
                                                                                 const res = await authFetch(`${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/firewall/rules`, {
                                                                                     method: 'POST',
                                                                                     headers: { 'Content-Type': 'application/json' },
-                                                                                    body: JSON.stringify(ruleData)
+                                                                                    body: JSON.stringify(fwIcmpTypeInBody(ruleData))
                                                                                 });
                                                                                 if (res?.ok) {
                                                                                     fetchFirewallData();
@@ -6092,7 +6114,8 @@
                                                                                 }
                                                                             } catch (e) { if (addToast) addToast('Connection error', 'error'); }
                                                                         }}
-                                                                        className="px-4 py-2 bg-proxmox-orange rounded-lg text-white hover:bg-orange-600 transition-colors"
+                                                                        disabled={!!fwIcmpTypeProblem(newFwRule.proto, newFwRule.dport)}
+                                                                        className="px-4 py-2 bg-proxmox-orange rounded-lg text-white hover:bg-orange-600 transition-colors disabled:opacity-50"
                                                                     >
                                                                         {t('add')}
                                                                     </button>
@@ -6244,13 +6267,11 @@
                                                         label={t('startOnBoot')}
                                                         checked={getValue('options', 'onboot') == 1}
                                                         onChange={(v) => handleChange('options', 'onboot', v)}
-                                                        t={t}
                                                     />
                                                     <ConfigCheckboxField
                                                         label={t('protection')}
                                                         checked={getValue('options', 'protection') == 1}
                                                         onChange={(v) => handleChange('options', 'protection', v)}
-                                                        t={t}
                                                     />
                                                 </div>
                                                 {isQemu && (
@@ -6352,14 +6373,12 @@
                                                                 checked={getValue('options', 'kvm') == 1}
                                                                 onChange={(v) => handleChange('options', 'kvm', v)}
                                                                 needsRestart={true}
-                                                                t={t}
                                                             />
                                                             <ConfigCheckboxField
                                                                 label="ACPI"
                                                                 checked={getValue('options', 'acpi') == 1}
                                                                 onChange={(v) => handleChange('options', 'acpi', v)}
                                                                 needsRestart={true}
-                                                                t={t}
                                                             />
                                                         </div>
                                                     </>
@@ -6372,7 +6391,6 @@
                                                             onChange={(v) => handleChange('options', 'unprivileged', v)}
                                                             disabled={true}
                                                             needsRestart={true}
-                                                            t={t}
                                                         />
                                                         <LxcFeaturesCard vm={vm} clusterId={clusterId} authFetch={authFetch} addToast={addToast} t={t} haReadOnly={haReadOnly} />
                                                     </>
@@ -7429,6 +7447,9 @@
                         return ['qcow2', 'raw', 'vmdk'];
                     case 'btrfs':
                         return ['raw', 'qcow2'];
+                    // LW Dec 2026 - the cetrafs plugin keeps qcow2 and raw images, qcow2 for the snapshots
+                    case 'cetrafs':
+                        return ['qcow2', 'raw'];
                     case 'lvm': case 'lvmthin':
                         // PVE 9.1+ added qcow2 on LVM(-thin) — list it first so it's the
                         // default for snapshot-friendly setups.

@@ -120,7 +120,7 @@ PegaProx implements the following security measures:
   installs with `deploy.sh` or pip on Linux x86_64 and aarch64, macOS and Windows, for the
   amd64 and arm64 Docker images and appliance images, and for the Debian package on amd64.
   The 32-bit ARM Docker image uses plain SQLite, and so does the Debian package on arm64
-  where its `python3-sqlcipher3` holds the x86_64 module only (the one of apt.pegaprox.com,
+  where its `python3-sqlcipher3` holds the x86_64 module only (the one of apt.pegaprox.com, once that repository is live,
   and the one the appliance images build, is built for arm64). On every install,
   sensitive fields (cluster passwords, SSH keys, API token secrets, TOTP secrets) are also
   encrypted individually with AES-256-GCM. PegaProx warns at startup when the database stays
@@ -138,12 +138,31 @@ PegaProx implements the following security measures:
   versions are upgraded at the next login.
 - **Two-factor authentication:** TOTP and WebAuthn (FIDO2). Administrators can require 2FA for
   all users.
+- **Directory sign-in (LDAP, OIDC):** Every OIDC sign-in sends a nonce, and the ID token has to
+  carry it back unchanged (OIDC Core 3.1.3.7). A token without it is refused; the log names
+  the identity provider, which has to be set to return the nonce. Groups PegaProx reads from
+  Microsoft Entra ID (Graph) are matched by their object id only: a group mapping or admin,
+  user or viewer group that names a display name grants nothing, because anyone allowed to
+  create groups in the tenant can take a name, and the log says so at each sign-in it meets.
+  The `groups` claim of the ID token counts as the identity provider signed it, also from
+  Entra ID: it carries object ids unless the app registration is set to put names there
+  (`cloud_displayname`, or a `sAMAccountName` option for synced groups). Keep the PegaProx
+  app registration on object ids: with names in the claim, a group created under the name of
+  a mapped group, or under its object id as a name, matches that mapping. Groups a generic
+  provider sends by name in the ID token are matched by that name, LDAP groups by their DN.
+  Only an administrator who is not limited to a tenant or to specific clusters (by the role
+  stored on the account, not a custom role or extra permission that carries
+  `admin.settings`) can set the LDAP or OIDC default role to admin, name an admin group or
+  map a group to the admin role.
 - **Transport security:** The web interface is served over HTTPS, with a self-signed
   certificate until you add your own or use the built-in ACME support. TLS certificate
   verification can be enabled per connection for Proxmox VE clusters, XCP-ng pools and ESXi
-  hosts, and for LDAP in the LDAP settings. It is off by default because these systems usually
-  start with self-signed certificates. PegaProx logs a security warning while it is off for a
-  Proxmox VE cluster or for LDAP.
+  hosts. It is off by default because these systems usually start with self-signed
+  certificates. LDAP set up since 1.5.0 starts with STARTTLS and certificate verification on,
+  and the CA certificate of an internal CA goes into the LDAP settings. A directory configured
+  before keeps its settings, and the LDAP settings show a note while it runs in plain text or
+  without the check. PegaProx logs a security warning while verification is off for a Proxmox
+  VE cluster or for LDAP, and while LDAP runs in plain text.
 - **SSH host key verification:** Host keys are pinned on first contact and a changed key is
   rejected. A strict mode that also rejects unknown hosts is enabled with
   `PEGAPROX_SSH_STRICT_HOST_KEYS=1`.
@@ -198,8 +217,10 @@ To keep your PegaProx installation secure:
    OS user `pegaprox_admin` on first boot.
 2. **Enable 2FA** for all user accounts, especially administrators, preferably with WebAuthn.
 3. **Use HTTPS** with a valid TLS certificate in production instead of the self-signed one.
-4. **Restrict network access** to the PegaProx web interface (port 5000, and 5001-5002 for the
-   consoles) using firewall rules.
+4. **Restrict network access** to the PegaProx web interface (port 5000, which also serves the
+   consoles) using firewall rules, and to ports 5001-5002 the same way: they still answer
+   consoles for older setups and are open by default. With
+   `PEGAPROX_LEGACY_CONSOLE_PORTS=0` they stay closed.
 5. **Keep PegaProx updated** to the latest version.
 6. **Use a dedicated Proxmox VE user or API token** for each cluster connection instead of
    `root@pam`, with only the privileges PegaProx uses (see
@@ -210,7 +231,7 @@ To keep your PegaProx installation secure:
    cluster. If the cluster was unreachable at that moment, delete the token in Proxmox VE
    (Datacenter → Permissions → API Tokens).
 7. **Enable TLS certificate verification** for cluster and LDAP connections, using a trusted
-   certificate or your own CA.
+   certificate or your own CA (for LDAP, paste that CA certificate into the LDAP settings).
 8. **Enable strict SSH host key checking** (`PEGAPROX_SSH_STRICT_HOST_KEYS=1`) once all nodes
    are known.
 9. **Use full-database encryption** if you need the database encrypted as a whole (an install

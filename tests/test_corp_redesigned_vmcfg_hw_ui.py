@@ -12,7 +12,7 @@ the build before this stage). Skips without Playwright. LW Nov 2026
 """
 import pytest
 
-from test_corp_redesigned_guard_ui import CFG_RAW, _GuardApp, _corp_cluster, _exact
+from test_corp_redesigned_guard_ui import CFG_RAW, _GuardApp, _exact
 from test_corp_redesigned_vmcfg_ui import (BUNDLE, CFG_URL, LAYOUT, PENDING_URL, _CfgServer, _cfg, _hw_input, _no_errors,  # noqa: F401
                                            _open_config, _panel, _review, _rows, _save, _vc_input, browser, firefox, open_app,
                                            playwright)
@@ -225,38 +225,26 @@ def _edit_hardware(page, variant):
 
 
 def test_runtime_the_hardware_save_sends_what_the_classic_form_sends(browser):
-    bodies = {}
-    for layout in ('corporate', LAYOUT):
-        server = _CfgServer(layout=layout, bundle=BUNDLE)
-        app = _GuardApp(browser, server)
-        try:
-            page = app.page
-            if layout == 'corporate':
-                _corp_cluster(page)
-                page.locator('.corp-tree-child', has_text='web01').first.click()
-                page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-                page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-                page.locator('.corp-vm-modal-tab', has_text=_exact('Hardware')).click()
-                page.get_by_text('Sockets').first.wait_for(timeout=8000)
-                _edit_hardware(page, False)
-                page.locator('.corp-vm-modal button', has_text=_exact('Save')).last.click()
-            else:
-                _hw(page)
-                _edit_hardware(page, True)
-                _review(page)
-                page.locator('[data-cr-vc-save]').click()
-            for _ in range(50):
-                if server.puts():
-                    break
-                page.wait_for_timeout(100)
-            bodies[layout] = server.puts()
-            assert not app.errors, (layout, app.errors)
-        finally:
-            app.close()
+    server = _CfgServer(layout=LAYOUT, bundle=BUNDLE)
+    app = _GuardApp(browser, server)
+    try:
+        page = app.page
+        _hw(page)
+        _edit_hardware(page, True)
+        _review(page)
+        page.locator('[data-cr-vc-save]').click()
+        for _ in range(50):
+            if server.puts():
+                break
+            page.wait_for_timeout(100)
+        sent = server.puts()
+        assert not app.errors, app.errors
+    finally:
+        app.close()
+    # what the classic form of classic Corporate sent for the same edit, read from it until 1.6 retired it
     expected = {'cores': 4, 'cpu': 'host,flags=+aes;-pcid;+spec-ctrl', 'vga': 'qxl', 'memory': 16384, 'balloon': 4096, 'numa': 0,
                 'machine': 'pc-q35-8.1,viommu=intel', 'scsihw': 'virtio-scsi-pci'}
-    assert [b[:2] for b in bodies['corporate']] == [('PUT', CFG_URL)] and bodies['corporate'][0][2] == expected, bodies
-    assert [b[:2] for b in bodies[LAYOUT]] == [('PUT', CFG_URL)] and bodies[LAYOUT][0][2] == expected, bodies
+    assert [b[:2] for b in sent] == [('PUT', CFG_URL)] and sent[0][2] == expected, sent
 
 
 def test_runtime_a_flag_has_three_clear_states(open_app):
@@ -470,18 +458,14 @@ def test_runtime_a_technical_parameter_has_its_tooltip(open_app):
     _no_errors(app)
 
 
-def test_runtime_classic_corporate_keeps_its_hardware_tab(browser):
+def test_runtime_an_account_on_classic_corporate_gets_this_hardware_tab(browser):
+    # classic Corporate kept the classic Hardware tab until 1.6 retired it
     server = _CfgServer(layout='corporate', bundle=BUNDLE)
     app = _GuardApp(browser, server)
     try:
         page = app.page
-        _corp_cluster(page)
-        page.locator('.corp-tree-child', has_text='web01').first.click()
-        page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-        page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-        page.locator('.corp-vm-modal-tab', has_text=_exact('Hardware')).click()
-        page.get_by_text('Extra CPU Flags').first.wait_for(timeout=8000)
-        assert page.locator('[data-cr-vc-hw], [data-cr-vc-sec]').count() == 0
+        _hw(page)
+        assert page.locator('[data-cr-vc-hw]').count() == 1
         assert not app.errors, app.errors
     finally:
         app.close()

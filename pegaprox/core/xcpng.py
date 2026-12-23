@@ -23,6 +23,8 @@ from pegaprox.core import ha
 from pegaprox.core import ha_transport
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
+from pegaprox.utils.sanitization import scrub_session_id
 
 # XenAPI is optional - only needed for XCP-ng clusters
 try:
@@ -1195,8 +1197,9 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) from template {tpl_ident}")
 
-            # optionally start
-            if vm_config.get('start'):
+            # optionally start ('false' as text is no start, as on Proxmox VE)
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:
@@ -1388,7 +1391,8 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) via {method}, os_type={os_type}")
 
-            if vm_config.get('start'):
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:
@@ -2638,6 +2642,15 @@ class XcpngManager:
         api = self._api()
         if not api:
             return {'success': False, 'error': 'Not connected'}
+        # MK Nov 2026 - the import url takes the session ref itself, as _rrd_fetch reads it.
+        # It used to be api.xenapi._session, but api is the xenapi proxy already and that
+        # is one more method name on it (<XenAPI._Dispatcher for xenapi._session>), so the
+        # PUT never carried a session
+        with self._session_lock:
+            session_ref = self._session._session if self._session else None
+        if not session_ref:
+            return {'success': False, 'error': 'Not connected'}
+        vdi_ref = None
         try:
             # find the ISO SR
             sr_refs = api.SR.get_by_name_label(storage)
@@ -2652,7 +2665,6 @@ class XcpngManager:
             sr_type = api.SR.get_type(sr_ref)
 
             # for ISO SRs, we use HTTP PUT to the host
-            session_ref = api.xenapi._session
             host_url = f"https://{self.host}"
 
             if sr_type == 'iso' or content_type == 'iso':
@@ -2688,8 +2700,17 @@ class XcpngManager:
             else:
                 return {'success': False, 'error': 'Only ISO upload supported for XCP-ng'}
         except Exception as e:
-            self.logger.error(f"upload_to_storage: {e}")
-            return {'success': False, 'error': str(e)}
+            # MK Nov 2026 - a PUT that fails names its url, and the url carries the pool
+            # session. The route sends this error to the browser as it is.
+            err = scrub_session_id(e)
+            self.logger.error(f"upload_to_storage: {err}")
+            # the VDI made for this upload goes too, as on an answer that is no 2xx
+            if vdi_ref:
+                try:
+                    api.VDI.destroy(vdi_ref)
+                except Exception:
+                    pass
+            return {'success': False, 'error': err}
 
     # ──────────────────────────────────────────
     # RRD metrics - NS Mar 2026
@@ -2722,7 +2743,8 @@ class XcpngManager:
                 return None, None
             root = ET.fromstring(resp.text)
         except Exception as e:
-            self.logger.error(f"_rrd_fetch {path}: {e}")
+            # requests puts the url with its params in the text, session_id first
+            self.logger.error(f"_rrd_fetch {path}: {scrub_session_id(e)}")
             return None, None
 
         meta = root.find('meta')
@@ -3260,9 +3282,10 @@ class XcpngManager:
                 time.sleep(3)
         return None
 
-    def _ssh_exec(self, node_name, cmd, timeout=60):
-        """Run command on XCP-ng host via SSH. Returns (exit_code, stdout, stderr)."""
-        host_ip = self._get_host_ip(node_name)
+    def _ssh_exec(self, node_name, cmd, timeout=60, host_ip=None):
+        """Run command on XCP-ng host via SSH. Returns (exit_code, stdout, stderr).
+        host_ip: an address the caller resolved itself, e.g. with member_node_ip."""
+        host_ip = host_ip or self._get_host_ip(node_name)
         ssh = self._ssh_connect(host_ip)
         if not ssh:
             return -1, '', 'SSH connection failed'
@@ -3583,10 +3606,13 @@ class XcpngManager:
         return {'success': True, 'message': 'Nothing to revert (XCP-ng applies changes immediately)'}
 
     def get_cluster_networks(self):
-        """Cluster-wide network overview with VM assignments."""
+        """Cluster-wide network overview, in the shape PegaProxManager answers it:
+        {'networks': [...]} with one row per pool network. The network record names no
+        host and no guest, so nodes and vms stay empty and the VIF/PIF counts come along.
+        MK Nov 2026 - was a bare list, which every reader of data.networks took as none"""
         api = self._api()
         if not api:
-            return []
+            return {'networks': [], 'storage_assignments': []}
         try:
             result = []
             for net_ref in api.network.get_all():
@@ -3599,14 +3625,16 @@ class XcpngManager:
                     'name': rec.get('name_label', ''),
                     'bridge': rec.get('bridge', ''),
                     'uuid': rec.get('uuid', ''),
+                    'active': 1,
+                    'nodes': [], 'vms': [],
                     'vif_count': vif_count,
                     'pif_count': pif_count,
                     'mtu': int(rec.get('MTU', 1500)),
                 })
-            return result
+            return {'networks': result, 'storage_assignments': []}
         except Exception as e:
             self.logger.error(f"get_cluster_networks: {e}")
-            return []
+            return {'networks': [], 'storage_assignments': []}
 
     # ──────────────────────────────────────────
     # Node reboot / shutdown - XAPI calls
@@ -3717,6 +3745,18 @@ class XcpngManager:
                 # MK Oct 2026 - the rolling update waits for a node only when its task says it
                 # rebooted (#715); without these an XCP-ng host still booting was passed by
                 task.reboot_issued = True
+                # MK Dec 2026 (#1219) - PegaProx sent this reboot: the watcher of the node status is told
+                # how long this update waits for the host, and pages the host as down only after that.
+                # Told before the rolling update says the host reboots, whose webhooks may take a while
+                rolling = getattr(self, '_rolling_update', None) or {}
+                in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                try:
+                    from pegaprox.background.alerts import note_update_reboot
+                    note_update_reboot(self.id, node_name,
+                                      int((rolling.get('reboot_timeout') if in_run else None) or 300))
+                except Exception as alert_error:
+                    self.logger.debug(
+                        f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
                 if (getattr(self, '_rolling_update', None) or {}).get('status') == 'running':
                     try:
                         from pegaprox.background.alerts import emit_rolling_update_reboot_event
@@ -4031,22 +4071,47 @@ chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': "grep -q 'CIS SSH Cryptographic Hardening' /etc/ssh/sshd_config 2>/dev/null && echo OK || echo FAIL",
+            # MK Dec 2026 - what the running sshd uses, as on Proxmox VE (utils/pq_kex.py): the
+            # comment of ours read the same for the old classical list and the one with the hybrids
+            'check': SSHD_CRYPTO_CHECK,
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
-sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
-  -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' /etc/ssh/sshd_config
-cat >> /etc/ssh/sshd_config << 'SSHEOF'
-
+# MK Dec 2026 - the post-quantum hybrids the host's OpenSSH has go in front, only those it lists
+PQ_KEX=''
+for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
+done
+# at the top, ahead of any Include (sshd keeps the first value it reads); made next to the live
+# file, checked with sshd -t, then renamed over it, as on Proxmox VE (core/manager.py)
+NEW=/etc/ssh/sshd_config.pegaprox-new
+rm -f -- "$NEW"
+if { cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
 GSSAPIAuthentication no
 HostbasedAuthentication no
 IgnoreRhosts yes
 SSHEOF
-sshd -t 2>/dev/null && systemctl restart sshd || { cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config; systemctl restart sshd; }
+    printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+    sed -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
+      -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
+      -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
+  } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
+    sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
+  # MK Dec 2026 - as on Proxmox VE: an sshd that does not restart runs the old config while the
+  # file and the check say the new one, so the old file goes back and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
+else
+  rm -f -- "$NEW"
+fi
 echo DONE""",
         },
         'shell_timeout': {
@@ -4197,8 +4262,14 @@ echo DONE""",
         # LW: validate node name against injection
         if not re.match(r'^[a-zA-Z0-9\-_.]+$', node):
             return []
+        # resolved strictly, as for the wipe: the pool host's disks must never be listed
+        # under another node, where Wipe Disk would then erase a disk of that node
+        host_ip = self.member_node_ip(node)
+        if not host_ip:
+            return []
         rc, out, _ = self._ssh_exec(node,
-            "lsblk -J -b -o NAME,SIZE,TYPE,MOUNTPOINT,MODEL,SERIAL,ROTA,TRAN,FSTYPE 2>/dev/null")
+            "lsblk -J -b -o NAME,SIZE,TYPE,MOUNTPOINT,MODEL,SERIAL,ROTA,TRAN,FSTYPE 2>/dev/null",
+            host_ip=host_ip)
         if rc != 0 or not out.strip():
             return []
         try:
@@ -4265,19 +4336,34 @@ echo DONE""",
 
     def init_disk_gpt(self, node, disk, uuid=None):
         """Initialize disk with GPT partition table. DESTRUCTIVE."""
+        # the Disks tab sends the devpath, /dev/<name>, as for the wipe
+        if disk.startswith('/dev/'):
+            disk = disk[len('/dev/'):]
         if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)$', disk):
             return {'success': False, 'error': f'Invalid disk: {disk}'}
+        # sgdisk -Z erases the disk just like wipefs, so the host is resolved as strictly
+        host_ip = self.member_node_ip(node)
+        if not host_ip:
+            return {'success': False, 'error': f'{node} is not a host of this pool, nothing was changed'}
         # NS: sgdisk -Z wipes existing, -o creates fresh GPT
         rc, out, err = self._ssh_exec(node,
-            f"sgdisk -Z /dev/{disk} && sgdisk -o /dev/{disk}", timeout=30)
+            f"sgdisk -Z /dev/{disk} && sgdisk -o /dev/{disk}", timeout=30, host_ip=host_ip)
         if rc == 0:
             return {'success': True, 'message': f'GPT initialized on /dev/{disk}'}
         return {'success': False, 'error': err or 'sgdisk failed'}
 
     def wipe_disk(self, node, disk):
+        # the disk list gives devpath as /dev/<name>, and the Disks tab sends that
+        if disk.startswith('/dev/'):
+            disk = disk[len('/dev/'):]
         if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)$', disk):
             return {'success': False, 'error': f'Invalid disk: {disk}'}
-        rc, _, err = self._ssh_exec(node, f"wipefs -a /dev/{disk}", timeout=30)
+        # _get_host_ip answers the pool address for a name it cannot find; a wipe must not
+        # run there, so the host is resolved strictly, as for the node shell (#1143)
+        host_ip = self.member_node_ip(node)
+        if not host_ip:
+            return {'success': False, 'error': f'{node} is not a host of this pool, nothing was wiped'}
+        rc, _, err = self._ssh_exec(node, f"wipefs -a /dev/{disk}", timeout=30, host_ip=host_ip)
         if rc == 0:
             return {'success': True, 'message': f'/dev/{disk} wiped'}
         return {'success': False, 'error': err or 'wipefs failed'}
@@ -4603,8 +4689,10 @@ echo DONE""",
             self.logger.info(f"Remote migration started: VM {vmid} -> pool {tcfg.name}")
             return {'success': True, 'task': task_id}
         except Exception as e:
-            self.logger.error(f"remote_migrate_vm {vmid}: {e}")
-            return {'success': False, 'error': str(e)}
+            # dest holds the session of the other pool, and the route sends this error on
+            err = scrub_session_id(e)
+            self.logger.error(f"remote_migrate_vm {vmid}: {err}")
+            return {'success': False, 'error': err}
 
     # ──────────────────────────────────────────
     # Additional node info stubs
@@ -4816,6 +4904,21 @@ echo DONE""",
                     'lock_reason': ', '.join(ops.values()) if ops else None}
         except Exception as e:
             return {'success': False, 'error': str(e)}
+
+    def vdi_on_iso_sr(self, uuid):
+        """True when the VDI with this uuid sits on an ISO SR, False when not, None when it
+        cannot be read. MK Nov 2026"""
+        try:
+            # MK Dec 2026 - a disconnect between _api()'s check and its proxy raised past the
+            # caller's refusal; unreadable is None like any other failed read
+            api = self._api()
+            if not api:
+                return None
+            vdi_ref = api.VDI.get_by_uuid(uuid)
+            return api.SR.get_type(api.VDI.get_SR(vdi_ref)) == 'iso'
+        except Exception as e:
+            self.logger.warning(f"vdi_on_iso_sr {uuid}: {e}")
+            return None
 
     def get_iso_list(self, node, storage=None):
         """List ISOs on ISO-type SRs."""
@@ -5341,7 +5444,7 @@ echo DONE""",
         return resources
 
     # API token stubs (XAPI uses sessions, not tokens)
-    def create_api_token(self, token_name=''):
+    def create_api_token(self, token_name='', **kw):
         return None
 
     def delete_api_token(self, token_name=''):

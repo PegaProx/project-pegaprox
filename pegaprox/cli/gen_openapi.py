@@ -13,18 +13,26 @@ What is derived, and therefore trustworthy:
   * the permissions / roles require_auth demands, published as _pp_auth and
     emitted as x-pegaprox-permissions so a generator can reason about scope
 
-What is NOT derived: request and response BODY schemas. Flask does not carry
-them and guessing would be worse than leaving them out, so bodies are described
-as generic JSON objects. Those are filled in per resource group by hand; see
-docs/openapi-schemas.md for which ones are done.
+What is NOT derived: query strings, request and response BODY schemas, and the
+answers beyond the generic ones. Flask does not carry them and guessing would be
+worse than leaving them out, so bodies are described as generic JSON objects.
+Where a route's query, body or answers are pinned down, they are written by hand
+in a module next to the routes (_HAND_WRITTEN) and put on the derived operation
+by build(), so the committed file and the served description carry the same;
+see docs/openapi.md, "Hand-written parts".
 
 Usage:  venv/bin/python -m pegaprox.cli.gen_openapi [-o openapi.json]
 """
 import argparse
+import copy
+import importlib
 import inspect
 import json
+import logging
 import re
 import sys
+
+log = logging.getLogger(__name__)
 
 # A handler without @require_auth is not automatically public: several
 # authenticate inline (the websocket-adjacent ones, webauthn, the session list)
@@ -40,7 +48,12 @@ _INLINE_AUTH = ('_require_session', 'validate_session(', 'validate_api_token(',
                 # #625 - the other PegaProx instance of a standby pair
                 '_peer_or_refuse', 'accept_pairing',
                 # and its witness: the code at pairing, its signature after
-                'accept_witness', 'witness_verdict', 'request_witness')
+                'accept_witness', 'witness_verdict', 'request_witness',
+                # MK Nov 2026 - the joining member of a federation: the pairing
+                # code in the body, spent by the call
+                'accept_join',
+                # and a member's relayed request, upload or live feed (linked mode)
+                'header_verdict', '_peer_prelude')
 
 # ...and those two take that token only, so advertising apiToken/sessionId on them
 # sends an integrator straight into a 403.
@@ -52,6 +65,24 @@ _HA_PEER_AUTH = ('_peer_or_refuse', 'witness_verdict', 'request_witness')
 _HA_PAIRING_AUTH = ('accept_pairing', 'accept_witness')
 # the witness code bundle: the witness's signature, or the open witness code in the body
 _HA_WITNESS_CODE = ('witness_code_ok',)
+
+# MK Nov 2026 - the three-leader federation carries peer routes of its own whose
+# helper carries the same NAME as the standby group's (_peer_or_refuse), but under
+# its own trust: an Ed25519 signature over the federation's SIGN_DOMAIN, checked
+# against the member key the pairing recorded, 403 FED_NOT_MEMBER or FED_CLOCK for
+# a call it refuses (never a 401: no browser session is involved) and 410
+# FED_REMOVED for a member the federation took out. The blueprint tells the two
+# apart where the name cannot - the HA peer routes live in 'ha', the federation's
+# in 'federation'. Advertising haPeer on them sent an integrator at the wrong
+# trust domain.
+_FED_PEER_AUTH = ('_peer_or_refuse',)
+# /api/federation/peer/join runs before any member exists: the one-time pairing
+# code in its body authenticates the call and is spent by it, like the HA pair.
+_FED_PAIRING_AUTH = ('accept_join',)
+# MK Nov 2026 - linked mode: a member's relayed request is signed under a domain of its own,
+# its envelope in a header, and runs as the mirror of an account the sending site homes; no
+# session of this instance is involved
+_FED_RELAY_AUTH = ('header_verdict', '_peer_prelude')
 
 _CONVERTER_TYPES = {
     'int': ('integer', None),
@@ -67,6 +98,16 @@ _CONVERTER_TYPES = {
 # not describable as an OpenAPI operation).
 _SKIP_ENDPOINT = re.compile(r'^(static|.*\.static)$')
 _SKIP_RULE = re.compile(r'^/(static|images|favicon|assets)\b|websocket|/ws/')
+
+# MK Dec 2026 - what the route table cannot say: one module per area, each with a
+# parts() function. A part may set these four keys and nothing else; who may call a
+# route and how it authenticates stays derived, a part cannot overrule the decorator.
+_HAND_WRITTEN = ('pegaprox.api.ocfs2_openapi', 'pegaprox.api.create_openapi',
+                 'pegaprox.api.multi_sdn_adopt_openapi', 'pegaprox.api.cetrafs_openapi')
+_PART_KEYS = {'query': list, 'requestBody': dict, 'responses': dict, 'description': str}
+_QUERY_KEYS = frozenset(('name', 'required', 'schema', 'description'))
+_METHODS = frozenset(('get', 'post', 'put', 'patch', 'delete'))
+_STATUS = re.compile(r'[1-5][0-9][0-9]')
 
 
 def _split_rule(rule):
@@ -187,7 +228,59 @@ def build(app):
                 op['security'] = [{'installToken': []}]
                 op['responses'].pop('401', None)
                 op['responses']['403'] = {'description': 'Unknown, revoked or spent token'}
-            if kind == 'inline' and _uses(fn, _HA_PEER_AUTH) and _uses(fn, _HA_WITNESS_CODE):
+            if kind == 'inline' and tag == 'federation' and _uses(fn, _FED_PAIRING_AUTH):
+                # no session and no peer header: the one-time pairing code in the
+                # body, which no scheme describes
+                op['security'] = []
+                op['responses'].pop('401', None)
+                op['responses']['403'] = {'description': 'Wrong, expired or spent pairing code'}
+                op['responses']['409'] = {'description': 'FED_NO_QUORUM: no majority of the '
+                                                         'federation took the new member in, '
+                                                         'or FED_FULL; the code stays open'}
+            elif kind == 'inline' and tag in ('federation', 'federation_relay') and _uses(fn, _FED_PEER_AUTH):
+                # the federation's own peer scheme, not the standby group's: same
+                # headers, different signature domain and different key material,
+                # checked against the member record. A refusal is a 403 with a code.
+                # The auth kind stays 'inline', as on the HA peer routes; the scheme
+                # says which trust it is
+                op['security'] = [{'federationPeer': []}]
+                op['responses'].pop('401', None)
+                op['responses']['403'] = {'description': 'FED_NOT_MEMBER: not a paired '
+                                                         'federation member, or FED_CLOCK: '
+                                                         'the clocks are too far apart'}
+                op['responses']['410'] = {'description': 'FED_REMOVED: the caller was '
+                                                         'removed from the federation'}
+                op['responses']['503'] = {'description': 'FED_STANDBY: this host is not the '
+                                                         'acting one of its HA group'}
+                if rule.endpoint == 'federation.peer_membership':
+                    op['responses']['409'] = {'description': 'FED_NO_LOCK: the caller holds no '
+                                                             'members lock granted here, or '
+                                                             'FED_VIEW: the change does not '
+                                                             'follow the view held here'}
+                elif rule.endpoint == 'federation.peer_end_taken':
+                    # only the site removed as gone for good is answered; a member is not
+                    op['responses']['403'] = {'description': 'FED_NOT_ENDED: the caller is a '
+                                                             'member, FED_NOT_MEMBER: not a '
+                                                             'federation peer at all, or '
+                                                             'FED_CLOCK: the clocks are too far '
+                                                             'apart'}
+                    op['responses']['409'] = {'description': 'FED_END_MISMATCH: not the end '
+                                                             'record held here'}
+                elif rule.endpoint == 'federation.peer_lease_vote':
+                    op['responses']['409'] = {'description': 'The batch is refused: reason view '
+                                                             '(another member list), member or '
+                                                             'candidate'}
+            elif kind == 'inline' and tag == 'federation_relay' and _uses(fn, _FED_RELAY_AUTH):
+                op['security'] = [{'federationRelay': []}]
+                op['responses'].pop('401', None)
+                op['responses']['403'] = {'description': 'FED_NOT_MEMBER: not a paired '
+                                                         'federation member, or FED_CLOCK: '
+                                                         'the clocks are too far apart'}
+                op['responses']['410'] = {'description': 'FED_REMOVED: the caller was '
+                                                         'removed from the federation'}
+                op['responses']['503'] = {'description': 'FED_STANDBY: this host is not the '
+                                                         'acting one of its HA group'}
+            elif kind == 'inline' and _uses(fn, _HA_PEER_AUTH) and _uses(fn, _HA_WITNESS_CODE):
                 # MK Oct 2026 (#625): or no scheme at all, the open code in the body
                 op['security'] = [{'haPeer': []}, {}]
                 op['responses']['401'] = {'description': 'Not the witness of this group'}
@@ -201,6 +294,13 @@ def build(app):
                 op['security'] = []
                 op['responses'].pop('401', None)
                 op['responses']['403'] = {'description': 'Wrong, expired or spent pairing code'}
+            if tag in ('federation', 'federation_relay') and rule.endpoint not in (
+                    'federation.federation_status', 'federation.federation_switch'):
+                # the federation is switched off by default: off, these
+                # routes answer 404 before anything else (the switch and its status
+                # answer either way)
+                op['responses']['404'] = {'description': 'FED_DISABLED: the federation is '
+                                                         'not enabled on this instance'}
             if auth is not None:
                 if auth['perms'] or auth['roles']:
                     op['responses']['403'] = {'description': 'Insufficient permissions'}
@@ -210,6 +310,7 @@ def build(app):
                     op['x-pegaprox-roles'] = auth['roles']
             _place(app, paths, path, method.lower(), op, rule.endpoint)
     _dedupe_operation_ids(paths)
+    _apply_parts(paths)
     return paths
 
 
@@ -276,6 +377,95 @@ def _dedupe_operation_ids(paths):
             paths[path][method]['operationId'] = f"{base}__{slug}"
 
 
+def _check_part(source, key, part):
+    """ValueError unless `part` is something the generator may put on (path, method)."""
+    where = f'{source}: {key!r}'
+    if not (isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str)
+            and key[0].startswith('/') and key[1] in _METHODS):
+        raise ValueError(f'{where}: a part is keyed by (openapi path, lower-case method)')
+    if not isinstance(part, dict) or not part:
+        raise ValueError(f'{where}: a part is a dict with at least one key')
+    stray = sorted(set(part) - set(_PART_KEYS))
+    if stray:
+        raise ValueError(f"{where}: {', '.join(stray)} is not for a part to set; "
+                         f"only {', '.join(sorted(_PART_KEYS))}")
+    for k, v in part.items():
+        if not isinstance(v, _PART_KEYS[k]):
+            raise ValueError(f'{where}: {k} is a {_PART_KEYS[k].__name__}')
+    # MK Dec 2026 - a parameter needs a schema (OpenAPI wants a schema or a content), and a
+    # name twice in the query is two parameters keyed alike. A path parameter of the same
+    # name is another (name, in) and stays fine
+    names = set()
+    for q in part.get('query', ()):
+        if not isinstance(q, dict) or not isinstance(q.get('name'), str) or set(q) - _QUERY_KEYS \
+                or not isinstance(q.get('schema'), dict):
+            raise ValueError(f'{where}: a query parameter is {{name, required, schema, description}}')
+        if q['name'] in names:
+            raise ValueError(f"{where}: the query parameter {q['name']!r} is there twice")
+        names.add(q['name'])
+    for status, text in part.get('responses', {}).items():
+        if not (isinstance(status, str) and _STATUS.fullmatch(status) and isinstance(text, str) and text):
+            raise ValueError(f'{where}: an answer is "<status>": "<text>", got {status!r}')
+
+
+def hand_written_parts():
+    """{(path, method): part} of every module in _HAND_WRITTEN.
+
+    ValueError for a route two modules describe, or for a part that reaches beyond the
+    query, the body, the answers and the description."""
+    out = {}
+    for name in _HAND_WRITTEN:
+        for key, part in importlib.import_module(name).parts().items():
+            _check_part(name, key, part)
+            if key in out:
+                raise ValueError(f'{name}: {key[1].upper()} {key[0]} is described in another module too')
+            out[key] = part
+    return out
+
+
+def _apply_hand_written(op, part):
+    """Put one part on a derived operation.
+
+    The path parameters stay and the query follows them; the body and the description are
+    replaced; the answers are added to the generated ones, a part's text winning, and
+    sorted by status. Copies throughout, so nothing that reads the document can change the
+    module the part came from."""
+    if 'query' in part:
+        params = [p for p in op.get('parameters', ()) if p.get('in') == 'path']
+        for q in part['query']:
+            params.append({'name': q['name'], 'in': 'query',
+                           **copy.deepcopy({k: v for k, v in q.items() if k != 'name'})})
+        if params:
+            op['parameters'] = params
+        else:
+            op.pop('parameters', None)
+    if 'requestBody' in part:
+        op['requestBody'] = copy.deepcopy(part['requestBody'])
+    if 'responses' in part:
+        answers = dict(op.get('responses', {}))
+        answers.update((status, {'description': text}) for status, text in part['responses'].items())
+        op['responses'] = {status: answers[status] for status in sorted(answers)}
+    if 'description' in part:
+        op['description'] = part['description']
+
+
+def _apply_parts(paths):
+    try:
+        parts = hand_written_parts()
+    except Exception as e:
+        # GET /api/pegaprox/openapi.json builds through here: a broken part costs the
+        # served description its hand-written answers, never the whole document. main()
+        # asks first and refuses to write a file without them.
+        log.error(f"[OPENAPI] hand-written parts left out: {type(e).__name__}: {e}")
+        return
+    for (path, method), part in parts.items():
+        op = paths.get(path, {}).get(method)
+        if op is None:
+            log.warning(f"[OPENAPI] a hand-written part for {method.upper()} {path}, "
+                        f"which no route serves, is left out")
+            continue
+        _apply_hand_written(op, part)
+
 
 def spec(app, version):
     return {
@@ -318,6 +508,30 @@ def spec(app, version):
                                    '<its instance id>:<its own secret> until it has '
                                    'published one.',
                 },
+                'federationPeer': {
+                    'type': 'apiKey', 'in': 'header', 'name': 'X-PegaProx-Peer',
+                    'description': 'Only for members of a federation: the instance id of '
+                                   'the caller, with X-PegaProx-Peer-Ts, -Nonce and -Sig, '
+                                   'an Ed25519 signature over method, path, body digest, '
+                                   'time, nonce and the instance id of the receiver, over '
+                                   "the federation's own signature domain, checked against "
+                                   'the key the agreed member view holds. Every answer '
+                                   'carries X-PegaProx-Fed-Answer, the signature of the '
+                                   'member over the request nonce, the status and the body. '
+                                   'A member the federation removed gets 410 FED_REMOVED, '
+                                   'an HA standby answers 503 FED_STANDBY.',
+                },
+                'federationRelay': {
+                    'type': 'apiKey', 'in': 'header', 'name': 'X-PegaProx-Relay',
+                    'description': 'Only for members of a federation (linked mode): a request '
+                                   'one member relays for an account it homes. The envelope '
+                                   '(method, path, query, the account) in this header, the '
+                                   'body digest in X-PegaProx-Relay-Body and the peer '
+                                   'headers, an Ed25519 signature under the relay domain. '
+                                   'The answer is 200 with the inner status in '
+                                   'X-PegaProx-Relay-Answer and its signature in '
+                                   'X-PegaProx-Relay-Sig.',
+                },
                 'sessionId': {
                     'type': 'apiKey', 'in': 'header', 'name': 'X-Session-ID',
                     'description': 'A session id from POST /api/auth/login. '
@@ -343,7 +557,14 @@ def main(argv=None):
     from pegaprox.constants import PEGAPROX_VERSION
 
     app = create_app()
+    # a broken part stops the run here; build() would only log it and write the file without them
+    hand = hand_written_parts()
     doc = spec(app, PEGAPROX_VERSION)
+    # MK Dec 2026 - and so does a part for a route that is gone: build() leaves it out with a
+    # warning, and the count below said it was in the file
+    stale = sorted(f'{m.upper()} {p}' for p, m in hand if m not in doc['paths'].get(p, {}))
+    if stale:
+        raise ValueError(f"hand-written parts for routes nothing serves: {', '.join(stale[:5])}")
     with open(args.out, 'w', encoding='utf-8') as fh:
         json.dump(doc, fh, indent=2, ensure_ascii=False, sort_keys=False)
         fh.write('\n')
@@ -353,9 +574,9 @@ def main(argv=None):
     from collections import Counter
     kinds = Counter(o.get('x-pegaprox-auth') for p in doc['paths'].values()
                     for o in p.values())
-    print(f"{args.out}: {len(doc['paths'])} Pfade, {ops} Operationen, "
-          f"{gated} mit Rechte-Angabe")
-    print("  Authentifizierung: " + ', '.join(f"{k}={v}" for k, v in sorted(kinds.items())))
+    print(f"{args.out}: {len(doc['paths'])} paths, {ops} operations, "
+          f"{gated} naming a permission or role, {len(hand)} with hand-written parts")
+    print("  authentication: " + ', '.join(f"{k}={v}" for k, v in sorted(kinds.items())))
     return 0
 
 

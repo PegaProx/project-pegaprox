@@ -109,7 +109,8 @@
 
         // the bar under a section being edited: how many changes wait, what they are, Cancel and Save.
         // danger: the Save replaces a file or restarts a service, in the danger style
-        function CrNcEditBar({ id, count, title, saving, canSave, readOnly, danger, note, saveLabel, onCancel, onSave, children }) {
+        // saveProps: data-* attributes for the Save button
+        function CrNcEditBar({ id, count, title, saving, canSave, readOnly, danger, note, saveLabel, onCancel, onSave, saveProps, children }) {
             const { t } = useTranslation();
             return (
                 <div className={`cr-nc-editbar${danger ? ' cr-nc-editbar-danger' : ''}`} data-cr-nc-editbar={id} role="region" aria-label={t('crNcPendingTitle')}>
@@ -123,7 +124,7 @@
                     </div>
                     <div className="cr-nc-editbar-acts">
                         <CrButton onClick={onCancel} disabled={saving} data-cr-nc-cancel={id}>{t('cancel')}</CrButton>
-                        <CrButton variant={danger ? 'danger' : 'primary'} onClick={onSave} disabled={saving || !canSave || readOnly} data-cr-nc-save={id}>
+                        <CrButton variant={danger ? 'danger' : 'primary'} onClick={onSave} disabled={saving || !canSave || readOnly} {...(saveProps || {})} data-cr-nc-save={id}>
                             {saving ? t('crNcSaving') : (saveLabel || t('save'))}
                         </CrButton>
                     </div>

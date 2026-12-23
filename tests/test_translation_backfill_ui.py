@@ -10,6 +10,10 @@ Source checks read web/src/translations.js; the runtime tests drive the built bu
 headless Chromium against the fake server of tests/test_ha_ui.py and skip where Playwright
 is not installed. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -18,8 +22,10 @@ import pytest
 
 from test_ha_ui import CLUSTER, ESXI_READS, SSE_TOKEN, VM, VM_CONFIG, _App, _FakeServer, browser  # noqa: F401
 
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it']
+LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 KEY_LINE = re.compile(r"^ {16}('?)([A-Za-z0-9_.]+)\1\s*:")
 
 # a sample of the backfilled keys from each of the four views
@@ -105,7 +111,7 @@ def test_placeholders_and_markup_survive():
 def test_no_em_dash_in_the_backfill():
     blocks = _blocks()
     for key in SAMPLE:
-        for lang in ('de', 'zh', 'fr', 'es', 'pt', 'ko', 'it'):
+        for lang in ('de', 'zh', 'fr', 'es', 'pt', 'ko', 'it', 'ru'):
             assert '\u2014' not in blocks[lang][key][0], (lang, key)
 
 
@@ -121,7 +127,7 @@ def test_the_tenant_hint_speaks_of_the_role():
     """The hint sits under the tenant of a new user: a tenant role sets it. Portuguese said
     that new clusters go to this tenant, which is a different setting."""
     role = {'de': 'Rolle', 'en': 'role', 'zh': '角色', 'pl': 'roli', 'fr': 'rôle', 'es': 'rol',
-            'pt': 'função', 'ko': '역할', 'it': 'ruolo'}
+            'pt': 'função', 'ko': '역할', 'it': 'ruolo', 'ru': 'рол'}
     blocks = _blocks()
     for lang in LANGS:
         value = blocks[lang]['tenantAutoHint'][0]
@@ -209,6 +215,7 @@ def test_runtime_the_esxi_views_speak_the_language(open_app, lang):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('lang', ['de', 'ko'])
 def test_runtime_apply_is_a_word_in_the_corporate_vm_configuration(open_app, lang):
     """The Corporate configuration modal shows Apply once something changed. It said

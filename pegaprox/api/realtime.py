@@ -4,10 +4,8 @@ PegaProx Realtime API Routes - Layer 6
 WebSocket, SSE, and email test endpoints.
 """
 
-import hmac
 import json
 import logging
-import secrets
 import threading
 import time
 import uuid
@@ -19,7 +17,6 @@ from flask_sock import Sock
 # MK 2026-06-04 (CWE-117 log-injection scanner findings): strip CR/LF/U+2028/9
 # from anything user-controlled before f-stringing into a logger.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
-from pegaprox.models.tasks import ssh_port_of
 from pegaprox.constants import *
 from pegaprox.globals import (
     cluster_managers, vmware_managers,
@@ -35,7 +32,10 @@ from pegaprox.utils.realtime import (
     create_ws_token, validate_ws_token,
     push_immediate_update,
     hold_websocket,
+    fd_budget, _env_count, _leave_request_pool,
+    drop_stream, stream_ended, dropped_streams, STREAM_DROPPED,
 )
+from pegaprox.utils.audit import get_client_ip
 from pegaprox.utils.email import send_email
 from pegaprox.api.helpers import load_server_settings, get_connected_manager
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -255,25 +255,6 @@ def narrow_stream_scope(previous, fresh_allowed):
     return [c for c in previous if c in fresh_allowed]
 
 
-# The SSH console server this process starts (api/vms.py start_ssh_websocket_server) gets
-# this in its environment and sends it back with every validate call. Only that caller is
-# handed the cluster context, and the PVE session ticket in it is one of the cluster's own
-# account - root@pam unless an admin set another, so root on every node. Any other holder
-# of a ws token learns whether the token is good and nothing else. New with every start:
-# the console server is restarted with the app.
-CONSOLE_SERVER_HEADER = 'X-PegaProx-Console-Server'
-_CONSOLE_SERVER_SECRET = secrets.token_urlsafe(32)
-
-
-def console_server_secret():
-    return _CONSOLE_SERVER_SECRET
-
-
-def _from_console_server():
-    sent = request.headers.get(CONSOLE_SERVER_HEADER) or ''
-    return hmac.compare_digest(sent.encode(), _CONSOLE_SERVER_SECRET.encode())
-
-
 def _floor_by_token_role(user, token_role):
     """Cap a stored user record at the role its ws/API token was issued with, so a token can
     never out-rank itself through its owner's account. Mirrors build_authz_user / the inline
@@ -291,24 +272,92 @@ def _floor_by_token_role(user, token_role):
 
 # how often an open SSE stream re-reads its own account. One indexed read per client.
 SSE_REAUTHZ_INTERVAL = 30
+# a stream's selection of other sites' clusters and its feeds change together
+_fed_watch_lock = threading.Lock()
 
 # sec (audit): an SSE stream is an open response, so it holds a request-pool slot for as long
 # as it lives — the #777 idle-connection reaper cannot touch it, because it is not idle. There
 # was no bound at all, so any authenticated account could open streams until the pool was gone
 # and the whole UI stopped answering. Generous enough for a wall of browser tabs; the oldest
-# stream of the same account is superseded rather than the new one refused, so a reconnect
+# stream of the same session is superseded rather than the new one refused, so a reconnect
 # (which the frontend does on its own watchdog) never locks the user out of their own session.
-MAX_SSE_STREAMS_PER_USER = 20
+MAX_SSE_STREAMS_PER_SESSION = 20
+# MK Nov 2026 - per session, it was per account: one account may be several people (a shared
+# admin), and the account's oldest stream was a colleague's, whose dashboard reconnected a
+# second later and superseded the next one. The account has a cap of its own over all its
+# sessions, past which a session without a stream is refused (429, the dashboard retries
+# with its backoff) rather than somebody else's stream dropped.
+MAX_SSE_STREAMS_PER_USER = _env_count('PEGAPROX_MAX_SSE_STREAMS_PER_USER', 100)
+# MK Nov 2026 - and the instance's. A stream leaves the request pool once it starts, as a
+# console does (utils/realtime.py), so the pool no longer bounds how many are open: one
+# descriptor each, an eighth of the limit by default. Past it a new stream is refused with
+# a 503, which the dashboard's EventSource retries with its backoff; nobody else's stream
+# is dropped for it. A session that holds one replaces its own oldest instead, as with
+# consoles: the dashboard reconnects every five minutes with a fresh token, and the stream
+# it just closed is still registered until its next frame finds the socket gone.
+MAX_SSE_STREAMS = _env_count('PEGAPROX_MAX_SSE_STREAMS', fd_budget(8))
 
 
-def _supersede_oldest_streams(username):
-    """Drop this user's oldest streams once they are over the cap. Call with sse_clients_lock
-    held; the generators notice they were dropped and close on their next frame."""
+def _streams_full(username):
+    """'account' when `username` holds MAX_SSE_STREAMS_PER_USER browser streams, 'instance'
+    when the instance holds MAX_SSE_STREAMS streams, else None. Call with sse_clients_lock
+    held."""
+    mine = sum(1 for c in sse_clients.values()
+               if c.get('user') == username and not c.get('fed_stream'))
+    if mine >= MAX_SSE_STREAMS_PER_USER:
+        return 'account'
+    if len(sse_clients) >= MAX_SSE_STREAMS:
+        return 'instance'
+    return None
+
+
+def _no_room_for_stream(username, sid):
+    """What refuses a new stream of this session (_streams_full), or None. Nothing does
+    while the session holds a browser stream of its own: it replaces that one. Call with
+    sse_clients_lock held."""
+    # MK Nov 2026 - the one it replaces keeps its connection until its generator is done
+    # (utils/realtime.py drop_stream), so replacing is no way past the caps: those dropped
+    # and not ended yet count, and a session's worth of them over the cap refuses even
+    # a reconnect
+    lingering = dropped_streams(username)
+    if lingering:
+        mine = sum(1 for c in sse_clients.values()
+                   if c.get('user') == username and not c.get('fed_stream'))
+        if mine + lingering >= MAX_SSE_STREAMS_PER_USER + MAX_SSE_STREAMS_PER_SESSION:
+            return 'account'
+    if dropped_streams() and \
+            len(sse_clients) + dropped_streams() >= MAX_SSE_STREAMS + MAX_SSE_STREAMS_PER_SESSION:
+        return 'instance'
+    if any(c.get('user') == username and c.get('sid') == sid and not c.get('fed_stream')
+           for c in sse_clients.values()):
+        return None
+    return _streams_full(username)
+
+
+def _supersede_oldest_streams(username, sid=None, make_room=False):
+    """Drop this session's oldest streams once they are over the cap, never another
+    session's. make_room: the account or the instance is full, so the oldest of the
+    session's browser streams goes in any case. Call with sse_clients_lock held; the
+    generators notice they were dropped and close on their next frame."""
     mine = sorted(((c.get('connected_at', ''), cid) for cid, c in sse_clients.items()
-                   if c.get('user') == username))
-    for _, cid in mine[:max(0, len(mine) - MAX_SSE_STREAMS_PER_USER + 1)]:
-        sse_clients.pop(cid, None)
-        logging.info(f"[SSE] superseded stream {cid} — '{_sl(username)}' over the per-user cap")
+                   if c.get('user') == username and c.get('sid') == sid))
+    going = mine[:max(0, len(mine) - MAX_SSE_STREAMS_PER_SESSION + 1)]
+    if make_room and not going:
+        # never a feed of another site (core/federation_stream.py), which no cap here refuses
+        going = [m for m in mine if not sse_clients[m[1]].get('fed_stream')][:1]
+    for _, cid in going:
+        drop_stream(cid)
+        logging.info(f"[SSE] superseded stream {cid} - a session of '{_sl(username)}' over its "
+                     "cap, or the account or the instance full")
+
+
+def _release_db():
+    """Close this greenlet's database connection, a stream's between two of its reads."""
+    from pegaprox.core.db import get_db
+    try:
+        get_db().release_connection()
+    except Exception:
+        logging.debug("[SSE] could not release the database connection", exc_info=True)
 
 
 def _stream_identity(username):
@@ -323,7 +372,10 @@ def _stream_identity(username):
         stored = get_db().get_user(username)
     except Exception:
         stored = None
-    if not stored:
+    from pegaprox.utils.auth import mirror_switched_off
+    if not stored or mirror_switched_off(stored):
+        # a federation mirror with the federation off here signs in nowhere: the stream
+        # closes as it does for an account that is gone
         return None
     u = dict(stored)
     u['username'] = username
@@ -378,8 +430,9 @@ def get_ws_token():
 
 @bp.route('/api/ws/token/validate')
 def validate_ws_token_api():
-    """Validate a WS token - called by standalone VNC/SSH servers
-    MK: internal endpoint, consumes the token (single-use)
+    """Validate a WS token. MK: consumes the token (single-use). It was the console
+    servers' check on port+1/+2; MK Nov 2026 those are gone, the console sockets check
+    their tokens in this process, and nothing in PegaProx calls this any more.
 
     MK May 2026 (CodeAnt CWE-285) - if the caller passes ?cluster_id=<id>, also
     verify the token's user has access to that cluster. Closes the cross-cluster
@@ -387,8 +440,7 @@ def validate_ws_token_api():
     and trust the token alone to gate it. cluster_id is OPTIONAL for back-compat
     (the VNC paths in vms.py / VM-level shells call without it today).
     """
-    # #625 - only the console servers ask here: the node shell and the VM terminal of
-    # the SSH server. A standby opens neither, whatever the token says.
+    # #625 - a console token on a standby opens no console, whatever it says
     from pegaprox.api.ha import standby_console_refusal
     refused = standby_console_refusal()
     if refused:
@@ -410,12 +462,12 @@ def validate_ws_token_api():
         _acct = _gdb().get_user(data.get('user'))
     except Exception:
         _acct = None
-    if _acct is not None and not _acct.get('enabled', True):
+    from pegaprox.utils.auth import mirror_switched_off
+    if _acct is not None and (not _acct.get('enabled', True) or mirror_switched_off(_acct)):
         logging.warning(f"[WS-TOKEN] user '{_sl(data.get('user'))}' is disabled")
         return jsonify({'error': 'Account disabled', 'code': 'ACCOUNT_DISABLED'}), 401
 
     requested_cluster = (request.args.get('cluster_id') or '').strip()
-    cluster_context = None
     if requested_cluster:
         try:
             from pegaprox.utils.auth import resolve_authz_user
@@ -444,10 +496,17 @@ def validate_ws_token_api():
             allowed = get_user_clusters(user)
             access_ok = allowed is None or requested_cluster in allowed
             if not access_ok:
-                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access)
+                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access), the rows naming
+                # one of the account's directory groups included
+                from pegaprox.utils.rbac import acl_group_keys_for
                 cluster_acls = load_vm_acls().get(requested_cluster, {}) or {}
+                try:
+                    _gkeys = acl_group_keys_for(cluster_acls.values(), data['user'], user.get('groups', []))
+                except Exception as _ge:
+                    logging.error(f"[WS-TOKEN] directory groups of '{_sl(data['user'])}' unread: {_ge}")
+                    _gkeys = frozenset()
                 for _vmid, acl in cluster_acls.items():
-                    if acl_grants_user(acl, data['user']):
+                    if acl_grants_user(acl, data['user'], _gkeys):
                         access_ok = True
                         break
             if not access_ok:
@@ -465,11 +524,8 @@ def validate_ws_token_api():
                 logging.warning(f"[WS-TOKEN] user '{_sl(data['user'])}' has no access to cluster '{_sl(requested_cluster)}'")
                 return jsonify({'error': 'Access denied to this cluster'}), 403
 
-            # NS Aug 2026 (Aikido pentest) — the standalone SSH shell server (mainPort+2) calls
-            # this with &shell=node. Unlike the in-process node_shell_websocket_proxy (vms.py),
-            # this validate path never checked node.shell, so a user with mere cluster access
-            # could open a root node shell. Enforce node.shell here. The VM termproxy path does
-            # NOT send shell=node (it's a guest console gated separately), so it's unaffected.
+            # NS Aug 2026 (Aikido pentest) - &shell=node asks for a node shell: node.shell,
+            # as the node shell socket (vms.py node_shell_websocket_proxy) asks it.
             if (request.args.get('shell') or '') == 'node':
                 from pegaprox.utils.rbac import has_permission
                 if not has_permission(user, 'node.shell'):
@@ -477,91 +533,27 @@ def validate_ws_token_api():
                     return jsonify({'error': 'node.shell permission required'}), 403
                 # a root shell on a node is as whole-cluster as it gets: a caller who
                 # reaches this cluster only through a VM ACL or a pool grant gets none,
-                # the same answer /api/internal/cluster-creds gives (require_unconfined)
+                # the same answer the node shell socket gives
                 from pegaprox.api.helpers import caller_is_scoped
                 if caller_is_scoped({**user, 'username': data['user']}, requested_cluster):
                     logging.warning(f"[WS-TOKEN] user '{_sl(data['user'])}' is confined on '{_sl(requested_cluster)}', no node shell")
                     return jsonify({'error': 'Access denied: this action affects the whole cluster'}), 403
-                # MK Nov 2026 - and none on a cluster with SSH switched off. Answered here,
-                # not by the SSH server: without this answer it gets no node address
+                # MK Nov 2026 - and none on a cluster with SSH switched off
                 from pegaprox.api.helpers import node_shell_refusal
                 from pegaprox.globals import cluster_managers
                 why = node_shell_refusal(cluster_managers.get(requested_cluster))
                 if why:
                     return jsonify({'code': 'SSH_DISABLED', 'error': why}), 409
 
-            # MK May 2026 - lightweight cluster context for the SSH/VNC proxy.
-            # We intentionally do NOT call mgr._get_node_ip() here: that has a
-            # network-probing first-call path (up to ~15s) which would hang the
-            # validate endpoint when this same Flask process is busy. The proxy
-            # gets the cluster's primary host + any fallback_hosts already known
-            # from the DB. Multi-node clusters where the frontend prefetched a
-            # per-node IP that isn't in this set will need to re-resolve through
-            # the normal cluster-creds endpoint with a session cookie.
-            # MK Oct 2026 (#1143) - except for a node shell: it has to land on the node it
-            # was opened for, and without that node's address the SSH server put it on the
-            # primary host, which is another node. Its call waits long enough for the probe.
-            try:
-                from pegaprox.globals import cluster_managers
-                mgr = cluster_managers.get(requested_cluster)
-                # only for our own console server, see CONSOLE_SERVER_HEADER
-                if mgr is not None and _from_console_server():
-                    cluster_host = getattr(mgr, 'host', None)
-                    cfg = getattr(mgr, 'config', None)
-                    node_ips = {}
-                    # Include fallback_hosts from the DB — those were discovered by
-                    # the manager at connect time and persist across restarts. Cheap.
-                    fb = getattr(cfg, 'fallback_hosts', None) or []
-                    for i, host in enumerate(fb):
-                        if host:
-                            node_ips[f'_fallback_{i}'] = host
-                    if (request.args.get('shell') or '') == 'node':
-                        from pegaprox.api.helpers import node_shell_address
-                        shell_node = request.args.get('node') or ''
-                        shell_ip = node_shell_address(mgr, shell_node)
-                        if shell_ip:
-                            node_ips[shell_node] = shell_ip
-                    cluster_context = {
-                        'host': cluster_host,
-                        'node_ips': node_ips,
-                        'ssh_port': getattr(cfg, 'ssh_port', 22) or 22,
-                        # Per-node SSH ports, for the nodes that have their own. Both
-                        # context sources have to carry it or a shell works on one flow
-                        # and not the other.
-                        'node_ports': {n: ssh_port_of(cfg, n, ip) for n, ip in node_ips.items()
-                                       if not n.startswith('_')},
-                        # MK Sep 2026 (#956) - the termproxy's PVE upgrade port. Both context
-                        # sources have to carry it or the bug survives on one of the two flows.
-                        'api_port': int(getattr(mgr, 'api_port', 8006) or 8006),
-                        # NS Aug 2026 (AI-pentest) — carry the per-cluster TLS-verify flag to the
-                        # termproxy WS subprocess. Without it the consumer defaults verify_pve_tls to
-                        # False and pins CERT_NONE even when the admin enabled ssl_verification, so a
-                        # MitM between PegaProx and PVE could intercept the console + its auth ticket.
-                        'verify_pve_tls': bool(getattr(mgr, '_ssl_verify', False)),
-                    }
-                    # NS 2026-06-05 (C-1): hand the PVE session cookie to the WS
-                    # subprocess server-side (it used to come from the browser).
-                    # Mint fresh; None for token-only clusters. termproxy is the
-                    # only consumer — VNC/SSH ignore it.
-                    try:
-                        _tk = mgr.mint_console_auth_ticket()
-                        if _tk:
-                            cluster_context['pve_auth_ticket'] = _tk
-                    except Exception:
-                        pass
-            except Exception as e:
-                logging.debug(f"[WS-TOKEN] cluster-context build soft-fail: {e}")
         except Exception as e:
             logging.error(f"[WS-TOKEN] cluster-access check failed: {e}")
             # fail closed
             return jsonify({'error': 'Authorization check failed'}), 500
 
     from pegaprox.core import ha
-    # #625 - a standby holds the leader's known_hosts: the SSH server pins nothing new there
+    # #625 - a standby holds the leader's known_hosts and pins no new host key (ssh_security)
     resp = {'valid': True, 'user': data['user'], 'role': data['role'],
             'known_hosts_only': ha.is_standby()}
-    if cluster_context is not None:
-        resp['cluster_context'] = cluster_context
     return jsonify(resp)
 
 
@@ -592,10 +584,25 @@ def sse_updates():
             _bound = {'sid': token_data.get('sid'), 'token_id': token_data.get('token_id')}
             auth_method = 'token'
 
+    # MK Dec 2026 - the token is reused for its whole TTL, and revoking the API token it was
+    # minted with dropped none of them: streams kept opening on it, each one fed until its
+    # first re-check below. The API token has to stand when a stream opens too. A session's
+    # SSE tokens go with the session (end_session_channels).
+    if user and _bound.get('token_id') is not None and not _bound.get('sid') \
+            and _credential_alive(_bound) is not True:
+        logging.info(f"[SSE] refused a stream of '{_sl(user)}' - the API token its token was "
+                     "minted with is revoked, expired or cannot be read")
+        user = None
     # NS Mar 2026 - removed session_id fallback, token-only auth for SSE
     if not user:
         return jsonify({'error': 'Authentication required. Provide a valid SSE token.',
                         'code': 'INVALID_TOKEN'}), 401
+
+    # MK Nov 2026 - Flask answers HEAD on this route too, and Werkzeug sends no body for one:
+    # generate() never ran, so the stream registered below was never let go of and kept one
+    # of MAX_SSE_STREAMS until a restart. A HEAD gets the headers and no stream.
+    if request.method == 'HEAD':
+        return Response(mimetype='text/event-stream', headers={'Cache-Control': 'no-cache'})
 
     client_id = str(uuid.uuid4())
     message_queue = queue_module.Queue(maxsize=100)
@@ -603,6 +610,11 @@ def sse_updates():
     # Get cluster subscription from query params
     clusters_param = request.args.get('clusters')
     requested_clusters = clusters_param.split(',') if clusters_param else None
+    # MK Nov 2026 - linked mode: the clusters of another site stream from there
+    # (core/federation_stream.py), and the scope below is this instance's own
+    from pegaprox.core import federation as _fed, federation_stream
+    requested_clusters, remote_clusters = (federation_stream.split_wanted(requested_clusters)
+                                           if _fed.enabled() else (requested_clusters, []))
 
     # MK: only let users subscribe to clusters they have access to
     if requested_clusters:
@@ -615,6 +627,9 @@ def sse_updates():
             if not subscribed_clusters:
                 logging.warning(f"[SSE] User {user} tried to subscribe to unauthorized clusters")
                 subscribed_clusters = allowed_clusters
+    elif remote_clusters:
+        # only other sites' clusters: none of this instance's
+        subscribed_clusters = []
     else:
         subscribed_clusters = allowed_clusters
 
@@ -651,8 +666,22 @@ def sse_updates():
     if not acts_as_admin(_ident or {}):
         _is_admin = False
 
+    _client_ip = get_client_ip()
     with sse_clients_lock:
-        _supersede_oldest_streams(user)
+        full = _no_room_for_stream(user, _bound.get('sid'))
+        if full == 'account':
+            logging.warning(f"[SSE] refused a stream of '{_sl(user)}' - the account holds "
+                            f"{MAX_SSE_STREAMS_PER_USER} (PEGAPROX_MAX_SSE_STREAMS_PER_USER)")
+            return jsonify({'error': 'This account holds as many live streams as it may, '
+                                     'the dashboard tries again shortly',
+                            'code': 'SSE_ACCOUNT_FULL'}), 429, {'Retry-After': '30'}
+        if full:
+            logging.warning(f"[SSE] refused a stream of '{_sl(user)}' - {MAX_SSE_STREAMS} are "
+                            "open on this instance (PEGAPROX_MAX_SSE_STREAMS)")
+            return jsonify({'error': 'This instance holds as many live streams as it takes, '
+                                     'the dashboard tries again shortly',
+                            'code': 'SSE_FULL'}), 503, {'Retry-After': '10'}
+        _supersede_oldest_streams(user, _bound.get('sid'), make_room=bool(_streams_full(user)))
         sse_clients[client_id] = {
             'queue': message_queue,
             'user': user,
@@ -667,13 +696,51 @@ def sse_updates():
             'auth_method': auth_method,
             # what it was opened under: ending that ends this stream (end_session_channels)
             'sid': _bound.get('sid'),
+            'remote': list(remote_clusters),
+            # what the feeds of other sites run as, also after a change of selection
+            'fed_cred': {'sid': _bound.get('sid'), 'token_id': _bound.get('token_id'),
+                         'token_role': _token_role, 'ip': _client_ip},
         }
+    if _fed.enabled() and remote_clusters:
+        _fed_principal = federation_stream.principal_for(
+            user, _bound.get('sid'), _bound.get('token_id'), _token_role, _client_ip)
+        if _fed_principal:
+            # MK Nov 2026 - under the lock of the subscription update and with the selection
+            # as it stands now: a change sent while the principal was looked up must not
+            # get the feeds of this older selection back
+            with _fed_watch_lock:
+                with sse_clients_lock:
+                    _now_remote = list((sse_clients.get(client_id) or {}).get('remote') or [])
+                if _now_remote:
+                    federation_stream.watch(client_id, _now_remote, _fed_principal)
+                else:
+                    federation_stream.unwatch(client_id)
 
     logging.info(f"[SSE] Client connected: {client_id} (user: {user}, auth: {auth_method}) - Total: {len(sse_clients)}")
+
+    # once, from generate()'s finally or from the response's close, whichever comes first: a
+    # generator closed before it started skips its finally, and the stream stayed registered
+    _registered = [True]
+
+    def _let_go():
+        if not _registered:
+            return
+        _registered.clear()
+        with sse_clients_lock:
+            stream_ended(client_id)
+        federation_stream.unwatch(client_id)
+        logging.info(f"[SSE] Client disconnected: {client_id} - Remaining clients: {len(sse_clients)}")
 
     def generate():
         _next_authz = time.monotonic() + SSE_REAUTHZ_INTERVAL
         _authz_misses = 0
+        # MK Nov 2026 - out of the request pool from the first frame on: the stream holds its
+        # connection for hours. Here and not in the view, so only an answer that really
+        # streams leaves, the one that says Connection: close below.
+        _leave_request_pool()
+        # and the database connection the view opened: two descriptors and a page cache
+        # for as long as the stream lives, which reads the database every 30 s
+        _release_db()
         try:
             # Send initial connected message
             yield f"data: {json.dumps({'type': 'connected', 'client_id': client_id})}\n\n"
@@ -682,7 +749,12 @@ def sse_updates():
                 try:
                     # Wait for message with timeout
                     message = message_queue.get(timeout=30)
-                    yield f"data: {message}\n\n"
+                    if message is not STREAM_DROPPED:
+                        # a frame of the broadcast brings the bytes every stream writes for
+                        # it (utils/realtime.py SSEFrame), what another site's feed hands
+                        # in does not
+                        wire = getattr(message, 'wire', None)
+                        yield wire if wire is not None else f"data: {message}\n\n"
                 except queue_module.Empty:
                     # Send keepalive
                     yield f": keepalive\n\n"
@@ -757,6 +829,7 @@ def sse_updates():
                         logging.error(f"[SSE] cannot refresh cluster scope for "
                                       f"'{_sl(user)}': {_ce}")
                         _fresh_allowed = []          # unknown -> narrow, never widen
+                    _remote_left, _here_empty = False, False
                     with sse_clients_lock:
                         _ci = sse_clients.get(client_id)
                         if _ci is not None:
@@ -769,22 +842,48 @@ def sse_updates():
                                 logging.info(f"[SSE] '{_sl(user)}' lost access to "
                                              f"{len(_lost)} cluster(s) - stream narrowed")
                                 _ci['clusters'] = _now_allowed
-                            if _now_allowed is not None and not _now_allowed:
+                            if _now_allowed is not None and not _now_allowed \
+                                    and not _ci.get('remote'):
                                 logging.info(f"[SSE] closing stream for '{_sl(user)}' - "
                                              f"no cluster left in scope")
                                 return
+                            _remote_left = bool(_ci.get('remote'))
+                            _here_empty = _now_allowed is not None and not _now_allowed
+                    # MK Nov 2026 - the other sites' feeds: a relayed call asks for its
+                    # principal each time, a feed only when it connects. Asked again on this
+                    # tick, so a session whose home took its assertion back stops getting
+                    # their frames now, not when the leading site sees the assertion run out
+                    if _remote_left and _fed.enabled() and federation_stream.principal_for(
+                            user, _bound.get('sid'), _bound.get('token_id'), _token_role,
+                            _client_ip) is None:
+                        logging.info(f"[SSE] '{_sl(user)}' may no longer work on other "
+                                     f"sites' clusters - their feeds stopped")
+                        # MK Nov 2026 - selection and feeds go under the subscription lock
+                        # here too, and what is left of this site is read under it: an
+                        # update landing between the unwatch and the cleared selection
+                        # left its feeds running for a stream that showed no remote id
+                        with _fed_watch_lock:
+                            with sse_clients_lock:
+                                _ci = sse_clients.get(client_id)
+                                if _ci is not None:
+                                    _ci['remote'] = []
+                                    _here_empty = (_ci.get('clusters') is not None
+                                                   and not _ci.get('clusters'))
+                            federation_stream.unwatch(client_id)
+                        if _here_empty:
+                            return
+                    _release_db()
         except GeneratorExit:
             pass
         finally:
-            with sse_clients_lock:
-                if client_id in sse_clients:
-                    del sse_clients[client_id]
-            logging.info(f"[SSE] Client disconnected: {client_id} - Remaining clients: {len(sse_clients)}")
+            _let_go()
 
     response = Response(generate(), mimetype='text/event-stream')
+    response.call_on_close(_let_go)
     response.headers['Cache-Control'] = 'no-cache'
     response.headers['X-Accel-Buffering'] = 'no'
-    response.headers['Connection'] = 'keep-alive'
+    # the greenlet that left the pool serves no further request on this connection
+    response.headers['Connection'] = 'close'
     return response
 
 
@@ -810,6 +909,10 @@ def update_sse_subscription():
     if user_data is None:
         return jsonify({'error': 'Unauthorized', 'code': 'AUTH_REQUIRED'}), 401
     allowed = get_user_clusters(user_data)  # None = admin
+    # linked mode: another site's clusters stream from there
+    from pegaprox.core import federation as _fed, federation_stream
+    requested, remote = (federation_stream.split_wanted(requested) if _fed.enabled()
+                         else (requested, []))
 
     # filter requested against allowed
     if requested and len(requested) > 0:
@@ -818,6 +921,8 @@ def update_sse_subscription():
             new_sub = filtered if filtered else allowed
         else:
             new_sub = requested  # admin sees all
+    elif remote:
+        new_sub = []
     else:
         new_sub = allowed  # None = everything user can see
 
@@ -831,6 +936,24 @@ def update_sse_subscription():
             return jsonify({'error': 'Unauthorized'}), 403
         old_sub = client.get('clusters')
         client['clusters'] = new_sub
+        client['remote'] = list(remote)
+        cred = dict(client.get('fed_cred') or {})
+    # MK Nov 2026 - the feeds run as the credential the stream was opened with, not as
+    # whichever credential of the same account sent this
+    _fed_principal = None
+    if _fed.enabled() and remote and cred:
+        _fed_principal = federation_stream.principal_for(
+            username, cred.get('sid'), cred.get('token_id'), cred.get('token_role'),
+            cred.get('ip'))
+    # the selection as it stands and its feeds in one step: of two of these at once, the
+    # older must not bring its feeds back after the newer
+    with _fed_watch_lock:
+        with sse_clients_lock:
+            now = list((sse_clients.get(client_id) or {}).get('remote') or [])
+        if _fed.enabled() and _fed_principal and now:
+            federation_stream.watch(client_id, now, _fed_principal)
+        else:
+            federation_stream.unwatch(client_id)
 
     # R2 (regression fix): the IP/disk refresh loop is gated on watched-clusters
     # and only re-runs ~every 40s, so a freshly-selected cluster would show stale
@@ -859,6 +982,11 @@ def test_smtp():
 
     NS: Uses the same send_email function for consistency
     """
+    # MK Dec 2026 - the mail server of the whole installation, as the settings form is
+    from pegaprox.api.settings import _refuse_confined_settings
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     test_email = data.get('email', '')
 
@@ -871,7 +999,8 @@ def test_smtp():
     saved_settings = load_server_settings()
 
     # Build SMTP settings from request or use saved
-    smtp_host = data.get('smtp_host', '')
+    # MK Nov 2026 - read as text, a null as no host (a number or a list had no .strip())
+    smtp_host = str(data.get('smtp_host') or '')
 
     if smtp_host:
         # Use provided settings for testing (before save)
@@ -881,8 +1010,12 @@ def test_smtp():
             # NS Aug 2026 (Aikido pentest) — only reuse the saved SMTP password when the test host
             # matches the saved host; otherwise a settings admin could point the stored credential
             # at an attacker-controlled MX = credential exfil. A different host needs its own password.
-            if smtp_host != (saved_settings.get('smtp_host') or ''):
-                return jsonify({'error': 'A password is required to test a host other than the saved one'}), 400
+            # MK Nov 2026 - and its port, like the save does
+            from pegaprox.api.settings import _port_of
+            if smtp_host.strip().lower().rstrip('.') != str(saved_settings.get('smtp_host') or '').strip().lower().rstrip('.') \
+                    or _port_of(data.get('smtp_port'), 587) != _port_of(saved_settings.get('smtp_port'), 587):
+                return jsonify({'error': 'A password is required to test a host other than the saved one',
+                                'code': 'CREDENTIAL_REQUIRED'}), 400
             # Use saved password - NS: Feb 2026: now encrypted in DB, must decrypt
             raw_password = saved_settings.get('smtp_password', '')
             try:
@@ -926,6 +1059,11 @@ def test_smtp():
         smtp_settings=smtp_settings
     )
 
+    # MK Dec 2026 - it sends mail with the stored login to an address of the caller's choice
+    from pegaprox.utils.audit import log_audit
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.smtp_test',
+              f"Test email to {test_email} via {smtp_host or 'the saved server'}: "
+              f"{'sent' if success else 'failed'}", ip_address=get_client_ip())
     if success:
         return jsonify({'success': True, 'message': f'Test email sent to {test_email}'})
     else:

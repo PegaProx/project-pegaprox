@@ -14,6 +14,10 @@ server in Asia/Kolkata, the browser in America/New_York. They skip where Playwri
 not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -200,7 +204,7 @@ def _open_reports(app):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 @pytest.mark.parametrize('twelve', [False, True])
 def test_runtime_the_report_charts_read_in_browser_time(open_app, report, layout, twelve):
     stamps, body = report
@@ -221,7 +225,7 @@ TIME = {'hour': '2-digit', 'minute': '2-digit', 'second': '2-digit', 'hour12': F
 DATE_TIME = dict(TIME, year='numeric', month='2-digit', day='2-digit')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_cve_scan_says_its_time_in_browser_time(open_app, server_tz, api, seed, layout):  # noqa: F811
     admin, m = _admin(api, seed)
     m.is_connected = True

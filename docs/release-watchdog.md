@@ -31,10 +31,23 @@ between runs.
 | rulesets | one of the three rulesets is gone, not active, or its rules, conditions or bypass actors differ, or it was edited after the baseline was taken |
 | workflow-runs | a run of a workflow the baseline does not know; a publisher run started by someone outside the team, from another repository, or on a commit that is on neither `main` nor `Testing`; a run of a known workflow from a side branch that changed that workflow file |
 | update-manifest | `version.json` on `main`, on `Testing`, on updates.pegaprox.com or at any head `main` or `Testing` had in the window sends the updater to an archive or a mirror that is not ours, carries an unknown URL, or lists an odd path in `update_files` |
-| environments | `apt-signing` or `github-pages` deploys from anything but `main` and `v*`, or Pages no longer serves apt.pegaprox.com |
+| environments | `apt-signing` or `github-pages` deploys from anything but `main` and `v*`, `mirror` (the update mirror's zone password) from anything but `main`, one of them is gone, or Pages no longer serves apt.pegaprox.com |
 
 Runs of a fork's pull request are only noted: GitHub gives them a read-only token and no
 secrets, and anyone can open one, so they must not be able to freeze publishing.
+
+For workflow-files a push or a merge is looked at when its compare (the change from the old
+head to the new one as a whole) shows a guarded path, or more files than the 300 the compare
+lists. A push that changes a guarded file and changes it back shows none and is not looked
+at, and a merge into `main` whose commit came from Testing counts as looked at on Testing.
+Of a push that is looked at, every commit is listed, 100 a page through the compare API, up
+to 3000. The list carries each author, so a commit is read on its own (for its files) only
+when its author is not in `allowed_authors`, or every one of them when the pusher is not in
+`watchdog_maintainers`. That is at most 200 commits a run; once fewer than 500 API calls are
+left, no further page (of the commit list or of the files of a commit) and no further commit
+is read. What that leaves out is not checked. A merge of 137 commits whose authors are all
+in `allowed_authors` costs two calls when a watchdog maintainer merges it; merged by anyone
+else of the team, each of the 137 is read as well.
 
 What it cannot read is listed as **not checked**, with the reason, and never counts as
 passed. Most of it fails the run (red, exit 2, no freeze), so the next run covers that time
@@ -51,7 +64,7 @@ data shaped to break a check does not switch it off.
 `watchdog.yml` pins the sha256 of `watchdog.py` and `baseline.json`. Any token that can push
 can change those two files; changing `watchdog.yml` needs the workflow scope. If the files
 on `main` do not match, the run does not start the script at all: the act job disables the
-five publishers from a list in `watchdog.yml` itself, cancels their runs and fails. On
+six publishers from a list in `watchdog.yml` itself, cancels their runs and fails. On
 `Testing` the pins check reports the mismatch.
 
 After changing either file, put the new sums into both "Pinned files" steps of
@@ -73,6 +86,8 @@ scheduled run.
    - `apt-repo.yml` signs and deploys apt.pegaprox.com and attaches the .deb
    - `docker-testing.yml` pushes ghcr.io/pegaprox/pegaprox-testing on every Testing push
    - `docker.yml` pushes the release images to ghcr.io and Docker Hub
+   - `mirror.yml` syncs `main` to the storage zone behind updates.pegaprox.com
+     (docs/update-mirror.md)
    - `release-images.yml` attaches the VM and LXC images to the release
    - `sbom.yml` attaches the SBOM to the release
 
@@ -109,7 +124,7 @@ green and the window is back to 40 minutes. When no scheduled run happened at al
 than three days, the first run afterwards fails once for that gap.
 
 If the watchdog itself is broken: disable "Release watchdog" in the Actions tab and enable
-the five workflows above by hand.
+the six workflows above by hand.
 
 ## Releasing
 
@@ -155,9 +170,13 @@ Locally, report-only: `GITHUB_TOKEN=$(gh auth token) python3 .github/scripts/wat
   or an author is not on the list; a leaked token of the maintainer passes both.
 - A leaked token of a team member looks like that team member. The watchdog sees who
   pushed, not whether it was really them, and the author of a commit is whatever the pusher
-  wrote into it.
-- It comes after the fact. `apt-repo.yml` (about 2 minutes), `sbom.yml` (1) and
-  `docker-testing.yml` (5 to 10) finish before the next run can freeze them. Scheduled runs
+  wrote into it, in a merged pull request whatever its contributor wrote. A commit whose
+  author line names someone in `allowed_authors` passes workflow-files, so a pull request
+  from outside the team that touches a guarded path has to be reviewed for that before it
+  is merged.
+- It comes after the fact. `apt-repo.yml` (about 2 minutes), `sbom.yml` (1),
+  `mirror.yml` (a few minutes after a push to `main`) and `docker-testing.yml` (5 to 10)
+  finish before the next run can freeze them. Scheduled runs
   start late when GitHub is busy (a weekly cron of this repository started up to 8 hours
   late in October), and GitHub switches off schedules in a public repository after 60
   days without activity. The next run covers the time back to the last successful one, so
@@ -175,8 +194,11 @@ Locally, report-only: `GITHUB_TOKEN=$(gh auth token) python3 .github/scripts/wat
 - Deleting the run history of the watchdog makes the next run look like the first one, with
   the standard window.
 - A freeze stops the next publication. Images, packages and release files already out stay
-  out. The update mirror updates.pegaprox.com follows `main` by itself and is not frozen;
-  the watchdog only checks that its `version.json` points at our archive.
+  out, the files on updates.pegaprox.com too: a freeze stops `mirror.yml` from syncing
+  again, it does not take back what it synced. Of the mirror the watchdog checks that its
+  `version.json` points at our archive and that the `mirror` environment deploys from
+  `main` only. A repository secret named `BUNNY_STORAGE_PASSWORD` it cannot see
+  (docs/update-mirror.md).
 
 What would close most of these, outside this repository's files: a ruleset on `main` that
 restricts updates to the admin, a `creation` rule on the tag ruleset with only the admin

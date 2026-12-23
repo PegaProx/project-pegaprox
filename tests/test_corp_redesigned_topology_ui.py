@@ -9,6 +9,10 @@ invents while nothing is cached is never drawn, and 200 nodes with 10k guests st
 Classic Corporate and Modern draw the classic topology (the pixel guard pins them). Runs
 against the fake server of tests/test_ha_ui.py and skips without Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 import time
 
@@ -17,6 +21,8 @@ import pytest
 from test_corp_redesigned_dashboard_ui import CLUSTERS, PROD, PROD_GUESTS, STATUS, _DashServer
 from test_corp_redesigned_guard_ui import DETERMINISTIC, RESOURCES, VM, _GuardApp
 from test_ha_ui import CLUSTER, NODE_METRICS, PBS
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 GIB = 1024 ** 3
@@ -435,6 +441,7 @@ def test_runtime_light_theme_draws_with_the_light_tokens(open_app):
     assert app.errors == []
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_classic_topology(open_app):
     app = open_app(layout='corporate')
     page = app.page

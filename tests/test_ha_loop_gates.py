@@ -55,6 +55,7 @@ GATES = [
      ['_create_session', 'acquire', 'post', 'save_storage_clusters'], ['sleep']),
     ('pegaprox/api/drift.py', '_scanner_loop', ['_scan_cluster'], ['sleep']),
     ('pegaprox/api/multi_sdn.py', '_msdn_scanner_loop', ['_msdn_scan_once'], ['sleep']),
+    ('pegaprox/api/multi_sdn_checks.py', '_watch_loop', ['_watch_once'], ['sleep']),
     ('pegaprox/api/snapshots.py', '_scheduler_loop', ['_execute_policy'], ['sleep']),
     ('pegaprox/core/manager.py', 'PegaProxManager.run_balance_check',
      ['get_node_status', 'find_migration_candidate', 'migrate_vm'], []),
@@ -69,6 +70,9 @@ GATES = [
     ('pegaprox/core/config.py', 'save_config', ['get_db', 'save_cluster'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager._try_create_api_token',
      ['post', 'update_cluster', 'save_config'], []),
+    # the renewal of that token ahead of its end, from the IP refresh loop (#1390)
+    ('pegaprox/core/manager.py', 'PegaProxManager.renew_management_token',
+     ['token_policy', '_renew_management_token'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager.stop_ha_monitor', ['Thread'], ['join']),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_monitor_loop',
      ['_ha_check_nodes', '_ha_update_fallback_hosts'], []),
@@ -93,6 +97,7 @@ GATES = [
 TOP_GATED = {'run_cross_cluster_balance_check', 'recover_orphan_runs',
              'PegaProxManager.run_balance_check', 'PegaProxManager.start_ha_monitor',
              'save_config', 'PegaProxManager._try_create_api_token',
+             'PegaProxManager.renew_management_token',
              'PegaProxManager._ha_recovery_worker', 'XcpngManager.run_balance_check'}
 
 # per host, never behind the gate
@@ -392,6 +397,8 @@ def test_scheduled_actions_tick_waits_on_a_standby(which, role, monkeypatch):
                  '_heartbeat_check', id='sr-heartbeat'),
     pytest.param('pegaprox.api.multi_sdn', '_msdn_scanner_loop', '_msdn_scanner_running',
                  '_msdn_scan_once', id='multi-sdn'),
+    pytest.param('pegaprox.api.multi_sdn_checks', '_watch_loop', '_watch_running',
+                 '_watch_once', id='evpn-watch'),
 ])
 @pytest.mark.parametrize('which', ROLES)
 def test_single_call_loops(which, module_name, loop_name, flag, work, role, monkeypatch):

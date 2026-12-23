@@ -119,7 +119,7 @@ _SSH_OUTPUT_CAP = max(1, int(os.environ.get('PEGAPROX_SSH_OUTPUT_MB', '8') or 8)
 _SSH_DRAIN_FACTOR = 10          # keep draining past the cap so the far end is not wedged
 
 
-def read_capped(fh, limit=None):
+def read_capped(fh, limit=None, cut=None):
     """Read a paramiko channel file into a str, bounded.
 
     Past the cap the content is dropped but the channel keeps being drained, so the
@@ -127,6 +127,11 @@ def read_capped(fh, limit=None):
     comes back. At limit*_SSH_DRAIN_FACTOR the command is pathological rather than
     chatty and we stop; the channel timeout bounds the wall clock either way.
     Returns the text with a marker appended when anything was dropped.
+
+    cut: a list that gets the exception when a read failed (mostly the channel timeout).
+    MK Nov 2026 - the text is then only what came before it, and the command may well
+    end a moment later with exit code 0: a caller that reads the exit status after such a
+    read takes a lost answer for a good one.
     """
     limit = _SSH_OUTPUT_CAP if limit is None else limit
     chunks, kept, seen = [], 0, 0
@@ -134,7 +139,9 @@ def read_capped(fh, limit=None):
     while True:
         try:
             block = fh.read(65536)
-        except Exception:
+        except Exception as e:
+            if cut is not None:
+                cut.append(e)
             break
         if not block:
             break
@@ -149,6 +156,24 @@ def read_capped(fh, limit=None):
     if seen > kept:
         out += f"\n[... output truncated at {kept} of {seen}+ bytes ...]"
     return out
+
+
+_UID_RE = re.compile(r'^[0-9]{1,10}\Z')
+
+
+def login_uid(out):
+    """The uid in what `id -u` printed over SSH, as its digits, or None when there is none.
+
+    Debian's bash reads ~/.bashrc for a command sshd runs, so a banner printed there comes
+    first: the uid is the last non-empty line, and only digits are one. An answer that
+    read_capped cut short ends in its marker, never in a uid.
+    """
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', errors='replace')
+    lines = [ln.strip() for ln in str(out or '').splitlines() if ln.strip()]
+    if lines and _UID_RE.match(lines[-1]):
+        return lines[-1]
+    return None
 
 
 def is_ipv6_literal(h):
@@ -209,13 +234,146 @@ def _feed_stdin(stdin, data):
         pass
 
 
+# MK Dec 2026 (#1414) - ESXi locks an account after a few failed logins (AccountLockFailures,
+# 5 by default, for 15 minutes), and a lock shuts out the right password as well. A wrong
+# password in the ESXi import cost six per SSH call: keyboard-interactive on two sockets,
+# paramiko's password login (which falls back to keyboard-interactive) twice, and sshpass,
+# whose ssh opened a second prompt. A one_login call logs in once at most and remembers a
+# refusal, so the calls after it in the same run do not go out with that password again.
+LOGIN_REFUSED_TTL = 900
+_LOGINS_REFUSED_MAX = 1024
+_logins_refused = {}            # (host, port, user, digest of the password) -> monotonic
+_logins_lock = threading.Lock()
+_login_salt = os.urandom(32)    # the digests mean nothing outside this process
+
+
+def _login_slot(host, user, password, port=22):
+    import hmac
+    digest = hmac.new(_login_salt, str(password or '').encode('utf-8', 'replace'), 'sha256').hexdigest()
+    return bare_host(host), _port_or_22(port), str(user or ''), digest
+
+
+def login_refused(host, user, password, port=22):
+    """Whether `host` refused this password for `user` within the last LOGIN_REFUSED_TTL
+    seconds, as seen by a one_login call of _ssh_exec (or a caller that noted it)."""
+    slot = _login_slot(host, user, password, port)
+    with _logins_lock:
+        seen = _logins_refused.get(slot)
+    return seen is not None and time.monotonic() - seen < LOGIN_REFUSED_TTL
+
+
+def note_login_refused(host, user, password, port=22):
+    slot, now = _login_slot(host, user, password, port), time.monotonic()
+    with _logins_lock:
+        if len(_logins_refused) >= _LOGINS_REFUSED_MAX:
+            for old, seen in list(_logins_refused.items()):
+                if now - seen >= LOGIN_REFUSED_TTL:
+                    del _logins_refused[old]
+            while len(_logins_refused) >= _LOGINS_REFUSED_MAX:
+                del _logins_refused[next(iter(_logins_refused))]
+        _logins_refused[slot] = now
+
+
+def forget_login_refusal(host, user, password, port=22):
+    """The next one_login call with this password goes out again: for a run an operator
+    just started, who may have fixed what refused it."""
+    slot = _login_slot(host, user, password, port)
+    with _logins_lock:
+        _logins_refused.pop(slot, None)
+
+
+# ssh's own line when it gives up on the login: '[user@host: ]Permission denied (methods).'
+_SSH_DENIED = re.compile(r'(?:\S+: )?Permission denied \([^()]*\)\.?')
+# what else ssh writes to stderr before a login is through: a password it retries, and
+# without LogLevel=ERROR a host key it took on first use (the host's banner too, which is
+# why the sshpass legs run with that level)
+_SSH_PRE_LOGIN = re.compile(r'Permission denied, please try again\.|Warning: Permanently added .*')
+
+
+def sshpass_refused(rc, out, err):
+    """Whether `sshpass -e ssh -o NumberOfPasswordPrompts=1 ...` ended on a refused login:
+    ssh gave up (255 and its 'Permission denied (methods).'), or sshpass met the prompt of
+    the next method and stopped without answering it (5, the command never ran: no output,
+    and nothing on stderr that ssh does not write itself).
+
+    A remote command can exit 5 or 255 too. One that wrote anything of its own is not taken
+    for a refusal; one that exits 5 without a word still is (none of the commands the import
+    sends to ESXi do)."""
+    lines = [ln.strip() for ln in str(err or '').splitlines() if ln.strip()]
+    if rc == 255:
+        return any(_SSH_DENIED.fullmatch(ln) for ln in lines)
+    return rc == 5 and not str(out or '').strip() and \
+        all(_SSH_PRE_LOGIN.fullmatch(ln) or _SSH_DENIED.fullmatch(ln) for ln in lines)
+
+
+def _password_refused(e, transport, paramiko):
+    """Whether the login that raised `e` ended on the host saying no to the password.
+
+    paramiko raises AuthenticationException for three things: the host's refusal
+    ('Authentication failed.', with the connection still up), no answer within auth_timeout
+    ('Authentication timeout.') and a connection that ended during the login. The last two
+    say nothing about the password: a slow PAM or a dropped link would otherwise be told to
+    check a password that may be right, and be shut out of the host for LOGIN_REFUSED_TTL."""
+    if not isinstance(e, paramiko.AuthenticationException) or isinstance(e, paramiko.BadAuthenticationType):
+        return False
+    try:
+        up = transport is not None and transport.is_active()
+    except Exception:
+        up = False
+    return up and str(e) == 'Authentication failed.'
+
+
+def _one_password_login(transport, user, password, stage):
+    """Log in on a connected transport with the password, once, the way the server takes it:
+    the password method where it offers that, else one keyboard-interactive conversation
+    (ESXi offers only that and publickey). No key, no agent, no second method.
+
+    stage[0] becomes 'asked' once the server said which methods it takes, and 'spent' right
+    before the password goes out: from there on no other login with it may follow, whatever
+    this raises."""
+    import paramiko
+    try:
+        allowed = transport.auth_none(user)
+    except paramiko.BadAuthenticationType as e:
+        allowed = list(e.allowed_types or [])
+    stage[0] = 'asked'
+    if transport.is_authenticated():
+        return
+    if 'password' in allowed:
+        stage[0] = 'spent'
+        transport.auth_password(user, password, fallback=False)
+        return
+    if 'keyboard-interactive' not in allowed:
+        raise paramiko.SSHException(
+            f"the host takes no password login (it offers {', '.join(allowed) or 'no method'})")
+    answered = []
+
+    def _answer(title, instructions, prompts):
+        # one conversation is one login; a second round of prompts in it gets no password
+        if not prompts:
+            return []
+        if answered:
+            return [''] * len(prompts)
+        answered.append(True)
+        return [password] * len(prompts)
+    stage[0] = 'spent'
+    transport.auth_interactive(user, _answer)
+
+
 def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
-              connect_timeout=8, stdin_data=None, port=22):
+              connect_timeout=8, stdin_data=None, port=22, cluster_id=None, one_login=False):
     """Execute command on remote host via SSH.
     Handles ESXi which only allows 'keyboard-interactive' and 'publickey'.
 
     stdin_data: text for the command's stdin, for a secret that must not be part of
     `cmd` (a command line is readable by every local account while it runs).
+
+    one_login: for a host that locks an account after a few failed logins (ESXi). One
+    login with the password at most (_one_password_login), no second method, socket or
+    client after it; the sshpass leg only where paramiko never got as far as the login,
+    with one prompt. A refusal answers rc 255 and is noted (login_refused), and a call
+    with the same password while it stands does not go out. A login that timed out or lost
+    its connection after the password went out answers rc 1 and is not noted.
 
     port: where sshd listens. MK Nov 2026 - all four ways in below dialled 22, so a PVE
     cluster whose nodes listen elsewhere got no node command from this path. For any
@@ -223,6 +381,9 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
     OpenSSH give it.
     A node behind a per-node forward (node_endpoints) answers on a port of its own,
     and its address then belongs to the forward, whose port 22 is not the node.
+
+    cluster_id: the Proxmox VE cluster the host is a node of, whose federation lease a
+    command needs; None for any other host (an ESXi server, a QNetd host).
 
     ESXi SSH quirks:
     - Only allows keyboard-interactive and publickey auth (NOT password)
@@ -257,11 +418,20 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         login_args = ssh_login_args(user, host)
     except ValueError as e:
         return 1, '', str(e)
+    if one_login and not password:
+        return 1, '', 'no password to log in with'
+    if one_login and login_refused(host, user, password, port):
+        return 255, '', (f'{user}@{host} refused this password a moment ago (authentication failed); '
+                         f'it is not tried again')
     # one exit, both ways out below (#625): asked before anything connects, and again
     # right before the command goes out either way
     from pegaprox.core import ha_transport
     from pegaprox.core.ha import GuardRefused
-    ha_transport.guard_ssh(host, cmd)
+    from pegaprox.core.federation import LeaseRefused
+    # refusals of this instance's own guards (the HA lease, the federation's): nothing
+    # left for the node, so neither a reason to try another way nor a failure of the node
+    refused_here = (GuardRefused, LeaseRefused)
+    wrote = ha_transport.guard_ssh(host, cmd, cluster_id=cluster_id)
 
     def _make_sock():
         """Pre-create socket with explicit connect_timeout — paramiko.Transport
@@ -326,7 +496,10 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
 
         connected = False
         transport = None
-        
+        # one_login: how far the login got ('connect', 'asked', 'spent'), and whether the
+        # host said no to the password
+        stage, refused = ['connect'], False
+
         # Method 1: keyboard-interactive via Transport (what ESXi wants)
         try:
             _sock = _make_sock()
@@ -342,21 +515,34 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
             def _ki_handler(title, instructions, prompt_list):
                 return [password] * len(prompt_list)
 
-            transport.auth_interactive(user, _ki_handler)
-            
+            if one_login:
+                _one_password_login(transport, user, password, stage)
+            else:
+                transport.auth_interactive(user, _ki_handler)
+
             if transport.is_authenticated():
                 client._transport = transport
                 connected = True
         except Exception as e:
             errors.append(f'M1(ki-transport): {e}')
             last_err = str(e)
+            # asked before the close below: a refusal leaves the connection up
+            refused = stage[0] == 'spent' and _password_refused(e, transport, paramiko)
             if transport:
                 try: transport.close()
                 except: pass
             transport = None
-        
+
+        if one_login and not connected and stage[0] != 'connect':
+            # the login got as far as the host: no other way in is tried with this password,
+            # whether the host refused it or the login timed out or lost its connection
+            if refused:
+                note_login_refused(host, user, password, port)
+                return 255, '', f'{user}@{host}: authentication failed'
+            return 1, '', f'SSH login to {user}@{host} failed: {last_err}'
+
         # Method 2: keyboard-interactive via second Transport
-        if not connected:
+        if not connected and not one_login:
             try:
                 client2 = paramiko.SSHClient()
                 apply_host_key_policy(client2, paramiko)
@@ -391,7 +577,7 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
                 except: pass
         
         # Method 3: Standard password auth (for non-ESXi hosts)
-        if not connected:
+        if not connected and not one_login:
             try:
                 client3 = paramiko.SSHClient()
                 apply_host_key_policy(client3, paramiko)
@@ -418,23 +604,31 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
 
         # Execute command (the connects above may have taken a while: checked again, #625)
         try:
-            ha_transport.guard_ssh(host, cmd, again=True)
+            if wrote:
+                # a write: closed with its channel if the cluster's federation lease goes
+                # meanwhile. Kept before the ask below, so a hand-over while it connected
+                # is refused there or finds it to close
+                ha_transport.track_client(client, cluster_id)
+            if ha_transport.guard_ssh(host, cmd, again=True, cluster_id=cluster_id):
+                ha_transport.track_client(client, cluster_id)
             stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
             if stdin_data is not None:
                 _feed_stdin(stdin, stdin_data)
-            out = read_capped(stdout)
-            err = read_capped(stderr)
-            rc = stdout.channel.recv_exit_status()
+            rc, out, err = _collect(stdout, stderr, timeout)
             client.close()
             return rc, out, err
         except Exception as e:
             try: client.close()
             except: pass
-            if isinstance(e, GuardRefused):
+            if isinstance(e, refused_here):
                 raise
+            if one_login:
+                # MK Dec 2026 - the host took the password: a command that failed after that
+                # sends no second login through sshpass
+                return 1, '', f'SSH command on {user}@{host} failed after the login: {e}'
             raise Exception(f'Paramiko exec failed: {e}')
 
-    except GuardRefused:
+    except refused_here:
         raise
     except Exception as paramiko_err:
         last_err = str(paramiko_err)
@@ -456,6 +650,10 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
              '-o', 'HostKeyAlgorithms=+ssh-rsa,ssh-ed25519,ecdsa-sha2-nistp256',
              '-o', 'PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519',
              '-o', 'KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256']
+        if one_login:
+            # ssh asks up to three times per method and sshpass answers the first prompt only,
+            # but the second conversation it opens is one more login on the host already
+            ssh_args.extend(['-o', 'NumberOfPasswordPrompts=1'])
         if port != 22:
             ssh_args.extend(['-p', str(port)])
         # NS Apr 2026 — ControlMaster opt-in. Adds connection-sharing args.
@@ -474,13 +672,15 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         # process group of its own in an automatic group (#625)
         result = ha_transport.node_cmd(
             ssh_args, capture_output=True, text=True, timeout=timeout, env=env,
-            host=host, again=True, **extra
+            host=host, again=True, cluster_id=cluster_id, **extra
         )
         if result.returncode == 0:
             return result.returncode, result.stdout, result.stderr
+        if one_login and sshpass_refused(result.returncode, result.stdout, result.stderr):
+            note_login_refused(host, user, password, port)
         # sshpass also failed
         return result.returncode, result.stdout, result.stderr or last_err
-    except GuardRefused:
+    except refused_here:
         raise
     except Exception as sub_err:
         return 1, '', f'All SSH methods failed: {last_err}; subprocess: {sub_err}'
@@ -564,6 +764,8 @@ def ssh_blocked_for(mgr, host=None):
     if callable(probe):
         reason = probe(host) if host is not None else probe()
         return reason if isinstance(reason, str) else None
+    if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+        return 'CLUSTER_PAUSED'
     if bool(getattr(getattr(mgr, 'config', None), 'ssh_disabled', False)):
         return 'SSH_DISABLED'
     return None
@@ -612,34 +814,56 @@ def _is_cluster_member(pve_mgr, node):
         return False
 
 
-def _run_on_client(client, cmd, timeout, stdin_data=None):
-    """(rc, out, err) of one command on a connected paramiko client, which is closed after.
+# after a stdout that took the whole deadline (a chatty command), stderr and the exit status
+# still get this long: its end comes a moment after the last byte
+_SSH_TAIL_GRACE = 5.0
+
+
+def _collect(stdout, stderr, timeout, deadline=None):
+    """(rc, out, err) of a command started with exec_command(cmd, timeout=timeout).
 
     One deadline of `timeout` for the call: stdout is read to EOF or until `timeout` passes
     without a byte, stderr and the exit status get what is left. recv_exit_status alone
     waits for ever; past the deadline the call answers 124 (what coreutils' timeout says)
-    while the command may still be running. stdin_data goes to the command's stdin."""
+    while the command may still be running.
+
+    MK Nov 2026 - a stdout read that ran out of time answers 124 as well, whatever the exit
+    status says after it. The read gave up on its own clock: a command ending a moment later
+    with 0 sent its last lines into a read nobody made, and a script whose verdict is its
+    last line read as a good answer (sshfs counted as installed on a node without internet,
+    after apt-get gave up there)."""
+    deadline = time.monotonic() + max(1, timeout) if deadline is None else deadline
+    ch = stdout.channel
+    cut = []
+    out = read_capped(stdout, cut=cut)
+    if cut:
+        return 124, out, f"no output from the node within {timeout}s, the answer is incomplete"
+    try:
+        ch.settimeout(max(_SSH_TAIL_GRACE, deadline - time.monotonic()))
+    except Exception:
+        pass
+    err = read_capped(stderr)
+    # counted, so a clock that stands still cannot keep it going
+    for _ in range(int(max(_SSH_TAIL_GRACE, deadline - time.monotonic()) / 0.2) + 1):
+        if ch.exit_status_ready():
+            break
+        time.sleep(0.2)
+    if ch.exit_status_ready():
+        return ch.recv_exit_status(), out, err
+    note = f"no exit status from the node within {timeout}s"
+    return 124, out, f"{err.rstrip()}\n{note}" if err.strip() else note
+
+
+def _run_on_client(client, cmd, timeout, stdin_data=None):
+    """(rc, out, err) of one command on a connected paramiko client, which is closed after.
+    The output and the exit status are read as _collect says. stdin_data goes to the
+    command's stdin."""
     deadline = time.monotonic() + max(1, timeout)
     try:
         _in, stdout, stderr = client.exec_command(cmd, timeout=timeout)
         if stdin_data is not None:
             _feed_stdin(_in, stdin_data)
-        ch = stdout.channel
-        out = read_capped(stdout)
-        try:
-            ch.settimeout(max(0.0, deadline - time.monotonic()))
-        except Exception:
-            pass
-        err = read_capped(stderr)
-        # counted, so a clock that stands still cannot keep it going
-        for _ in range(int(max(0.0, deadline - time.monotonic()) / 0.2) + 1):
-            if ch.exit_status_ready():
-                break
-            time.sleep(0.2)
-        if ch.exit_status_ready():
-            return ch.recv_exit_status(), out, err
-        note = f"no exit status from the node within {timeout}s"
-        return 124, out, f"{err.rstrip()}\n{note}" if err.strip() else note
+        return _collect(stdout, stderr, timeout, deadline)
     finally:
         try:
             client.close()
@@ -673,7 +897,7 @@ def _stored_key_exec(pve_mgr, node, host, user, cmd, timeout, fallback, stdin_da
     # asked before anything connects, as _ssh_exec does (#625); the client's own ask at
     # the exec is then this same call once more
     from pegaprox.core import ha_transport
-    ha_transport.guard_ssh(host, cmd)
+    ha_transport.guard_ssh(host, cmd, cluster_id=getattr(pve_mgr, 'id', None))
 
     failure = {}
     try:
@@ -876,7 +1100,8 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
             return 1, '', f"cannot run node commands on '{node}': {_why}"
         rc, out, err = _ssh_exec(node_host, _ssh_user, _ssh_pass, cmd,
                                   timeout=timeout, use_controlmaster=use_controlmaster,
-                                  stdin_data=stdin_data, port=node_ssh_port(pve_mgr.config, node, node_host))
+                                  stdin_data=stdin_data, port=node_ssh_port(pve_mgr.config, node, node_host),
+                                  cluster_id=getattr(pve_mgr, 'id', None))
         # SSH error patterns that indicate the node itself is dead, not the cmd
         looks_like_node_down = (
             rc != 0 and any(s in str(err).lower() for s in (
@@ -907,8 +1132,10 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
         return rc, out, err
     except Exception as e:
         from pegaprox.core.ha import GuardRefused
-        if isinstance(e, GuardRefused):
-            # this instance may not send it (#625): that says nothing about the node
+        from pegaprox.core.federation import LeaseRefused
+        if isinstance(e, (GuardRefused, LeaseRefused)):
+            # this instance may not send it (#625, or no federation lease): that says
+            # nothing about the node
             return 1, '', str(e)
         try:
             pve_mgr._register_node_failure(node)

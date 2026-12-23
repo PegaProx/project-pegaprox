@@ -8,11 +8,17 @@ width and fold state, kept under cr-* keys. The task center draws the TaskBar's 
 it runs against the fake server of tests/test_ha_ui.py and skips without Playwright.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from test_corp_redesigned_guard_ui import CT, DETERMINISTIC, FIXED, NODE_METRICS, TASKS, VM, _GuardApp, _GuardServer, _upid
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 
@@ -61,6 +67,11 @@ def _side_width(page):
 
 def _no_errors(app):
     assert not app.errors, app.errors
+
+
+# the rows of the tree: those drawn and those a long guest list holds back (it draws the ones in view)
+TREE_ROWS = '''() => document.querySelectorAll(".corp-tree-child").length + Array.from(document.querySelectorAll("[data-tree-rest]"))
+    .reduce((n, e) => n + Number(e.getAttribute("data-tree-rest")), 0)'''
 
 
 # --- header ------------------------------------------------------------------------------------
@@ -210,7 +221,7 @@ def test_runtime_a_big_tree_resizes_on_release_behind_a_guide_line(open_app):
     app = open_app(resources=guests, metrics=metrics)
     page = app.page
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.wait_for_function('() => document.querySelectorAll(".corp-tree-child").length > 1600', timeout=20000)
+    page.wait_for_function(f'() => ({TREE_ROWS})() > 1600', timeout=20000)
     grip = page.locator('[data-cr-side-handle]').bounding_box()
     page.mouse.move(grip['x'] + 3, grip['y'] + 200)
     page.mouse.down()
@@ -248,6 +259,7 @@ def test_runtime_the_sidebar_folds_to_a_rail_and_stays_folded(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_own_sidebar_width(open_app):
     app = open_app(layout='corporate', storage={'cr-sidebar-w': '400', 'cr-sidebar-collapsed': '1'})
     page = app.page
@@ -376,6 +388,7 @@ def test_runtime_a_task_that_ended_with_warnings_is_done_not_failed(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_classic_task_bar(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -394,7 +407,7 @@ def test_runtime_the_skin_adds_no_dom_per_guest(open_app):
         app = open_app(layout=layout, resources=guests, metrics=metrics)
         page = app.page
         page.locator('.corp-tree-item', has_text='Testi').first.click()
-        page.wait_for_function('() => document.querySelectorAll(".corp-tree-child").length >= 410', timeout=20000)
+        page.wait_for_function(f'() => ({TREE_ROWS})() >= 410', timeout=20000)
         counts[layout] = page.evaluate('() => document.querySelector(".corp-inline-tree").getElementsByTagName("*").length')
         _no_errors(app)
     assert counts['corporate'] == counts[LAYOUT], counts

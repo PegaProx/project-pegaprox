@@ -15,6 +15,10 @@ installed.
 
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -259,7 +263,7 @@ def _start_body(app):
     return app.server.bodies['/api/clusters/cluster_1/updates/rolling'][-1]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_dialog_says_what_each_option_changes(real_app, layout):
     app = real_app(layout=layout)
     dialog = _open_dialog(app, layout)

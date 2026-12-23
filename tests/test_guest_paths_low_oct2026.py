@@ -252,7 +252,10 @@ def test_a_guest_added_while_the_route_checks_the_plan_is_not_handed_on(api, see
     r = api.as_user(boss).post(f'/api/site-recovery/plans/p1/{route}', json={})
     assert r.status_code == 200, r.get_data(as_text=True)
     args, = spawned
-    assert [int(v) for v in args[-1]] == [100], 'the worker was handed a guest nobody checked'
+    # the guests the worker may act on: the last list it gets (a test failover also gets the
+    # plan's state to go back to after them)
+    approved = next(a for a in reversed(args) if isinstance(a, (list, tuple, set)))
+    assert [int(v) for v in approved] == [100], 'the worker was handed a guest nobody checked'
 
 
 # --- incremental replica args (#1058) ----------------------------------------------------
@@ -597,7 +600,8 @@ def test_the_join_fingerprint_is_one_the_cluster_reports(api, seed, tls_peer, mo
     assert r.get_json().get('fingerprint') != wire, 'the unverified handshake was offered'
     state['join'] = True
     ssh = []
-    monkeypatch.setattr(vms, 'secure_ssh_client', lambda paramiko: ssh.append(1) or 1 / 0)
+    monkeypatch.setattr(vms, 'secure_ssh_client',
+                        lambda paramiko, cluster_id=None: ssh.append(1) or 1 / 0)
     r = c.post('/api/clusters/cluster_1/nodes/join', json={'node_ip': '10.0.0.5', 'password': 'pw'})
     assert ssh == [], 'the join went on to the new node with an unconfirmed fingerprint'
     assert r.status_code == 500 and 'fingerprint' in r.get_json()['error']

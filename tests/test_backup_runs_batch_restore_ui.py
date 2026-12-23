@@ -7,6 +7,10 @@ Playwright is not installed. The routes behind them are tested in tests/test_bac
 and tests/test_batch_restore.py.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -18,7 +22,7 @@ from test_ha_ui import CLUSTER, VM, SSE_TOKEN, _App, _FakeServer, _classes, brow
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.environ.get('PEGAPROX_SHOTS', '')
-LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it']
+LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 
 
 def _read(*parts):
@@ -58,7 +62,7 @@ def test_every_new_string_is_in_every_language_once():
     assert len(keys) > 60
     for key in keys:
         found = len(re.findall(rf'^\s*{key}:', tr, re.M))
-        assert found == 9, f'{key} is in {found} of 9 language blocks - the UI would show the key'
+        assert found == 10, f'{key} is in {found} of 10 language blocks - the UI would show the key'
 
 
 def test_no_key_of_the_two_features_is_left_unused():
@@ -81,7 +85,7 @@ def test_placeholders_survive_translation():
     tr = _read('web', 'src', 'translations.js')
     for key in _keys():
         values = re.findall(rf'^\s*{key}: "(.*)",$', tr, re.M)
-        assert len(values) == 9, key
+        assert len(values) == 10, key
         wanted = set(re.findall(r'\{(\w+)\}', values[LANGS.index('en')]))
         for v in values:
             assert set(re.findall(r'\{(\w+)\}', v)) == wanted, (key, v)
@@ -438,7 +442,7 @@ def test_runtime_a_full_tenant_range_suggests_no_id(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_restore_several_into_new_guests(open_app, layout):
     app = open_app(_restore_reads(), layout=layout)
     page = _open_storage(app, layout)

@@ -198,6 +198,11 @@ def test_every_other_api_route_refuses_a_portal_account(world, db, credential, m
         headers = {'Authorization': f'Bearer {_token("cust")}'}
     client = world.app.test_client(use_cookies=False)
 
+    from pegaprox.api.federation import _OPEN_WHILE_OFF
+    from pegaprox.api.federation_relay import RELAY_ONLY_ENDPOINTS
+    from pegaprox.core import federation
+    monkeypatch.delenv(federation.ENV_SWITCH, raising=False)
+    assert federation.enabled() is False
     probes = _probes(world.app)
     asked = [p for p in probes if not _allowed(p[0], p[2])]
     wrong = []
@@ -206,6 +211,15 @@ def test_every_other_api_route_refuses_a_portal_account(world, db, credential, m
         if rule.endpoint in UNREAD:
             # reads no credential, says the same to anyone
             expected = (200, None)
+        elif (rule.endpoint.startswith(('federation.', 'federation_relay.'))
+              and rule.endpoint not in RELAY_ONLY_ENDPOINTS
+              and (rule.endpoint, method) not in _OPEN_WHILE_OFF
+              and getattr(world.app.view_functions.get(rule.endpoint), '_pp_auth',
+                          None) is not None):
+            # MK Nov 2026 - switched off (the default), a federation admin route answers
+            # before require_auth reads a credential, the same to anyone. The peer routes
+            # take no session, and the portal hook holds the account there first
+            expected = (404, 'FED_DISABLED')
         elif credential == 'api_token' and rule.endpoint in TOKENLESS_UNCOUNTED:
             # takes no API token at all: the token opens nothing there
             expected = (401, _code(r))
@@ -382,13 +396,14 @@ def test_a_portal_account_cannot_stop_a_guest_it_has_no_acl_for(world, db, porta
 
 
 def test_the_inline_routes_refuse_a_portal_account(world, db):
-    """The routes that find their caller themselves: the SSH server's validate calls, the
-    live streams, a ws or SSE token in the query. A ws token is single-use and stays."""
+    """The routes that find their caller themselves: the validate calls, the live streams,
+    the shell and the VM terminal, a ws or SSE token in the query. A ws token is single-use
+    and stays."""
     from pegaprox.utils.realtime import create_ws_token, create_sse_token
     from pegaprox.globals import ws_tokens
     cust = world.as_user(_account(db, 'cust', portal_only=True))
     anon = world.anon()
-    # a client that sends the Cookie header it is given, as the SSH server does
+    # a client that sends the Cookie header it is given, as the SSH console server did
     bare = world.app.test_client(use_cookies=False)
 
     ws_token = create_ws_token('cust', 'user')
@@ -398,8 +413,15 @@ def test_the_inline_routes_refuse_a_portal_account(world, db):
 
     r = bare.get('/api/auth/validate', headers={'Cookie': f'session={cust.session_id}'})
     assert (r.status_code, _code(r)) == REFUSED
-    r = bare.get(f'/api/internal/cluster-creds/{HOME}',
-                 headers={'Cookie': f'session={cust.session_id}'})
+    # the VM terminal is a socket of the main port now; on port+2 the validate call above
+    # held it. The portal opens none, so the hook holds it before the token is spent
+    term = f'/api/clusters/{HOME}/vms/n1/qemu/100/termwebsocket'
+    term_token = create_ws_token('cust', 'user')
+    r = anon.get(f'{term}?token={term_token}&ticket=PVEVNC:x&port=5900&host=h&user=u',
+                 headers=WS_HEADERS)
+    assert (r.status_code, _code(r)) == REFUSED
+    assert term_token in ws_tokens
+    r = anon.get(f'{term}?session={cust.session_id}', headers=WS_HEADERS)
     assert (r.status_code, _code(r)) == REFUSED
     r = anon.get(f'/api/sse/updates?token={create_sse_token("cust", None)}')
     assert (r.status_code, _code(r)) == REFUSED

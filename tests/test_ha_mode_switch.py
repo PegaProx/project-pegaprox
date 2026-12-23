@@ -47,7 +47,8 @@ def test_the_server_refuses_automatic_mode_where_it_does_not_ship(auto, seed, mo
         said = auto.g.client.get('/api/ha/peer/status', headers=dict(
             auto.g.signed('a', 'b'), **{'X-Requested-With': 'XMLHttpRequest'}),
             base_url='http://localhost').get_json()
-    assert sorted(said) == ['cv', 'cv_at', 'epoch', 'group', 'instance_id', 'role', 'serving']
+    # and the virtual IP block, which does not depend on automatic failover (tests/test_ha_vip_api.py)
+    assert sorted(said) == ['cv', 'cv_at', 'epoch', 'group', 'instance_id', 'role', 'serving', 'vip']
 
 
 def test_lease_state_on_an_instance_that_does_not_offer_it_keeps_it_passive(auto, seed, monkeypatch):

@@ -133,9 +133,9 @@ each page carries an HMAC-SHA512 tag.
 | Docker image, amd64 and arm64 | as above | **Full DB encryption** |
 | Docker image, arm/v7 | none | Plain SQLite + field-level AES-256-GCM |
 | Debian package from apt.pegaprox.com, amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
-| Debian package from the repository in the README, amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
-| Debian package from the repository in the README, arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
-| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` the image build makes for its architecture, from the wheels and with the script of apt.pegaprox.com; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
+| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` of apt.pegaprox.com for the image's architecture, installed with `pegaprox`; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
 
 The two packages install the same `sqlcipher3` module and must never be installed side by
 side; the markers in requirements.txt give every platform one of them at most.
@@ -152,14 +152,16 @@ restarted. A database encrypted before (a config directory moved to another mach
 install replaced by the Debian package) does not open on plain SQLite: the start stops with
 `[FATAL] [DBCRYPTO]`, the reason and `... is encrypted and does not open until ...`.
 
-The appliance images keep the repository in the README for `pegaprox` and pin its
-`python3-sqlcipher3` away (`/etc/apt/preferences.d/pegaprox-sqlcipher3`), so an `apt upgrade`
-does not replace the one built for the image, not even with a later version from there.
-SQLCipher and OpenSSL are built into that module, so on an appliance they are updated with a
-new image, not by apt. Appliance images of 1.4.1 and before come without `python3-sqlcipher3`
-and run on plain SQLite; once a PegaProx that depends on it is installed in them from that
-repository, the rows of that repository above apply. `--keystore-status` shows which backend
-an appliance runs.
+The appliance images install from apt.pegaprox.com only, with the key of the release's
+checkout (its fingerprint checked when the image is built), and take `python3-sqlcipher3` from
+there with `pegaprox`. SQLCipher and OpenSSL are built into that module, so on an appliance
+they are updated by a new `python3-sqlcipher3` from apt.pegaprox.com, not by Debian. Images of
+1.5.0 to 1.6.0 kept the third-party repository for `pegaprox`, brought a `python3-sqlcipher3`
+built for the image and pinned the one of that repository away
+(`/etc/apt/preferences.d/pegaprox-sqlcipher3`). Appliance images of 1.4.1 and before come
+without `python3-sqlcipher3` and run on plain SQLite; once a PegaProx that depends on it is
+installed in them from the third-party repository, the rows of that repository above apply.
+`--keystore-status` shows which backend an appliance runs.
 
 The fallback is *not* unencrypted - sensitive fields (cluster passwords,
 2FA secrets, OIDC client secrets, API tokens) are still individually
@@ -192,37 +194,73 @@ posture for high-entropy raw keys.
 
 PegaProx 0.9.9.3+ **auto-encrypts on first boot** when:
 
-- `sqlcipher3` is importable (Linux x86_64 default), **and**
+- `sqlcipher3` is importable (see the platform matrix above), **and**
 - the master key resolves to a usable tier, **and**
 - the existing DB is in the `plain` state.
 
 The same four-step process runs in-process during startup, gated by an
-on-disk lock file (`<db>.migration.lock`, `flock(2)`) so a systemd
-restart-storm cannot double-migrate. Boot output:
+on-disk lock file (`<db>.migration.lock`, `flock(2)`, on Windows a lock on
+its first byte with `msvcrt.locking`) so a systemd restart-storm cannot
+double-migrate. Boot output:
 
 ```
-✓ DB auto-encrypted (8121 rows, 8.7s)
+✓ pegaprox.db auto-encrypted (8121 rows, 8.7s)
   backup: config/pegaprox.db.plain.bak.1778613855
 ```
 
-The plain backup is kept for a short rollback window only: every start
-shreds (overwrites, then deletes) plaintext backups older than one hour.
-Set `PEGAPROX_PLAIN_BACKUP_RETENTION_S` to change the window (`0` shreds
-them on the next start). Take your own copy of it first if you want a
-longer way back.
+The plain backup is kept for a short rollback window only. The copy is
+dated by the conversion, and the first start after the window shreds
+(overwrites, then deletes) it; the window is one hour by default. Set
+`PEGAPROX_PLAIN_BACKUP_RETENTION_S` to change it (`0` shreds the copy at the
+next start). A PegaProx that keeps running keeps the copy until its next
+start, so take your own copy of it if you want a longer way back, and
+treat that copy like the database itself.
+
+### Disk space, and a conversion that fails
+
+The conversion writes a plain copy and an encrypted copy of each database
+next to it. Plan for free space of about twice the size of `pegaprox.db`
+and `syslog.db` together.
+
+If the conversion fails on its way (a full disk, any OS or SQLite error),
+nothing is changed: the database is still the plain file it was, the
+failed attempt removes its encrypted copy (`<db>.encrypted.new`) and its
+plain copy, and PegaProx starts on the plain database as with the opt-out
+below. The log has one error, `[DBCRYPTO] could not encrypt <db> (...)`,
+with the cause; for a full disk it says how much space the conversion
+needs and how much is free. The next start tries again. A master key the
+key store refuses (a key file with loose permissions, one that cannot be
+read) is not such a failure: the start stops, and the message names the
+file and what is wrong with it (for loose permissions, the mode it needs).
+
+The conversion needs the database to itself. If another process has it
+open at the start (a sqlite3 shell, a backup job), or its `-wal` and
+`-shm` files cannot be written by the service user, the conversion fails
+the same way, with that as the cause, before anything is copied. A
+database file the service user cannot read at all, or a plain one that
+cannot be opened because the disk is full, stops the start with that
+reason; neither is reported as a wrong key or a damaged file.
 
 ### Opt-out
 
 Set `PEGAPROX_DISABLE_AUTO_ENCRYPT=1` in the service environment to skip
-the auto-encrypt step on boot. Useful for: taking your own backup first,
-running custom pre-flight checks, or staying on plain SQLite for a
-debugging window. With opt-out enabled, the field-level AES-256-GCM
-encryption still applies and you can run the manual CLI tool whenever
-you're ready.
+the auto-encrypt step on boot. A plain database then stays plain SQLite
+and PegaProx opens it without the key, at every start. A database that is
+already encrypted keeps opening with its key (one that does not open it
+still stops the start), and a database that does not exist yet is created
+encrypted as usual. Useful for: taking your own backup first, running
+custom pre-flight checks, or staying on plain SQLite for a debugging
+window. With opt-out enabled, the field-level AES-256-GCM encryption still
+applies and you can run the manual CLI tool whenever you're ready, with
+PegaProx stopped. A plain copy left by an earlier conversion is still
+shredded by the first start after its window.
 
 ### Manual / explicit path
 
-The `--migrate-db` CLI remains as the explicit / manual control:
+The `--migrate-db` CLI remains as the explicit / manual control. It works
+on a stopped PegaProx only: it refuses (exit code 7, nothing changed)
+while a PegaProx holds the lock of the config directory, and while any
+other process has the database open.
 
 ### Pre-flight
 
@@ -249,20 +287,23 @@ sudo -u pegaprox python3 pegaprox_multi_cluster.py --migrate-db --yes
 
 The four-step process:
 
-1. **Backup** - `config/pegaprox.db` → `config/pegaprox.db.plain.bak.<timestamp>`
-2. **Encrypt** - new file `config/pegaprox.db.enc` built via SQLite's
-   `ATTACH … KEY … AS encrypted; SELECT sqlcipher_export('encrypted');`
+1. **Backup** - `config/pegaprox.db` → `config/pegaprox.db.plain.bak.<timestamp>`,
+   mode 0600 and dated now
+2. **Encrypt** - new file `config/pegaprox.db.encrypted.new`, opened with the
+   key, the plain DB attached with an empty key and copied over with
+   `SELECT sqlcipher_export('main', 'plaintext');`
 3. **Verify** - every table's row count is compared between the plain
    backup and the encrypted target. Any mismatch aborts the migration
    *before* the swap.
-4. **Atomic swap** - `os.replace(pegaprox.db.enc, pegaprox.db)`. POSIX
+4. **Atomic swap** - `os.replace(pegaprox.db.encrypted.new, pegaprox.db)`. POSIX
    `rename(2)` is atomic on the same filesystem.
 
 The `.plain.bak.<timestamp>` file holds every stored credential in the
-clear, so it is not kept: the first start after the retention window
-(default one hour, `PEGAPROX_PLAIN_BACKUP_RETENTION_S`) shreds it. If you
-want it as a way back until you have checked the encrypted DB, copy it
-somewhere safe right after the migration and delete that copy yourself.
+clear, so it is not kept: the first start of PegaProx after the retention
+window (default one hour from the migration, `PEGAPROX_PLAIN_BACKUP_RETENTION_S`)
+shreds it. If you want it as a way back until you have checked the
+encrypted DB, copy it somewhere safe right after the migration and delete
+that copy yourself.
 
 ### Exit codes
 
@@ -273,6 +314,8 @@ somewhere safe right after the migration and delete that copy yourself.
 | 3 | Existing DB already encrypted with a **different** key (refuses to clobber) |
 | 4 | Source DB is corrupt - repair before retrying |
 | 5 | Row-count verification failed - encrypted DB *not* swapped in |
+| 6 | The DB is encrypted and the master key cannot be used (a key file with loose permissions, one that cannot be read) - the message names the file and what it needs |
+| 7 | Nothing was changed: PegaProx is running on the config directory, another process has the database open or wrote to it during the run, or the database cannot be opened here (no permission, a full disk) - the message says which |
 
 ---
 
@@ -297,8 +340,11 @@ nothing against backup theft.
 
 ### Lost master key, encrypted DB
 
-There is no path back. Restore from the most recent `.plain.bak.*`
-emitted by the migrator, or from a pre-migration full backup.
+There is no path back to the encrypted DB. A `.plain.bak.*` copy from the
+migration is a way back only while it exists: the first start after its
+retention window (one hour from the migration by default) shreds it, so
+this works within that window, or with a copy of it you took right after
+the migration. Otherwise restore a pre-migration full backup.
 
 ### Corrupted SQLCipher DB
 
@@ -416,7 +462,81 @@ exactly this case.
 
 ---
 
-## 6. Known limitations
+## 6. Key exchange on the wire (post-quantum)
+
+Whoever records encrypted traffic today can read it later if a quantum computer ever breaks
+the classical key exchanges (X25519, ECDH). Both of PegaProx's wire protocols offer a hybrid
+of ML-KEM-768 and X25519 where the host can do it: a session is only readable if both halves
+are broken, so the hybrid is never weaker than X25519 alone.
+
+| Path | Method | Needs | Falls back to |
+|------|--------|-------|---------------|
+| SSH to the nodes (paramiko) | `mlkem768x25519-sha256` (RFC 10042), offered first | paramiko 5.1 or newer and python `cryptography` with ML-KEM: the pip install of `requirements.txt` has both | `curve25519-sha256` on a node whose OpenSSH does not offer it (before 9.9) |
+| HTTPS served by PegaProx, and HTTPS from it to Proxmox VE, PBS and the other PegaProx instances | TLS group `X25519MLKEM768` | the OpenSSL behind Python's `ssl` module, 3.5 or newer | X25519 |
+
+Settings → Server → SSL/TLS shows both for the running host, and the startup log says it
+in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`, the latter for the HTTPS this
+host's OpenSSL serves). A third line, `Outgoing HTTPS key exchange ...`, follows where
+PegaProx's own HTTPS to Proxmox VE, PBS and the other instances gets other groups than the
+HTTPS it serves, which only an `ECDHParameters` line does (below). Behind a reverse proxy
+(`reverse_proxy_enabled` or `PEGAPROX_BEHIND_PROXY`) the
+proxy serves HTTPS to the browsers, so the settings say it is up to that one and add a line
+for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
+Both say what this host offers first, read from its libraries and their configuration;
+neither is a handshake. A browser or node without the hybrid gets X25519 or curve25519.
+
+- **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. The key
+  exchange is paramiko's own since 5.1; PegaProx asks for that version and leaves the list
+  of key exchanges as paramiko orders it. In the lab a client of the same RFC 10042 hybrid
+  agreed on it with a Proxmox VE 9 node (OpenSSH 10.0p2) and ran an encrypted login round
+  trip over it.
+- **HTTPS** needs no setting. PegaProx never narrows the TLS groups, so OpenSSL 3.5's default
+  applies, which puts `X25519MLKEM768` first. On Debian 13 (Python 3.13, OpenSSL 3.5) a TLS
+  context built like PegaProx's agreed on `X25519MLKEM768` with `openssl s_client`. Chromium
+  147 agreed on `X25519MLKEM768` with a Proxmox VE 9 node's port 8006 and on X25519 with a
+  PegaProx running on OpenSSL 3.0; whether a browser offers it is up to the browser.
+- **Where it stays classical:**
+  - HTTPS on a host with an older OpenSSL: Ubuntu 22.04 and 24.04 and Debian 12 (OpenSSL 3.0).
+    Run PegaProx on Debian 13 or from the Docker image (Debian 13 based), or put a reverse
+    proxy with OpenSSL 3.5 or newer in front.
+  - SSH with the Debian package: it takes Debian 13's `python3-paramiko` (3.5) and
+    `python3-cryptography` (43.0); neither has the hybrid. The git and Docker installs take
+    both from pip and have it.
+  - A `Groups` (or `Curves`) line in the host's OpenSSL configuration replaces the default
+    list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
+    files they `.include` (a relative one as OpenSSL does), and reports HTTPS as classical
+    where such a line leaves `X25519MLKEM768` out or takes it out of `DEFAULT` without
+    naming it again later in the list. An `ECDHParameters` line sets one group the same way,
+    but only for the HTTPS PegaProx serves: OpenSSL runs it for a server alone, so the
+    outgoing HTTPS keeps the groups before it. A line OpenSSL refuses changes nothing, and the
+    groups before it stay: a group name it does not have, a list written in a way it does not
+    take, more than four key shares (`*`) on OpenSSL 3.5, or a `:` list behind
+    `ECDHParameters`. PegaProx skips such a line as OpenSSL does.
+- **Cannot be told:** where PegaProx cannot read the configuration the way OpenSSL reads it,
+  the settings and the startup line say so (`HTTPS key exchange cannot be told - ...`, with
+  the file) instead of guessing. That is a line that makes OpenSSL drop the whole file, a
+  value with quotes, escapes or a `$variable`, and a group name OpenSSL 3.5 does not have
+  where a provider beyond OpenSSL's own is loaded (the oqsprovider, say) or the OpenSSL is
+  newer than 3.5: either may have that group and take the line.
+- **Node hardening** (Compliance, control `ssh_crypto`) writes
+  `KexAlgorithms` with the hybrids the node's OpenSSH lists in `ssh -Q kex` in front:
+  `mlkem768x25519-sha256` from OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5.
+  Its block goes to the top of `sshd_config`, ahead of the `Include` of `sshd_config.d`:
+  sshd keeps the first value it reads, so a drop-in that sets one of these no longer wins.
+  Until now it appended a fixed classical list that took the hybrids away. The new file is
+  made next to the live one, checked with `sshd -t` and only then renamed over it. The check
+  reads the effective configuration (`sshd -T`; sshd uses it after its next reload) and fails
+  a node that could offer a hybrid and offers none,
+  so applying the control again puts them back. On XCP-ng the same check runs, but Apply is
+  off for XCP-ng pools: put the hybrids `ssh -Q kex` lists in front of `KexAlgorithms` by
+  hand, near the top of `sshd_config` ahead of its `Include` (the control's hint has the line).
+- **Signatures** (host keys, certificates, the Ed25519 keys of HA and federation) stay
+  classical. They only matter once a quantum computer exists, not for traffic recorded
+  today.
+
+---
+
+## 7. Known limitations
 
 1. **No automatic key rotation.** Auto-migration encrypts a plain DB once;
    rotating an existing encryption key still means: stop service, re-encrypt
@@ -434,6 +554,50 @@ exactly this case.
    and work transparently. Third-party community plugins that call
    `sqlite3.connect()` directly will **not** be able to read an encrypted
    DB - they need to be updated.
+
+---
+
+## 8. The capabilities of the virtual IP
+
+The virtual IP of an HA group ([ha-virtual-ip.md](ha-virtual-ip.md)) needs two
+capabilities on every member that may lead: `CAP_NET_ADMIN` to put the address on an
+interface of its host and take it off again, and `CAP_NET_RAW` for the ARP and neighbour
+discovery frames that ask who holds it and announce it. A process with `CAP_NET_RAW` can
+send any frame on the host's links (ARP spoofing of other hosts on that LAN included),
+one with `CAP_NET_ADMIN` can change the host's addresses and routes. Neither unit nor
+image grants them for that reason; an admin adds them on the hosts that should hold the
+address:
+
+- apt and git (deploy.sh): the drop-in
+  `/etc/systemd/system/pegaprox.service.d/60-virtual-ip.conf` with
+  `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`. Taking it away: delete the file,
+  `systemctl daemon-reload`, restart PegaProx.
+- Docker: `docker-compose.vip.yml` (host network, the container starts as root and
+  `setpriv` drops to the `pegaprox` user with exactly `NET_ADMIN`, `NET_RAW` and
+  `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file. The
+  container's user is root under it, so Docker runs the health check and every
+  `docker exec` as root with the two capabilities added: the override's own health
+  check drops to `pegaprox` with no capability and no new privileges before it asks
+  `/api/health` (the image's would run code from `/app`, which `pegaprox` owns, as root).
+  A shell in the container is `docker exec -u pegaprox`.
+- RPM: runs as root and has both already.
+
+Under the drop-in and the compose override both arrive as ambient capabilities, which
+every program a process starts would inherit. PegaProx takes the two out of its ambient
+set at its start, before its first thread: the process keeps them, and the programs it
+starts (ssh, sshpass, scp, ipmitool, qemu-img on an import, pip during an update) get
+neither of them, only `CAP_NET_BIND_SERVICE` as before. Its own restart in place (an
+`execv`) hands them on right before the exec. Under RPM PegaProx runs as root, and so do
+the programs it starts, as before the virtual IP: holding the two back changes nothing
+there.
+
+PegaProx checks them by trying (an address change on interface 0, which no host has, and
+opening an `AF_PACKET` socket), never by reading capability bits, so a container's own
+namespace counts as it should. It only ever changes the one address of the group, and
+only the one it added itself (`config/ha_vip.json`). A future hardening of the unit with
+`RestrictAddressFamilies=` has to keep `AF_NETLINK AF_PACKET`, and a
+`CapabilityBoundingSet=` the two capabilities, or the virtual IP stops with
+`no_privileges`.
 
 ---
 

@@ -29,7 +29,7 @@ LAYOUT = 'corporate-redesigned'
 ROOT = os.path.join(os.path.dirname(__file__), '..')
 SRC = os.environ.get('PEGAPROX_CR_SRC') or os.path.join(ROOT, 'web', 'src')
 # the brief's table: UI language -> BCP 47 tag
-TAGS = {'de': 'de', 'en': 'en', 'zh': 'zh-CN', 'pl': 'pl', 'fr': 'fr', 'es': 'es', 'pt': 'pt', 'ko': 'ko', 'it': 'it'}
+TAGS = {'de': 'de', 'en': 'en', 'zh': 'zh-CN', 'pl': 'pl', 'fr': 'fr', 'es': 'es', 'pt': 'pt', 'ko': 'ko', 'it': 'it', 'ru': 'ru'}
 NO_SIDEWAYS = '() => document.scrollingElement.scrollWidth <= window.innerWidth'
 COMPACT = "{ notation: 'compact', maximumFractionDigits: 1 }"
 # fmtDate's parts (constants.js), 24 h as the default time format
@@ -270,10 +270,11 @@ def test_source_every_locale_call_of_the_cr_files_gets_the_ui_language():
     assert bad == [], bad
 
 
-# what node_modals.js formats in the browser's locale: all of it classic (QdeviceDetail, NodeModal
-# and the classic branches of CorporateNodeDetailView); a variant part has no call of its own
+# what node_modals.js formats in the browser's locale: all of it classic (the QDevice job log in a
+# classic layout, QdeviceDetail, NodeModal and the classic branches of CorporateNodeDetailView); a
+# variant part has no call of its own
 NODE_MODALS_CLASSIC = [
-    "readAt.toLocaleTimeString()", "(s.rx_packets || 0).toLocaleString()", "(s.tx_packets || 0).toLocaleString()",
+    "d.toLocaleTimeString()", "readAt.toLocaleTimeString()", "(s.rx_packets || 0).toLocaleString()", "(s.tx_packets || 0).toLocaleString()",
     "data.time?.localtime ? new Date(data.time", "new Date(c.notafter * 1000).toLocaleDateString()",
     "new Date(t.starttime*1000).toLocaleString()", "new Date(task.starttime * 1000).toLocaleString()",
     "new Date(data.time.localtime * 1000).toLocaleString(undefined, { timeZone: 'UTC' })",

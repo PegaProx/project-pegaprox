@@ -6,7 +6,8 @@ deploy dialog (where to, the template the server would use or build, the shared 
 another node needs, the Windows password and the 15 characters of its computer name, the keys that go
 into the VM), the progress and the recent deploys of this cluster or of all of them. In Modern the
 Resources button and Ctrl+K lead there, in Cloud the button next to New VM; an account without vm.create
-reads nothing, a standby shows the list and changes nothing. Classic Corporate keeps the library alone.
+reads nothing, a standby shows the list and changes nothing. Classic Corporate kept the library alone
+until 1.6 retired it.
 At 1280 px the Resources row, the header and the list fit in German and Italian, the chips read on the
 light palettes, a dialog keeps the focus, and Cloud says so of a guest its list does not have.
 
@@ -257,7 +258,9 @@ def test_runtime_a_library_blueprint_is_checked_and_sends_the_body_the_server_ta
         'nics': [{'bridge': 'vmbr0', 'vlan': 30, 'model': 'virtio', 'firewall': False},
                  {'bridge': 'vmbr1', 'vlan': None, 'model': 'e1000', 'firewall': True}],
         'ciuser': 'ops', 'sshkeys': 'ssh-ed25519 AAAAC3Nza key1@lab\necdsa-sha2-nistp256 AAAAE2Vj key2@lab',
-        'ip_mode': 'static', 'nameserver': '10.0.0.53', 'searchdomain': '', 'ciupgrade': True, 'tags': ['app', 'prod'], 'start': False}
+        'ip_mode': 'static', 'nameserver': '10.0.0.53', 'searchdomain': '', 'ciupgrade': True, 'tags': ['app', 'prod'], 'start': False,
+                    # HA off and nothing locked, as a new blueprint starts (#1220)
+                    'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
     assert _wait(page, lambda: page.locator('[data-bp-editor]').count() == 0)
     assert _wait(page, lambda: _row(page, 'n7').count() == 1)
 
@@ -306,7 +309,8 @@ def test_runtime_a_windows_template_blueprint_leaves_out_what_windows_ignores(op
     assert app.server.bodies['/api/blueprints'][-1] == {
         'name': 'win-server', 'description': '', 'source_kind': 'template', 'os': 'windows', 'template_id': '',
         'cores': 4, 'memory': 8192, 'disk_gb': 0, 'cpu': '', 'nics': [], 'ciuser': '', 'sshkeys': '',
-        'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True}
+        'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True,
+        'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
 
 
 @pytest.mark.parametrize('layout', LAYOUTS)
@@ -760,11 +764,11 @@ def test_runtime_cloud_names_the_page_after_both(open_app):
 
 
 def _nav_names():
-    """bpNavTab of each language as the build under test has it (de, en, zh, pl, fr, es, pt, ko, it). LW Nov 2026 -
-    the bundle carries English and build.sh writes the others to web/i18n/<lang>.json; an older bundle has all nine."""
-    langs = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it']
+    """bpNavTab of each language as the build under test has it (de, en, zh, pl, fr, es, pt, ko, it, ru). LW Nov 2026 -
+    the bundle carries English and build.sh writes the others to web/i18n/<lang>.json; an older bundle has all of them."""
+    langs = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
     names = re.findall(r'bpNavTab:\s*"([^"]+)"', BUNDLE or _read('web', 'index.html'))
-    if len(names) == 9:
+    if len(names) == len(langs):
         return dict(zip(langs, names))
     assert len(names) == 1
     out = {lang: json.loads(_read('web', 'i18n', f'{lang}.json'))['bpNavTab'] for lang in langs if lang != 'en'}
@@ -772,7 +776,7 @@ def _nav_names():
     return out
 
 
-@pytest.mark.parametrize('lang', ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it'])
+@pytest.mark.parametrize('lang', ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru'])
 def test_runtime_cloud_the_name_of_the_page_stays_on_one_line_of_the_nav(open_app, lang):
     page = open_app(layout='cloud', language=lang).page
     _cloud_nav(page, _nav_names()[lang])
@@ -1056,27 +1060,6 @@ def test_runtime_cloud_a_guest_of_another_cluster_waits_for_the_list_of_that_clu
     _no_errors(app)
 
 
-# --- classic Corporate stays as it is -----------------------------------------------------------
-
-def test_runtime_classic_corporate_keeps_the_library_alone(open_app):
-    app = open_app(layout='corporate')
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Cloud-Init Template Library\s*$')).first.click()
-    page.get_by_text('Debian 13 (Trixie)').first.wait_for(timeout=8000)
-    page.wait_for_timeout(500)
-    assert page.locator('[data-bp], [data-cr-bp]').count() == 0
-    assert [c for c in app.server.calls if c[1].startswith('/api/blueprints')] == []
-    page.locator('button', has_text=re.compile(r'^\s*Resources\s*$')).first.click()
-    page.get_by_text('Create new VM').first.wait_for(timeout=8000)
-    assert page.locator('[data-bp-nav], [data-cr-bp-nav]').count() == 0
-    page.keyboard.press('Control+k')
-    page.get_by_placeholder(re.compile('Type to search')).fill('blueprint')
-    page.wait_for_timeout(400)
-    assert page.locator('[data-cmdpal-idx]', has_text='from blueprint').count() == 0
-
-
 # --- source ------------------------------------------------------------------------------------
 
 def _read(*parts):
@@ -1090,13 +1073,13 @@ def test_modern_mounts_the_section_and_classic_corporate_does_not():
     assert len(mounts) == 1
     head = dash[dash.rindex('{automationSubTab', 0, mounts[0]):mounts[0]]
     assert "automationSubTab === 'templates' && !isCorporate && selectedCluster?.id" in head
-    assert "canRead={holds('vm.create')} canWrite={can('vm.create')} nav={mdBpNav} />" in dash[mounts[0]:]
+    assert "canRead={holds('vm.create')} canWrite={siteCan('vm.create')} nav={mdBpNav} />" in dash[mounts[0]:]
     # above the library, which every layout but the redesign keeps
     assert mounts[0] < dash.index('<TemplatesLibraryTab\n')
     assert ("label: isCorpRedesigned ? t('crBpNavTab') : isCorporate ? (t('templateLibrary') || 'Templates') : t('bpNavTab')") in dash
     # the ways there: the Resources button of Modern, Ctrl+K for the redesign and Modern
     btn = dash.index('data-bp-nav="resources"')
-    assert ("{!isCorporate && can('vm.create') && (!selectedCluster.cluster_type || selectedCluster.cluster_type === 'proxmox') && ("
+    assert ("{!isCorporate && siteCan('vm.create') && (!selectedCluster.cluster_type || selectedCluster.cluster_type === 'proxmox') && ("
             in dash[btn - 400:btn])
     assert "extraActions={(isCorpRedesigned || !isCorporate) && can('vm.create') && " in dash
     assert "if (c) (crTaskNav || mdBpNav).openBlueprints(c.id);" in dash
@@ -1187,7 +1170,7 @@ def test_the_module_is_built_shipped_and_has_no_dash():
 NEW_KEYS = ('bpNavTab', 'bpRecentDesc', 'bpRecentNone', 'bpRecentNoneAll', 'bpColBlueprint')
 
 
-def test_every_key_is_in_all_nine_languages_after_the_blueprint_keys():
+def test_every_key_is_in_every_language_after_the_blueprint_keys():
     used = set(re.findall(r"'((?:crBp|crImg|bp)[A-Za-z]+)'", _read('web', 'src', 'blueprints.js')))
     used |= set(re.findall(r"t\('(bp[A-Za-z]+)'\)", _read('web', 'src', 'dashboard.js') + _read('web', 'src', 'cloud.js')))
     assert set(NEW_KEYS) <= used and len(used) > 120
@@ -1195,7 +1178,7 @@ def test_every_key_is_in_all_nine_languages_after_the_blueprint_keys():
     starts = [(m.start(), m.group(1)) for m in re.finditer(r'^            ([a-z]{2}): \{$', src, re.M)]
     ends = [s for s, _ in starts[1:]] + [len(src)]
     blocks = {lang: src[a:b] for (a, lang), b in zip(starts, ends)}
-    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it'}
+    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru'}
     en = dict(re.findall(r'^                ((?:crBp|crImg|bp)[A-Za-z]+): "(.*)",$', blocks['en'], re.M))
     for lang, block in blocks.items():
         lines = block.split('\n')

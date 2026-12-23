@@ -4,6 +4,7 @@ PegaProx Task Models - Layer 0
 No pegaprox imports allowed.
 """
 
+import math
 from datetime import datetime
 
 
@@ -133,6 +134,25 @@ def api_port_of(config, node_name=None) -> int:
     return getattr(config, 'api_port', 8006) or 8006
 
 
+# MK: the score above which a node trends to overload. A row from before the
+# setting holds 0.0 or NULL; the UI shows 75 for it, so 75 is what runs.
+PREDICTIVE_THRESHOLD_DEFAULT = 75
+
+
+def predictive_threshold(value):
+    """A stored or synced threshold as it runs: the default for 0, NULL, '' and anything
+    that is no number above 0."""
+    if isinstance(value, bool):
+        return PREDICTIVE_THRESHOLD_DEFAULT
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return PREDICTIVE_THRESHOLD_DEFAULT
+    if not math.isfinite(num) or num <= 0:
+        return PREDICTIVE_THRESHOLD_DEFAULT
+    return value if isinstance(value, (int, float)) else num
+
+
 class MaintenanceTask:
     """Tracks a node evacuation/maintenance task"""
 
@@ -148,6 +168,7 @@ class MaintenanceTask:
         self.error = None
         self.acknowledged = False
         self.native_ha = False  # NS feb 2026 - tracks if Proxmox native HA maintenance was used
+        self.native_ha_refused = None  # MK Nov 2026 - why ha-manager (PVE 9.3) would not set it
         self.note = None  # NS jul 2026 - informational note (e.g. single-node: no evacuation target)
         # MK Oct 2026 (#763) - templates move only when asked; the ones that stay say why
         self.migrate_templates = False
@@ -161,6 +182,14 @@ class MaintenanceTask:
         # no pinned node could take them. Reported, not an error: the drain is what
         # the operator asked for, and pin reconciliation returns them afterwards.
         self.off_pin_vms = []
+        # MK Nov 2026 (#1395) - guests Proxmox HA refused the move we asked for and moves off
+        # the node itself: pending until the wait, not failed
+        self.left_to_ha = []
+        # MK Dec 2026 - how a node of an OCFS2 domain left it for this maintenance (core/ocfs2_maint.py)
+        self.ocfs2 = None
+        # MK Dec 2026 (#1216) - how many guests move at once in this evacuation, 1 as they
+        # always did; said by the route and held to its bounds by the manager
+        self.evacuation_parallel = 1
 
     def to_dict(self):
         return {
@@ -176,12 +205,14 @@ class MaintenanceTask:
             'error': self.error,
             'acknowledged': self.acknowledged,
             'native_ha': self.native_ha,
+            'native_ha_refused': self.native_ha_refused,
             'note': self.note,
             'templates_moved': self.templates_moved,
             'templates_left': self.templates_left,
             'ha_rules_off': self.ha_rules_off,
             'ha_rules_kept_on': self.ha_rules_kept_on,
             'off_pin_vms': self.off_pin_vms,
+            'ocfs2': self.ocfs2,
         }
 
 
@@ -201,6 +232,8 @@ class UpdateTask:
         self.reboot_issued = False
         self.back_online = False
         self.reboot_waited = 0
+        # why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
+        self.reboot_held = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -222,6 +255,7 @@ class UpdateTask:
             'output_lines': self.output_lines[-20:],  # Last 20 lines for UI
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
+            'reboot_held': self.reboot_held,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
 
@@ -311,7 +345,7 @@ class PegaProxConfig:
         # Were API-settable but never persisted before, so users saw "saved"
         # toasts that reverted within seconds.
         self.predictive_balancing = cluster_data.get('predictive_balancing', False)
-        self.predictive_threshold = cluster_data.get('predictive_threshold', 0.0)
+        self.predictive_threshold = predictive_threshold(cluster_data.get('predictive_threshold'))
         self.balance_cpu_weight = cluster_data.get('balance_cpu_weight', 1.0)
         self.balance_mem_weight = cluster_data.get('balance_mem_weight', 1.0)
         self.balance_io_weight = cluster_data.get('balance_io_weight', 1.0)
@@ -320,3 +354,11 @@ class PegaProxConfig:
         # a VM is flagged as breached. 0 = SLA tracking disabled. Warning band is
         # 80% of the limit (hardcoded for now, could be its own setting later).
         self.backup_sla_max_age_hours = int(cluster_data.get('backup_sla_max_age_hours', 0) or 0)
+        # MK Dec 2026 - paused by an admin (POST .../pause): the manager is built and never
+        # started, nothing goes out to the cluster until it is resumed
+        self.paused = cluster_data.get('paused', False) is True
+        self.paused_by = str(cluster_data.get('paused_by', '') or '')
+        self.paused_at = str(cluster_data.get('paused_at', '') or '')
+        self.paused_note = str(cluster_data.get('paused_note', '') or '')
+        # the random id of the PVE cluster (9.3+), as last read on a connect
+        self.pve_cluster_id = str(cluster_data.get('pve_cluster_id', '') or '')

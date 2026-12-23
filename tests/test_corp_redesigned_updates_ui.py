@@ -395,8 +395,9 @@ def test_the_classic_section_stays_and_the_preview_has_its_own_tab():
     # the Settings tab: a link in the variant, the classic section everywhere else
     assert ("{isCorpRedesigned\n                                                        ? <CrUpdatesLink onOpen={() => setActiveTab('updates')} />\n"
             "                                                        : <UpdateManagerSection key={selectedCluster.id}") in dash
-    # the reads of a standby, the blueprints of the template sub tab in the redesign and in Modern (#1220) among them
-    assert dash.count('holds(') == 12
+    # the reads of a standby, the blueprints of the template sub tab in the redesign and in Modern (#1220) among them,
+    # and those of the ESXi page of the redesign: its migrations, its snapshots and its events
+    assert dash.count('holds(') == 16
     cr = _read('web', 'src', 'cr_updates.js')
     assert 'window.confirm' not in cr and not re.search(r'(?<![\w.])confirm\(', cr)
     # the routes and bodies of the classic section; every flag explicit
@@ -939,6 +940,20 @@ def test_runtime_cancel_asks_and_a_refusal_is_inline(open_app):
     assert app.errors == []
 
 
+def test_runtime_a_node_its_ocfs2_rejoin_takes_out_is_named_with_the_job(open_app):
+    # MK Dec 2026 - pending: the rejoin job takes the node out, nobody has to do it on its node page
+    report = [{'kind': 'maintenance', 'node': 'pve2', 'pending': True, 'job': '0123456789abcdef'},
+              {'kind': 'maintenance', 'node': 'pve3'}]
+    app = open_app(run=_run(status='cancelled', completed_at='2026-10-30 08:50:00', cancel_report=report))
+    page = _tab(app)
+    _need(page, '[data-cr-upd-cancel-report]', 'what a cancel could not undo is listed')
+    lines = page.locator('[data-cr-upd-cancel-report] [data-kind="maintenance"]').all_inner_texts()
+    assert lines == ['pve2 is still in maintenance and leaves it through the OCFS2 rejoin job 0123456789abcdef '
+                     'once its datastores are mounted again',
+                     'pve3 is still in maintenance - take it out on its node page'], lines
+    assert app.errors == []
+
+
 def test_runtime_continue_on_a_rebooting_run_needs_node_reboot(open_app):
     app = open_app(admin=False, permissions=['node.view', 'cluster.view', 'node.update'],
                    run=_run(status='paused', paused_reason='reboot_timeout', include_reboot=True,
@@ -1125,18 +1140,11 @@ def test_runtime_the_pending_updates_panel_opens_the_updates_tab(open_app):
     assert app.errors == []
 
 
-def test_runtime_classic_corporate_keeps_its_section(open_app):
-    app = open_app(layout='corporate', storage={'updateCheck_c1': json.dumps({'time': '2026-10-30T08:00:00.000Z',
-                                                                                'summary': _check_answer()['summary'],
-                                                                                'nodes': _check_answer()['nodes']})})
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
-    page.wait_for_timeout(400)
-    assert page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Updates\s*$')).count() == 0
-    page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()
-    _need(page, '[data-update-manager] h3', 'classic Settings has its Update Manager')
-    assert page.locator('[data-cr-upd-link]').count() == 0
+def test_runtime_an_account_on_classic_corporate_gets_this_tab(open_app):
+    # classic Corporate kept the Update Manager in Settings until 1.6 retired it;
+    # an account still stored on it opens the redesign, with this tab
+    app = open_app(layout='corporate')
+    _tab(app)
     assert app.errors == []
 
 
@@ -1248,6 +1256,37 @@ def test_runtime_it_fits_without_sideways_scroll(open_app, engine, size, theme):
     if theme == 'light':
         bg = page.locator('[data-cr-upd-card="check"]').evaluate('e => getComputedStyle(e).backgroundColor')
         assert bg == 'rgb(255, 255, 255)', bg
+    assert app.errors == []
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'firefox'])
+def test_runtime_the_start_dialog_ends_above_the_open_task_center(open_app, engine):
+    # the open drawer of the task center lay over the dialog's lower end and its buttons (#1448)
+    app = open_app(engine=engine, viewport=(1280, 800))
+    page = _tab(app)
+    _open_start(page)
+    # the drawer opened with the dialog up: the dialog's layer moves up with it
+    page.locator('.cr-tc-hit').click()
+    _need(page, '#cr-tc-drawer', 'the drawer of the task center opens')
+    page.wait_for_timeout(200)
+    tc = page.locator('.cr-taskcenter').bounding_box()
+    dlg = page.locator('[data-cr-upd-dialog="start"]').bounding_box()
+    assert dlg['y'] + dlg['height'] <= tc['y'] + 1, (dlg, tc)
+    btn = page.locator('[data-cr-upd-confirm="start"]')
+    cb = btn.bounding_box()
+    assert cb['y'] + cb['height'] <= tc['y'] + 1, (cb, tc)
+    # what a click on the button's middle reaches is the button, not the drawer
+    on_top = page.evaluate('([x, y]) => { const e = document.elementFromPoint(x, y); '
+                           'return !!(e && e.closest(\'[data-cr-upd-confirm="start"]\')); }',
+                           [cb['x'] + cb['width'] / 2, cb['y'] + cb['height'] / 2])
+    assert on_top, 'the confirm button is under the drawer'
+    # a taller drawer pushes the layer's end up with it
+    before = page.locator('.cr-sb-layer').bounding_box()
+    page.evaluate('() => { const d = document.querySelector("#cr-tc-drawer"); d.style.height = (d.offsetHeight + 120) + "px"; }')
+    page.wait_for_timeout(200)
+    tc2 = page.locator('.cr-taskcenter').bounding_box()
+    after = page.locator('.cr-sb-layer').bounding_box()
+    assert after['y'] + after['height'] <= tc2['y'] + 1 and after['height'] < before['height'], (before, after, tc2)
     assert app.errors == []
 
 

@@ -6,7 +6,8 @@
         const CR_DS_AUTOSYNC_WAIT = 15 * 60 * 1000;
 
         // Datastore Tab Component - with Storage Clusters for balancing
-        function DatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown }) {
+        // esxiPage (Corporate Redesigned): the ESXi host of PegaProx at the address of an ESXi import storage, and the way to connect one
+        function DatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown, esxiPage }) {
             const { t } = useTranslation();
             const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
             // #644: gate the storage action bar on the same fine-grained perms the API
@@ -14,7 +15,7 @@
             // check — a non-admin who holds e.g. storage.upload should get the button.
             // #625: a standby keeps the reading ones only.
             const hasPerm = (p) => (!haReadOnly || haReadPermission(p)) && (isAdmin || (Array.isArray(user?.permissions) && user.permissions.includes(p)));
-            const { isCorporate, isCorpRedesigned } = useLayout();
+            const { isCorporate, isCorpRedesigned, isCloud } = useLayout();
             const [loading, setLoading] = useState(true);
             const [datastores, setDatastores] = useState({ shared: [], local: {}, nodes: [] });
             const [selectedStorage, setSelectedStorage] = useState(null);
@@ -37,13 +38,17 @@
             const [syncStatus, setSyncStatus] = useState(null);
             const [syncLoading, setSyncLoading] = useState(false);
             const [syncContentType, setSyncContentType] = useState('iso');
+            // LW Nov 2026 - the type a status read asks for. Its timers run the closure of an
+            // older render, which still holds the type from before a switch
+            const syncContentRef = useRef(syncContentType);
+            syncContentRef.current = syncContentType;
             const [syncingFiles, setSyncingFiles] = useState({});  // {filename: true} while syncing
             // MK May 2026 — Backup SLA tracking sub-tab
             const [slaData, setSlaData] = useState(null);
             const [slaLoading, setSlaLoading] = useState(false);
             const [slaSaving, setSlaSaving] = useState(false);
             const [slaDraftHours, setSlaDraftHours] = useState(0);
-            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, ok
+            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, unknown, ok
             // LW Nov 2026 - why the last read failed; only Corporate Redesigned shows it
             const [slaError, setSlaError] = useState('');
 
@@ -56,6 +61,8 @@
                             setSlaData(d);
                             setSlaDraftHours(d.max_age_hours || 0);
                             setSlaError('');
+                            // the unknown tile is gone once every guest was read, so is its filter
+                            if (!(d.summary?.unknown > 0)) setSlaFilter(f => (f === 'unknown' ? 'all' : f));
                         } else setSlaError((d && d.error) || t('crSlaNoAnswer'));
                     })
                     .catch(() => setSlaError(t('crSlaNoAnswer')))
@@ -104,9 +111,13 @@
             };
 
             const refreshSyncStatus = () => {
+                const content = syncContentRef.current;
                 setSyncLoading(true);
-                authFetch(`${API_URL}/clusters/${clusterId}/iso-sync/status?content=${syncContentType}`)
-                    .then(r => r?.json()).then(d => { if(d) setSyncStatus(d); }).catch(()=>{}).finally(()=>setSyncLoading(false));
+                authFetch(`${API_URL}/clusters/${clusterId}/iso-sync/status?content=${content}`)
+                    .then(r => r?.json()).then(d => {
+                        // an answer for the type shown before a switch is not this table
+                        if (d && content === syncContentRef.current) setSyncStatus(d);
+                    }).catch(()=>{}).finally(()=>setSyncLoading(false));
             };
 
             const _pollSyncResult = (filename, attempt = 0) => {
@@ -228,8 +239,12 @@
             
             // NS: ESXi Integration state - Dec 2025
             const [esxiHosts, setEsxiHosts] = useState([]);
+            // LW Dec 2026 - linked mode: the ESXi hosts of another site's cluster are kept at that
+            // site, which refuses to list them here; its sentence replaces "no hosts"
+            const [esxiRefused, setEsxiRefused] = useState('');
             const [showAddEsxi, setShowAddEsxi] = useState(false);
-            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '' });
+            // LW Dec 2026 - skip_cert_verification is off until ticked: Proxmox VE checks the certificate
+            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '', skip_cert_verification: false });
             const [esxiLoading, setEsxiLoading] = useState(false);
             const [selectedEsxi, setSelectedEsxi] = useState(null);
             const [esxiVms, setEsxiVms] = useState([]);
@@ -346,6 +361,7 @@
                 setClusterStatus(null);
                 if (isCorpRedesigned) { setCrScRead(null); setCrDsRead(null); setCrEsxiErr({ hosts: '', vms: '' }); crDropAutoSync('crDsAutoSyncDropped'); }
                 setEsxiHosts([]);  // NS: reset ESXi hosts too
+                setEsxiRefused('');
                 setSelectedEsxi(null);
                 setEsxiVms([]);
 
@@ -1017,25 +1033,38 @@
             };
             
             // NS: ESXi Integration functions - Dec 2025
+            // LW Dec 2026 - the tab stays mounted across a cluster switch: an answer of the cluster before
+            // (its hosts, a linked site's refusal) is dropped
             const fetchEsxiHosts = async () => {
+                const cid = clusterId;
                 try {
-                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts`);
+                    const r = await authFetch(`${API_URL}/clusters/${cid}/esxi-hosts`);
+                    if (activeClusterIdRef.current !== cid) return;
                     if (r?.ok) {
-                        setEsxiHosts(await r.json());
+                        const hosts = await r.json();
+                        if (activeClusterIdRef.current !== cid) return;
+                        setEsxiHosts(hosts);
+                        setEsxiRefused('');
                         if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: '' }));
                     } else if (isCorpRedesigned) {
                         const why = await crReadWhy(r);
+                        if (activeClusterIdRef.current !== cid) return;
                         setCrEsxiErr(x => ({ ...x, hosts: why }));
+                    } else if (r) {
+                        const body = await r.json().catch(() => null);
+                        if (activeClusterIdRef.current !== cid) return;
+                        setEsxiRefused(body && body.code === 'FED_RELAY_RULE' ? String(body.error || '') : '');
                     }
                 } catch (e) {
                     console.error('fetching esxi hosts:', e);
-                    if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: t('crLoadFailed') }));
+                    // LW Dec 2026 - the refusal and a failed read too: the error of the cluster before stayed
+                    if (isCorpRedesigned && activeClusterIdRef.current === cid) setCrEsxiErr(x => ({ ...x, hosts: t('crLoadFailed') }));
                 }
             };
             
             const connectEsxiHost = async () => {
                 if (!esxiForm.host || !esxiForm.password) {
-                    alert(t('fillAllFields') || 'Please fill all fields');
+                    alert(t('fillAllFields'));
                     return;
                 }
                 setEsxiLoading(true);
@@ -1047,7 +1076,7 @@
                     });
                     if (r?.ok) {
                         setShowAddEsxi(false);
-                        setEsxiForm({ host: '', username: 'root', password: '' });
+                        setEsxiForm({ host: '', username: 'root', password: '', skip_cert_verification: false });
                         fetchEsxiHosts();
                     } else {
                         const err = await r.json();
@@ -1061,17 +1090,22 @@
             };
             
             const disconnectEsxiHost = async (hostId) => {
-                if (!confirm(t('confirmDisconnect') || 'Disconnect this ESXi host?')) return;
+                if (!confirm(t('confirmDisconnect'))) return;
                 try {
                     const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts/${hostId}`, {
                         method: 'DELETE'
                     });
-                    if (r?.ok) {
+                    // a 404: the host is gone already (another tab or session removed it)
+                    if (r?.ok || r?.status === 404) {
                         setEsxiHosts(prev => prev.filter(h => h.id !== hostId));
                         if (selectedEsxi === hostId) {
                             setSelectedEsxi(null);
                             setEsxiVms([]);
                         }
+                    } else {
+                        // LW Nov 2026 - a refused removal keeps the host in the list and says why
+                        const err = r ? await r.json().catch(() => null) : null;
+                        alert(err?.error || (r ? `${t('deleteFailed')} (HTTP ${r.status})` : t('connectionFailed')));
                     }
                 } catch (e) {
                     console.error('disconnecting esxi:', e);
@@ -1138,6 +1172,7 @@
                     'cephfs': 'text-red-400', 'rbd': 'text-red-400',
                     'iscsi': 'text-purple-400', 'iscsidirect': 'text-purple-400',
                     'starlvm': 'text-teal-400',  // LW: StarWind shared thin-LVM
+                    'cetrafs': 'text-pink-400',
                 };
                 return colors[type] || 'text-gray-400';
             };
@@ -1228,6 +1263,7 @@
                                             {t('storageRaw') || 'raw'}
                                         </span>
                                     )}
+                                    {storage.type === 'cetrafs' && <CetraBadge />}
                                 </div>
                                 <div className="text-xs text-gray-500">
                                     <span className={getTypeColor(storage.type)}>{storage.type}</span>
@@ -1342,7 +1378,9 @@
                         </button>
                     </div>
                     )}
-                    
+                    {/* LW Nov 2026 - Cloud has no Datacenter > Storage, where the other layouts point to the OCFS2 datastores */}
+                    {isCloud && <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>}
+
                     {activeTab === 'sync' && isCorpRedesigned ? (
                         /* LW Nov 2026 - Corporate Redesigned: the Sync and Sync All of the classic sub tab, drawn by CrIsoSync */
                         <CrIsoSync key={clusterId} clusterId={clusterId} call={authFetch} datastores={datastores} dsLoading={loading}
@@ -1362,8 +1400,11 @@
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <select value={syncContentType} onChange={e => {
+                                        syncContentRef.current = e.target.value;
                                         setSyncContentType(e.target.value);
-                                        setTimeout(refreshSyncStatus, 50);
+                                        // the rows of the other type would sync a file under this one
+                                        setSyncStatus(null);
+                                        refreshSyncStatus();
                                     }} className="bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-1.5 text-sm text-white">
                                         <option value="iso">ISOs</option>
                                         <option value="vztmpl">Templates</option>
@@ -1495,13 +1536,16 @@
 
                             {/* Summary tiles */}
                             {slaData && (
-                                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
+                                <div className={`grid grid-cols-2 ${slaData.summary?.unknown > 0 ? 'md:grid-cols-6' : 'md:grid-cols-5'} gap-3 mb-4`}>
                                     {[
                                         { key: 'compliance_pct', label: t('compliance') || 'Compliance', val: slaData.summary?.compliance_pct === null ? '—' : `${slaData.summary?.compliance_pct ?? 0}%`, color: 'text-blue-400', bg: 'bg-blue-500/10', filter: 'all' },
                                         { key: 'ok', label: t('compliant') || 'Compliant', val: slaData.summary?.ok ?? 0, color: 'text-green-400', bg: 'bg-green-500/10', filter: 'ok' },
                                         { key: 'warning', label: t('warning') || 'Warning', val: slaData.summary?.warning ?? 0, color: 'text-yellow-400', bg: 'bg-yellow-500/10', filter: 'warning' },
                                         { key: 'breached', label: t('breached') || 'Breached', val: slaData.summary?.breached ?? 0, color: 'text-red-400', bg: 'bg-red-500/10', filter: 'breached' },
                                         { key: 'no_backup', label: t('noBackup') || 'No backup', val: slaData.summary?.no_backup ?? 0, color: 'text-orange-400', bg: 'bg-orange-500/10', filter: 'no-backup' },
+                                        // #1416 - a node or store its backup may lie on did not answer: not counted.
+                                        // Only while there are such guests, the row of five stays as it was otherwise
+                                        ...(slaData.summary?.unknown > 0 ? [{ key: 'unknown', label: t('unknown') || 'Unknown', val: slaData.summary.unknown, color: 'text-gray-300', bg: 'bg-gray-500/10', filter: 'unknown' }] : []),
                                     ].map(tile => (
                                         <button
                                             key={tile.key}
@@ -1514,6 +1558,19 @@
                                     ))}
                                 </div>
                             )}
+
+                            {/* LW Dec 2026 - storages and nodes the server could not read, a confined account gets the count only */}
+                            {slaData && Array.isArray(slaData.unread) && slaData.unread.length > 0 && (() => {
+                                const named = slaData.unread.filter(u => u && (u.storage || u.node));
+                                return (
+                                    <div className="p-3 bg-yellow-500/5 border border-yellow-500/20 rounded-lg mb-4 text-sm text-yellow-300" data-sla-unread={slaData.unread.length}>
+                                        {named.length
+                                            ? crFill(t('crSlaUnreadStores'), { n: slaData.unread.length,
+                                                list: named.map(u => (u.storage ? `${u.storage}${u.node ? ` (${u.node})` : ''}` : u.node)).join(', ') })
+                                            : crFill(t('crSlaUnreadStoresCount'), { n: slaData.unread.length })}
+                                    </div>
+                                );
+                            })()}
 
                             {/* Disabled / no data state */}
                             {!slaData && !slaLoading && (
@@ -1552,6 +1609,7 @@
                                                         'warning': 'bg-yellow-500/15 text-yellow-400',
                                                         'breached': 'bg-red-500/15 text-red-400',
                                                         'no-backup': 'bg-orange-500/15 text-orange-400',
+                                                        'unknown': 'bg-gray-500/15 text-gray-300',
                                                         'disabled': 'bg-gray-500/15 text-gray-400',
                                                     }[v.sla_status] || 'bg-gray-500/15 text-gray-400';
                                                     return (
@@ -1596,7 +1654,7 @@
                             esxi={{
                                 hosts: esxiHosts, selected: selectedEsxi, vms: esxiVms, loading: esxiVmsLoading,
                                 hostsErr: crEsxiErr.hosts, vmsErr: crEsxiErr.vms, retryHosts: fetchEsxiHosts,
-                                pick: fetchEsxiVms, disconnect: disconnectEsxiHost, connect: () => setShowAddEsxi(true),
+                                pick: fetchEsxiVms, disconnect: disconnectEsxiHost, connect: () => setShowAddEsxi(true), page: esxiPage,
                                 close: () => { esxiVmsSeq.current++; setSelectedEsxi(null); setEsxiVms([]); setEsxiVmsLoading(false); setCrEsxiErr(x => ({ ...x, vms: '' })); },
                             }} />
                     ) : activeTab === 'browse' ? (
@@ -1663,14 +1721,14 @@
                                             >
                                                 <span className={`transform transition-transform ${expandedNodes.esxi ? 'rotate-90' : ''}`}>▶</span>
                                                 <span className="text-lg">🖥️</span>
-                                                <span className="font-medium text-cyan-400">{t('esxiHosts') || 'ESXi Hosts'}</span>
+                                                <span className="font-medium text-cyan-400">{t('esxiHosts')}</span>
                                                 <span className="text-xs text-gray-500 ml-auto">{esxiHosts.length}</span>
                                             </button>
                                             {isAdmin && (
                                                 <button
                                                     onClick={() => setShowAddEsxi(true)}
                                                     className="p-1.5 hover:bg-proxmox-hover rounded-lg text-gray-400 hover:text-cyan-400"
-                                                    title={t('connectEsxi') || 'Connect ESXi'}
+                                                    title={t('connectEsxi')}
                                                 >
                                                     <Icons.Plus />
                                                 </button>
@@ -1679,7 +1737,7 @@
                                         {expandedNodes.esxi && (
                                             <div className="ml-6 space-y-2">
                                                 {esxiHosts.length === 0 ? (
-                                                    <p className="text-xs text-gray-500 py-2">{t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
+                                                    <p className="text-xs text-gray-500 py-2" data-esxi-refused={esxiRefused ? '' : undefined}>{esxiRefused || t('noEsxiHosts')}</p>
                                                 ) : (
                                                     esxiHosts.map(host => (
                                                         <div 
@@ -1717,7 +1775,7 @@
                                         <div className="p-4 border-b border-proxmox-border bg-proxmox-dark flex justify-between items-center">
                                             <h3 className="font-semibold flex items-center gap-2">
                                                 <span className="text-lg">🖥️</span>
-                                                {t('esxiVms') || 'ESXi VMs'}
+                                                {t('esxiVms')}
                                                 <span className="text-xs text-gray-500">({esxiHosts.find(h => h.id === selectedEsxi)?.host})</span>
                                             </h3>
                                             <button
@@ -1731,7 +1789,7 @@
                                             {/* Experimental hint */}
                                             <div className="p-2 bg-cyan-500/10 border border-cyan-500/30 rounded-lg mb-4 flex items-center gap-2">
                                                 <span>🧪</span>
-                                                <span className="text-xs text-cyan-400">{t('esxiExperimental') || 'ESXi integration is experimental'}</span>
+                                                <span className="text-xs text-cyan-400">{t('esxiExperimental')}</span>
                                             </div>
                                             
                                             {esxiVmsLoading ? (
@@ -1740,7 +1798,7 @@
                                                 </div>
                                             ) : esxiVms.length === 0 ? (
                                                 <div className="text-center py-12 text-gray-500">
-                                                    <p>{t('esxiNoVms') || 'No VMs on this ESXi host'}</p>
+                                                    <p>{t('esxiNoVms')}</p>
                                                 </div>
                                             ) : (
                                                 <div className="space-y-2">
@@ -1762,7 +1820,7 @@
                                                                 </div>
                                                                 <div className="flex items-center gap-2">
                                                                     <span className="text-xs text-gray-500 italic">
-                                                                        {t('useVMwareMigration') || 'Use ESXi → Migration Wizard'}
+                                                                        {t('useVMwareMigration')}
                                                                     </span>
                                                                 </div>
                                                             </div>
@@ -1982,15 +2040,6 @@
             ) : (
                 /* Storage Balancing Tab with Storage Clusters */
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    {/* Experimental warning */}
-                    <div className="lg:col-span-3 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-xl flex items-center gap-3">
-                        <span className="text-2xl">🧪</span>
-                        <div>
-                            <p className="text-yellow-400 font-medium">{t('experimentalFeature') || 'Experimental Feature'}</p>
-                            <p className="text-yellow-300/70 text-sm">{t('storageBalancingExperimental') || 'Storage Balancing is still experimental. We appreciate your feedback!'}</p>
-                        </div>
-                    </div>
-                    
                     {/* Storage Clusters List */}
                             <div className="lg:col-span-1 bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                 <div className="p-4 border-b border-proxmox-border bg-proxmox-dark flex justify-between items-center">
@@ -2831,28 +2880,28 @@
                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
                                 <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
                                     <span className="text-xl">🖥️</span>
-                                    {t('connectEsxi') || 'Connect ESXi Host'}
+                                    {t('connectEsxi')}
                                 </h3>
                                 
                                 {/* Experimental warning */}
                                 <div className="p-2 bg-yellow-500/10 border border-yellow-500/30 rounded-lg mb-4 flex items-center gap-2">
                                     <span>🧪</span>
-                                    <span className="text-xs text-yellow-400">{t('esxiExperimental') || 'ESXi integration is experimental'}</span>
+                                    <span className="text-xs text-yellow-400">{t('esxiExperimental')}</span>
                                 </div>
                                 
                                 <div className="space-y-4">
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiHostname') || 'ESXi Hostname/IP'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiHostname')}</label>
                                         <input
                                             type="text"
                                             value={esxiForm.host}
                                             onChange={e => setEsxiForm({...esxiForm, host: e.target.value})}
-                                            placeholder="192.168.1.100 oder esxi.local"
+                                            placeholder={t('crEsxiImportHostPlaceholder')}
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiUsername') || 'Username'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiUsername')}</label>
                                         <input
                                             type="text"
                                             value={esxiForm.username}
@@ -2862,7 +2911,7 @@
                                         />
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiPassword') || 'Password'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiPassword')}</label>
                                         <input
                                             type="password"
                                             value={esxiForm.password}
@@ -2870,13 +2919,27 @@
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
+                                    {/* LW Dec 2026 - the switch the backend reads; unticked, Proxmox VE checks the certificate */}
+                                    <label className="flex items-start gap-2 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={!!esxiForm.skip_cert_verification}
+                                            onChange={e => setEsxiForm({...esxiForm, skip_cert_verification: e.target.checked})}
+                                            className="rounded mt-1"
+                                            data-esxi-import-skip-cert
+                                        />
+                                        <span>
+                                            <span className="block text-sm text-gray-300">{t('skipCertVerification')}</span>
+                                            <span className="block text-xs text-gray-500 mt-0.5">{t('crEsxiImportCertHint')}</span>
+                                        </span>
+                                    </label>
                                     
                                     <div className="flex gap-2 justify-end pt-2">
                                         <button
                                             onClick={() => setShowAddEsxi(false)}
                                             className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg"
                                         >
-                                            {t('cancel') || 'Cancel'}
+                                            {t('cancel')}
                                         </button>
                                         <button
                                             onClick={connectEsxiHost}
@@ -2884,7 +2947,7 @@
                                             className="px-4 py-2 bg-cyan-600 hover:bg-cyan-700 rounded-lg disabled:opacity-50 flex items-center gap-2"
                                         >
                                             {esxiLoading && <Icons.RotateCw className="animate-spin w-4 h-4" />}
-                                            {t('connect') || 'Connect'}
+                                            {t('connect')}
                                         </button>
                                     </div>
                                 </div>

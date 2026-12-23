@@ -7,6 +7,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -24,7 +28,7 @@ def _read(*parts):
         return fh.read()
 
 
-def test_every_new_key_is_in_all_nine_languages():
+def test_every_new_key_is_in_all_ten_languages():
     src = _read('web', 'src', 'translations.js')
     used = set(re.findall(r"t\('(drift[A-Za-z_]+)'\)", _read('web', 'src', 'dashboard.js')))
     used |= {f'driftCheck_{c}' for c in ('access_admin_role', 'access_token_expiry',
@@ -32,7 +36,7 @@ def test_every_new_key_is_in_all_nine_languages():
     new = {k for k in used if k.startswith(KEY_PREFIXES)}
     assert len(new) >= 30
     for key in sorted(new):
-        assert len(re.findall(rf'^\s*{key}:', src, re.M)) == 9, key
+        assert len(re.findall(rf'^\s*{key}:', src, re.M)) == 10, key
 
 
 def test_no_dash_in_what_this_change_added():
@@ -108,7 +112,7 @@ def _open_drift(app, language='en'):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_new_kinds_policy_and_what_was_not_read(open_app, layout):
     app = open_app(layout=layout)
     page = _open_drift(app)

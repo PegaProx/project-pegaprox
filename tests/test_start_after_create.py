@@ -23,6 +23,8 @@ def _manager():
         m.posted.append((url, kw.get('data') or {}))
         return MagicMock(status_code=200, json=lambda: {'data': 'UPID:x'})
     m._api_post = post
+    # what a create reads first (the node's storages, package versions, HA groups) is not there
+    m._api_get = lambda url, **kw: MagicMock(status_code=404, text='', json=lambda: {'data': None})
     return m
 
 
@@ -53,9 +55,10 @@ class TestRoute:
         return getattr(fake, create)
 
     def _post(self, client, kind, body):
-        # a container is refused without a root password or key, whatever else it asks for
+        # a container is refused without a root password or key, or a template, whatever else
+        # it asks for
         if kind == 'lxc':
-            body = dict(body, password='pw-for-a-test')
+            body = dict(body, password='pw-for-a-test', template=CT['template'])
         return client.post(f'/api/clusters/{CID}/nodes/n1/{kind}', json=body)
 
     def test_create_without_start_permission_may_not_ask_for_a_start(self, api, seed, kind, create):

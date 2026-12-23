@@ -1,0 +1,307 @@
+# Upgrade test of the container path: the released image first, with an admin, users, an API
+# token and an account on a layout, then the image to test on the same volumes. It runs on a push
+# to Testing that changes the version, the Dockerfile or this file, and builds the image to test
+# from that commit (a manual start only works once the file is on main, so the push is what
+# reaches it before a release). It pushes nothing. A second job starts the image to test the
+# way docker-compose.vip.yml does, for the virtual IP of an HA group.
+# NS Dec 2026
+name: Docker upgrade test
+
+on:
+  push:
+    branches: [Testing]
+    paths:
+      - 'version.json'
+      - 'Dockerfile'
+      - 'docker-compose.vip.yml'
+      - '.github/workflows/docker-upgrade-test.yml'
+  workflow_dispatch:
+    inputs:
+      old_image:
+        description: 'image of the release users run today'
+        default: 'pegaprox/pegaprox:1.5.1'
+        required: true
+      new_image:
+        description: 'image to upgrade to (empty: built from the checked out commit)'
+        default: ''
+        required: false
+
+concurrency:
+  group: docker-upgrade-test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OLD_IMAGE: ${{ inputs.old_image || 'pegaprox/pegaprox:1.5.1' }}
+      NEW_IMAGE: ${{ inputs.new_image }}
+      U: https://127.0.0.1:5000
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: A password for this run
+        run: |
+          set -eu
+          # made here, kept out of the file and masked in the log
+          pw="Up-$(openssl rand -hex 12)-A1!"
+          echo "::add-mask::$pw"
+          echo "PW=$pw" >> "$GITHUB_ENV"
+
+      - name: Image names
+        run: |
+          set -eu
+          # only plain image references reach the shell below
+          for img in "$OLD_IMAGE" ${NEW_IMAGE:+"$NEW_IMAGE"}; do
+            echo "$img" | grep -Eq '^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$' || { echo "not an image reference: $img"; exit 1; }
+          done
+          docker volume create ppcfg >/dev/null
+          docker volume create pplogs >/dev/null
+
+      - name: The image to test, from this commit
+        if: env.NEW_IMAGE == ''
+        run: |
+          set -eu
+          docker build -q --build-arg PEGAPROX_BRANCH=Testing -t pegaprox-under-test:ci .
+          echo 'NEW_IMAGE=pegaprox-under-test:ci' >> "$GITHUB_ENV"
+
+      - name: The released image, with data
+        run: |
+          set -eu
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          # NS Dec 2026 - every answer of the seed is checked: what did not go in on the released
+          # image cannot be missed after the upgrade. A check stands on a line of its own, or
+          # ends an || with an exit: on the left of an && a failure does not end the step
+          want() { echo "$1: $2"; [ "$2" = 200 ] || { echo "$1 answered $2"; exit 1; }; }
+          docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$OLD_IMAGE"
+          for i in $(seq 1 90); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && break; sleep 2; done
+          want setup "$(curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /tmp/setup.json -w '%{http_code}')"
+          want 'admin login' "$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          for u in viewer1:viewer corpuser:user; do
+            want "user ${u%%:*}" "$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/users" -d "{\"username\":\"${u%%:*}\",\"password\":\"$PW\",\"role\":\"${u##*:}\"}" -o /dev/null -w '%{http_code}')"
+          done
+          # a token with an expiry (the field is expires_days), so the upgrade has one to keep
+          want token "$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/auth/tokens" -d '{"name":"upgrade-check","expires_days":1}' -o /tmp/token.json -w '%{http_code}')"
+          jq -r '.token // empty' /tmp/token.json > /tmp/token
+          jq -r '.expires_at // empty' /tmp/token.json > /tmp/token-expires
+          rm -f /tmp/token.json
+          test -s /tmp/token
+          echo "token expires at $(cat /tmp/token-expires)"
+          test -s /tmp/token-expires
+          want 'corpuser login' "$(curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want layout "$(curl -sk -b /tmp/cj2 "${H[@]}" -X PUT "$U/api/user/preferences" -d '{"ui_layout":"corporate","layout_chosen":true}' -o /dev/null -w '%{http_code}')"
+          want 'layout read back' "$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" -o /tmp/prefs.json -w '%{http_code}')"
+          lay=$(jq -r '.ui_layout // empty' /tmp/prefs.json)
+          echo "layout of the account on the released image: $lay"
+          test "$lay" = corporate
+          want users "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" -o /tmp/users.json -w '%{http_code}')"
+          jq -c '[(.users? // .)[] | [.username, .role]] | sort' /tmp/users.json > /tmp/users-before.json
+          cat /tmp/users-before.json
+          jq -e 'any(.[]; . == ["admin", "admin"]) and any(.[]; . == ["corpuser", "user"]) and any(.[]; . == ["viewer1", "viewer"])' /tmp/users-before.json >/dev/null \
+            || { echo 'the seeded accounts are not all in the list'; exit 1; }
+          docker stop -t 30 pp && docker rm pp
+
+      - name: The image to test, on the same volumes
+        run: |
+          set -eu
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          want() { echo "$1: $2"; [ "$2" = 200 ] || { echo "$1 answered $2"; exit 1; }; }
+          docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$NEW_IMAGE"
+          ok=no
+          for i in $(seq 1 120); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { ok=yes; break; }; sleep 2; done
+          if [ "$ok" != yes ]; then docker ps -a; docker logs pp | tail -80; exit 1; fi
+          want 'admin login after the upgrade' "$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want users "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" -o /tmp/users.json -w '%{http_code}')"
+          jq -c '[(.users? // .)[] | [.username, .role]] | sort' /tmp/users.json > /tmp/users-after.json
+          diff /tmp/users-before.json /tmp/users-after.json
+          echo 'users unchanged'
+          want 'API token after the upgrade' "$(curl -sk "${H[@]}" -H "Authorization: Bearer $(cat /tmp/token)" "$U/api/clusters" -o /dev/null -w '%{http_code}')"
+          want tokens "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/auth/tokens" -o /tmp/tokens.json -w '%{http_code}')"
+          exp=$(jq -r '[.tokens[]? | select(.name == "upgrade-check") | .expires_at // empty][0] // empty' /tmp/tokens.json)
+          echo "token expires at $exp"
+          test "$exp" = "$(cat /tmp/token-expires)"
+          want 'corpuser login after the upgrade' "$(curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want layout "$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" -o /tmp/prefs.json -w '%{http_code}')"
+          lay=$(jq -r '.ui_layout // empty' /tmp/prefs.json)
+          echo "layout of the account on classic Corporate: $lay"
+          test "$lay" = corporate-redesigned
+          tb=$(docker logs pp 2>&1 | grep -ciE 'traceback|migration failed' || true)
+          echo "tracebacks in the log: $tb"; test "$tb" = 0
+
+      - name: Logs
+        if: always()
+        run: docker logs pp 2>&1 | tail -150 || true
+
+  # NS Dec 2026 - the container path of the HA group's virtual IP (docs/ha-virtual-ip.md): the
+  # image under test with what docker-compose.vip.yml sets (root at the start, the two
+  # capabilities added, setpriv as the entrypoint). The process must run as pegaprox with
+  # exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE, no new privileges, and keep them over its
+  # own restart in place; the app must see both, and ha_vip_net must work on the container's
+  # interface. Only NET_BIND_SERVICE stays ambient in every thread of it, so the programs it
+  # starts get neither of the two. The health check of the override, which Docker runs as
+  # root like `docker exec`, answers and runs as pegaprox with no capability at all. The default bridge is enough for that: the container's
+  # network namespace is its own. Should setpriv not keep the capabilities over the change of
+  # user, this job is where it shows, and the override needs another way to start
+  vip-override:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      U: https://127.0.0.1:5000
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: A password for this run
+        run: |
+          set -eu
+          # made here, kept out of the file and masked in the log
+          pw="Up-$(openssl rand -hex 12)-A1!"
+          echo "::add-mask::$pw"
+          echo "PW=$pw" >> "$GITHUB_ENV"
+
+      - name: The image to test, from this commit
+        run: |
+          set -eu
+          docker build -q --build-arg PEGAPROX_BRANCH=Testing -t pegaprox-under-test:vip .
+          docker run --rm --entrypoint setpriv pegaprox-under-test:vip --version
+
+      - name: Started as the override starts it
+        run: |
+          set -eu
+          # the entrypoint list of the override as it is written (no YAML module on the runner)
+          entry=$(python3 - <<'PY'
+          lines = open('docker-compose.vip.yml').read().splitlines()
+          at = next(i for i, line in enumerate(lines) if line.strip() == 'entrypoint:')
+          out = []
+          for line in lines[at + 1:]:
+              if not line.startswith('      - '):
+                  break
+              out.append(line[8:])
+          print(' '.join(out))
+          PY
+          )
+          echo "entrypoint: $entry"
+          case "$entry" in setpriv\ *) ;; *) echo 'docker-compose.vip.yml has no setpriv entrypoint'; exit 1 ;; esac
+          set -- $entry
+          shift
+          docker volume create ppvip >/dev/null
+          docker run -d --name ppvip --user 0:0 --cap-add NET_ADMIN --cap-add NET_RAW -p 127.0.0.1:5000:5000 \
+            -v ppvip:/app/config --entrypoint setpriv pegaprox-under-test:vip "$@"
+          ok=no
+          for i in $(seq 1 90); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { ok=yes; break; }; sleep 2; done
+          if [ "$ok" != yes ]; then docker logs ppvip | tail -80; exit 1; fi
+
+      - name: The process runs as pegaprox with exactly the three capabilities
+        run: |
+          set -eu
+          check() {
+            st=$(docker exec ppvip cat /proc/1/status)
+            echo "$st" | grep -E '^(Name|Uid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs)'
+            want_uid=$(docker exec ppvip id -u pegaprox)
+            echo "$st" | grep -Eq "^Uid:[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]" || { echo 'not the pegaprox user'; exit 1; }
+            for set in CapEff CapBnd; do
+              echo "$st" | grep -Eq "^$set:[[:space:]]+0000000000003400$" || { echo "$set is not net_admin, net_raw, net_bind_service"; exit 1; }
+            done
+            # what a program it starts inherits: NET_BIND_SERVICE as before, never the two
+            amb=$(docker exec ppvip sh -c 'grep -h "^CapAmb:" /proc/1/task/*/status' | awk '{print $2}' | sort -u)
+            echo "CapAmb of its threads: $amb"
+            test "$amb" = 0000000000000400 || { echo 'a thread hands NET_ADMIN or NET_RAW to its children'; exit 1; }
+            echo "$st" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || { echo 'new privileges are not off'; exit 1; }
+            echo "$st" | grep -Eq '^Name:[[:space:]]+python' || { echo 'PID 1 is not PegaProx'; exit 1; }
+          }
+          check
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null
+          code=$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')
+          echo "login $code"
+          test "$code" = 200
+          # what the app itself finds when it tries (ha_vip_net.privileges)
+          priv=$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/ha/status" | jq -c '.vip.privileges | {net_admin, net_raw, install}')
+          echo "the app: $priv"; test "$priv" = '{"net_admin":true,"net_raw":true,"install":"docker"}'
+          # its own restart in place (execv, the same PID 1) keeps them. The request has to be
+          # taken, and the old process has to go before the check runs again: the health
+          # endpoint fails while the new one starts (its port is closed then), and answers
+          # once it is up. Its prints are no marker, an exec drops what stdout had not written
+          code=$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/settings/server/restart" -d '{}' -o /tmp/rs -w '%{http_code}')
+          echo "restart $code: $(cat /tmp/rs)"
+          test "$code" = 200
+          jq -e '.success == true' /tmp/rs >/dev/null
+          down=no
+          for i in $(seq 1 60); do
+            [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] || { down=yes; break; }
+            sleep 0.5
+          done
+          if [ "$down" != yes ]; then echo 'the process never went away: no restart happened'; docker logs ppvip 2>&1 | tail -80; exit 1; fi
+          up=no
+          for i in $(seq 1 120); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { up=yes; break; }; sleep 1; done
+          if [ "$up" != yes ]; then echo 'it did not come back after its restart'; docker logs ppvip 2>&1 | tail -80; exit 1; fi
+          check
+
+      - name: The health check of the override runs as pegaprox with no capability
+        run: |
+          set -eu
+          # its argv as the override writes it; an item in double quotes is a JSON string
+          python3 - <<'PY'
+          import json
+          lines = open('docker-compose.vip.yml').read().splitlines()
+          at = next(i for i, line in enumerate(lines) if line.strip() == 'healthcheck:')
+          at = next(i for i in range(at, len(lines)) if lines[i].strip() == 'test:')
+          out = []
+          for line in lines[at + 1:]:
+              if not line.startswith('        - '):
+                  break
+              item = line[10:]
+              out.append(json.loads(item) if item.startswith('"') else item)
+          assert out[:2] == ['CMD', 'setpriv'], out[:2]
+          argv = out[1:]
+          with open('/tmp/hc', 'w') as fh:
+              fh.write('\0'.join(argv) + '\0')
+          with open('/tmp/hcpre', 'w') as fh:
+              fh.write('\0'.join(argv[:argv.index('--') + 1]) + '\0')
+          PY
+          mapfile -d '' -t argv < /tmp/hc
+          mapfile -d '' -t pre < /tmp/hcpre
+          # docker exec is root here, as the health check is under user 0:0
+          docker exec ppvip "${argv[@]}" || { echo 'the health check of the override fails'; exit 1; }
+          got=$(docker exec ppvip "${pre[@]}" sh -c 'id -u; grep -E "^(CapPrm|CapEff|CapAmb|NoNewPrivs):" /proc/self/status')
+          echo "$got"
+          want_uid=$(docker exec ppvip id -u pegaprox)
+          test "$(echo "$got" | head -1)" = "$want_uid" || { echo 'the health check does not run as pegaprox'; exit 1; }
+          for set in CapPrm CapEff CapAmb; do
+            echo "$got" | grep -Eq "^$set:[[:space:]]+0000000000000000$" || { echo "the health check keeps a capability in $set"; exit 1; }
+          done
+          echo "$got" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || { echo 'the health check may gain privileges'; exit 1; }
+
+      - name: ha_vip_net on the container's interface
+        run: |
+          set -eu
+          docker exec -i ppvip python3 - <<'PY'
+          import ipaddress, socket
+          from pegaprox.core import ha_vip_net as n
+          priv = n.privileges()
+          assert priv['net_admin'] and priv['net_raw'], priv
+          eth = next(l for l in n.links() if l['name'] == 'eth0')
+          own = next(a for a in n.addresses() if a['index'] == eth['index'] and a['family'] == 'v4')
+          net = ipaddress.ip_network(f"{own['addr']}/{own['prefixlen']}", strict=False)
+          test = str(net.network_address + 200)
+          assert n.probe('eth0', eth['mac'], test) == [], 'the test address is in use'
+          n.add(eth['index'], test, 5)
+          rec = next(a for a in n.addresses() if a['addr'] == test)
+          assert rec['prefixlen'] == 32 and rec['flags'] & n.IFA_F_DEPRECATED and rec['valid'] <= 5, rec
+          n.renew(eth['index'], test, 5)
+          assert n.probe('eth0', eth['mac'], test) == [], 'the holder heard itself'
+          n.announce('eth0', eth['mac'], test)
+          assert n.delete(eth['index'], test) and not n.delete(eth['index'], test)
+          print('ha_vip_net round trip on eth0:', test, 'ok')
+          PY
+
+      - name: Logs
+        if: always()
+        run: docker logs ppvip 2>&1 | tail -150 || true

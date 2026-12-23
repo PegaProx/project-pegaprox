@@ -27,6 +27,11 @@ from pegaprox.core import bulk_migrate as bulk
 
 CID, TGT = 'cluster_1', 'cluster_2'
 GB = 1024 ** 3
+# The app the api fixture builds starts the drift scanner, whose first pass reads every manager
+# registered at that moment. On the one of a test here it put /nodes/pve1/network into the reads
+# test_reads_stay_bounded counts (2 runs of this file in 5). What a scanner reads is not the
+# preflight's.
+SCANNERS = ('drift-scanner', 'multi-sdn-drift-scanner')
 
 
 class _Resp:
@@ -110,8 +115,9 @@ class _Pve:
 
     def _api_get(self, url, **kw):
         path = url.split('/api2/json', 1)[1]
-        with self.lock:
-            self.reads.append(path)
+        if threading.current_thread().name not in SCANNERS:
+            with self.lock:
+                self.reads.append(path)
         if path == '/cluster/resources?type=storage':
             return _Resp(200, [dict(s) for s in self.storages])
         m = re.fullmatch(r'/nodes/([^/]+)/network', path)
@@ -144,7 +150,7 @@ class _Pve:
         self.started.append(('remote',) + a)
         return {'success': True, 'task': 'UPID:pve1:1:qmigrate'}
 
-    def create_api_token(self, name):
+    def create_api_token(self, name, **kw):
         self.tokens.append(name)
         return {'success': True, 'token_id': 'root@pam!' + name, 'token_value': 'secret'}
 
@@ -415,7 +421,9 @@ def test_the_route_answers_the_preflight_and_changes_nothing(api, seed):
     ({'vms': []}, 'vms is a list of 1 to 1000 guests'),
     ({'vms': list(range(1, 1002))}, 'vms is a list of 1 to 1000 guests'),
     ({'vms': [True]}, 'vms holds something that is no VMID'),
-    ({'vms': [100], 'target': '../x'}, 'target is a node name'),
+    # a value that would not stay one path segment is refused by the request hook first
+    ({'vms': [100], 'target': '../x'}, 'Invalid target name'),
+    ({'vms': [100], 'target': 'pve 2'}, 'target is a node name'),
     ({'vms': [100], 'target': 5}, 'target is a node name'),
     ({'vms': [100], 'online': 'yes'}, 'online and with_local_disks are true or false'),
     ({'vms': [100], 'mode': 'fast'}, 'mode is sequential, parallel or all'),

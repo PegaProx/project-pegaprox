@@ -9,7 +9,7 @@
         // NS May 2026 (#389): supported language allowlist — reused for input validation
         // both at init (localStorage) and at switch time. Keep in sync with the
         // backend allowlist in pegaprox/api/users.py and the LanguageSwitcher list.
-        const SUPPORTED_LANGS = ['de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl'];
+        const SUPPORTED_LANGS = ['de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl', 'ru'];
 
         // map navigator.language ("en-US", "de-AT", ...) onto a supported code, or null
         function _detectBrowserLang() {
@@ -41,12 +41,20 @@
         // Whatever goes wrong here counts as no lock, the server holds the line anyway.
         const NO_UI_LOCK = { layout: '', language: '', admins: false };
         // LW Nov 2026 - the redesign can be pinned as well (UI_LAYOUT_LOCKS of api/helpers.py)
-        const UI_LOCK_LAYOUTS = ['modern', 'corporate', 'corporate-redesigned', 'cloud'];
+        const UI_LOCK_LAYOUTS = ['modern', 'corporate-redesigned', 'cloud'];
+
+        // LW Dec 2026 - classic Corporate is gone with 1.6, its accounts and its lock went to the
+        // redesign on the server (current_ui_layout in core/db.py). A 'corporate' that still
+        // comes along (a lock kept in this browser, an older server) is read the same way here
+        const RETIRED_LAYOUTS = { corporate: 'corporate-redesigned' };
+        const currentUiLayout = (l) => RETIRED_LAYOUTS[l] || l;
+        const withCurrentLayout = (u) => (u && RETIRED_LAYOUTS[u.ui_layout]) ? { ...u, ui_layout: RETIRED_LAYOUTS[u.ui_layout] } : u;
 
         function cleanUiLock(d) {
             if (!d || typeof d !== 'object') return null;
+            const layout = currentUiLayout(d.layout);
             return {
-                layout: UI_LOCK_LAYOUTS.includes(d.layout) ? d.layout : '',
+                layout: UI_LOCK_LAYOUTS.includes(layout) ? layout : '',
                 language: SUPPORTED_LANGS.includes(d.language) ? d.language : '',
                 admins: d.admins === true,
             };
@@ -306,6 +314,7 @@
                 { code: 'ko', flag: '🇰🇷', label: 'KO', title: '한국어' },
                 { code: 'zh', flag: '🇨🇳', label: 'ZH', title: t('languageSimplifiedChinese') },
                 { code: 'pl', flag: '🇵🇱', label: 'PL', title: 'Polski' },
+                { code: 'ru', flag: '🇷🇺', label: 'RU', title: 'Русский' },
             ];
         }
 
@@ -390,7 +399,7 @@
         function lockedTheme(theme, u, lockedLayout, defaultTheme) {
             if (lockedLayout === 'cloud') return 'cloud';
             // LW Nov 2026 - a pinned Corporate Redesigned wears the Corporate palette as well
-            if ((lockedLayout === 'corporate' || lockedLayout === 'corporate-redesigned') && theme !== 'system') {
+            if (lockedLayout === 'corporate-redesigned' && theme !== 'system') {
                 let light = false;
                 try { light = localStorage.getItem('corp-theme') === 'light'; } catch (_) {}
                 return light ? 'corporateLight' : 'corporateDark';
@@ -427,6 +436,9 @@
             // changes to the active. serving: true on a member that serves users as an
             // active instance, leader_reachable: false once the leader stops answering.
             const [ha, setHa] = useState({ role: 'standalone' });
+            // LW Nov 2026 (#1372) - whether the federation runs on this instance, from login and
+            // /auth/check. The dashboard asks for the other sites' clusters only while it does
+            const [federationOn, setFederationOn] = useState(false);
             // LW Oct 2026 (#1189) - the layout an admin pinned for this account, '' when it
             // picks its own. The server default theme is kept for lockedTheme().
             const layoutLock = lockedLayoutFor(uiLock, user);
@@ -461,13 +473,17 @@
                 setHa(prev => JSON.stringify(prev) === JSON.stringify(v) ? prev : v);
             };
 
-            // re-read only the ha part of /auth/check (last sync time, role after a sync)
+            // re-read only the ha part of /auth/check (last sync time, role after a sync), and
+            // whether the federation runs, which an admin may have switched since
             const refreshHa = useCallback(async () => {
                 try {
                     const r = await fetch(`${API_URL}/auth/check?t=${Date.now()}`, { credentials: 'include' });
                     if (!r.ok) return;
                     const d = await r.json();
-                    if (d.authenticated) applyHa(d.ha);
+                    if (d.authenticated) {
+                        applyHa(d.ha);
+                        setFederationOn(d.federation_enabled === true);
+                    }
                 } catch (_) {}
             }, []);
 
@@ -508,6 +524,18 @@
                 try {
                     const _sp = new URLSearchParams(window.location.search);
                     if (_sp.get('code') && _sp.get('state')) {
+                        // LW Nov 2026 - the SSO button still needs its state, or the page a
+                        // refused callback leaves behind has no button. The public OIDC config
+                        // does not touch the session, so it cannot race the callback.
+                        fetch(`${API_URL}/auth/oidc/config`)
+                            .then(r => r.ok ? r.json() : null)
+                            .then(d => {
+                                if (d && d.enabled !== undefined) {
+                                    setOidcEnabled(!!d.enabled);
+                                    setOidcButtonText(d.button_text || 'Sign in with SSO');
+                                }
+                            })
+                            .catch(() => {});
                         setLoading(false);
                         return;
                     }
@@ -543,10 +571,13 @@
                                 return;
                             }
                             const lock = await lockLoad;
+                            const me = withCurrentLayout(d.user);
                             // before setUser: an exempt admin's dashboard opens in their own language
                             setLockRole(d.user?.role || '');
                             defaultThemeRef.current = d.default_theme || '';
-                            setUser(d.user);
+                            // before the session id, so the dashboard's first look already knows
+                            setFederationOn(d.federation_enabled === true);
+                            setUser(me);
                             setIsAuthenticated(true);
                             // NS: Get session_id from response for WebSocket auth
                             if (d.session_id) {
@@ -578,12 +609,12 @@
                                 // the local toggle; reading corp-theme here would turn "follow my
                                 // desktop" into whatever the toggle was last set to.
                                 // LW Oct 2026 - corporate-redesigned is Corporate underneath, same palettes
-                                if ((d.user?.ui_layout === 'corporate' || d.user?.ui_layout === 'corporate-redesigned') && userTheme !== 'system') {
+                                if (me?.ui_layout === 'corporate-redesigned' && userTheme !== 'system') {
                                     const isLight = localStorage.getItem('corp-theme') === 'light';
                                     userTheme = isLight ? 'corporateLight' : 'corporateDark';
                                 }
                             } catch (_) {}
-                            userTheme = lockedTheme(userTheme, d.user, lockedLayoutFor(lock, d.user), d.default_theme);
+                            userTheme = lockedTheme(userTheme, me, lockedLayoutFor(lock, me), d.default_theme);
                             console.log('[Theme] checkSession - Server theme:', d.user?.theme, 'Default:', d.default_theme, 'Using:', userTheme);
                             if (userTheme && PEGAPROX_THEMES[userTheme]) {
                                 applyTheme(userTheme);
@@ -670,9 +701,11 @@
                             return { success: false, portal_only: true };
                         }
                         const lock = await lockLoad;
+                        const me = withCurrentLayout(data.user);
                         setLockRole(data.user?.role || '');
                         defaultThemeRef.current = data.default_theme || '';
-                        setUser(data.user);
+                        setFederationOn(data.federation_enabled === true);
+                        setUser(me);
                         setIsAuthenticated(true);
                         // NS: Keep session_id in memory for WebSocket auth
                         if (data.session_id) {
@@ -689,12 +722,12 @@
                         // NS: Apply user's theme (with fallback to default)
                         let userTheme = data.user?.theme || data.default_theme || 'proxmoxDark';
                         try {
-                            if ((data.user?.ui_layout === 'corporate' || data.user?.ui_layout === 'corporate-redesigned') && userTheme !== 'system') {
+                            if (me?.ui_layout === 'corporate-redesigned' && userTheme !== 'system') {
                                 const isLight = localStorage.getItem('corp-theme') === 'light';
                                 userTheme = isLight ? 'corporateLight' : 'corporateDark';
                             }
                         } catch (_) {}
-                        userTheme = lockedTheme(userTheme, data.user, lockedLayoutFor(lock, data.user), data.default_theme);
+                        userTheme = lockedTheme(userTheme, me, lockedLayoutFor(lock, me), data.default_theme);
                         console.log('[Theme] Login - Server theme:', data.user?.theme, 'Default:', data.default_theme, 'Using:', userTheme);
                         if (userTheme && PEGAPROX_THEMES[userTheme]) {
                             applyTheme(userTheme);
@@ -746,7 +779,7 @@
                                 ...currentUser,
                                 theme: data.theme,
                                 language: data.language,
-                                ui_layout: data.ui_layout,
+                                ui_layout: currentUiLayout(data.ui_layout),
                                 taskbar_auto_expand: data.taskbar_auto_expand,
                                 sidebar_show_vmid: data.sidebar_show_vmid,
                                 layout_chosen: data.layout_chosen
@@ -834,7 +867,7 @@
             const haServing = haStandby && ha.serving === true;
 
             return(
-                <AuthContext.Provider value={{ user, sessionId, isAuthenticated, loading, error, login, logout, getAuthHeaders, isAdmin: user?.role === 'admin', passwordExpiry, requires2FASetup, setRequires2FASetup, updatePreferences, updateCurrentUser, ldapEnabled, oidcEnabled, oidcButtonText, loginBackground, reverseProxyEnabled, needsSetup, setNeedsSetup, ha, refreshHa, haReadOnly, haStandby, haConsolesElsewhere, haServing, layoutLock }}>
+                <AuthContext.Provider value={{ user, sessionId, isAuthenticated, loading, error, login, logout, getAuthHeaders, isAdmin: user?.role === 'admin', passwordExpiry, requires2FASetup, setRequires2FASetup, updatePreferences, updateCurrentUser, ldapEnabled, oidcEnabled, oidcButtonText, loginBackground, reverseProxyEnabled, needsSetup, setNeedsSetup, ha, refreshHa, haReadOnly, haStandby, haConsolesElsewhere, haServing, layoutLock, federationOn }}>
                     {children}
                 </AuthContext.Provider>
             );
@@ -912,18 +945,33 @@
             return useContext(AuthContext);
         }
 
+        // LW Nov 2026 - linked mode: inside the view of another site's cluster, the permissions that
+        // site gives the account there (fed of a remote row, from /api/federation/linked) answer the
+        // checks of every component below, its admin flag included. Outside it nothing changes
+        function SiteAuthProvider({ fed, children }) {
+            const auth = useAuth();
+            const value = useMemo(() => {
+                if (!fed || !auth) return auth;
+                const admin = !!fed.admin;
+                const role = admin ? 'admin' : (auth.user?.role === 'admin' ? 'user' : auth.user?.role);
+                return { ...auth, isAdmin: admin,
+                    user: auth.user ? { ...auth.user, role, permissions: fed.perms || [] } : auth.user };
+            }, [auth, fed]);
+            return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+        }
+
         // LW: Feb 2026 - layout hook (reads from user preferences)
         // returns layout type and convenience boolean for corporate mode
         function useLayout() {
             const { user, layoutLock } = useAuth();
             // a pinned layout (#1189) wins over the user's own, which stays stored
-            const layout = layoutLock || user?.ui_layout || 'modern';
+            const layout = currentUiLayout(layoutLock || user?.ui_layout || 'modern');
             // LW Oct 2026 - Corporate Redesigned is Corporate plus a scoped skin:
             // every isCorporate branch stays, the body keeps data-layout="corporate" and
-            // gets data-corp-variant on top. A corporate lock gives plain 'corporate' here,
-            // a corporate-redesigned lock the redesign
+            // gets data-corp-variant on top.
+            // LW Dec 2026 - classic Corporate is gone (1.6), so Corporate is the redesign alone
             const isCorpRedesigned = layout === 'corporate-redesigned';
-            const isCorporate = layout === 'corporate' || isCorpRedesigned;
+            const isCorporate = isCorpRedesigned;
             // NS 2026-06-05 — Cloud skin (Preview). Third layout alongside modern/corporate.
             const isCloud = layout === 'cloud';
 

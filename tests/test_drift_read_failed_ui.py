@@ -17,6 +17,8 @@
 
 Runtime tests drive the built bundle in headless Chromium (and Firefox for the new box)
 against the fake server of tests/test_ha_ui.py; they skip where Playwright is not installed.
+The tab is drawn in Modern and Cloud; classic Corporate drew it as well until 1.6 retired it
+(Corporate Redesigned has its own, tests/test_corp_redesigned_drift_ui.py).
 NS Nov 2026
 """
 import os
@@ -234,7 +236,7 @@ FAILED = {
 
 
 @pytest.mark.parametrize('case', sorted(FAILED))
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_a_failed_read_is_never_matches_baseline(open_app, layout, case):
     reads, reason = FAILED[case]
     app = open_app(reads, layout=layout)
@@ -333,7 +335,7 @@ SKIPS = {
 
 
 @pytest.mark.parametrize('case', sorted(SKIPS))
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_a_skipped_scan_is_not_scan_complete(open_app, layout, case):
     answer, want, _kind = SKIPS[case]
     app = open_app({STATUS: (200, _status()), EVENTS: (200, {'events': []}), SCAN: (200, answer)}, layout=layout)
@@ -385,9 +387,9 @@ def test_runtime_the_new_words_are_translated(open_app):
 def test_runtime_the_box_sits_in_the_tab(open_app, engine, width):
     app = open_app({STATUS: (500, {'error': 'internal error'}), EVENTS: (500, {'error': 'internal error'}),
                     POLICY: (500, {'error': 'internal error'})},
-                   layout='corporate', engine=engine)
+                   layout='modern', engine=engine)
     app.page.set_viewport_size({'width': width, 'height': 1000})
-    page = _open_drift(app, 'corporate')
+    page = _open_drift(app, 'modern')
     geo = page.evaluate('''() => {
         const box = document.querySelector('[data-drift-read-failed]').getBoundingClientRect();
         const btn = document.querySelector('[data-drift-read-failed] button').getBoundingClientRect();
@@ -433,7 +435,7 @@ POLICY_FAILED = {
 
 
 @pytest.mark.parametrize('case', sorted(POLICY_FAILED))
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_a_failed_policy_read_says_so(open_app, layout, case):
     answer, reason = POLICY_FAILED[case]
     reads = {STATUS: (200, _status()), EVENTS: (200, {'events': []})}
@@ -526,8 +528,8 @@ def _pick_cluster(page, layout, cid, name):
 @pytest.fixture
 def two_clusters(engines):
     """The drift tab of c1 with a row, a check and its tiles drawn, and the next read of c1's
-    and of c2's events held back. Modern and corporate mount the tab again for another
-    cluster; the cloud shell keeps it mounted and hands it the new id."""
+    and of c2's events held back. Modern mounts the tab again for another cluster; the cloud
+    shell keeps it mounted and hands it the new id."""
     if not engines.get('chromium'):
         pytest.skip('no Chromium for Playwright')
     made = []
@@ -563,7 +565,7 @@ def two_clusters(engines):
 MATCHES = 'No open drift events. Cluster matches baseline.'
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_another_cluster_drops_the_last_ones_rows_at_once(two_clusters, layout):
     app, page, first, second = two_clusters(layout)
     # nothing of c1 while c2 loads
@@ -577,7 +579,7 @@ def test_runtime_another_cluster_drops_the_last_ones_rows_at_once(two_clusters, 
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_last_clusters_late_answer_is_not_drawn_over_the_new_one(two_clusters, layout):
     app, page, first, second = two_clusters(layout)
     second.release(app.server)

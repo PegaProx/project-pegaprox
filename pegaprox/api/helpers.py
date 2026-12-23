@@ -2,6 +2,7 @@
 """shared helpers for all api routes - split from monolith dec 2025, NS"""
 
 import os
+import re
 import json
 import threading
 import time
@@ -17,7 +18,7 @@ from pegaprox.globals import (
     cluster_managers, active_sessions, users_db,
     task_pegaprox_users_cache, task_pegaprox_users_lock,
 )
-from pegaprox.core.db import get_db
+from pegaprox.core.db import get_db, current_ui_layout
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.rbac import acts_as_admin
 
@@ -46,6 +47,22 @@ def load_server_settings():
         # default → the drift scanner is detect-only (never writes to a production SDN
         # uninvited); opt in to let it re-push the desired definition to drifted members.
         'multi_sdn_drift_reconcile': False,
+        # MK Nov 2026 - OCFS2 datastores: nothing is written to a node or formatted while the
+        # first is off, and a mounted datastore is not grown online unless both are on
+        # (core/ocfs2_state.py). Written by their own path, see save_server_settings.
+        # Online grow is on until saved, as ocfs2_state.SWITCH_DEFAULTS has it: the lab ran
+        # it under load and cut off half way
+        'ocfs2_enabled': False,
+        'ocfs2_online_grow': True,
+        # the same for heartbeat regions changed while o2cb runs (on until saved: the lab ran
+        # them in every region stage, see ocfs2_state.SWITCH_DEFAULTS), and reflink clones
+        'ocfs2_online_regions': True,
+        'ocfs2_fast_clone': False,
+        # MK Dec 2026 - a node whose journal of a datastore aborted fences itself, on until saved
+        # (ocfs2_state.SWITCH_DEFAULTS); the nodes get it with their node scripts
+        'ocfs2_journal_fence': True,
+        # MK Dec 2026 - and the VM start guard of the nodes, on until saved as well
+        'ocfs2_vm_start_guard': True,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
         'acme_email': '',
@@ -70,8 +87,9 @@ def load_server_settings():
         # HTTP redirect port - NS Jan 2026
         # Now that we have protocol detection on the main port, this is only needed
         # if you want HTTP:80 → HTTPS:5000 redirect
-        # 0 = auto (80 if root, disabled otherwise), -1 = disabled, or specific port
-        'http_redirect_port': -1,  # Disabled by default - protocol detection handles same-port redirect
+        # 0 = auto (80 if the service may open it, see app._may_bind_port80), -1 = no
+        # extra port, or a specific port
+        'http_redirect_port': -1,  # no extra port by default - protocol detection handles same-port redirect
         # Brute force protection settings
         'login_max_attempts': 5,
         'login_lockout_time': 300,  # 5 min
@@ -140,7 +158,7 @@ def load_server_settings():
         'ldap_server': '',
         'ldap_port': 389,
         'ldap_use_ssl': False,
-        'ldap_use_starttls': False,
+        'ldap_use_starttls': True,  # MK Nov 2026 - a new setup starts encrypted and checked (see below for older ones)
         'ldap_bind_dn': '',
         'ldap_bind_password': '',
         'ldap_base_dn': '',
@@ -156,6 +174,8 @@ def load_server_settings():
         'ldap_default_role': 'viewer',
         'ldap_auto_create_users': True,
         'ldap_group_mappings': [],
+        'ldap_verify_tls': True,
+        'ldap_ca_cert': '',  # PEM, one or more CA certificates the directory's certificate is checked against
         # NS: Mar 2026 - reverse proxy support (nginx/haproxy)
         'reverse_proxy_enabled': False,
         'trusted_proxies': '',  # comma-separated IPs/CIDRs, empty = loopback only
@@ -196,6 +216,11 @@ def load_server_settings():
         'ui_layout_lock': '',
         'ui_language_lock': '',
         'ui_lock_admins': False,
+        # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py):
+        # off until an admin switches it on, because a SMART read can wake a disk from
+        # standby; then one pass every smart_history_interval minutes
+        'smart_history_enabled': False,
+        'smart_history_interval': 15,
     }
     
     try:
@@ -208,6 +233,18 @@ def load_server_settings():
             # it until an admin turns it on; a new setup gets the check
             if 'smtp_verify_tls' not in saved:
                 merged['smtp_verify_tls'] = not str(saved.get('smtp_host') or '').strip()
+            # MK Nov 2026 - the same for LDAP. A directory that has a server keeps running the
+            # way it did, a TLS key it never stored is the old default (off). Without a server
+            # nothing was set up, and the new defaults win over a stored off as well: every save
+            # writes back all keys it read, so an install that saved anything holds the old
+            # defaults without anyone having chosen them
+            if str(saved.get('ldap_server') or '').strip():
+                for _k in ('ldap_use_starttls', 'ldap_verify_tls'):
+                    if _k not in saved:
+                        merged[_k] = False
+            else:
+                merged['ldap_use_starttls'] = not merged.get('ldap_use_ssl')
+                merged['ldap_verify_tls'] = True
             return merged
     except Exception as e:
         logging.error(f"Error loading server settings from database: {e}")
@@ -272,7 +309,20 @@ def save_server_settings(settings):
         # the ACME request saves back what it read 30 s earlier, and a banner added in
         # between would be gone again
         from pegaprox.api.banners import BANNERS_KEY
-        settings = {k: v for k, v in settings.items() if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY)}
+        # MK Nov 2026 - nor the federation switches, which have their own routes: a settings
+        # form that saves back what it read a while ago would undo a toggle
+        from pegaprox.core.federation import SETTING_KEY as FEDERATION_SWITCH, DR_SETTING_KEY
+        # nor the OCFS2 switches, for the same reason and worse: one switched off to stop
+        # the node writes would be on again. The settings save writes them one by one
+        # (ocfs2_state.save_switch), and a config restore leaves them as they are here
+        from pegaprox.core.ocfs2_state import SWITCHES as OCFS2_SWITCHES
+        # MK Dec 2026 (#1132) - nor the SMART history switch and its interval: switched off
+        # because the reads wake disks, it must stay off. The settings save and a restore
+        # write them through smart_history.save, each turn with its audit line
+        from pegaprox.background.smart_history import SWITCH as SMART_SWITCH, INTERVAL as SMART_INTERVAL
+        settings = {k: v for k, v in settings.items()
+                    if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH,
+                                 DR_SETTING_KEY, SMART_SWITCH, SMART_INTERVAL) + OCFS2_SWITCHES}
         db = get_db()
         db.save_server_settings(settings)
         return True
@@ -283,10 +333,10 @@ def save_server_settings(settings):
 
 # The layouts and languages an admin can pin for everyone (#1189, #1167). The languages are
 # the ones the UI ships, SUPPORTED_LANGS in web/src/contexts.js.
-# MK Nov 2026 - corporate-redesigned can be pinned as well. A corporate lock still means the
-# classic Corporate, which is frozen, so without it nobody could be given the redesign
-UI_LAYOUT_LOCKS = ('modern', 'corporate', 'corporate-redesigned', 'cloud')
-UI_LANGUAGE_LOCKS = ('de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl')
+# MK Dec 2026 - classic Corporate is gone with 1.6. A save that still names 'corporate' (an
+# older page, a script) pins the redesign, and a stored one reads as that (current_ui_layout)
+UI_LAYOUT_LOCKS = ('modern', 'corporate-redesigned', 'cloud')
+UI_LANGUAGE_LOCKS = ('de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl', 'ru')
 UI_LOCKED = 'UI_LOCKED'
 
 
@@ -317,9 +367,12 @@ def apply_ui_lock(source, settings):
         if key not in source:
             continue
         value = source.get(key)
-        if not isinstance(value, str) or value.strip() not in ('',) + allowed:
+        value = value.strip() if isinstance(value, str) else None
+        if key == 'ui_layout_lock':
+            value = current_ui_layout(value)
+        if value is None or value not in ('',) + allowed:
             return '', f"{key} is empty or one of {', '.join(allowed)}"
-        changes[key] = value.strip()
+        changes[key] = value
     if 'ui_lock_admins' in source:
         flag = _checkbox(source.get('ui_lock_admins'))
         if flag is None:
@@ -344,10 +397,10 @@ def ui_lock(settings=None):
     """The lock as GET /api/interface/lock hands it out: {'layout', 'language', 'admins'}.
 
     A stored value outside the lists counts as no lock, as a restored or hand-edited
-    config can bring one."""
+    config can bring one. A stored 'corporate' pins the redesign."""
     if settings is None:
         settings = load_server_settings()
-    layout = settings.get('ui_layout_lock')
+    layout = current_ui_layout(settings.get('ui_layout_lock'))
     language = settings.get('ui_language_lock')
     layout = layout if isinstance(layout, str) and layout in UI_LAYOUT_LOCKS else ''
     language = language if isinstance(language, str) and language in UI_LANGUAGE_LOCKS else ''
@@ -468,6 +521,10 @@ def get_connected_manager(cluster_id):
         return None, (jsonify({'error': 'Cluster not found'}), 404)
     manager = cluster_managers[cluster_id]
     if not manager.is_connected:
+        if cluster_paused(manager):
+            # not connected on purpose: the UI says paused, not offline
+            return None, (jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED',
+                                   'paused': True, 'offline': True}), 503)
         return None, (jsonify({
             'error': 'Cluster not connected',
             'offline': True,
@@ -525,6 +582,84 @@ def find_user_key(users, name):
     return lowered if lowered in users else None
 
 
+# MK Nov 2026 (#1367) - what follows the account name in each route under /api/users/, by
+# method. The keys of the old OIDC accounts carry a '/' from the sub, so the name is a path
+# and /api/users/x/2fa reads as "the second factor of x" and as "the account x/2fa" alike.
+# tests/test_user_name_with_slash_1367.py holds this table against the url_map.
+ACCOUNT_ROUTE_TAILS = {
+    'GET': ('/vm-access', '/permissions'),
+    'PUT': ('', '/password', '/permissions'),
+    'DELETE': ('', '/2fa', '/oidc-binding', '/tenant-permissions/<tenant_id>'),
+}
+# the converters werkzeug matches with: path is [^/].*?, a plain variable one segment
+_ACCOUNT_ROUTE_PATTERNS = {
+    method: [re.compile('([^/].*?)' + '[^/]+'.join(re.escape(p) for p in re.split(r'<[^>]+>', tail)))
+             for tail in tails]
+    for method, tails in ACCOUNT_ROUTE_TAILS.items()
+}
+
+
+def account_route_readings(method, path):
+    """Every account name the address `path` can stand for under `method`, one per route
+    that matches it."""
+    prefix = '/api/users/'
+    if not path.startswith(prefix):
+        return []
+    rest = path[len(prefix):]
+    found = (p.fullmatch(rest) for p in _ACCOUNT_ROUTE_PATTERNS.get('GET' if method == 'HEAD' else method, ()))
+    return [m.group(1) for m in found if m]
+
+
+def unambiguous_account(view):
+    """For a route that takes an account name under /api/users/ (below require_auth): a
+    request whose address also names another account the caller can see is refused with
+    409, and nothing happens to either account.
+
+    werkzeug answers DELETE /api/users/x/2fa with the 2FA route of x, also when it was sent
+    to delete the account x/2fa: x would lose its second factor instead. Nothing in the
+    request tells the two apart (the server decodes %2F before routing), so neither is
+    done. Only accounts in the caller's own tenant count for a tenant-scoped caller: it
+    cannot have meant another one, and a 409 must not tell it which names exist elsewhere."""
+    import functools
+
+    @functools.wraps(view)
+    def guarded(*args, **kwargs):
+        from flask import request, jsonify
+        routed = kwargs.get('username')
+        others = [n for n in account_route_readings(request.method, request.path) if n != routed]
+        if not others:
+            return view(*args, **kwargs)
+        from pegaprox.utils.auth import load_users
+        from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+        users = load_users()
+        routed_key = find_user_key(users, routed)
+        keys = {find_user_key(users, n) for n in others} - {None, routed_key}
+        if keys and not caller_acts_as_admin():
+            tenant = (users.get(request.session.get('user', '')) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+            keys = {k for k in keys if users[k].get('tenant_id', DEFAULT_TENANT_ID) == tenant}
+        if keys:
+            other = sorted(keys)[0]
+            return jsonify({'error': f"This address also names the account '{other}', so it is not clear "
+                                     f"which account is meant. Nothing was changed.",
+                            'code': 'ACCOUNT_AMBIGUOUS', 'account': other}), 409
+        return view(*args, **kwargs)
+
+    guarded._pp_account_route = True
+    return guarded
+
+
+def kept_at_its_site(cluster_id):
+    """The answer for another site's cluster (its id carries the site after a '~', which no
+    cluster id of this instance holds) on a route that keeps its data on this instance
+    (schedules): that site leads the cluster and runs what is kept for it, so a row stored
+    here would never run. None for any other id."""
+    from flask import jsonify
+    if not isinstance(cluster_id, str) or '~' not in cluster_id or cluster_id in cluster_managers:
+        return None
+    return jsonify({'error': 'This is kept at the site that leads the cluster - set it up '
+                             'there', 'code': 'FED_KEPT_THERE'}), 409
+
+
 def check_cluster_access(cluster_id):
     """Check if current user can access a cluster based on tenant or VM ACLs.
     Returns (True, None) if allowed, (False, error_response) if not.
@@ -536,10 +671,18 @@ def check_cluster_access(cluster_id):
     if allowed is not None and cluster_id not in allowed:
         # #248: check VM ACLs as fallback — users with VM-level access can reach the cluster
         username = request.session.get('user', '')
-        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user, acl_group_keys_for
         cluster_acls = load_vm_acls().get(cluster_id, {})
+        # MK Dec 2026 - a row naming one of their directory groups as well. Groups that
+        # cannot be read reach nothing; the rows naming the account still do (#635)
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username,
+                                       user.get('groups', []) if isinstance(user, dict) else [])
+        except Exception as e:
+            logging.error(f"[VM-ACL] directory groups of '{username}' unread for {cluster_id}: {e}")
+            gkeys = frozenset()
         for vmid, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, gkeys):
                 return True, None
         # #555: pool fallback — any pool grant in THIS cluster lets the user reach it
         # (per-VM gating still runs downstream via user_can_access_vm)
@@ -556,6 +699,27 @@ def check_cluster_access(cluster_id):
     return True, None
 
 
+_BACKUP_VOLID_RES = (
+    re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:backup/(vm|ct)/([1-9][0-9]*)/[^/\s]+'),
+    re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:backup/vzdump-(qemu|lxc|openvz)-([1-9][0-9]*)-[^/\s]+'),
+)
+
+
+def backup_volid_guest(volid):
+    """(vmid, 'qemu' or 'lxc') of the guest a backup was taken of, or None when `volid` is not
+    a backup volume id of either shape PVE hands out: storage:backup/(vm|ct)/<id>/<time> of a
+    backup server, storage:backup/vzdump-<type>-<id>-... of a file storage.
+
+    MK Nov 2026 - the restore, verify and delete routes found the id anywhere in the string, so
+    a path of the host with /ct/<own id>/ in it passed as a backup of the caller's own guest,
+    and PVE restores a path as root when PegaProx signs in with root@pam's password."""
+    for rx in _BACKUP_VOLID_RES:
+        m = rx.fullmatch(str(volid or ''))
+        if m:
+            return int(m.group(2)), ('qemu' if m.group(1) in ('vm', 'qemu') else 'lxc')
+    return None
+
+
 def caller_is_scoped(user, cluster_id):
     """True when this caller is confined to specific resources in `cluster_id`.
 
@@ -570,7 +734,7 @@ def caller_is_scoped(user, cluster_id):
     treated a portal user as a cluster-wide operator and handed back the whole cluster. Centralised
     here so the rule can't drift between call sites again."""
     from pegaprox.utils.rbac import (get_user_clusters, user_has_any_pool_access, get_vm_acls,
-                                     acls_unavailable, acl_grants_user)
+                                     acls_unavailable, acl_grants_user, acl_group_keys_for)
     if not user:
         return True   # unknown identity → treat as confined (fail closed)
     if acts_as_admin(user):
@@ -591,14 +755,84 @@ def caller_is_scoped(user, cluster_id):
             # snapshot - which would walk past this loop and report "not confined".
             # Same answer as the except below: cannot tell, so treat as confined.
             return True
-        for _vmid, acl in (_acls.get(cluster_id, {}) or {}).items():
+        _rows = _acls.get(cluster_id, {}) or {}
+        # MK Dec 2026 - a row naming one of their directory groups confines them too; a failed
+        # read of the groups raises into the except below: confined (#635)
+        _gkeys = acl_group_keys_for(_rows.values(), username, user.get('groups', []))
+        for _vmid, acl in _rows.items():
             # the wildcard counts here too: a user whose only reach is a '*' row is
             # still confined to that row's VM, not a cluster-wide operator
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, _gkeys):
                 return True
     except Exception:
         return True
     return False
+
+
+def affinity_rules_in_view(user, rules, cluster_id=None):
+    """The affinity rules `user` may read. A rule names every guest it groups, so a caller
+    confined in the rule's cluster (caller_is_scoped) only gets the rules whose members it
+    may all view; a rule without members or with a member that is no vmid stays out.
+
+    MK Nov 2026 - one place for the cluster route and the flat /api/affinity-rules list,
+    which had only filtered by cluster and so named the other pools' guests. The cluster
+    is `cluster_id`, else the rule's own cluster_id (the flat list mixes clusters)."""
+    from pegaprox.utils.rbac import user_can_access_vm, acts_as_admin
+    scoped = {}
+
+    def _visible(rule):
+        cid = cluster_id or rule.get('cluster_id')
+        if not cid:
+            # a row without a cluster belongs to no tenant
+            return acts_as_admin(user)
+        if cid not in scoped:
+            scoped[cid] = caller_is_scoped(user, cid)
+        if not scoped[cid]:
+            return True
+        members = rule.get('vm_ids') or rule.get('vms') or []
+        if not members:
+            return False
+        try:
+            return all(user_can_access_vm(user, cid, int(v), 'vm.view') for v in members)
+        except (TypeError, ValueError):
+            return False
+
+    return [r for r in rules if _visible(r)]
+
+
+def alert_scope(user, cluster_id):
+    """Which alerts of `cluster_id` `user` may read: a predicate over what an alert is
+    about (target_type, target_id), or None for all of them.
+
+    A caller confined in the cluster (caller_is_scoped) gets the cluster's own and those
+    of the guests it may view. Nothing about a node: its pools, OSDs, clock and QDevice, a
+    node threshold, a task without a guest - a pool or guest grant reaches none of them,
+    and the alerts name the nodes. A cluster-wide caller gets them all, a node's only with
+    node.view, which the node pages ask. The active-alerts list and the push inbox both
+    go by this, so the bell shows nothing the list does not. Fails closed."""
+    from pegaprox.utils.rbac import user_can_access_vm, has_permission
+    try:
+        confined = caller_is_scoped(user, cluster_id)
+    except Exception:
+        confined = True
+    if confined:
+        def _sees(target_type, target_id):
+            if target_type == 'cluster':
+                return True
+            if target_type != 'vm':
+                return False
+            try:
+                return bool(user_can_access_vm(user, cluster_id, int(target_id), 'vm.view'))
+            except Exception:
+                return False
+        return _sees
+    try:
+        sees_nodes = has_permission(user, 'node.view')
+    except Exception:
+        sees_nodes = False
+    if sees_nodes:
+        return None
+    return lambda target_type, target_id: target_type != 'node'
 
 
 # MK Oct 2026 - what a confined caller does not get of a node's maintenance: the guests in it
@@ -606,7 +840,9 @@ def caller_is_scoped(user, cluster_id):
 # HA rules held off over them, which the maintenance plan does not show such a caller either.
 # Status, counts and the note stay; the note names no guest.
 MAINTENANCE_GUEST_FIELDS = ('failed_vms', 'pending_vms', 'current_vm', 'off_pin_vms',
-                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on')
+                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on',
+                            # how the node left its OCFS2 domain: a busy leave names what held a mount
+                            'ocfs2')
 
 
 def sees_whole_maintenance(user, cluster_id):
@@ -655,19 +891,21 @@ def guest_nodes_of(user, cluster_id, mgr, max_age=0):
     which nodes they may read. Asked guest by guest: get_user_vms knows the VM-ACLs only, so a
     caller confined by a pool came back as unrestricted (#1081). Raises when the guest list did
     not answer - an unread list is not a caller without guests."""
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     if mgr is None:
         raise LookupError(f'no manager for {cluster_id}')
     rows = mgr.get_vm_resources(max_age=max_age) if max_age else mgr.get_vm_resources()
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of {cluster_id} did not answer')
+    # the account read once for all guests, not the per-VM gate per row
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     nodes = set()
     for r in rows or []:
         node = r.get('node')
         # one guest per node is enough, the rest of that node is not asked
         if not node or node in nodes or not str(r.get('vmid', '')).isdigit():
             continue
-        if user_can_access_vm(user, cluster_id, int(r['vmid']), 'vm.view', r.get('type')):
+        if may_view(int(r['vmid']), r.get('type')):
             nodes.add(node)
     return nodes
 
@@ -814,19 +1052,24 @@ def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
 
     Admins and plain cluster-wide operators keep every row (user_can_access_vm returns True for
     them); a pool-/ACL-scoped caller is confined to their VMs. A row whose vmid can't be parsed
-    is dropped (fail closed). Cheap at scale: the pool-perm read behind user_can_access_vm is
-    request-memoised (rbac._pool_perms_for), so this is one DB read for the whole list."""
+    is dropped (fail closed).
+
+    MK Dec 2026 - this asked user_can_access_vm row by row, and that is four or five SQL
+    statements and a walk over the cluster's ACL rows per guest: 2-3 s of blocked hub for one
+    global search at 10k guests, for a plain operator as well. user_vm_access reads the account
+    once and answers each row from that."""
     from flask import request
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     user = build_authz_user(request.session.get('user', ''), request.session)
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     out = []
     for r in rows or []:
         try:
             vmid = int(r.get(vmid_key))
         except (TypeError, ValueError):
             continue
-        if user_can_access_vm(user, cluster_id, vmid, 'vm.view', r.get(type_key)):
+        if may_view(vmid, r.get(type_key)):
             out.append(r)
     return out
 
@@ -1121,13 +1364,31 @@ def node_shell_refusal(mgr):
     operator types into the dialog and never went through _ssh_connect, so with SSH
     switched off a node shell still opened. Only the switch counts here. A cluster
     without SSH credentials of its own still has a shell, the login is the operator's.
-    Asked by the main port shell and by the two answers the SSH server on port+2 opens
-    its shell with (ws token validate, cluster-creds), so that server cannot get round it.
+    Asked by the node shell socket (api/vms.py) and by the ws token validate call.
     """
     from pegaprox.utils.ssh import ssh_blocked_for
+    if mgr is not None and cluster_paused(mgr):
+        return CLUSTER_PAUSED_TEXT
     if mgr is not None and ssh_blocked_for(mgr) == 'SSH_DISABLED':
         return NODE_SHELL_SSH_OFF
     return None
+
+
+# MK Dec 2026 - a paused cluster (POST /api/clusters/<id>/pause) gets no call from PegaProx
+CLUSTER_PAUSED_TEXT = 'The cluster is paused in PegaProx - resume it first'
+
+
+def cluster_paused(mgr):
+    """Whether an admin paused this manager's cluster."""
+    return getattr(getattr(mgr, 'config', None), 'paused', False) is True
+
+
+def paused_refusal(mgr):
+    """409 for a route that would reach a paused cluster, None for any other."""
+    from flask import jsonify
+    if not cluster_paused(mgr):
+        return None
+    return jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED', 'paused': True}), 409
 
 
 # NS Oct 2026 - an XCP-ng pool asks for its own xapi.vm.* permission next to the vm.* one,
@@ -1254,6 +1515,31 @@ def parse_pve_error(response_text, fallback='Proxmox API error'):
     return html.escape(text) if text else fallback
 
 
+def pve_refusal(response_text, fallback='Proxmox API error'):
+    """(text, errors) of something Proxmox VE refused.
+
+    MK Nov 2026 - a parameter PVE refuses comes back as its reason per field, next to the
+    bare message 'Parameter verification failed.' that parse_pve_error takes. text then
+    names the fields ("dport: invalid icmp-type '010' - ..."), errors has them as PVE sent
+    them. Without fields it is parse_pve_error's text and {}; a body with neither a
+    message nor fields ({"data": null}) is the fallback, not that JSON."""
+    import html
+    import json
+    try:
+        body = json.loads((response_text or '').replace('\n', ' ').replace('\r', ''))
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        errs = body.get('errors')
+        if isinstance(errs, dict) and errs:
+            text = '; '.join(f'{k}: {str(v).strip()}' for k, v in errs.items())
+            # the quotes stay, PVE names the value it refused in them
+            return html.escape(text[:500], quote=False), errs
+        if not body.get('message'):
+            return fallback, {}
+    return parse_pve_error(response_text, fallback), {}
+
+
 # MK Oct 2026 (#1142) - a 401 or 403 from a system behind PegaProx (Proxmox VE, PBS, an ESXi
 # server) is about the credentials PegaProx keeps for it, never about the caller's session.
 # Handed on as it came, the browser read the 401 as its own session running out and signed
@@ -1288,9 +1574,11 @@ def upstream_failure(status, error='', system='Proxmox VE', default=500, **extra
 # MK Nov 2026 - reads that answered 200 with [] or {} when Proxmox VE refused them or did not
 # answer at all, so a node looked as if it had no interfaces, tasks, pools or certificates.
 # One shape for all of them: 502 with the reason and the status PVE sent, 503 when the
-# cluster is out of reach. `what` names the read in English ("the task list of node pve1").
+# cluster is out of reach, 504 when PVE took the read and was too slow (timed_out). `what`
+# names the read in English ("the task list of node pve1").
 PVE_READ_FAILED = 'PVE_READ_FAILED'
 PVE_UNREACHABLE = 'PVE_UNREACHABLE'
+PVE_TIMEOUT = 'PVE_TIMEOUT'
 
 
 def pve_read_failed(status, text, what, **extra):
@@ -1314,11 +1602,21 @@ def pve_unreachable(what, **extra):
                     'code': PVE_UNREACHABLE, 'offline': True}), 503
 
 
+def pve_timed_out(what, **extra):
+    """504 for a read Proxmox VE took but did not answer in time: the cluster is there and
+    the read was too slow, so this is no 'offline'."""
+    from flask import jsonify
+    return jsonify({**extra, 'error': f'Proxmox VE took too long to send {what}',
+                    'code': PVE_TIMEOUT, 'timeout': True}), 504
+
+
 def unread_failure(result, what, **extra):
     """None for an answer that was read. For the UnreadList or UnreadDict a manager read
     hands back when it did not answer (core/manager.py), the error response to send."""
     if not getattr(result, 'unavailable', False):
         return None
+    if getattr(result, 'timed_out', False):
+        return pve_timed_out(what, **extra)
     if getattr(result, 'offline', False):
         return pve_unreachable(what, **extra)
     return pve_read_failed(getattr(result, 'status', 0) or 0, getattr(result, 'text', '') or '',
@@ -1340,11 +1638,26 @@ def evacuation_options(mgr, data):
             is_pve and data.get('relax_anti_affinity') is True)
 
 
-def evacuation_options_said(migrate_templates, relax_anti_affinity):
-    """': what the options change' for an audit line, '' with both off."""
+def evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel=1):
+    """': what the options change' for an audit line, '' with all of them as they usually are."""
     said = [o for o, on in (('templates move with the evacuation', migrate_templates),
-                            ('negative affinity rules give way until it ends', relax_anti_affinity)) if on]
+                            ('negative affinity rules give way until it ends', relax_anti_affinity),
+                            (f'{evacuation_parallel} guests of a node move at once', evacuation_parallel > 1)) if on]
     return f": {'; '.join(said)}" if said else ''
+
+
+def evacuation_at_once(mgr, data):
+    """MK Dec 2026 (#1216) - how many guests of a node move at once in its evacuation, from a
+    request body: a whole number from 1 to the bound of the bulk migration, and 1 unless one
+    more than that is asked for. 1 on XCP-ng, whose one command moves the guests itself.
+    ValueError for anything that is no such number. A schedule has no field for it."""
+    from pegaprox.core import bulk_migrate
+    value = (data or {}).get('evacuation_parallel')
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= bulk_migrate.PARALLEL_MAX:
+        raise ValueError(f'evacuation_parallel must be a whole number from 1 to {bulk_migrate.PARALLEL_MAX}')
+    return value if getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox' else 1
 
 
 def rolling_log(mgr, msg):
@@ -1369,6 +1682,11 @@ def rolling_options_intro(mgr):
         rolling_log(mgr, "Negative affinity: guests that must run apart may share a node until the run ends. "
                          "Proxmox HA rules are switched off before the first evacuation and back on at the end; "
                          "PegaProx's own rules are enforced again by the balancer after the run")
+    # MK Dec 2026 (#1216) - said when more than one guest moves at once, with what that means
+    if (state.get('evacuation_parallel') or 1) > 1:
+        rolling_log(mgr, f"Evacuation: {state['evacuation_parallel']} guests of a node move at once. The target of "
+                         "each is picked one guest at a time, and a move that is under way is not seen by the "
+                         "next pick")
 
 
 def rolling_node_templates(mgr, vms_here):
@@ -1507,7 +1825,7 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
     and that is still in it gets one more try, and the negative affinity rules come back on.
     A node someone else put into maintenance is left alone. Returns what stays undone, for
     the log and the answer of a cancel: [{'kind': 'maintenance', 'node'}, {'kind': 'ha_rules',
-    'rules'}]."""
+    'rules'}]; a node an OCFS2 rejoin job takes out later is there with pending and job."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
     try:
@@ -1536,9 +1854,17 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             except Exception as e:
                 logging.error(f"[RollingUpdate] exit of the maintenance of {nn} failed: {e}")
                 ok = False
+            from pegaprox.core import ocfs2_maint
+            job = None if ok else ocfs2_maint.rejoin_job_of(mgr, nn)
             if ok:
                 rolling_runs.change(mgr, node=(nn, {'in_maintenance': False}),
                                     log=f"✓ {nn} maintenance cleared on retry")
+            elif job:
+                # the job takes it out once its datastores are mounted again
+                rolling_runs.change(mgr, log=f"{nn}: maintenance ends through the OCFS2 rejoin job {job}")
+                # MK Dec 2026 - still in maintenance until then, and the report of a cancel
+                # is kept: a rejoin that fails later writes only its own job row
+                undone.append({'kind': 'maintenance', 'node': nn, 'pending': True, 'job': job})
             else:
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
                                     log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "

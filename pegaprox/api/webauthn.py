@@ -13,6 +13,7 @@ import os
 import time
 import secrets
 import logging
+import urllib.parse
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 
@@ -72,6 +73,19 @@ def _is_ip_literal(host):
         return False
 
 
+def _host_without_port(value):
+    """'name', 'name:port', '[v6]' or '[v6]:port' -> the bare lowercased host.
+
+    Splitting on ':' cut a bracketed IPv6 literal down to '[', which is no IP literal,
+    so the ip_literal_host answer never fired for it. A value urlsplit cannot read
+    (an unclosed bracket) gives '', the same as no host at all.
+    """
+    try:
+        return urllib.parse.urlsplit('//' + value).hostname or ''
+    except ValueError:
+        return ''
+
+
 def _effective_host():
     """Resolve the host the browser thinks it's talking to.
 
@@ -90,10 +104,10 @@ def _effective_host():
             xfh = (request.headers.get('X-Forwarded-Host') or '').strip()
             if xfh:
                 # may be a comma list if chained; take the leftmost
-                return xfh.split(',')[0].strip().split(':')[0].lower()
+                return _host_without_port(xfh.split(',')[0].strip())
     except Exception:
         pass
-    return (request.host or '').split(':')[0].lower()
+    return _host_without_port(request.host or '')
 
 
 def _get_rp_or_error():
@@ -133,6 +147,26 @@ def _require_session():
     if not session:
         return None, (jsonify({'error': 'not authenticated', 'code': 'AUTH_REQUIRED'}), 401)
     return session, None
+
+
+def _refuse_mirror(username, what):
+    # MK Nov 2026 - a mirror's passkeys are its home's: deleting the mirrored one here would
+    # let a key-only account in on the password alone until the next sync, and a key
+    # registered here would stay behind as a local credential of that name.
+    # These routes check the session, not the account: a mirror that counts as disabled
+    # (the federation switched off here) is refused as require_auth refuses it, and so is
+    # an account that cannot be read right now, since it may be one
+    from pegaprox.utils.auth import mirror_switched_off
+    try:
+        row = get_db().get_user(username)
+    except Exception as e:
+        logging.warning(f"[WebAuthn] could not read the account of {username}: {e}")
+        return jsonify({'error': f'This account cannot be read right now - try to {what} '
+                                 f'again in a moment'}), 503
+    if row and mirror_switched_off(row):
+        return jsonify({'error': 'Account is disabled', 'code': 'ACCOUNT_DISABLED'}), 401
+    from pegaprox.api.federation import refuse_own_mirror
+    return refuse_own_mirror(what, username=username)
 
 
 def _not_available():
@@ -179,6 +213,9 @@ def register_begin():
     session, err = _require_session()
     if err: return err
     username = session['user']
+    refused = _refuse_mirror(username, 'register a security key')
+    if refused:
+        return refused
     _sweep_challenges()
 
     # Stable user_handle per user — stored separately so a user can have multiple keys
@@ -224,6 +261,9 @@ def register_finish():
     session, err = _require_session()
     if err: return err
     username = session['user']
+    refused = _refuse_mirror(username, 'register a security key')
+    if refused:
+        return refused
     _sweep_challenges()
 
     stash = _challenges.pop((username, 'register'), None)
@@ -450,6 +490,9 @@ def delete_credential(cred_id):
     session, err = _require_session()
     if err: return err
     username = session['user']
+    refused = _refuse_mirror(username, 'remove a security key')
+    if refused:
+        return refused
     db = get_db()
     # only allow owner-delete
     row = db.query_one('SELECT name FROM webauthn_credentials WHERE id = ? AND username = ?', (cred_id, username))

@@ -322,8 +322,8 @@ def test_the_summary_is_gated_and_classic_keeps_its_markup():
     assert "{activeSection === 'summary' && !crSummary && dcStatus && (" in dc
     assert "{dcStatus.cluster?.standalone ? '●' : dcStatus.cluster?.quorate ? '✓' : '✗'}" in dc
     assert "const crSummary = isCorpRedesigned && !!crDc;" in dc
-    # the spinner waits as before everywhere but on the variant's summary
-    assert "if (loading && !(crSummary && activeSection === 'summary')) {" in dc
+    # the spinner waits as before everywhere but on the variant's summary and its OCFS2 view
+    assert "if (loading && !(crSummary && (activeSection === 'summary' || activeSection === 'ocfs2'))) {" in dc
     dash = _read('web', 'src', 'dashboard.js')
     mount = dash[dash.index('<DatacenterTab clusterId={selectedCluster.id}'):]
     mount = mount[:mount.index('/>')]
@@ -604,6 +604,25 @@ def test_runtime_warnings_say_what_was_not_read(open_app):
     assert app.errors == []
 
 
+def test_runtime_a_maintenance_that_went_wrong_on_the_way_in_says_so(open_app):
+    # LW Dec 2026 - the task of a node that is in maintenance but did not leave its OCFS2 domain
+    # carries why, and the row's maintenance chip turns to a warning with that in its title
+    said = 'pve4 is in maintenance but did not leave its OCFS2 domain (failed): its datastores stay mounted there'
+    went = dict(MAINT, status='completed', migrated_vms=2, progress_percent=100.0, error=said)
+    app = open_app(nodes={'pve1': _node(10, 20, 30), 'pve4': _node(5, 20, 10, maintenance_mode=True, maintenance_task=went)})
+    page = _open_dc(app)
+    rows = _rows(page)
+    assert rows['pve4']['chips'] == 'maint' and said in rows['pve4']['warnTitle'], rows['pve4']
+    chip = page.locator('[data-cr-table="dc-nodes"] tr.cr-row', has_text='pve4').locator('[data-cr-dc-warn] .cr-badge')
+    assert 'cr-badge-warning' in chip.get_attribute('class')
+    # without one the chip stays the calm one
+    calm = open_app(nodes={'pve4': _node(5, 20, 10, maintenance_mode=True, maintenance_task=dict(went, error=None))})
+    page = _open_dc(calm)
+    chip = page.locator('[data-cr-table="dc-nodes"] tr.cr-row', has_text='pve4').locator('[data-cr-dc-warn] .cr-badge')
+    assert 'cr-badge-info' in chip.get_attribute('class')
+    assert app.errors == [] and calm.errors == []
+
+
 def test_runtime_with_everything_read_a_quiet_node_says_none(open_app):
     app = open_app(nodes={'pve1': _node(10, 20, 30)}, c1=_status(online=1, offline=0),
                    extra={('GET', f'{C1}/active-alerts'): (200, {'active_alerts': []}),
@@ -756,6 +775,29 @@ def test_runtime_refresh_reads_again_and_never_twice_at_once(open_app):
     assert app.errors == []
 
 
+# the cells and tiles as one frame has them: one bounding_box() per element is a read of its own,
+# and an answer that lands between two reads can put a line above the tiles, so on a busy machine
+# six tiles in two rows read as three tops (505, 658, 688)
+_LAYOUT = '''() => ({
+    cells: ['connection', 'quorum', 'infra'].map(c => {
+        const r = document.querySelector(`[data-cr-dc-cell="${c}"]`).getBoundingClientRect();
+        return [r.x, r.y]; }),
+    tops: ['nodes', 'vms', 'cts', 'cpu', 'mem', 'storage'].map(t =>
+        Math.round(document.querySelector(`[data-cr-dc-tile="${t}"]`).getBoundingClientRect().top))})'''
+
+
+def _settled_layout(page):
+    """The cells and tiles once two reads 250 ms apart agree (the last read after 5 s)."""
+    last = None
+    for _ in range(20):
+        now = page.evaluate(_LAYOUT)
+        if now == last:
+            break
+        last = now
+        page.wait_for_timeout(250)
+    return last
+
+
 @pytest.mark.parametrize('engine,size,theme', [('chromium', (1600, 1000), ''), ('chromium', (1280, 800), ''),
                                                ('firefox', (1600, 1000), ''), ('firefox', (1280, 800), ''),
                                                ('chromium', (1600, 1000), 'light')],
@@ -767,11 +809,11 @@ def test_runtime_it_fits_without_sideways_scroll(open_app, engine, size, theme):
     inner = page.locator('[data-cr-table="dc-nodes"] .cr-table-scroll').evaluate('e => e.scrollWidth - e.clientWidth')
     assert inner <= 1, inner
     # the three answers sit side by side, the tiles in one row (1600) or two rows of three (1280)
-    boxes = [page.locator(f'[data-cr-dc-cell="{c}"]').bounding_box() for c in ('connection', 'quorum', 'infra')]
-    assert boxes[0]['y'] == boxes[1]['y'] == boxes[2]['y'] and boxes[0]['x'] < boxes[1]['x'] < boxes[2]['x']
-    tops = sorted({round(page.locator(f'[data-cr-dc-tile="{t}"]').bounding_box()['y']) for t in
-                   ('nodes', 'vms', 'cts', 'cpu', 'mem', 'storage')})
-    assert len(tops) == (1 if size[0] >= 1500 else 2), tops
+    seen = _settled_layout(page)
+    cells = seen['cells']
+    assert cells[0][1] == cells[1][1] == cells[2][1] and cells[0][0] < cells[1][0] < cells[2][0], cells
+    tops = sorted(set(seen['tops']))
+    assert len(tops) == (1 if size[0] >= 1500 else 2), seen['tops']
     # the table stays inside the window
     tb = page.locator('[data-cr-table="dc-nodes"] .cr-table-scroll').bounding_box()
     assert tb['height'] <= size[1]

@@ -23,6 +23,24 @@ from pegaprox.core.db import get_db
 from pegaprox.globals import vmware_managers
 
 
+# MK Dec 2026 - the socket layer refuses a timeout past about 9.2e9 s (it counts in
+# nanoseconds), and with 1e100 set every SOAP connect failed; a day is long enough for any read
+SOAP_TIMEOUT_MAX = 86400.0
+
+
+def _soap_call_timeout() -> float:
+    """Seconds a SOAP call may go without a byte from the host (PEGAPROX_VMWARE_SOAP_TIMEOUT,
+    default 300). A value that is no positive number keeps the default, one above
+    SOAP_TIMEOUT_MAX counts as that."""
+    try:
+        value = float(os.environ.get('PEGAPROX_VMWARE_SOAP_TIMEOUT', '').strip() or 300)
+    except ValueError:
+        return 300.0
+    if not 0 < value < float('inf'):
+        return 300.0
+    return min(value, SOAP_TIMEOUT_MAX)
+
+
 def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
     """Why PegaProx will not dial an ESXi host somebody typed in, or '' when it may.
 
@@ -47,6 +65,11 @@ def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
         except ValueError:
             return 'Invalid ESXi host'
     return infra_target_refusal(bare, allow_loopback=allow_loopback, label='ESXi host')
+
+
+# the guest families of the REST guest identity, as the SOAP API names them
+_REST_GUEST_FAMILY = {'WINDOWS': 'windowsGuest', 'LINUX': 'linuxGuest', 'NETWARE': 'netwareGuest',
+                      'SOLARIS': 'solarisGuest', 'DARWIN': 'darwinGuestFamily', 'OTHER': 'otherGuestFamily'}
 
 
 class VMwareManager:
@@ -293,13 +316,18 @@ class VMwareManager:
             
             logging.debug(f"[VMware:{self.id}] SOAP connecting to {self.host}:{self.port}")
             
+            # MK Dec 2026 - and pyVmomi sets no socket timeout of its own without
+            # httpConnectionTimeout: a host that keeps TCP up but lets its API hang held every
+            # SOAP call for good, and every push and keepalive after it opened another one.
+            # Generous, a large inventory takes its time to answer; it only has to end.
             self._si = SmartConnect(
                 host=self.host,
                 user=self.username,
                 pwd=self.password,
                 port=self.port,
                 sslContext=ssl_context,
-                disableSslCertValidation=(not self.ssl_verify)
+                disableSslCertValidation=(not self.ssl_verify),
+                httpConnectionTimeout=_soap_call_timeout(),
             )
             # every *_Task and guest operation asks the guard of an automatic group (#625)
             from pegaprox.core import ha_transport
@@ -367,8 +395,15 @@ class VMwareManager:
             container_view = self._soap_content.viewManager.CreateContainerView(
                 container, view_type, recursive
             )
-            objects = container_view.view
-            container_view.Destroy()
+            # MK Dec 2026 - a read that timed out left the view on the host, and every retry
+            # made one more for the life of the session
+            try:
+                objects = container_view.view
+            finally:
+                try:
+                    container_view.Destroy()
+                except Exception as e:
+                    logging.debug(f"[VMware:{self.id}] SOAP container view not destroyed: {e}")
             return objects
         except Exception as e:
             err = str(e)
@@ -406,7 +441,7 @@ class VMwareManager:
             return f'ESXi host {self.host} answered with a redirect (HTTP {code}), which PegaProx does not follow'
         return ''
 
-    def _build_validated_url(self, path: str) -> str:
+    def _build_validated_url(self, path: str, query: str = '') -> str:
         """Build the full vSphere URL from base + path with defensive validation.
 
         MK May 2026 (Aikido #489 manual port) — every caller passes a hardcoded
@@ -419,9 +454,19 @@ class VMwareManager:
         """
         if not path.startswith('/'):
             raise ValueError('path must start with /')
-        if '/../' in path or re.search(r'/%2e%2e/', path, re.IGNORECASE):
+        # MK Nov 2026 - urlunparse writes a '?' or '#' in the path out as it is, and requests
+        # then reads what follows as the query or drops it: a VM id 'vm-12?' (or 'vm-12#')
+        # from the route turned the delete of one snapshot into the delete of the VM. The
+        # query a call needs comes in `query`
+        if '?' in path or '#' in path:
+            raise ValueError("a '?' or '#' in the path")
+        # and a '.' or '..' segment anywhere, the last one too: a snapshot id '..' made
+        # .../vm/vm-12/snapshots/.. a DELETE of .../vm/vm-12/ once urllib3 folded it away,
+        # and '%2e%2e' went out as '..' as well. The old check wanted a '/' after the dots
+        from pegaprox.utils.sanitization import url_path_climbs
+        if url_path_climbs(path):
             raise ValueError('path traversal blocked')
-        parsed = urlparse(self._base_url)._replace(path=path, query='', fragment='')
+        parsed = urlparse(self._base_url)._replace(path=path, query=query, fragment='')
         return urlunparse(parsed)
 
     def api_get(self, path: str, params: dict = None) -> dict:
@@ -458,11 +503,11 @@ class VMwareManager:
         except Exception as e:
             return {'error': str(e)}
     
-    def api_post(self, path: str, data: dict = None) -> dict:
+    def api_post(self, path: str, data: dict = None, query: str = '') -> dict:
         """POST request to vSphere REST API"""
         try:
             try:
-                url = self._build_validated_url(path)
+                url = self._build_validated_url(path, query)
             except ValueError as ve:
                 return {'error': f'invalid path: {ve}'}
             # asked at the exit and once its connection is up in an automatic group (#625)
@@ -629,7 +674,9 @@ class VMwareManager:
                             elif hasattr(dev.backing, 'deviceName'):
                                 network_name = dev.backing.deviceName or ''
                         
+                        # MK Dec 2026 - the device key: a network change names the NIC by it, 0 is the first one
                         nics[dev.key] = {
+                            'key': dev.key,
                             'type': nic_type,
                             'pve_model': pve_model,
                             'mac_address': mac,
@@ -738,8 +785,11 @@ class VMwareManager:
                 'vm': vm._moId,
                 'name': cfg.name if cfg else vm.name,
                 'power_state': str(runtime.powerState).replace('powered', 'POWERED_').upper() if runtime else 'UNKNOWN',
-                'cpu': {'count': cpu_count, 'sockets': sockets, 'cores_per_socket': cores_per_socket},
-                'memory': {'size_MiB': cfg.hardware.memoryMB if cfg and cfg.hardware else 0},
+                # hot_add_enabled as in the REST detail, the settings tab shows it
+                'cpu': {'count': cpu_count, 'sockets': sockets, 'cores_per_socket': cores_per_socket,
+                        'hot_add_enabled': bool(getattr(cfg, 'cpuHotAddEnabled', False))},
+                'memory': {'size_MiB': cfg.hardware.memoryMB if cfg and cfg.hardware else 0,
+                           'hot_add_enabled': bool(getattr(cfg, 'memoryHotAddEnabled', False))},
                 'guest_OS': cfg.guestFullName if cfg else '',
                 'guest_id': guest_id,
                 'hardware': {
@@ -896,8 +946,8 @@ class VMwareManager:
             if not vm:
                 return {'error': 'VM not found'}
             try:
-                vm.CreateSnapshot_Task(name=name, description=description,
-                                        memory=memory, quiesce=quiesce)
+                task = vm.CreateSnapshot_Task(name=name, description=description,
+                                               memory=memory, quiesce=quiesce)
             except Exception as e:
                 return {'error': f'CreateSnapshot_Task call failed: {e}'}
             # Poll snapshot tree directly for the named entry (more reliable than task.info)
@@ -912,6 +962,13 @@ class VMwareManager:
                 return None
             for _ in range(60):  # 60s should be plenty — direct vim-cmd takes ~2s
                 _t.sleep(1)
+                # MK Nov 2026 - a refused snapshot (a question pending on the VM, another task
+                # running) said "did not appear within 60s" and kept ESXi's reason to itself
+                try:
+                    if str(task.info.state) == 'error':
+                        return {'error': f"snapshot refused: {getattr(task.info.error, 'msg', task.info.error)}"}
+                except Exception:
+                    pass
                 try:
                     # Re-fetch VM to refresh snapshot tree
                     vm2 = self._soap_get_managed_object(vim.VirtualMachine, vm_id)
@@ -963,7 +1020,210 @@ class VMwareManager:
             return {'error': 'remove timed out'}
         except Exception as e:
             return {'error': str(e)}
-    
+
+    # -- Change tracking --
+    # MK Nov 2026 - the Snapshot-Iterative migration asks ESXi which areas of a disk were written
+    # since a change id and copies only those. Only the SOAP API has the calls for it.
+
+    def _soap_vm(self, vm_id):
+        if self._connection_type != 'soap':
+            return None, 'change tracking is only reachable over the SOAP API of the host'
+        from pyVmomi import vim
+        vm = self._soap_get_managed_object(vim.VirtualMachine, vm_id)
+        return (vm, None) if vm else (None, 'VM not found')
+
+    @staticmethod
+    def _soap_named_snapshot(vm, name):
+        """The snapshot object called `name`, None when there is none. Two of that name are an
+        error: which one a caller meant cannot be told."""
+        found = []
+
+        def _walk(snaps):
+            for s in snaps or []:
+                if s.name == name:
+                    found.append(s.snapshot)
+                _walk(s.childSnapshotList)
+        if vm.snapshot:
+            _walk(vm.snapshot.rootSnapshotList)
+        if len(found) > 1:
+            raise ValueError(f'{len(found)} snapshots are called {name}')
+        return found[0] if found else None
+
+    def change_tracking_state(self, vm_id: str) -> dict:
+        """Whether the VM can track changes and does, and for each disk (by key) its file,
+        its disk mode and whether it maps a raw device."""
+        try:
+            from pyVmomi import vim
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            disks = {}
+            for dev in (vm.config.hardware.device if vm.config else []):
+                if isinstance(dev, vim.vm.device.VirtualDisk):
+                    b = dev.backing
+                    disks[str(dev.key)] = {
+                        'file': getattr(b, 'fileName', '') or '',
+                        'mode': getattr(b, 'diskMode', '') or '',
+                        'raw': isinstance(b, vim.vm.device.VirtualDisk.RawDiskMappingVer1BackingInfo),
+                    }
+            return {'data': {
+                'supported': bool(getattr(vm.capability, 'changeTrackingSupported', False)),
+                'enabled': bool(getattr(vm.config, 'changeTrackingEnabled', False)),
+                'disks': disks,
+            }}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def set_change_tracking(self, vm_id: str, enabled: bool) -> dict:
+        """Turn change tracking on or off. A running VM starts tracking at its next snapshot,
+        that is when ESXi opens the tracking files."""
+        try:
+            from pyVmomi import vim
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            t = vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(changeTrackingEnabled=bool(enabled)))
+            import time as _t
+            for _ in range(60):
+                _t.sleep(1)
+                if str(t.info.state) == 'error':
+                    return {'error': f'reconfigure failed: {getattr(t.info.error, "msg", t.info.error)}'}
+                # the config is read back, the task state alone has lagged before (see above)
+                vm2 = self._soap_get_managed_object(vim.VirtualMachine, vm_id)
+                if vm2 and vm2.config and bool(vm2.config.changeTrackingEnabled) == bool(enabled):
+                    return {'data': 'ok'}
+            return {'error': f"change tracking is still {'off' if enabled else 'on'} after 60s"}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def snapshot_disk_state(self, vm_id: str, snapshot_name: str) -> dict:
+        """{disk key: {'file', 'change_id'}} of the disks as the snapshot holds them. The file is
+        the state of the disk at the snapshot, which stays as it is while the snapshot exists;
+        the change id marks that state for changed_disk_areas, '' without change tracking."""
+        try:
+            from pyVmomi import vim
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            snap = self._soap_named_snapshot(vm, snapshot_name)
+            if snap is None:
+                return {'error': f'snapshot {snapshot_name} not found'}
+            out = {}
+            for dev in snap.config.hardware.device:
+                if isinstance(dev, vim.vm.device.VirtualDisk):
+                    out[str(dev.key)] = {'file': getattr(dev.backing, 'fileName', '') or '',
+                                         'change_id': getattr(dev.backing, 'changeId', '') or ''}
+            return {'data': out}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def changed_disk_areas(self, vm_id: str, disk_key, change_id: str, capacity: int,
+                           snapshot_name: str = None) -> dict:
+        """[(start, length), ...] in bytes: what was written to the disk since change_id, as the
+        named snapshot holds the disk, or as the disk is now without one. ESXi answers the
+        second only for a powered off VM. It answers in parts, so this asks on from where
+        each answer ended until the whole disk is covered."""
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            snap = None
+            if snapshot_name:
+                snap = self._soap_named_snapshot(vm, snapshot_name)
+                if snap is None:
+                    return {'error': f'snapshot {snapshot_name} not found'}
+            areas, off = [], 0
+            while off < int(capacity):
+                r = vm.QueryChangedDiskAreas(snapshot=snap, deviceKey=int(disk_key),
+                                             startOffset=off, changeId=change_id)
+                areas += [(int(a.start), int(a.length)) for a in (r.changedArea or [])]
+                end = int(r.startOffset) + int(r.length)
+                if end <= off:
+                    return {'error': f'the answer for offset {off} covered nothing'}
+                off = end
+            return {'data': areas}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def shutdown_guest(self, vm_id: str) -> dict:
+        """Ask the guest OS to shut down. Needs running guest tools; returns at once, the
+        caller waits for the power state."""
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            if str(getattr(vm.guest, 'toolsRunningStatus', '')) != 'guestToolsRunning':
+                return {'error': 'the guest tools are not running'}
+            vm.ShutdownGuest()
+            return {'data': 'ok'}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    # -- Guest operations (MK Nov 2026, the Windows preparation of an ESXi migration) --
+
+    def guest_state(self, vm_id: str) -> dict:
+        """{'data': {power_state, tools_running, ops_ready, family, full_name, soap}} of a guest.
+        SOAP only knows whether the guest operations are ready; over REST ops_ready is None."""
+        if self._connection_type != 'soap':
+            got = self.get_vm(vm_id)
+            if 'error' in got:
+                return got
+            d = got.get('data') or {}
+            info = self.get_vm_guest_info(vm_id).get('data') or {}
+            # MK Nov 2026 - REST names the family WINDOWS and gives the full name as a message
+            # object: the review called a Windows guest no Windows and showed the object as its
+            # OS. Both as SOAP gives them
+            fam = info.get('family') if isinstance(info, dict) else None
+            fam = _REST_GUEST_FAMILY.get(str(fam).upper(), str(fam)) if fam else None
+            full = info.get('full_name') if isinstance(info, dict) else None
+            if isinstance(full, dict):
+                full = full.get('default_message')
+            return {'data': {'power_state': d.get('power_state'), 'tools_running': None, 'ops_ready': None,
+                             'family': fam, 'full_name': full or d.get('guest_OS'), 'soap': False}}
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            g = vm.guest
+            power = str(getattr(vm.runtime, 'powerState', '') or '')
+            return {'data': {
+                'power_state': {'poweredOn': 'POWERED_ON', 'poweredOff': 'POWERED_OFF',
+                                'suspended': 'SUSPENDED'}.get(power, power.upper() or None),
+                'tools_running': str(getattr(g, 'toolsRunningStatus', '')) == 'guestToolsRunning',
+                'ops_ready': bool(getattr(g, 'guestOperationsReady', False)),
+                'family': str(g.guestFamily) if getattr(g, 'guestFamily', None) else None,
+                'full_name': getattr(g, 'guestFullName', None),
+                'installer_mounted': bool(getattr(vm.runtime, 'toolsInstallerMounted', False)),
+                'soap': True,
+            }}
+        except Exception as e:
+            # MK Dec 2026 - the answer goes out of the login check route: the kind of fault,
+            # what it said in the log
+            logging.warning(f"[VMware:{self.id}] guest state of {vm_id}: {getattr(e, 'msg', None) or e}")
+            return {'error': f"the ESXi API call failed ({type(e).__name__.rsplit('.', 1)[-1]})"}
+
+    def mount_tools_installer(self, vm_id: str) -> dict:
+        """The installer CD of the ESXi guest tools into the guest (the way back of a migration
+        given up after the Windows preparation uninstalled them)"""
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            vm.MountToolsInstaller()
+            return {'data': 'ok'}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def unmount_tools_installer(self, vm_id: str) -> dict:
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            vm.UnmountToolsInstaller()
+            return {'data': 'ok'}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
     # -- Hosts --
     
     def get_hosts(self) -> dict:
@@ -1182,31 +1442,11 @@ class VMwareManager:
         """
         if self._connection_type == 'soap':
             return self._soap_update_vm_config(vm_id, config)
-        
-        # REST API approach
-        spec = {}
-        if 'cpu_count' in config:
-            spec['cpu'] = {'count': int(config['cpu_count'])}
-        if 'memory_mb' in config:
-            spec['memory'] = {'size_MiB': int(config['memory_mb'])}
-        if not spec:
-            return {'error': 'No configuration changes specified'}
-        
-        result = self.api_post(f'/api/vcenter/vm/{vm_id}', spec)
-        # REST PATCH for notes
-        if 'notes' in config and 'error' not in result:
-            from pegaprox.core import ha_transport
-            try:
-                url = f"{self._base_url}/api/vcenter/vm/{vm_id}"
-                resp = ha_transport.http(
-                    'PATCH', url,
-                    headers={**self._headers(), 'Content-Type': 'application/json'},
-                    json={'annotation': config['notes']},
-                    verify=self.ssl_verify, timeout=30, allow_redirects=False
-                )
-            except:
-                pass
-        return result if 'error' not in result else result
+        # MK Nov 2026 - the REST API has no call for this. The POST, and the notes PATCH after
+        # it, went to the VM itself, which takes neither (CPU and memory are PATCHes on
+        # .../hardware/cpu and .../hardware/memory, the notes are not in the REST model), and a
+        # notes-only edit was refused as no change at all. Same answer as update_vm_network.
+        return {'error': 'Configuration change requires SOAP/pyvmomi connection'}
     
     def _soap_update_vm_config(self, vm_id: str, config: dict) -> dict:
         """Update VM config via pyvmomi."""
@@ -1389,12 +1629,12 @@ class VMwareManager:
     def get_tags(self, category_id: str = None) -> dict:
         """List tags, optionally filtered by category"""
         if category_id:
-            return self.api_post(f'/api/cis/tagging/tag/id:{{category_id}}?~action=list-tags-for-category')
+            return self.api_post(f'/api/cis/tagging/tag/id:{{category_id}}', query='~action=list-tags-for-category')
         return self.api_get('/api/cis/tagging/tag')
     
     def get_vm_tags(self, vm_id: str) -> dict:
         """List tags attached to a VM"""
-        return self.api_post('/api/cis/tagging/tag-association?~action=list-attached-tags', data={
+        return self.api_post('/api/cis/tagging/tag-association', query='~action=list-attached-tags', data={
             'object_id': {'type': 'VirtualMachine', 'id': vm_id}
         })
     
@@ -1421,7 +1661,7 @@ class VMwareManager:
     
     def get_library_items(self, library_id: str) -> dict:
         """List items in a content library"""
-        return self.api_get(f'/api/content/library/item?library_id={library_id}')
+        return self.api_get('/api/content/library/item', params={'library_id': library_id})
     
     # -- Alarms --
     
@@ -1442,7 +1682,7 @@ class VMwareManager:
     
     def rename_vm(self, vm_id: str, new_name: str) -> dict:
         """Rename a VM"""
-        return self.api_post(f'/api/vcenter/vm/{vm_id}?~action=rename', data={'name': new_name})
+        return self.api_post(f'/api/vcenter/vm/{vm_id}', query='~action=rename', data={'name': new_name})
     
     def clone_vm(self, vm_id: str, name: str, folder: str = None, resource_pool: str = None, datastore: str = None) -> dict:
         """Clone a VM (instant clone or full clone depending on vSphere version)"""
@@ -1459,7 +1699,7 @@ class VMwareManager:
             placement['datastore'] = datastore
         if placement:
             spec['placement'] = placement
-        return self.api_post('/api/vcenter/vm?~action=clone', data={'spec': spec})
+        return self.api_post('/api/vcenter/vm', query='~action=clone', data={'spec': spec})
     
     def delete_vm(self, vm_id: str) -> dict:
         """Delete a VM (must be powered off)"""

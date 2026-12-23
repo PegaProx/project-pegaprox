@@ -104,13 +104,16 @@ def list_pbs_servers():
             return True
         linked = linked or []
         return (not linked) or any(c in _uc for c in linked)
+    from pegaprox.api.helpers import _request_caller
+    _caller = _request_caller() or {}  # empty: no session user, confined everywhere
     result = []
     for pbs_id, mgr in pbs_managers.items():
         if not _pbs_visible(getattr(mgr, 'linked_clusters', None)):
             continue
         info = mgr.to_dict()
-        # Include quick status if connected
-        if mgr.connected and mgr.last_status:
+        # Include quick status if connected. MK Nov 2026 - not for a confined caller,
+        # these are the host figures /status refuses them
+        if mgr.connected and mgr.last_status and not _confined_on_pbs(mgr, _caller):
             info['status'] = {
                 'cpu': mgr.last_status.get('cpu', 0),
                 'memory': mgr.last_status.get('memory', {}),
@@ -200,6 +203,11 @@ def update_pbs_server(pbs_id):
     ok, err = check_pbs_access(pbs_id)  # NS Aug 2026 (Aikido) — object-level authz on write
     if not ok:
         return err
+    # MK Dec 2026 - the entry is the server for every tenant it is linked to: one of them
+    # renaming it, unlinking the others or pointing it at another host acts on all of them
+    _wide = require_pbs_wide(pbs_id, 'changing the server')
+    if _wide:
+        return _wide
     data = request.json or {}
 
     # MK Sep 2026 (audit) — linked_clusters is the authorization list check_pbs_access reads,
@@ -313,6 +321,9 @@ def delete_pbs_server(pbs_id):
     ok, err = check_pbs_access(pbs_id)  # NS Aug 2026 (Aikido) — object-level authz on delete
     if not ok:
         return err
+    _wide = require_pbs_wide(pbs_id, 'removing the server')
+    if _wide:
+        return _wide
     if pbs_id in pbs_managers:
         name = pbs_managers[pbs_id].name
         del pbs_managers[pbs_id]
@@ -429,6 +440,9 @@ def get_pbs_status(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
@@ -469,6 +483,9 @@ def get_pbs_apt_updates(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -540,6 +557,9 @@ def get_pbs_update_status(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -604,9 +624,15 @@ def get_pbs_datastores(pbs_id):
     
     # Get list of datastores
     config_resp = mgr.get_datastores()
-    usage_resp = mgr.get_datastore_usage()
-    
     datastores = config_resp.get('data', [])
+
+    # MK Nov 2026 - a confined caller browses its own guests' snapshots by datastore, so it
+    # gets the names. Usage, GC, counts and the path describe the whole server
+    if _confined_on_pbs(mgr):
+        return jsonify([{'name': ds.get('name', '')} for ds in datastores
+                        if isinstance(ds, dict) and ds.get('name')])
+
+    usage_resp = mgr.get_datastore_usage()
     usage_list = {u.get('store'): u for u in usage_resp.get('data', [])}
     gc_jobs = _gc_jobs_by_store(mgr)
     
@@ -1091,6 +1117,38 @@ def require_pbs_wide(pbs_id, action='this action'):
     return None
 
 
+def _confined_on_pbs(mgr, user=None):
+    """Whether this request's caller is confined on the PBS (_caller_is_scoped_here).
+    A global admin never is, a request without a session user always is. Pass `user`
+    from _request_caller() when asking for several servers in one request."""
+    from pegaprox.api.helpers import _request_caller
+    if user is None:
+        user = _request_caller()
+    if not user:
+        return True
+    if acts_as_admin(user):
+        return False
+    return _caller_is_scoped_here(mgr, user)
+
+
+def require_pbs_unconfined(pbs_id):
+    """Gate for a read of the PBS host itself: its log, network, disks, jobs, datastore
+    settings and usage. None of that is per guest, and the syslog names every guest's
+    backup task. The snapshot, group and task listings scope their rows instead.
+
+    A confined caller (VM ACL, pool grant, or a cluster reached through another tenant) is
+    refused, the same contract require_unconfined keeps on the PVE side. An admin and a
+    caller confined nowhere pass.
+
+    Returns an error response to `return`, or None. MK Nov 2026"""
+    mgr = pbs_managers.get(pbs_id)
+    if mgr is None:
+        return jsonify({'error': 'PBS server not found'}), 404
+    if _confined_on_pbs(mgr):
+        return jsonify({'error': 'Access denied: this shows the whole backup server'}), 403
+    return None
+
+
 def _authz_pbs_backup(mgr, backup_type, backup_id, permission='vm.backup', user=None, scoped=None,
                       store=None, ns=None, owners=None):
     """NS Aug 2026 (sec-report, BOLA/CWE-639) — object-level scope for PBS backup ops.
@@ -1251,6 +1309,9 @@ def get_pbs_jobs(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1304,7 +1365,7 @@ def run_pbs_job(pbs_id, job_type, job_id):
     if 'error' not in result:
         log_audit(request.session.get('user', 'admin'), f'pbs.job.{job_type}', 
                   f"Started {job_type} job '{job_id}' on {mgr.name}")
-    return jsonify(result)
+    return _pbs_answer(result)
 
 
 @bp.route('/api/pbs/<pbs_id>/datastores/<store>/namespaces', methods=['GET'])
@@ -1319,7 +1380,11 @@ def get_pbs_namespaces(pbs_id, store):
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
     result = mgr.get_namespaces(store)
-    return jsonify(result.get('data', []))
+    rows = result.get('data', [])
+    # the comment is the server owner's note, a confined caller only needs the path to browse
+    if _confined_on_pbs(mgr):
+        return jsonify([{'ns': n.get('ns', '')} for n in rows if isinstance(n, dict)])
+    return jsonify(rows)
 
 
 @bp.route('/api/pbs/<pbs_id>/disks', methods=['GET'])
@@ -1330,6 +1395,9 @@ def get_pbs_disks(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1345,6 +1413,9 @@ def get_pbs_remotes(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1360,6 +1431,9 @@ def get_pbs_subscription(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1375,6 +1449,9 @@ def get_pbs_datastore_rrd(pbs_id, store):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1532,6 +1609,9 @@ def get_pbs_traffic_control(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1548,6 +1628,9 @@ def get_pbs_syslog(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1570,6 +1653,9 @@ def get_pbs_node_rrd(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -1705,6 +1791,9 @@ def get_pbs_datastore_config(pbs_id, store):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -2230,6 +2319,9 @@ def get_pbs_disk_smart(pbs_id, disk):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     result = pbs_managers[pbs_id].get_disk_smart(disk)
@@ -2275,6 +2367,9 @@ def get_pbs_network(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     result = pbs_managers[pbs_id].get_network()
@@ -2289,6 +2384,9 @@ def get_pbs_dns(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     result = pbs_managers[pbs_id].get_dns()
@@ -2303,6 +2401,9 @@ def get_pbs_time(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS server not found'}), 404
     result = pbs_managers[pbs_id].get_time()
@@ -2786,16 +2887,17 @@ def start_backup_verification(cluster_id):
     except (ValueError, TypeError):
         return jsonify({'error': 'vmid must be a number'}), 400
     _volid = str(data.get('backup_volid') or '')
-    _is_lxc = '/ct/' in _volid or _volid.endswith('.lxc.tar') or 'vzdump-lxc' in _volid
+    from pegaprox.api.helpers import backup_volid_guest
+    _src = backup_volid_guest(_volid)
+    _is_lxc = bool(_src and _src[1] == 'lxc')
     if not user_can_access_vm(build_authz_user(request.session.get('user', ''), request.session),
                               cluster_id, _vmid, 'vm.backup', 'lxc' if _is_lxc else 'qemu'):
         return jsonify({'error': 'Access denied: you do not have permission for this VM'}), 403
-    import re as _re
-    _m = _re.search(r'/(?:vm|ct)/(\d+)/', _volid) or _re.search(r'-(?:qemu|lxc)-(\d+)-', _volid)
     # fail closed: a non-empty volid whose owning id we can't parse (unrecognised format) must
     # be rejected, not silently trusted — otherwise a scoped user passes their own vmid but a
-    # foreign archive in an odd format and the bind is skipped.
-    if _volid and (not _m or int(_m.group(1)) != _vmid):
+    # foreign archive in an odd format and the bind is skipped. MK Nov 2026 - the whole volid
+    # has the shape of a backup, a path with /ct/<id>/ somewhere in it is none
+    if _volid and (not _src or _src[0] != _vmid):
         return jsonify({'error': 'Access denied: backup_volid does not belong to the given VM'}), 403
     # MK Oct 2026 - the number, not the text: "100" and " 100" each passed the one-at-a-time
     # check of the guest, and each started a copy of it
@@ -3691,6 +3793,9 @@ def get_pbs_health(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -3818,6 +3923,9 @@ def get_pbs_capacity_forecast(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    _whole = require_pbs_unconfined(pbs_id)
+    if _whole:
+        return _whole
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS not found'}), 404
     mgr = pbs_managers[pbs_id]
@@ -4191,6 +4299,27 @@ def backup_status_entry(cluster_id):
     return hit[0], hit[1], hit[2] >= _BACKUP_STATUS_TTL
 
 
+def _verified_at(verification):
+    """When the verification of a backup ran: the start time its task id (UPID) carries, as
+    PBS and PVE pass it on, 0 when it carries none. MK Dec 2026 - the creation time of the
+    backup stood in here, so a backup made ten days ago and verified today read as last
+    verified ten days ago."""
+    v = verification if isinstance(verification, dict) else {}
+    for key in ('upid_time', 'time'):
+        t = v.get(key)
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+            return int(t)
+    parts = str(v.get('upid') or '').split(':')
+    if parts[0] != 'UPID':
+        return 0
+    # PBS: UPID:node:pid:pstart:task_id:starttime:type:id:auth: ; PVE has no task_id field
+    at = 5 if len(parts) >= 10 else 4
+    field = parts[at] if len(parts) > at else ''
+    if len(field) != 8 or any(c not in '0123456789abcdefABCDEF' for c in field):
+        return 0
+    return int(field, 16)
+
+
 def scan_backup_status(cluster_id, cm):
     """Read the newest backup of every guest of a cluster from the snapshot lists of the
     PBS servers linked to it and the vzdump files on its backup storages, cache the
@@ -4203,6 +4332,9 @@ def scan_backup_status(cluster_id, cm):
     # Aggregate snapshots across all PBS servers linked to this cluster + the
     # cluster's local backup storages (vzdump files).
     by_vm = {}  # vmid -> {last_age_h, count_30d, encrypted, last_verify_age_h}
+    # one backup run counts once, however many places list it: a shared storage seen from
+    # two nodes, or a PBS datastore read directly and through PVE (#1402)
+    counted = set()
 
     def _bump(vmid, ts, encrypted=False, verified_ts=None):
         rec = by_vm.setdefault(int(vmid), {
@@ -4211,7 +4343,8 @@ def scan_backup_status(cluster_id, cm):
         })
         if ts and ts > rec['last_backup_ts']:
             rec['last_backup_ts'] = ts
-        if ts and ts >= cutoff_30d:
+        if ts and ts >= cutoff_30d and (rec['vmid'], ts) not in counted:
+            counted.add((rec['vmid'], ts))
             rec['count_30d'] += 1
         if encrypted:
             rec['encrypted'] = True
@@ -4264,7 +4397,7 @@ def scan_backup_status(cluster_id, cm):
                 verified_ts = 0
                 v = sn.get('verification') or {}
                 if v.get('state') == 'ok':
-                    verified_ts = v.get('upid_time') or ts
+                    verified_ts = _verified_at(v)
                 try:
                     bumps.append((int(vmid), ts, enc, verified_ts))
                 except (ValueError, TypeError):
@@ -4279,8 +4412,51 @@ def scan_backup_status(cluster_id, cm):
     import re as _re
     _SAFE_NODE = _re.compile(r'^[a-zA-Z][a-zA-Z0-9.\-]{0,62}$')
 
+    # The direct read above covers a pbs storage only when it points at the root namespace of
+    # a PBS added here, linked and connected. Any other one (a PBS only PVE knows, a namespace)
+    # is listed through PVE, as the guest's Backups tab does. Unknown storage.cfg: read them all,
+    # the count above takes each run once. (#1402)
+    direct = [p for p in list(pbs_managers.values())
+              if cluster_id in (p.linked_clusters or []) and p.connected]
+    read_direct = set()
+    if direct:
+        for e in (_pbs_storages_of(cluster_id) or []):
+            if not _pbs_ns(e.get('namespace')) and any(_storage_is_this_pbs(e, p) for p in direct):
+                read_direct.add(str(e.get('storage') or ''))
+    # a shared storage is read once, by the first node that lists it
+    shared_taken, shared_failed = set(), {}
+    # MK Dec 2026 - the nodes that left a shared storage to the one that took it: when that
+    # read fails after they passed it, one of them reads it after the fan-out
+    passed_by = {}
+
+    def _store_bumps(node, store_name):
+        """(vmid, ts, encrypted, verified_ts) of the backups one storage lists on a node,
+        None when it could not be read."""
+        try:
+            cr = cm._api_get(f'https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{store_name}/content?content=backup')
+            items = cr.json().get('data', []) if cr.status_code == 200 else None
+        except Exception:
+            items = None
+        if items is None:
+            return None
+        bumps = []
+        for it in items:
+            vmid = it.get('vmid')
+            ts = it.get('ctime') or 0
+            if vmid is None:
+                continue
+            # PVE names a PBS backup's key under 'encrypted' and passes on its verify state
+            v = it.get('verification') or {}
+            verified_ts = _verified_at(v) if isinstance(v, dict) and v.get('state') == 'ok' else 0
+            try:
+                bumps.append((int(vmid), ts, bool(it.get('encrypted') or it.get('encryption')), verified_ts))
+            except (ValueError, TypeError):
+                continue
+        return bumps
+
     def _scan_node(node):
-        """Returns list of (vmid, ts, encrypted, 0) tuples for one PVE node's vzdump backups."""
+        """Returns list of (vmid, ts, encrypted, verified_ts) tuples for the backup storages one
+        PVE node lists: its own, and the shared ones no other node has read."""
         bumps = []
         if not node or not _SAFE_NODE.match(node):
             return bumps
@@ -4292,26 +4468,26 @@ def scan_backup_status(cluster_id, cm):
         for s in stores:
             if 'backup' not in (s.get('content') or ''):
                 continue
-            if s.get('type') == 'pbs':
-                continue  # already counted PBS-side
             store_name = s.get('storage')
             # MK (D2 cont.) — same belt-and-suspenders for storage names
             if not store_name or not _SAFE_NODE.match(store_name):
                 continue
-            try:
-                cr = cm._api_get(f'https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{store_name}/content?content=backup')
-                items = cr.json().get('data', []) if cr.status_code == 200 else []
-            except Exception:
-                items = []
-            for it in items:
-                vmid = it.get('vmid')
-                ts = it.get('ctime') or 0
-                if vmid is None:
+            if s.get('type') == 'pbs' and store_name in read_direct:
+                continue
+            shared = bool(s.get('shared')) or s.get('type') == 'pbs'
+            if shared:
+                if store_name in shared_taken:
+                    passed_by.setdefault(store_name, []).append(node)
                     continue
-                try:
-                    bumps.append((int(vmid), ts, bool(it.get('encryption')), 0))
-                except (ValueError, TypeError):
-                    continue
+                shared_taken.add(store_name)
+            got = _store_bumps(node, store_name)
+            if got is None:
+                if shared:
+                    # let a later node try it; nobody did by the end = a partial scan
+                    shared_taken.discard(store_name)
+                    shared_failed.setdefault(store_name, set()).add(node)
+                continue
+            bumps += got
         return bumps
 
     # PBS-side tasks: one per linked + connected PBS server
@@ -4352,9 +4528,23 @@ def scan_backup_status(cluster_id, cm):
         # Tight timeout: most PBS + healthy-node calls return in <2s. Anything
         # stuck longer contributes None and we move on with partial data.
         results = run_concurrent_dict(tasks, timeout=8)
+        # a shared storage whose read failed after other nodes had passed it: once more
+        # through one of them that has not failed on it
+        again = {}
+        for store_name, failed_on in shared_failed.items():
+            if store_name in shared_taken:
+                continue
+            node = next((n for n in passed_by.get(store_name, []) if n not in failed_on), None)
+            if node:
+                again[f'again:{store_name}'] = (lambda n=node, st=store_name: _store_bumps(n, st))
+        if again:
+            for key, bumps in run_concurrent_dict(again, timeout=8).items():
+                if bumps is not None:
+                    shared_taken.add(key.split(':', 1)[1])
+                    results[key] = bumps
         # a None result = a fan-out task that timed out → the aggregate is partial;
         # don't pin it for the full TTL (see cache note at the top of this route)
-        _scan_complete = all(v is not None for v in results.values())
+        _scan_complete = all(v is not None for v in results.values()) and set(shared_failed) <= shared_taken
         for bumps in results.values():
             for (vmid, ts, enc, verified_ts) in (bumps or []):
                 try:
@@ -4471,7 +4661,14 @@ def restore_backup(cluster_id):
       - mode='overwrite': qmrestore into an existing VMID (force)
       - mode='test':   like the verify pipeline but skip auto-cleanup; user keeps the test VM
 
-    Body: {volid, target_node, target_vmid, mode, target_storage?}
+    Body: {volid, target_node, target_vmid, mode, target_storage?, allow_identity_mismatch?}
+    allow_identity_mismatch (default false): with 'overwrite', overwrite a guest the backup
+    is not of. Proxmox VE 9.3 refuses that in the restore task without it ('backup belongs
+    to another guest'); a node before 9.2.33 has no such check and is not sent the option.
+    Asked for and not sent, the answer says why in identity_warning. Over a guest that is
+    there and without the option, the task is followed for a few seconds: refused for this
+    reason, the answer is 409 with code IDENTITY_MISMATCH, PVE's words and the task (upid),
+    and the restore can be sent again with allow_identity_mismatch.
     """
     # MK: restore is destructive (qmrestore into a VMID) — gate on cluster access, not just vm.backup
     ok, err = check_cluster_access(cluster_id)
@@ -4492,6 +4689,10 @@ def restore_backup(cluster_id):
         return jsonify({'error': 'volid is required (storage:backup/...)'}), 400
     if not target_node:
         return jsonify({'error': 'target_node is required'}), 400
+    # MK Nov 2026 - it goes into the restore path, as the batch restore checks it
+    from pegaprox.utils.sanitization import validate_hostname
+    if not validate_hostname(target_node):
+        return jsonify({'error': 'Invalid target_node'}), 400
     try:
         target_vmid = int(body.get('target_vmid'))
     except (ValueError, TypeError):
@@ -4536,16 +4737,37 @@ def restore_backup(cluster_id):
 
     # qmrestore or pct restore by the backup (pbs:backup/vm/100/... vs pbs:backup/ct/100/...);
     # a batch restore hands each of its backups through here too
-    from pegaprox.core.batch_restore import start_restore
+    from pegaprox.core.batch_restore import start_restore, identity_refusal_in_task, IDENTITY_MISMATCH
     try:
-        got = start_restore(cm, volid, target_node, target_vmid, target_storage, mode == 'overwrite')
+        got = start_restore(cm, volid, target_node, target_vmid, target_storage, mode == 'overwrite',
+                            allow_identity_mismatch=body.get('allow_identity_mismatch') is True)
+        _iwarn = {'identity_warning': got['identity_warning']} if got.get('identity_warning') else {}
         if 'upid' in got:
+            # MK Nov 2026 - over a guest that is there and without the override, PVE 9.3 may
+            # refuse it in the task: that comes back as 409 IDENTITY_MISMATCH with PVE's words,
+            # which the wizard turns into its hint to tick the box
+            refused = ''
+            if (mode == 'overwrite' and body.get('allow_identity_mismatch') is not True
+                    and guest_is_there(cluster_id, target_vmid)):
+                refused = identity_refusal_in_task(cm, target_node, got['upid'])
+            if refused:
+                log_audit(request.session.get('user', 'system'), 'backup.restore_refused',
+                          f"Restore of {volid} → {got['kind']}/{target_vmid} on {target_node} (mode={mode}) "
+                          f"refused by Proxmox VE: the backup belongs to another guest",
+                          cluster=cm.config.name)
+                return jsonify({'error': refused[:500], 'code': IDENTITY_MISMATCH, 'upid': got['upid'],
+                                'mode': mode, 'target_vmid': target_vmid}), 409
             log_audit(request.session.get('user', 'system'), 'backup.restored',
-                      f"Restoring {volid} → {got['kind']}/{target_vmid} on {target_node} (mode={mode})",
+                      f"Restoring {volid} → {got['kind']}/{target_vmid} on {target_node} (mode={mode}"
+                      f"{', allow-identity-mismatch' if got.get('identity_override') else ''})",
                       cluster=cm.config.name)
             return jsonify({'success': True, 'upid': got['upid'], 'mode': mode, 'target_vmid': target_vmid,
-                            **({'quota_warning': _qwarn} if _qwarn else {})})
-        return upstream_failure(got['status'], got['error'], pve_status=got['status'])
+                            **({'quota_warning': _qwarn} if _qwarn else {}), **_iwarn})
+        if got.get('code'):
+            # MK Dec 2026 - refused here (the OCFS2 fill limit, always 409), before anything went
+            # to Proxmox VE: its code, and no pve_status of an answer there was none of
+            return jsonify({'error': got['error'], 'code': got['code'], **_iwarn}), 409
+        return upstream_failure(got['status'], got['error'], pve_status=got['status'], **_iwarn)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -4572,11 +4794,9 @@ def _restore_refusal(cluster_id, user, volid, target_node, target_vmid, mode, no
     # vm.backup holder scoped to their own VM could otherwise restore/boot ANOTHER VM's backup and
     # read its contents. Resolve the backup's owning VMID from the volid and require access to it.
     if not acts_as_admin(user):
-        _sm = _re.search(r'/(?:vm|ct)/(\d+)/', volid) or _re.search(r'vzdump-(?:qemu|lxc|openvz)-(\d+)-', volid)
-        _src_vmid = int(_sm.group(1)) if _sm else None
-        _src_is_lxc = '/ct/' in volid or 'vzdump-lxc' in volid or 'vzdump-openvz' in volid or volid.endswith('.lxc.tar')
-        if _src_vmid is None or not user_can_access_vm(user, cluster_id, _src_vmid,
-                                                       'vm.backup', 'lxc' if _src_is_lxc else 'qemu'):
+        from pegaprox.api.helpers import backup_volid_guest
+        _src = backup_volid_guest(volid)
+        if _src is None or not user_can_access_vm(user, cluster_id, _src[0], 'vm.backup', _src[1]):
             return jsonify({'error': 'Permission denied for source backup'}), 403
 
     # MK Sep 2026 - mode='new' creates a guest, so it has to respect the same boundaries the
@@ -4712,14 +4932,18 @@ def restore_backup_batch(cluster_id):
     """Restore several backups in one go
 
     Body: {items: [{volid, target_vmid?}], mode: 'new'|'overwrite', target_node,
-    target_storage?, first_vmid?, run: 'sequential'|'parallel', parallel? (2-4), confirm?}.
+    target_storage?, first_vmid?, run: 'sequential'|'parallel', parallel? (2-4), confirm?,
+    allow_identity_mismatch?}.
     One backup per guest, all from one storage, 1 to 100 of them. 'new' restores each on
     target_node into a VMID of its own (its target_vmid, else the next free one from
     first_vmid on). 'overwrite' restores each over the guest it came from, on the node that
     guest is on (target_node for one that is gone), and only with confirm: true. Every backup
     is checked as POST /backup-restore checks it before anything starts: one refused and
     none starts (403, refused names each). Answers 202 {run}, to follow with GET
-    /api/batch-restores/<run_id>.
+    /api/batch-restores/<run_id>. A row Proxmox VE refused because its backup belongs to
+    another guest fails with code IDENTITY_MISMATCH; allow_identity_mismatch: true (default
+    false) overwrites such guests anyway, as POST /backup-restore does; a row it was not sent
+    for says why in identity_warning.
     """
     from pegaprox.core import batch_restore as batch
     from pegaprox.utils.auth import build_authz_user
@@ -4816,7 +5040,8 @@ def restore_backup_batch(cluster_id):
     usr = request.session.get('user', 'system')
     from pegaprox.utils.audit import get_client_ip
     run = batch.BatchRun(cluster_id, cm.config.name, usr, request.session, get_client_ip(), storage,
-                         body['mode'], target_node, target_storage, how, parallel, rows)
+                         body['mode'], target_node, target_storage, how, parallel, rows,
+                         allow_identity_mismatch=body.get('allow_identity_mismatch') is True)
     try:
         batch.register(run)
     except batch.TooMany as e:
@@ -4947,6 +5172,11 @@ def diff_pbs_backups(pbs_id):
     ts_b = request.args.get('b', '')
     if not all([store, btype, bid, ts_a, ts_b]):
         return jsonify({'error': 'store, type, id, a, b query params required'}), 400
+    # MK Nov 2026 - the datastore goes into the path of the snapshot list, as the route
+    # argument of the datastore routes does (app.refuse_odd_route_arguments)
+    from pegaprox.utils.sanitization import not_one_path_segment
+    if not_one_path_segment(store):
+        return jsonify({'error': 'Invalid datastore name'}), 400
     # sec (audit) — type+id name a guest, and the diff hands back its manifests; the seven
     # sibling routes that take the same pair all gate on it.
     ok, err = _authz_pbs_backup(pbs, btype, bid, 'vm.view', store=store, ns='')

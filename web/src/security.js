@@ -1630,6 +1630,23 @@
                 }
             };
 
+            // LW Nov 2026 - what the restore answer names in secrets_to_enter
+            const secretToEnter = (s) => {
+                if (s.channel !== undefined) return t('restoreSecretChannel').replace('{name}', () => s.channel);
+                if (s.agent_token) return t('restoreSecretAgentKey').replace('{name}', () => s.cluster);
+                // the nodes go in first, a cluster name can hold any text
+                if (Array.isArray(s.fences)) return t('restoreSecretFences').replace('{nodes}', () => s.fences.join(', ')).replace('{name}', () => s.cluster);
+                if (Array.isArray(s.nodes)) return t('restoreSecretNodes').replace('{nodes}', () => s.nodes.join(', ')).replace('{name}', () => s.cluster);
+                if (s.cluster !== undefined) return t('restoreSecretCluster').replace('{name}', () => s.cluster);
+                return {
+                    smtp_password: t('restoreSecretSmtp'),
+                    ldap_bind_password: t('restoreSecretLdap'),
+                    oidc_client_secret: t('restoreSecretOidc'),
+                    acme_dns_rfc2136_secret: t('restoreSecretRfc2136'),
+                    acme_dns_cloudflare_token: t('restoreSecretCloudflare'),
+                }[s.setting] || s.setting;
+            };
+
             return (
                 <div className="space-y-6">
                     {/* Security Notice */}
@@ -1745,7 +1762,7 @@
 
                     {/* Results */}
                     {lastResult && (
-                        <div className={`p-4 rounded-lg border ${lastResult.errors?.length > 0 ? 'bg-yellow-500/10 border-yellow-500/30' : 'bg-green-500/10 border-green-500/30'}`}>
+                        <div className={`p-4 rounded-lg border ${lastResult.errors?.length > 0 || lastResult.secrets_to_enter?.length > 0 ? 'bg-yellow-500/10 border-yellow-500/30' : 'bg-green-500/10 border-green-500/30'}`}>
                             <h5 className="font-medium text-white mb-2">
                                 {lastResult.dry_run ? (t('dryRunResults') || 'Dry Run Results') : (t('restoreResults') || 'Restore Results')}
                             </h5>
@@ -1777,6 +1794,18 @@
                                     </div>
                                 )}
                                 
+                                {lastResult.secrets_to_enter?.length > 0 && (
+                                    <div className="mt-2">
+                                        <strong className="text-yellow-400">{t('restoreSecretsToEnter')}:</strong>
+                                        <div className="text-xs text-gray-400">{t('restoreSecretsToEnterDesc')}</div>
+                                        <ul className="ml-4">
+                                            {lastResult.secrets_to_enter.map((s, i) => (
+                                                <li key={i}>{secretToEnter(s)}</li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+
                                 {lastResult.errors?.length > 0 && (
                                     <div className="mt-2">
                                         <strong className="text-red-400">{t('errors') || 'Errors'}:</strong>
@@ -2592,6 +2621,12 @@
             const [showPbsUpdateConfirm, setShowPbsUpdateConfirm] = useState(null);
             const [pbsUpdateReboot, setPbsUpdateReboot] = useState(false);
             const [pbsUpdateStatus, setPbsUpdateStatus] = useState({});  // {pbs_id: {status, phase, output_lines, ...}}
+            // LW Dec 2026 (#1444) - the backup servers the server's stored check has for this cluster
+            // (/updates-overview, it asks no host). This browser's copy of a check keeps the nodes only,
+            // so a PBS opened from the pending updates overview was not listed here until a check ran in
+            // this session; Corporate Redesigned lists the overview's rows the same way
+            const [storedPbs, setStoredPbs] = useState(null);
+            const [pbsPkgs, setPbsPkgs] = useState({});  // {pbs_id: {busy} | {list} | {error}}
             
             // NS: Auto-Update Scheduling
             const [showScheduleModal, setShowScheduleModal] = useState(false);
@@ -2911,10 +2946,68 @@
                 loadUpdateSchedule();
             }, [clusterId]);
 
-            // NS Apr 2026: poll PBS update status for any PBS visible in updateStatus
             useEffect(() => {
-                if (!updateStatus?.pbs) return;
-                const pbsIds = Object.values(updateStatus.pbs).map(p => p.pbs_id).filter(Boolean);
+                let gone = false;
+                setStoredPbs(null);
+                setPbsPkgs({});
+                (async () => {
+                    try {
+                        const r = await fetch(`${API_URL}/updates-overview`, { credentials: 'include', headers: getAuthHeaders() });
+                        if (!r.ok) return;
+                        const d = await r.json();
+                        const rows = (Array.isArray(d?.hosts) ? d.hosts : [])
+                            .filter(h => h && h.kind === 'pbs' && h.cluster_id === clusterId && h.pbs_id && h.name);
+                        if (!gone) setStoredPbs(rows);
+                    } catch (e) { /* no stored check: the next check lists them */ }
+                })();
+                return () => { gone = true; };
+            }, [clusterId]);
+
+            // what the check of this session says of a PBS wins, a stored row carries no package list
+            const pbsRows = {};
+            Object.entries(updateStatus?.pbs || {}).forEach(([name, d]) => { pbsRows[name] = d; });
+            (storedPbs || []).forEach(h => {
+                if (pbsRows[h.name] || Object.values(pbsRows).some(d => d && d.pbs_id === h.pbs_id)) return;
+                pbsRows[h.name] = { pbs_id: h.pbs_id, success: !!h.ok, count: h.ok ? h.count : -1, stored: true, storedAt: h.checked_at };
+            });
+            const pbsIdsKey = Object.values(pbsRows).map(p => p && p.pbs_id).filter(Boolean).join('|');
+
+            // the packages of a stored row, read from that PBS when its row opens
+            const openPbs = selectedNode && selectedNode.startsWith('pbs_') ? pbsRows[selectedNode.slice(4)] : null;
+            const readPbsId = openPbs && openPbs.stored && openPbs.success && openPbs.count > 0 ? openPbs.pbs_id : '';
+            useEffect(() => {
+                if (!readPbsId || pbsPkgs[readPbsId]) return;
+                setPbsPkgs(p => ({ ...p, [readPbsId]: { busy: true } }));
+                (async () => {
+                    let got;
+                    try {
+                        const r = await fetch(`${API_URL}/pbs/${encodeURIComponent(readPbsId)}/apt/updates`, { credentials: 'include', headers: getAuthHeaders() });
+                        const d = await r.json().catch(() => ({}));
+                        got = r.ok && Array.isArray(d.updates) ? { list: d.updates } : { error: d.error || `HTTP ${r.status}` };
+                    } catch (e) {
+                        got = { error: t('connectionError') };
+                    }
+                    setPbsPkgs(p => ({ ...p, [readPbsId]: got }));
+                })();
+            }, [readPbsId]);
+
+            // LW Dec 2026 (#1444) - a row of the pending updates overview opens its host here
+            useEffect(() => {
+                const onFocus = (e) => {
+                    const d = (e && e.detail) || {};
+                    if (d.clusterId !== clusterId) return;
+                    setExpanded(true);
+                    if (d.kind === 'pbs' && d.name) setSelectedNode(`pbs_${d.name}`);
+                    else if (d.kind === 'node' && d.name) setSelectedNode(d.name);
+                };
+                window.addEventListener('pegaprox-update-focus', onFocus);
+                return () => window.removeEventListener('pegaprox-update-focus', onFocus);
+            }, [clusterId]);
+
+            // NS Apr 2026: poll PBS update status for any PBS visible in updateStatus
+            // (LW Dec 2026: and in the stored check)
+            useEffect(() => {
+                const pbsIds = pbsIdsKey ? pbsIdsKey.split('|') : [];
                 if (pbsIds.length === 0) return;
                 let cancelled = false;
                 const poll = async () => {
@@ -2932,7 +3025,7 @@
                 poll();
                 const iv = setInterval(poll, 5000);
                 return () => { cancelled = true; clearInterval(iv); };
-            }, [updateStatus?.pbs ? Object.keys(updateStatus.pbs).length : 0]);
+            }, [pbsIdsKey]);
 
             // Get rolling update status
             const getRollingStatus = async () => {
@@ -3029,6 +3122,10 @@
 
             // LW Oct 2026 - one line per item a cancel could not undo
             const rollReportText = (item) => {
+                // LW Dec 2026 - pending: the node leaves maintenance through its OCFS2 rejoin job, nothing to do by hand
+                if (item.kind === 'maintenance' && item.pending && item.job) {
+                    return t('rollRunUndoneMaintRejoin').replace('{node}', item.node || '-').replace('{job}', String(item.job));
+                }
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
@@ -3449,18 +3546,22 @@
                             )}
 
                             {/* PBS Server Updates - MK Apr 2026 (#240), upgrade execution NS Apr 2026 */}
-                            {updateStatus?.pbs && Object.keys(updateStatus.pbs).length > 0 && (
+                            {Object.keys(pbsRows).length > 0 && (
                                 <div className="space-y-2 mt-4">
                                     <h4 className="text-sm font-medium text-gray-400 flex items-center gap-2">
                                         <Icons.Shield className="w-4 h-4" />
                                         Proxmox Backup Server
                                     </h4>
-                                    {Object.entries(updateStatus.pbs).map(([pbsName, pbsData]) => {
+                                    {Object.entries(pbsRows).map(([pbsName, pbsData]) => {
                                         const pbsKey = `pbs_${pbsName}`;
                                         const pbsJob = pbsUpdateStatus[pbsData.pbs_id];
                                         const isUpdating = pbsJob && ['starting','updating','rebooting','waiting_online'].includes(pbsJob.status);
+                                        const stored = pbsData.stored === true;
+                                        const read = stored ? pbsPkgs[pbsData.pbs_id] : null;
+                                        const pkgList = stored ? (read && read.list) || null : (pbsData.updates || []);
                                         return (
-                                        <div key={pbsName} className="bg-proxmox-dark rounded-lg border border-proxmox-border overflow-hidden">
+                                        <div key={pbsName} data-update-manager-pbs={pbsName} data-update-manager-pbs-source={stored ? 'stored' : 'check'}
+                                            className="bg-proxmox-dark rounded-lg border border-proxmox-border overflow-hidden">
                                             <div className="p-3 flex items-center justify-between cursor-pointer hover:bg-proxmox-hover/30"
                                                 onClick={() => setSelectedNode(selectedNode === pbsKey ? null : pbsKey)}>
                                                 <div className="flex items-center gap-3">
@@ -3509,15 +3610,22 @@
                                                             {pbsJob.error && <div className="text-red-400 mt-2">⚠ {pbsJob.error}</div>}
                                                         </div>
                                                     )}
-                                                    {pbsData.count > 0 && (
+                                                    {stored && (
+                                                        <div className="px-3 pt-2 text-xs text-gray-500" data-update-manager-pbs-stored>
+                                                            {t('lastChecked')}: {pbsData.storedAt ? new Date(pbsData.storedAt * 1000).toLocaleString() : '-'}
+                                                            {read && read.busy && <span> - {t('loading')}</span>}
+                                                            {read && read.error && <span className="text-red-400"> - {read.error}</span>}
+                                                        </div>
+                                                    )}
+                                                    {pbsData.count > 0 && pkgList && (
                                                         <div className="max-h-48 overflow-y-auto">
                                                             <table className="w-full text-xs">
                                                                 <thead><tr className="text-gray-500 border-b border-proxmox-border">
                                                                     <th className="text-left p-2">Package</th><th className="text-left p-2">Version</th>
                                                                 </tr></thead>
                                                                 <tbody>
-                                                                    {(pbsData.updates || []).map((pkg, i) => (
-                                                                        <tr key={i} className="border-b border-proxmox-border/50">
+                                                                    {pkgList.map((pkg, i) => (
+                                                                        <tr key={i} className="border-b border-proxmox-border/50" data-update-manager-pbs-pkg={pkg.Package || pkg.package || ''}>
                                                                             <td className="p-2 text-white">{pkg.Package || pkg.package || '-'}</td>
                                                                             <td className="p-2 text-gray-400">{pkg.Version || pkg.version || '-'}</td>
                                                                         </tr>
@@ -3747,6 +3855,11 @@
                                                             <Icons.AlertTriangle className="w-4 h-4" />
                                                             {t('rollQuorumContinueAnyway')}
                                                         </button>
+                                                    )}
+                                                    {/* LW Oct 2026 - no QDevice and an even node count: set one up from here, then Continue */}
+                                                    {rollingUpdate.paused_reason === 'quorum' && (
+                                                        <QdeviceQuorumButton clusterId={clusterId} clusterName={clusterName}
+                                                            held={rollingUpdate.paused_details} onChanged={() => getRollingStatus()} />
                                                     )}
                                                     <button
                                                         onClick={cancelRollingUpdate}
@@ -4554,13 +4667,23 @@
 
         // SMBIOS Auto-Config Section Component
         // LW: this whole feature started because Windows kept complaining about hardware changes after migrations
-        function SmbiosAutoConfigSection({ clusterId, selectedCluster, updateConfig, addToast }) {
+        // LW Nov 2026 - the inputs edit the saved SMBIOS settings of the cluster (GET/PUT .../smbios-autoconfig).
+        // They were bound to selectedCluster.smbios_* and saved with updateConfig, but those are no cluster
+        // fields: the PATCH changed nothing, said saved, and the next refresh showed the defaults again
+        function SmbiosAutoConfigSection({ clusterId, addToast }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const { isCorporate } = useLayout();
             const [smbiosStatus, setSmbiosStatus] = useState({});
             const [smbiosLoading, setSmbiosLoading] = useState(false);
             const [smbiosActionLoading, setSmbiosActionLoading] = useState({});  // per-node loading state
+            const [smbiosForm, setSmbiosForm] = useState(null);    // what the inputs show, null until loaded
+            const [smbiosSaved, setSmbiosSaved] = useState(null);  // what the server holds
+            const [smbiosLoadError, setSmbiosLoadError] = useState('');
+            const [smbiosSaving, setSmbiosSaving] = useState(false);
+            // an answer that comes back after a switch to another cluster is dropped
+            const smbiosCluster = useRef(clusterId);
+            smbiosCluster.current = clusterId;
             
             // Local authFetch for this component - NS Jan 2026
             const authFetch = (url, opts = {}) => fetch(url, { ...opts, credentials: 'include', headers: { ...opts.headers, ...getAuthHeaders() } });
@@ -4581,9 +4704,70 @@
                 setSmbiosLoading(false);
             };
             
-            // Load status on mount
+            const loadSmbiosSettings = async () => {
+                const cid = clusterId;
+                if (!cid) return;
+                setSmbiosLoadError('');
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${cid}/smbios-autoconfig`);
+                    const data = await res.json().catch(() => ({}));
+                    if (smbiosCluster.current !== cid) return;
+                    if (!res.ok) {
+                        setSmbiosLoadError(data.error || `${t('failedToLoad') || 'Failed to load'} (HTTP ${res.status})`);
+                        return;
+                    }
+                    setSmbiosForm(data);
+                    setSmbiosSaved(data);
+                } catch (e) {
+                    if (smbiosCluster.current === cid) setSmbiosLoadError(e.message);
+                }
+            };
+            
+            // one PUT with every field, true only when the server took it
+            const saveSmbiosSettings = async (values) => {
+                const cid = clusterId;
+                setSmbiosSaving(true);
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${cid}/smbios-autoconfig`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            enabled: !!values.enabled,
+                            manufacturer: values.manufacturer,
+                            product: values.product,
+                            version: values.version,
+                            family: values.family
+                        })
+                    });
+                    const result = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        addToast(result.error || `${t('saveFailed') || 'Save failed'} (HTTP ${res.status})`, 'error');
+                        return false;
+                    }
+                    if (smbiosCluster.current === cid) setSmbiosSaved(result.settings || values);
+                    return true;
+                } catch (e) {
+                    addToast('Error: ' + e.message, 'error');
+                    return false;
+                } finally {
+                    setSmbiosSaving(false);
+                }
+            };
+            
+            const saveSmbiosForm = async () => {
+                if (!smbiosForm) return;
+                if (await saveSmbiosSettings(smbiosForm)) addToast(t('settingsSaved') || 'Settings saved', 'success');
+            };
+            
+            const smbiosDirty = !!(smbiosForm && smbiosSaved) &&
+                ['enabled', 'manufacturer', 'product', 'version', 'family'].some(k => smbiosForm[k] !== smbiosSaved[k]);
+            
+            // Load settings and status on mount and for each cluster
             useEffect(() => {
+                setSmbiosForm(null);
+                setSmbiosSaved(null);
                 if (clusterId) {
+                    loadSmbiosSettings();
                     loadSmbiosStatus();
                 }
             }, [clusterId]);
@@ -4633,37 +4817,33 @@
             
             // Deploy to all nodes
             const deployToAll = async () => {
+                if (!smbiosForm) return;
                 if (!confirm(t('deploySmbiosConfirm') || 'Deploy SMBIOS Auto-Config to all nodes?')) return;
                 setSmbiosLoading(true);
                 try {
-                    // Save config first
-                    await authFetch(`${API_URL}/clusters/${clusterId}/smbios-autoconfig`, {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            manufacturer: selectedCluster?.smbios_manufacturer || 'Proxmox',
-                            product: selectedCluster?.smbios_product || 'PegaProxManagment',
-                            version: selectedCluster?.smbios_version || 'v1',
-                            family: selectedCluster?.smbios_family || 'ProxmoxVE'
-                        })
-                    });
+                    // the nodes get the saved settings, so save what the form shows first
+                    if (!(await saveSmbiosSettings(smbiosForm))) return;
                     
                     // Deploy
                     const res = await authFetch(`${API_URL}/clusters/${clusterId}/smbios-autoconfig/deploy-all`, {
                         method: 'POST'
                     });
-                    const result = await res.json();
-                    if (result.success) {
+                    const result = await res.json().catch(() => ({}));
+                    if (res.ok && result.success) {
                         addToast(result.message, 'success');
-                        if (updateConfig) updateConfig('smbios_enabled', true);
+                        // deployed means enabled; kept with the other settings now
+                        if (!smbiosForm.enabled && await saveSmbiosSettings({ ...smbiosForm, enabled: true })) {
+                            setSmbiosForm(f => f && { ...f, enabled: true });
+                        }
                         await loadSmbiosStatus();
                     } else {
-                        addToast(result.error || 'Deploy failed', 'error');
+                        addToast(result.error || result.message || 'Deploy failed', 'error');
                     }
                 } catch (e) {
                     addToast('Error: ' + e.message, 'error');
+                } finally {
+                    setSmbiosLoading(false);
                 }
-                setSmbiosLoading(false);
             };
             
             // Count running nodes
@@ -4713,50 +4893,73 @@
                             <label className="block text-xs text-gray-400 mb-1">Manufacturer</label>
                             <input 
                                 type="text" 
-                                value={selectedCluster?.smbios_manufacturer || 'Proxmox'} 
-                                onChange={(e) => updateConfig && updateConfig('smbios_manufacturer', e.target.value)}
-                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                value={smbiosForm?.manufacturer ?? ''}
+                                onChange={(e) => { const v = e.target.value; setSmbiosForm(f => ({ ...f, manufacturer: v })); }}
+                                disabled={!smbiosForm}
+                                maxLength={64}
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50"
                             />
                         </div>
                         <div>
                             <label className="block text-xs text-gray-400 mb-1">Product</label>
                             <input 
                                 type="text" 
-                                value={selectedCluster?.smbios_product || 'PegaProxManagment'} 
-                                onChange={(e) => updateConfig && updateConfig('smbios_product', e.target.value)}
-                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                value={smbiosForm?.product ?? ''}
+                                onChange={(e) => { const v = e.target.value; setSmbiosForm(f => ({ ...f, product: v })); }}
+                                disabled={!smbiosForm}
+                                maxLength={64}
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50"
                             />
                         </div>
                         <div>
                             <label className="block text-xs text-gray-400 mb-1">Version</label>
                             <input 
                                 type="text" 
-                                value={selectedCluster?.smbios_version || 'v1'} 
-                                onChange={(e) => updateConfig && updateConfig('smbios_version', e.target.value)}
-                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                value={smbiosForm?.version ?? ''}
+                                onChange={(e) => { const v = e.target.value; setSmbiosForm(f => ({ ...f, version: v })); }}
+                                disabled={!smbiosForm}
+                                maxLength={64}
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50"
                             />
                         </div>
                         <div>
                             <label className="block text-xs text-gray-400 mb-1">Family</label>
                             <input 
                                 type="text" 
-                                value={selectedCluster?.smbios_family || 'ProxmoxVE'} 
-                                onChange={(e) => updateConfig && updateConfig('smbios_family', e.target.value)}
-                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                value={smbiosForm?.family ?? ''}
+                                onChange={(e) => { const v = e.target.value; setSmbiosForm(f => ({ ...f, family: v })); }}
+                                disabled={!smbiosForm}
+                                maxLength={64}
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50"
                             />
                         </div>
                     </div>
                     
-                    {/* Deploy Button */}
-                    <div className="flex gap-3 mb-4">
+                    {smbiosLoadError && (
+                        <p className="text-xs text-red-400 mb-4">{smbiosLoadError}</p>
+                    )}
+                    
+                    {/* Save + Deploy */}
+                    <div className="flex flex-wrap items-center gap-3 mb-4">
+                        <button
+                            onClick={saveSmbiosForm}
+                            disabled={!smbiosDirty || smbiosSaving}
+                            className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange rounded-lg text-white text-sm font-medium hover:bg-orange-600 transition-colors disabled:opacity-50"
+                        >
+                            {smbiosSaving ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Save className="w-4 h-4" />}
+                            {t('save') || 'Save'}
+                        </button>
                         <button
                             onClick={deployToAll}
-                            disabled={smbiosLoading}
+                            disabled={smbiosLoading || smbiosSaving || !smbiosForm}
                             className="flex items-center gap-2 px-4 py-2 bg-green-600 rounded-lg text-white text-sm font-medium hover:bg-green-500 transition-colors disabled:opacity-50"
                         >
                             {smbiosLoading ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Download className="w-4 h-4" />}
                             {installedCount > 0 ? (t('updateAllNodes') || 'Update All Nodes') : (t('deployToAllNodes') || 'Deploy to All Nodes')}
                         </button>
+                        {smbiosDirty && (
+                            <span className="text-xs text-yellow-400">{t('unsavedChanges') || 'Unsaved changes'}</span>
+                        )}
                     </div>
                     
                     {/* Per-Node Status */}

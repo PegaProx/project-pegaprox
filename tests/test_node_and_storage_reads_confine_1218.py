@@ -258,6 +258,7 @@ REFUSED = [
     '/iso-sync/status',
     '/iso-sync/last-result',
     '/storage/starlvm/status',
+    '/storage/cetrafs/status',
     '/datacenter/ceph',
     # n1 runs one of their guests: the refusal is about Ceph, not about the node
     '/nodes/n1/ceph/status',
@@ -422,13 +423,7 @@ def test_the_node_reads_cost_what_they_have_to(api, seed, mgr, monkeypatch):
     seed.tenant('t_pool', clusters=[])
     seed.pool(CID, 'all', 'pooled', ['vm.view'])
     _pool_member({f"{g['vmid']}:qemu": 'all' for g in guests})
-    calls = []
-    real = rbac.user_can_access_vm
-
-    def counted(*a, **kw):
-        calls.append(a[2])
-        return real(*a, **kw)
-    monkeypatch.setattr(rbac, 'user_can_access_vm', counted)
+    calls = _counted(monkeypatch)
     ops = api.as_user(seed.user('ops', role='user', tenant_id='acme'))
     pooled = api.as_user(seed.user('pooled', role='user', tenant_id='t_pool'))
     # an ACL user of another tenant: the guests without an ACL row are not theirs by role
@@ -858,13 +853,25 @@ def test_the_polled_datastores_read_loads_no_users_table(who, mgr, storage_state
 # --- the polled reads take a node set of the last seconds, placing a guest never does ---------
 
 def _counted(monkeypatch):
+    """The guests asked about, one entry each: through user_can_access_vm, or through the
+    answer user_vm_access built for the whole list (MK Dec 2026, guest_nodes_of asks that)."""
     calls = []
-    real = rbac.user_can_access_vm
+    real, real_many = rbac.user_can_access_vm, rbac.user_vm_access
 
     def counted(*a, **kw):
         calls.append(a[2])
         return real(*a, **kw)
+
+    def counted_many(*a, **kw):
+        allowed = real_many(*a, **kw)
+
+        def asked(vmid, vm_type=None):
+            calls.append(vmid)
+            return allowed(vmid, vm_type)
+        asked.everything = getattr(allowed, 'everything', False)
+        return asked
     monkeypatch.setattr(rbac, 'user_can_access_vm', counted)
+    monkeypatch.setattr(rbac, 'user_vm_access', counted_many)
     return calls
 
 

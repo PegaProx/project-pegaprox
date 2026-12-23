@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import zipfile
 
 import pytest
@@ -140,15 +139,15 @@ def test_the_repo_lists_a_package_of_one_architecture_in_its_index():
     assert '"$site"/dists/trixie/main/binary-*/Packages' in publish
 
 
-# --- one architecture, for the appliance images (NS Nov 2026) ------------------------------------
-# release-images.yml builds the python3-sqlcipher3 of each leg with build-sqlcipher3-deb.sh: the
-# wheels pip fetches for that one machine, build-python-debs.py --arch.
+# --- one architecture (NS Nov 2026) --------------------------------------------------------------
+# build-python-debs.py --arch: the wheels pip fetched for one machine, the debs that machine
+# installs. The appliance images built their python3-sqlcipher3 that way (build-sqlcipher3-deb.sh)
+# until they installed it from apt.pegaprox.com (NS Dec 2026, tests/test_release_images_own_apt_repo.py).
 
-HELPER = os.path.join(ROOT, 'packaging', 'apt', 'build-sqlcipher3-deb.sh')
 needs_dpkg_deb = pytest.mark.skipif(not shutil.which('dpkg-deb'), reason='needs dpkg-deb')
 
 
-def _wheels(d, machines=('aarch64',), module=None):
+def _wheels(d, machines=('aarch64',)):
     d.mkdir()
     _fake_wheel(d / 'flask_sock-0.7.0-py3-none-any.whl', name='flask_sock', version='0.7.0',
                 tag='py3-none-any', purelib=True)
@@ -156,7 +155,7 @@ def _wheels(d, machines=('aarch64',), module=None):
                 tag='py3-none-any', purelib=True)
     for m in machines:
         _fake_wheel(d / f'sqlcipher3-0.6.4-cp313-cp313-manylinux_2_28_{m}.whl',
-                    tag=f'cp313-cp313-manylinux_2_28_{m}', machine=module or m)
+                    tag=f'cp313-cp313-manylinux_2_28_{m}', machine=m)
     return d
 
 
@@ -190,78 +189,6 @@ def test_a_wrong_command_line_is_refused(args):
     with pytest.raises(SystemExit) as e:
         debs.main(['x', *args])
     assert str(e.value).startswith('usage: build-python-debs.py [--arch amd64|arm64]')
-
-
-def _pip_stub(tmp_path, wheels):
-    """python3 for build-sqlcipher3-deb.sh: `-m pip download` logs its arguments and copies the
-    wheels of the --platform it was asked for out of `wheels`; anything else is this Python."""
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
-    log = tmp_path / 'pip.log'
-    stub = bindir / 'python3'
-    stub.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then\n'
-        f'  echo "$*" >> "{log}"\n'
-        '  while [ $# -gt 0 ]; do\n'
-        '    case $1 in --platform) platform=$2; shift ;; -d) dest=$2; shift ;; esac\n'
-        '    shift\n'
-        '  done\n'
-        '  mkdir -p "$dest"\n'
-        f'  cp "{wheels}"/*-py3-none-any.whl "{wheels}"/*"_${{platform#manylinux_2_28_}}.whl" "$dest"/\n'
-        '  exit 0\n'
-        'fi\n'
-        f'exec "{sys.executable}" "$@"\n')
-    stub.chmod(0o755)
-    return bindir, log
-
-
-def _helper(tmp_path, arch, wheels):
-    bindir, log = _pip_stub(tmp_path, wheels)
-    (tmp_path / 'tmp').mkdir()
-    r = subprocess.run(['bash', HELPER, arch, str(tmp_path / 'out')], capture_output=True, text=True,
-                       timeout=60, env={'PATH': f'{bindir}:/usr/bin:/bin', 'TMPDIR': str(tmp_path / 'tmp')})
-    return r, log
-
-
-@needs_dpkg_deb
-@pytest.mark.parametrize('arch,machine', [('amd64', 'x86_64'), ('arm64', 'aarch64')])
-def test_the_image_step_builds_the_package_of_its_arch_from_the_pins(tmp_path, arch, machine):
-    r, log = _helper(tmp_path, arch, _wheels(tmp_path / 'w', ('x86_64', 'aarch64')))
-    assert r.returncode == 0, r.stdout + r.stderr
-    deb = tmp_path / 'out' / 'python3-sqlcipher3.deb'
-    assert os.listdir(tmp_path / 'out') == ['python3-sqlcipher3.deb']
-    fields = subprocess.run(['dpkg-deb', '-f', str(deb), 'Architecture', 'Version'],
-                            capture_output=True, text=True, check=True).stdout
-    assert fields == f'Architecture: {arch}\nVersion: 0.6.4-0pegaprox1\n'
-    listing = subprocess.run(['dpkg-deb', '-c', str(deb)], capture_output=True, text=True, check=True).stdout
-    assert f'/sqlcipher3/_sqlite3.cpython-313-{machine}-linux-gnu.so' in listing
-    # one download, for that machine and trixie's Python, of the file apt.pegaprox.com is built from
-    call = log.read_text().split()
-    assert ' '.join(call).startswith('-m pip download ')
-    for flag in ('--require-hashes', '--no-deps', '--only-binary=:all:'):
-        assert flag in call, flag
-    assert call[call.index('--platform') + 1] == f'manylinux_2_28_{machine}'
-    assert call[call.index('--implementation') + 1] == 'cp'
-    assert call[call.index('--python-version') + 1] == '3.13'
-    assert call[call.index('--abi') + 1] == 'cp313'
-    assert call[call.index('-r') + 1] == os.path.join(ROOT, 'packaging', 'apt', 'python-debs', 'requirements.txt')
-    assert not os.listdir(tmp_path / 'tmp')
-
-
-@needs_dpkg_deb
-def test_a_package_for_arm64_with_the_x86_64_module_is_refused(tmp_path):
-    """What the CDN package was: a module of the wrong machine under a name that installs."""
-    r, _ = _helper(tmp_path, 'arm64', _wheels(tmp_path / 'w', ('aarch64',), module='x86_64'))
-    assert r.returncode == 1
-    assert 'python3-sqlcipher3_0.6.4-0pegaprox1_arm64.deb has no aarch64 module' in r.stderr
-    assert not (tmp_path / 'out').exists()
-
-
-def test_the_image_step_knows_no_other_arch(tmp_path):
-    r, log = _helper(tmp_path, 'i386', tmp_path)
-    assert r.returncode == 1 and 'no wheel machine for i386' in r.stderr
-    assert not log.exists()
 
 
 # --- the smoke test ------------------------------------------------------------------------------

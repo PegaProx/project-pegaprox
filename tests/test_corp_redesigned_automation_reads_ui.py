@@ -207,7 +207,7 @@ def test_runtime_e11_storages_the_server_could_not_read_are_named(apps):
     note = page.locator('[data-cr-sla-unread-stores]')
     _need(page, '[data-cr-sla-unread-stores]', 'the page says which storages the server could not read')
     text = note.inner_text()
-    assert 'could not read 2 storage(s): pbs-main (pve1), local (pve2)' in text and 'may show no backup' in text, text
+    assert 'could not read 2 storage(s) or node(s): pbs-main (pve1), local (pve2)' in text and 'listed as unknown' in text, text
     assert app.errors == []
 
 

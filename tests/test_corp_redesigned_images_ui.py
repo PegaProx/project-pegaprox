@@ -12,6 +12,10 @@ tests/test_corp_redesigned_blueprints_ui.py with the library routes as templates
 The counterproof runs this file against an older bundle: PEGAPROX_CR_BUNDLE=<path to index.html>.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -24,6 +28,8 @@ from test_corp_redesigned_blueprints_ui import (CATALOG, DB, GONE, NODES, OTHER,
                                                 _count, _need, _no_errors, _wait)
 from test_corp_redesigned_guard_ui import DETERMINISTIC, _GuardApp
 from test_ha_ui import CLUSTER
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
@@ -419,7 +425,7 @@ def test_runtime_add_custom_image_checks_and_sends_the_classic_body(open_app):
     assert app.server.bodies['/api/templates/custom'][-1] == {
         'name': 'Rocky 9 GenericCloud', 'description': '', 'distro': 'custom', 'version': '',
         'image_url': 'https://dl.rockylinux.org/rocky9.qcow2', 'default_user': 'rocky', 'cores': 4, 'memory': 4096,
-        'disk_gb': 20, 'tags': ['rhel', 'lab']}
+        'disk_gb': 20, 'tags': ['rhel', 'lab'], 'sha256': ''}
     assert _wait(page, lambda: page.locator('[data-cr-img-add-form]').count() == 0)
     assert _wait(page, lambda: page.locator('[data-cr-img-row="custom-new-1"]').count() == 1)
     assert _count(app, 'GET', '/api/templates/catalog') == reads + 1
@@ -777,6 +783,7 @@ def test_runtime_no_way_there_without_vm_create(open_app):
 # --- only in Corporate Redesigned --------------------------------------------------------------
 
 # Modern has its own blueprints and ways there since (#1220): tests/test_blueprints_modern_cloud_ui.py
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_library_and_has_no_way_there(open_app):
     layout = 'corporate'
     app = open_app(layout=layout)
@@ -817,13 +824,13 @@ def _keys():
     return used
 
 
-def test_every_key_is_in_all_nine_languages_ahead_of_the_blueprint_keys():
+def test_every_key_is_in_every_language_ahead_of_the_blueprint_keys():
     used = _keys()
     assert len(used) > 90 and {'crBpNavTab', 'crBpNavDeploy'} <= used
     # one label for the three ways there
     assert not any('crBpNavNewVm' in b for b in _blocks().values())
     blocks = _blocks()
-    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it'}
+    assert set(blocks) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru'}
     en = dict(re.findall(r'^                (cr(?:Img|BpNav)[A-Za-z]+): "(.*)",$', blocks['en'], re.M))
     for lang, block in blocks.items():
         # the blueprint editor appends its keys after the crBp group: these stand before its first line
@@ -849,9 +856,11 @@ def test_the_module_is_built_shipped_and_plain():
     assert 'web/src/cr_images.js' in json.loads(_read('version.json'))['update_files']
     # it writes only through the library's routes, as the classic tab does
     sends = [ln.strip() for ln in src.split('\n') if 'await crImgSend(authFetch' in ln]
-    assert len(sends) == 3, sends
+    assert len(sends) == 4, sends
     assert any("`${base}/templates/deploy`, 'POST'" in s for s in sends)
     assert any("`${API_URL}/templates/custom`, 'POST'" in s for s in sends)
+    # the edit of a custom image (#1220)
+    assert any("`${API_URL}/templates/custom/${encodeURIComponent(img.id)}`, 'PUT'" in s for s in sends)
     assert any("`${API_URL}/templates/custom/${encodeURIComponent(del.id)}`, 'DELETE'" in s for s in sends)
     # one poll, armed only while something runs (or once after) and cleared with the page
     assert src.count('setTimeout(readHere, CR_IMG_POLL)') == 1
@@ -880,7 +889,7 @@ def test_the_classic_library_stays_for_every_other_layout():
             ": t('bpNavTab'), icon: Icons.Package },") in dash
     mount = dash.index('<TemplatesLibraryTab\n')
     assert dash[dash.rindex('{automationSubTab', 0, mount):mount].startswith(
-        "{automationSubTab === 'templates' && !isCorpRedesigned && (")
+        "{automationSubTab === 'templates' && !isCorpRedesigned && !selectedCluster?.fed && (")
     assert len(re.findall(r'<TemplatesLibraryTab\b', dash)) == 1
     assert "isAdmin={isAdmin} nav={crTaskNav} />" in dash[dash.index('<CrBlueprintsTab '):]
 
@@ -891,7 +900,7 @@ def test_the_ways_there_of_corporate_redesigned():
             "setAutomationSubTab('templates'); } },") in dash
     # the Resources button
     btn = dash.index('data-cr-bp-nav="resources"')
-    assert "{isCorpRedesigned && can('vm.create') && (" in dash[btn - 400:btn]
+    assert "{isCorpRedesigned && siteCan('vm.create') && (" in dash[btn - 400:btn]
     # the cluster menu: the redesign and a Proxmox VE cluster, the entry asks for vm.create
     menu = dash[dash.index('const buildContextMenuItemsRaw = '):dash.index('const buildContextMenuItems = ')]
     assert ("...(isCorpRedesigned && (!cluster.cluster_type || cluster.cluster_type === 'proxmox') ? [\n"

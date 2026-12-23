@@ -43,11 +43,15 @@ from pegaprox.utils.audit import get_client_ip
 
 
 def get_session_timeout():
-    """Get session timeout from server settings (late import to avoid circular dependency)"""
+    """Get session timeout from server settings.
+
+    MK Dec 2026 - the one row by its key. validate_session asks this on every authenticated
+    request, and load_server_settings read the whole table, parsed every row and merged about
+    200 defaults for it: 0.3-0.9 ms of hub per request. load_server_settings has the same
+    default for the key (SESSION_TIMEOUT) and answers its defaults when the read fails."""
     try:
-        from pegaprox.api.helpers import load_server_settings
-        settings = load_server_settings()
-        return settings.get('session_timeout', SESSION_TIMEOUT)
+        value = get_db().get_server_setting('session_timeout', SESSION_TIMEOUT)
+        return SESSION_TIMEOUT if value is None else value
     except Exception:
         return SESSION_TIMEOUT
 
@@ -349,6 +353,17 @@ def load_users(readonly: bool = False) -> dict:
     return {}
 
 
+def mirror_switched_off(user: dict) -> bool:
+    """Whether `user` is a mirror of another federation member while the federation is off
+    here (forced off, or a database restored onto a plain install). Nothing syncs such a row
+    and none of the mirror guards run, so it is treated like a disabled account. Asks the
+    federation only for a row that has a home at all."""
+    if not (user or {}).get('fed_home'):
+        return False
+    from pegaprox.core import federation
+    return not federation.enabled()
+
+
 def apply_token_role(user: dict, token_role: str) -> dict:
     """Return a COPY of `user` carrying the effective_role an API token acts under.
 
@@ -434,7 +449,9 @@ def resolve_authz_user(auth: dict):
     except Exception as e:
         logging.warning(f"[AUTHZ] could not read account {username!r}: {type(e).__name__}")
         return None
-    if not stored:
+    if not stored or mirror_switched_off(stored):
+        # MK Nov 2026 - a federation mirror with the federation off here is a disabled
+        # account for the consoles too, not only for the require_auth routes
         return None
     user = dict(stored, username=username)
     role = auth.get('role')
@@ -672,10 +689,10 @@ def save_sessions():
             del active_sessions[sid]
         
         # Save to database - without the sessions of forwarded writes, which hold for
-        # one request in this process and nowhere else
+        # one request in this process and nowhere else, nor those of relayed requests
         db = get_db()
         db.save_all_sessions({sid: sess for sid, sess in active_sessions.items()
-                              if not sess.get('ha_forward')})
+                              if not sess.get('ha_forward') and not sess.get('fed_relay')})
         
     except Exception as e:
         logging.error(f"Failed to save sessions: {e}")
@@ -690,46 +707,30 @@ def load_sessions():
     
     try:
         db = get_db()
-        active_sessions = db.get_all_sessions()
-        
+        loaded = db.get_all_sessions()
         # Clean up expired sessions
         timeout = get_session_timeout()
         now = time.time()
-        expired = [sid for sid, sess in active_sessions.items() 
+        expired = [sid for sid, sess in loaded.items()
                    if now - sess.get('last_activity', 0) > timeout]
         for sid in expired:
-            del active_sessions[sid]
-            db.delete_session(sid)
-        
-        logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
-        
+            del loaded[sid]
     except Exception as e:
-        logging.warning(f"Failed to load sessions from database: {e}")
-        # Try legacy fallback
-        _load_sessions_legacy()
-
-
-def _load_sessions_legacy():
-    """Legacy sessions loader - used as fallback"""
-    global active_sessions
-    fernet = get_fernet()
-    
-    if fernet and os.path.exists(SESSIONS_FILE_ENCRYPTED):
-        try:
-            with open(SESSIONS_FILE_ENCRYPTED, 'rb') as f:
-                encrypted = f.read()
-            decrypted = fernet.decrypt(encrypted)
-            active_sessions = json.loads(decrypted.decode('utf-8'))
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy encrypted file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy encrypted sessions: {e}")
-    elif os.path.exists(SESSIONS_FILE):
-        try:
-            with open(SESSIONS_FILE, 'r') as f:
-                active_sessions = json.load(f)
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy JSON file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy sessions file: {e}")
+        # MK Dec 2026 - no session then, and everyone signs in again. This used to read
+        # sessions.enc or sessions.json, which the move to SQLite left in place: the
+        # sessions of back then, a revoked one included, came back with no expiry pruned
+        logging.error(f"Failed to load sessions from database: {e} - starting without sessions")
+        return
+    active_sessions = loaded
+    logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
+    # MK Dec 2026 - the rows of the expired ones are cleanup only: they are out of memory
+    # above, and a failed delete leaves the loaded sessions working (it said none were)
+    try:
+        for sid in expired:
+            db.delete_session(sid)
+    except Exception as e:
+        logging.warning(f"Loaded {len(active_sessions)} sessions; removing the {len(expired)} expired "
+                        f"ones from the database failed: {e} - they are not used")
 
 def create_session(username: str, role: str, remember: bool = False) -> str:
     """Create a new session for a user
@@ -746,7 +747,8 @@ def create_session(username: str, role: str, remember: bool = False) -> str:
         # not the one-request session of a write a standby forwarded (#625), it ends
         # on its own a moment later
         user_sessions = [(sid, sess) for sid, sess in active_sessions.items()
-                         if sess.get('user') == username and not sess.get('ha_forward')]
+                         if sess.get('user') == username and not sess.get('ha_forward')
+                         and not sess.get('fed_relay')]
 
         # Sort by last_activity, remove oldest if more than 2 (new one will be 3rd)
         rotated = []
@@ -792,14 +794,23 @@ MFA_HELD_ENVIRON = 'pegaprox.mfa_enrolment_due'
 _MFA_RECHECK_S = 30
 
 
-def mfa_enrolment_state(user: dict, settings: dict) -> str:
+def mfa_enrolment_state(user: dict, settings: dict, username: str = '') -> str:
     """Whether force_2fa still holds `user` back. MFA_SKIPPED_ON_STANDBY is an admin let
     past it on a standby that cannot hand the enrolment to the active (#625); the
-    sign-in puts that on the record."""
+    sign-in puts that on the record. `username`: the account's name, which the row
+    itself does not carry."""
     if not settings.get('force_2fa') or not TOTP_AVAILABLE:
         return MFA_NOT_DUE
     # enrolled = a code can be asked for, which is what auth_login asks
     if user.get('totp_enabled') and user.get('totp_secret'):
+        return MFA_NOT_DUE
+    # MK Nov 2026 - a mirror of a federation member enrols at its home: its TOTP secret
+    # never travels and the setup routes refuse it here. A passkey it has is what
+    # auth_login asks for instead, so a mirror with one is enrolled. One with TOTP at its
+    # home (totp_enabled travels) is enrolled too: every sign-in of it, at any site, has
+    # its home check the code, and without the home's answer it signs in at its home only
+    if user.get('fed_home') and (user.get('totp_enabled')
+                                 or (username and _has_passkey(username))):
         return MFA_NOT_DUE
     # OIDC/Entra accounts use their IdP's MFA
     if user.get('auth_source', 'local') in ('oidc', 'entra'):
@@ -815,6 +826,18 @@ def mfa_enrolment_state(user: dict, settings: dict) -> str:
         if ha.is_standby() and not ha.forwarding():
             return MFA_SKIPPED_ON_STANDBY
     return MFA_DUE
+
+
+def _has_passkey(username: str) -> bool:
+    """Whether `username` has a WebAuthn credential. False when it cannot be told: the
+    account then stays held, as without one."""
+    try:
+        row = get_db().query_one(
+            'SELECT COUNT(*) AS n FROM webauthn_credentials WHERE username = ?', (username,))
+        return bool(row and row['n'] > 0)
+    except Exception as e:
+        logging.warning(f"[2FA] cannot read the passkeys of {username!r}: {e}")
+        return False
 
 
 def _mfa_enrolment_lets_through(session: dict) -> bool:
@@ -836,7 +859,8 @@ def _mfa_enrolment_lets_through(session: dict) -> bool:
         try:
             user = get_db().get_user(session.get('user', ''))
             from pegaprox.api.helpers import load_server_settings
-            fresh = bool(user) and mfa_enrolment_state(user, load_server_settings()) == MFA_DUE
+            fresh = bool(user) and mfa_enrolment_state(user, load_server_settings(),
+                                                       session.get('user', '')) == MFA_DUE
         except Exception as e:
             # keep the last answer; a session never judged stays held until it can be
             logging.warning(f"[2FA] cannot tell whether force_2fa holds "
@@ -997,6 +1021,10 @@ def validate_session(session_id: str) -> dict:
     # holds inside that one request and nowhere else (open_forwarded_session)
     if session.get('ha_forward') and not _serves_forwarded_write(session_id):
         return None
+    # MK Nov 2026 - and one another site of the federation opened for a request it relayed
+    # (open_relay_session) holds inside that request alone
+    if session.get('fed_relay') and not _serves_relayed_request(session_id):
+        return None
 
     # MK: security audit — IP binding. Default: log-only (mobile roaming friendly).
     # NS 2026-04-24: when `strict_session_ip` is enabled in server settings, invalidate
@@ -1072,6 +1100,60 @@ def _serves_forwarded_write(session_id: str) -> bool:
             return False
         from pegaprox.core.ha import FORWARD_ENVIRON
         mark = _req.environ.get(FORWARD_ENVIRON)
+        return isinstance(mark, dict) and mark.get('session') == session_id
+    except Exception:
+        return False
+
+
+# MK Nov 2026 - linked mode: a request another site of the federation relays for one of
+# its own accounts runs here under a session of its own (core/federation_relay.py). The
+# environ key that names it is set by the relay route alone; no header can.
+RELAY_ENVIRON = 'pegaprox.fed_relay'
+
+
+def open_relay_session(username: str, role: str, ip: str, site: str,
+                       api_token: bool = False) -> str:
+    """A session for one request a member site relays for `username`, a mirror of an
+    account that site homes. Like open_forwarded_session it ends no session of the user's,
+    saves nothing and holds only inside the request that carries it. The relaying site
+    asked its own sign-in for the second factor, and the relay checked this instance's
+    force_2fa before it opened this, so the enrolment hold is not asked again.
+
+    With api_token the request came from an API token there: `role` is that token's
+    built-in role, and every check here floors it to the mirror's own role as for a token
+    of this instance."""
+    session_id = generate_session_id()
+    now = time.time()
+    sess = {
+        'user': username,
+        'role': role,
+        'created_at': now,
+        'last_activity': now,
+        'ip': ip,
+        'user_agent': (f'via site {site}' + (' (API token)' if api_token else ''))[:200],
+        'remember': False,
+        'fed_relay': site,
+        'mfa_due': False,
+        'mfa_checked_at': now,
+    }
+    if api_token:
+        sess.update(api_token=True, token_name=f'via site {site}', token_id=None)
+    with sessions_lock:
+        active_sessions[session_id] = sess
+    return session_id
+
+
+def end_relay_session(session_id: str):
+    with sessions_lock:
+        active_sessions.pop(session_id, None)
+
+
+def _serves_relayed_request(session_id: str) -> bool:
+    try:
+        from flask import request as _req, has_request_context
+        if not has_request_context():
+            return False
+        mark = _req.environ.get(RELAY_ENVIRON)
         return isinstance(mark, dict) and mark.get('session') == session_id
     except Exception:
         return False
@@ -1291,6 +1373,13 @@ def revoke_user_api_tokens(username: str) -> int:
         return 0
 
 
+# MK Dec 2026 (#1133) - ids of the tokens whose "does not resolve" line was said.
+# A scraper keeps sending the same refused token every 15 s, and with metrics_public on
+# the scrape is still answered, so nobody stops it. Said once per token, and again only
+# after its role resolved in between. Only the line: the token is refused every time.
+_role_refusal_said = set()
+
+
 def validate_api_token(token: str) -> dict:
     """Validate an API token and return user info if valid
     
@@ -1333,10 +1422,13 @@ def validate_api_token(token: str) -> dict:
             from pegaprox.utils.rbac import token_role_tenant
             _owner = db.get_user(row_dict['username'])
             if _owner and token_role_tenant(_owner, _role) is None:
-                logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
-                                f"{row_dict['username']!r}: its role does not resolve in "
-                                f"the owner's tenant")
+                if row_dict['id'] not in _role_refusal_said:
+                    _role_refusal_said.add(row_dict['id'])
+                    logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
+                                    f"{row_dict['username']!r}: its role does not resolve in "
+                                    f"the owner's tenant")
                 return None
+            _role_refusal_said.discard(row_dict['id'])
 
         # Update last used timestamp
         cursor.execute('''
@@ -1377,7 +1469,8 @@ def ensure_api_tokens_table():
                 last_used_at TEXT,
                 last_used_ip TEXT,
                 created_at TEXT NOT NULL,
-                revoked INTEGER DEFAULT 0
+                revoked INTEGER DEFAULT 0,
+                fed_home TEXT NOT NULL DEFAULT ''
             )
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash)')
@@ -1519,7 +1612,7 @@ def require_auth(roles: list = None, perms: list = None):
                 _g.current_user = user
             except Exception:
                 pass
-            if not user.get('enabled', True):
+            if not user.get('enabled', True) or mirror_switched_off(user):
                 return jsonify({'error': 'Account is disabled', 'code': 'ACCOUNT_DISABLED'}), 401
             # MK Oct 2026 - a portal_only account reaches the Client Portal and nothing else,
             # by session or by one of its API tokens (PORTAL_ONLY_ENDPOINTS)
@@ -1642,3 +1735,40 @@ def cleanup_expired_sessions():
             active_sessions.pop(sid, None)
     if expired:
         logging.debug(f"Cleaned up {len(expired)} expired sessions")
+
+
+# the time an entry of login_attempts_by_ip counts over, by its key: the OIDC callback's limit
+# (oidc_cb_<address>) a minute, the password re-check's (verify_pw_<address>) five. A bare
+# address and the usernames keep the attempt window of the login.
+_ATTEMPT_KEY_WINDOWS = (('oidc_cb_', 60), ('verify_pw_', 300))
+
+
+def prune_login_attempts(attempt_window=LOGIN_ATTEMPT_WINDOW, now=None):
+    """Drop every login-attempt entry whose newest attempt is outside its window and whose
+    lockout is over; such an entry decides nothing any more. Returns how many went.
+
+    MK Dec 2026 - only a failed password login swept these. The OIDC callback (it needs no
+    login and counts before it looks whether OIDC is on) and the password re-check add one
+    key per source address, so on an instance where nobody mistypes a password a source that
+    rotates its address (an IPv6 /64) grew the dict until a restart, about 450 B a request.
+    The alert loop runs this every minute."""
+    now = time.time() if now is None else now
+    gone = 0
+    for store in (login_attempts_by_ip, login_attempts_by_user):
+        for key, entry in list(store.items()):
+            window = attempt_window
+            if store is login_attempts_by_ip and isinstance(key, str):
+                for prefix, own in _ATTEMPT_KEY_WINDOWS:
+                    if key.startswith(prefix):
+                        window = own
+                        break
+            try:
+                if entry.get('locked_until', 0) >= now:
+                    continue
+                if max(entry.get('attempts') or [0]) >= now - window:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                continue    # not an entry of ours, leave it
+            store.pop(key, None)
+            gone += 1
+    return gone

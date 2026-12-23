@@ -32,6 +32,7 @@ LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
 BUNDLE = open(_BUNDLE_FILE, encoding='utf-8').read() if _BUNDLE_FILE else None
 GIB = 1024 ** 3
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 MIB = 1024 ** 2
 CTIME = FIXED - 7200  # 2026-10-30 07:00 UTC
 
@@ -579,7 +580,8 @@ def _classic_actions(app, name):
 def test_runtime_the_actions_are_classic_s_for_the_same_permissions(open_app, who):
     admin, perms, want = PERMS[who]
     seen = {}
-    for layout in ('corporate', 'modern', LAYOUT):
+    # classic Corporate drew the same classic tab as Modern until 1.6 retired it
+    for layout in ('modern', LAYOUT):
         app = open_app(layout=layout, admin=admin, permissions=perms, content=PARITY_CONTENT)
         page = _tab(app)
         got = {}
@@ -593,7 +595,7 @@ def test_runtime_the_actions_are_classic_s_for_the_same_permissions(open_app, wh
                 got[name] = _classic_actions(app, name)
         seen[layout] = got
         assert app.errors == [], (layout, app.errors)
-    assert seen['corporate'] == want and seen['modern'] == want, seen
+    assert seen['modern'] == want, seen
     assert seen[LAYOUT] == want, ('the preview offers what classic offers', seen)
 
 
@@ -727,6 +729,37 @@ def test_runtime_an_arrow_key_right_after_the_menu_closes_moves_the_focus(open_a
     page.wait_for_function('() => document.activeElement.dataset.crDsRow === "s:local-lvm@pve1"', timeout=4000)
     page.wait_for_timeout(300)
     assert page.evaluate('() => document.activeElement.dataset.crDsRow') == 's:local-lvm@pve1'
+    assert app.errors == []
+
+
+# The menu takes the focus and its Escape before it is painted. Both were passive effects, which
+# the legacy root may run only after the next key: an Escape as the menu showed went to the row,
+# the menu stayed open and took the focus a moment later (one run in six of the context menu test
+# above on a busy machine). Here the key that opens it and the Escape go in one task, so no
+# effect can run between them.
+_OPEN_THEN_ESCAPE = """key => {
+    const row = document.activeElement;
+    row.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey: key === 'F10', bubbles: true, cancelable: true }));
+    const shown = document.querySelectorAll('.corp-context-menu').length;
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    return { shown, left: document.querySelectorAll('.corp-context-menu').length, back: document.activeElement === row };
+}"""
+_FRAMES = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))))'
+
+
+def test_runtime_an_escape_as_the_menu_shows_closes_it_and_the_focus_stays_on_the_row(open_app):
+    app = open_app()
+    page = _tab(app)
+    _pick(page, 's:local@pve1')
+    for row, key, mark in (('[data-cr-table="ds-content"] tbody tr.cr-row[data-row-index="0"]', 'ContextMenu', 'rowIndex'),
+                           ('[data-cr-ds-row="s:local@pve1"]', 'F10', 'crDsRow')):
+        page.locator(row).focus()
+        want = page.evaluate(f'() => document.activeElement.dataset.{mark}')
+        assert want, f'{row} holds the focus before the key'
+        assert page.evaluate(_OPEN_THEN_ESCAPE, key) == {'shown': 1, 'left': 0, 'back': True}, f'{key} on {row}'
+        page.evaluate(_FRAMES)
+        assert page.locator('.corp-context-menu').count() == 0
+        assert page.evaluate(f'() => document.activeElement.dataset.{mark}') == want
     assert app.errors == []
 
 
@@ -1091,7 +1124,8 @@ CLASSIC = {'corporate-dark': ('corporate', '', 'tab'), 'corporate-light': ('corp
            'corporate-light-sidebar': ('corporate', 'light', 'sidebar')}
 
 
-@pytest.mark.parametrize('run', list(CLASSIC))
+@pytest.mark.parametrize('run', [pytest.param(r, marks=pytest.mark.skip(reason=CLASSIC_GONE)) if CLASSIC[r][0] == 'corporate'
+                                 else r for r in CLASSIC])
 def test_runtime_the_classic_datastore_tab_is_the_pixels_of_the_base(browser, run):
     """The pixel guard has no datastore view; this is the same comparison for this one. The base
     bundle and the bundle under test, the same fake, viewport and clock, 0 differing pixels."""
@@ -1113,13 +1147,13 @@ def test_runtime_the_classic_datastore_tab_is_the_pixels_of_the_base(browser, ru
 
 
 def test_runtime_the_datastore_comparison_sees_a_one_rule_change(browser):
-    """Counterproof: one extra rule on the classic rows is seen, so a zero above means nothing
-    moved, not that the comparison is blind to this view."""
+    """Counterproof: one extra rule on the rows of the Modern tab is seen, so a zero above means
+    nothing moved, not that the comparison is blind to this view."""
     base = _base_bundle()
-    nudged = base.replace(b'</head>', b'<style>body[data-layout="corporate"] .font-medium { letter-spacing: 0.3px; }</style></head>', 1)
+    nudged = base.replace(b'</head>', b'<style>body[data-layout="modern"] .font-medium { letter-spacing: 0.3px; }</style></head>', 1)
     assert nudged != base
-    a = _shoot_classic(browser, base, 'corporate', '', 'tab')
-    b = _shoot_classic(browser, nudged, 'corporate', '', 'tab')
+    a = _shoot_classic(browser, base, 'modern', '', 'tab')
+    b = _shoot_classic(browser, nudged, 'modern', '', 'tab')
     found = diff_box(a, b)
     assert found is not None and found[1] > 50, found
 

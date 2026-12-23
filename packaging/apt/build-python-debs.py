@@ -20,9 +20,10 @@ requirement of the wheel must map to a Depends entry here, and the same wheel gi
 same .deb (dates from the wheel, root ownership, no build-time paths).
 
 With --arch the wheel-dir holds what pip fetched for that one machine, and the debs are what
-that architecture installs: the Architecture: all ones and the binary ones of <arch>. The
-appliance images build their python3-sqlcipher3 that way (build-sqlcipher3-deb.sh). NS Nov
-2026 (#1226)
+that architecture installs: the Architecture: all ones and the binary ones of <arch>. NS Nov
+2026 (#1226). The appliance images built their python3-sqlcipher3 that way until they
+installed it from apt.pegaprox.com (NS Dec 2026); it is still the way to build one machine's
+set by hand.
 
 NS Oct 2026
 """

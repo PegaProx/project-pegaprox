@@ -39,6 +39,35 @@ from pegaprox.background import metrics_store as _metrics_store  # noqa: E402
 _metrics_store.start_backfill = lambda delay=60: None
 _metrics_store._check_every_save = True
 
+# The first import of pegaprox.api.settings builds a database: the module runs
+# load_ip_whitelist() at import, which calls get_db() with whatever the db
+# module's globals say - and until a fixture points them elsewhere that is
+# constants.CONFIG_DIR, the checkout's config/ next to a developer's live
+# instance (or PEGAPROX_CONFIG_DIR). The session's DEFAULTS live in a throwaway
+# dir from here on: a get_db() that runs before any per-test redirect builds a
+# database nobody misses. The per-test fixtures (db, _integration_app) re-point
+# these as before; they save what they find and restore it.
+import atexit as _atexit  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+import pegaprox.constants as _constants  # noqa: E402
+import pegaprox.core.db as _dbmod  # noqa: E402
+_BOOT_CONFIG_DIR = _tempfile.mkdtemp(prefix='pp_test_boot_')
+_dbmod.CONFIG_DIR = _BOOT_CONFIG_DIR
+_dbmod.DATABASE_FILE = os.path.join(_BOOT_CONFIG_DIR, 'pegaprox.db')
+_dbmod.KEY_FILE = os.path.join(_BOOT_CONFIG_DIR, '.pegaprox.key')
+# core/dbcrypto's heavy reads and core/keystore's legacy tier read these two
+# straight from the constants module at call time, not from the db module
+_constants.DATABASE_FILE = _dbmod.DATABASE_FILE
+_constants.KEY_FILE = _dbmod.KEY_FILE
+# the same for the federation's host-local lease file, which the module binds to the
+# config directory at import: every test gets a fresh one in its own tmp dir below
+# (_federation_forgotten); this is only the default nobody should land on
+import pegaprox.core.federation as _federation  # noqa: E402
+_federation.reset_for_tests(os.path.join(_BOOT_CONFIG_DIR, 'federation_leases.json'))
+_atexit.register(shutil.rmtree, _BOOT_CONFIG_DIR, True)
+_CHECKOUT_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                'config')
+
 
 def _poll(done):
     import gevent
@@ -125,10 +154,13 @@ def db():
     # the newest roster per cluster the metrics writer remembers is the last test's
     _metrics_store.forget()
     _metrics_store._mismatches.clear()
+    # and so are the audit rows on the SIEM queue
+    _forget_siem_events()
 
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
     _reset_storage_groups()
+    _forget_storage_looks()
     try:
         yield database
     finally:
@@ -150,6 +182,8 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_storage_looks()
+        _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
     # a snapshot whose parts did not read back as written was kept as JSON and logged; in a
@@ -236,6 +270,21 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ha, '_guard_said', set())
     monkeypatch.setattr(ha, '_recovery_live', set())
     monkeypatch.setattr(ha, '_missed_said', {})
+    # The group's virtual IP: no test touches an interface of this machine. The backend sees
+    # nothing and may change nothing (a test that wants a network hands its own fake,
+    # tests/_ha_vip_fake_net.py), the runtime of each instance starts over, nothing starts in
+    # the background and what would is run inline, the note goes to the tmp dir, and neither
+    # the certificate, the install path nor DNS of this machine reach a test
+    from pegaprox.core import ha_vip
+    monkeypatch.setattr(ha_vip, 'NET_FACTORY', lambda instance: ha_vip._NoNet())
+    monkeypatch.setattr(ha_vip, '_runtimes', {})
+    monkeypatch.setattr(ha_vip, 'NOTE_FILE', str(ha_dir / 'ha_vip.json'))
+    monkeypatch.setattr(ha_vip, 'DROP_IN', str(ha_dir / 'no-drop-in.conf'))
+    monkeypatch.setattr(ha_vip, 'start', lambda: False)
+    monkeypatch.setattr(ha_vip, '_spawn', lambda fn, name: fn())
+    monkeypatch.setattr(ha_vip, '_install_kind', lambda: ('source', False))
+    monkeypatch.setattr(ha_vip, 'cert_names', lambda: None)
+    monkeypatch.setattr(ha_vip, '_resolve_host', lambda name: None)
     ha.reset_for_tests()
     yield
     # in a test, a background write without a confirmed lease is a failure even where
@@ -250,6 +299,41 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _federation_forgotten(tmp_path):
+    """The federation's caches live as long as the process (the switch, the identity, the
+    owner table, the lease state) and its workers would outlive a test that switched it
+    on: each test starts from nothing, with a lease file in its own tmp dir. No test may
+    leave a federation file in the checkout's config/."""
+    names = ('federation_leases.json', 'federation_state.json')
+    before = {n for n in names if os.path.exists(os.path.join(_CHECKOUT_CONFIG, n))}
+    _federation.reset_for_tests(str(tmp_path / 'federation_leases.json'))
+    yield
+    _federation.reset_for_tests(os.path.join(_BOOT_CONFIG_DIR, 'federation_leases.json'))
+    for name in names:
+        if name not in before and os.path.exists(os.path.join(_CHECKOUT_CONFIG, name)):
+            pytest.fail(f'a test wrote config/{name} into the checkout')
+
+
+@pytest.fixture(autouse=True)
+def _held_sockets_forgotten():
+    """The open sockets and consoles counted per account (utils/realtime.hold_websocket)
+    are released when the request ends, and a socket view driven inside a bare request
+    context never ends one: each test starts with none counted, or a busy worker reaches
+    MAX_CONSOLES and refuses consoles no test opened."""
+    from pegaprox.utils import realtime as rtu
+    def forget():
+        with rtu._held_ws_lock:
+            rtu._held_ws.clear()
+            rtu._held_ws_sid.clear()
+            rtu._held_consoles.clear()
+            rtu._held_bodies.clear()
+        rtu._dropped_streams.clear()
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
 def _node_history_forgotten():
     """What core/node_history.py knows of each node lives as long as the process, and the
     next test's cluster_1 is another cluster with another database."""
@@ -257,6 +341,16 @@ def _node_history_forgotten():
     node_history.forget()
     yield
     node_history.forget()
+
+
+@pytest.fixture(autouse=True)
+def _plugin_backgrounds_forgotten():
+    """Which plugins' background tasks run is kept for the life of the process (plugins.
+    _bg_running), and the next test's plugin of the same name is another module."""
+    from pegaprox.api import plugins
+    plugins._bg_running.clear()
+    yield
+    plugins._bg_running.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -271,6 +365,30 @@ def _node_scopes_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _esxi_migrations_forgotten():
+    """The ESXi migrations and bulk runs live in process-wide registries. One a test left
+    'running' made the update, rollback and restart routes of every later test in the worker
+    answer 409: they wait until no migration runs."""
+    from pegaprox.api import vmware
+    from pegaprox.core import esxi_bulk
+    vmware._vmware_migrations.clear()
+    esxi_bulk.reset_for_tests()
+    yield
+    vmware._vmware_migrations.clear()
+    esxi_bulk.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _tunnel_versions_forgotten():
+    """The package versions of the nodes a remote migration compares are kept per cluster id
+    and node for minutes (core/migration_tunnel.py), and the next test's pve1 is another node."""
+    from pegaprox.core import migration_tunnel
+    migration_tunnel.reset_for_tests()
+    yield
+    migration_tunnel.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _history_reports_forgotten():
     """The power, cost and right-sizing reports are kept per cluster id for minutes
     (helpers.history_report), and the next test's cluster_1 has another history."""
@@ -280,12 +398,34 @@ def _history_reports_forgotten():
     helpers.forget_reports()
 
 
+@pytest.fixture(autouse=True)
+def _ocfs2_fill_holds_forgotten():
+    """A datastore the fill lock holds stays held for as long as the process lives
+    (core/ocfs2_fill.py), and the next test's ocfsdata is another datastore."""
+    from pegaprox.core import ocfs2_fill
+    ocfs2_fill.forget()
+    yield
+    ocfs2_fill.forget()
+
+
 def _reset_api_rate_window():
     """Forget every client the API rate limiter has seen. Shared process state, and the
     whole harness looks like one client to it."""
     try:
         import pegaprox.globals as ppglobals
         ppglobals.api_rate_window.reset()
+    except Exception:
+        pass
+
+
+def _reset_verify_password_window():
+    """Forget the re-auth attempts (/api/auth/verify-password allows five per client IP in
+    five minutes). They sit in the login attempt store for the life of the process, and two
+    test files that each ask a few times in one worker ran into the 429 of the other."""
+    try:
+        import pegaprox.globals as ppglobals
+        for key in [k for k in ppglobals.login_attempts_by_ip if str(k).startswith('verify_pw_')]:
+            ppglobals.login_attempts_by_ip.pop(key, None)
     except Exception:
         pass
 
@@ -330,9 +470,36 @@ def _reset_storage_groups():
         mod._storage_clusters_loaded = True
 
 
+def _forget_storage_looks():
+    """MK Dec 2026 - the /storage list on_ocfs2 read lives a few seconds in a module global
+    (ocfs2_aio._storage_looks): one test's cluster answered the next one's with the same id."""
+    looks = getattr(sys.modules.get('pegaprox.background.ocfs2_aio'), '_storage_looks', None)
+    if looks is not None:
+        looks.clear()
+
+
+def _forget_siem_events():
+    """MK Dec 2026 - every audit row goes on the SIEM queue, a module global. A test that
+    drives the app through the test client never yields, so the session app's forwarder took
+    its rows at the first yield of a later test: it read that test's database for targets
+    and kept the connection it opened there, which the idle connection tests counted as
+    theirs. What a test left on the queue goes with its database, and so do the targets
+    it left held back after a slow failure."""
+    getattr(sys.modules.get('pegaprox.api.siem'), '_held', {}).clear()
+    q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
+    while q is not None:
+        try:
+            q.get_nowait()
+        except Exception:
+            # empty, or the stand-in of a test that runs the worker loop by hand
+            return
+        q.task_done()
+
+
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,
-               portal_only=False, permissions=None, denied=None, tenant_permissions=None):
-    db.save_user(username, {
+               portal_only=False, permissions=None, denied=None, tenant_permissions=None,
+               directory_groups=None):
+    row = {
         'password_salt': 'x',
         'password_hash': 'x',
         'role': role,
@@ -342,7 +509,11 @@ def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True
         'permissions': permissions or [],
         'denied_permissions': denied or [],
         'tenant_permissions': tenant_permissions or {},
-    })
+    }
+    if directory_groups is not None:
+        # MK Dec 2026 - a directory account, with the groups its last sign-in stored (#635)
+        row.update(auth_source='ldap', groups=list(directory_groups))
+    db.save_user(username, row)
     # Return the same shape the app hands to rbac. build_authz_user() always sets
     # user['username'] (auth.py:322); get_user() alone does not, so mirror it here
     # or rbac's `username in allowed_users` ACL check would never match.
@@ -355,9 +526,10 @@ def _seed_tenant(db, tenant_id, clusters):
     db.save_tenant(tenant_id, {'name': tenant_id, 'clusters': list(clusters)})
 
 
-def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None):
+def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None, groups=None):
     db.save_vm_acl(cluster_id, str(vmid), {
         'users': list(users),
+        'groups': list(groups or []),
         'inherit_role': inherit_role,
         'permissions': permissions or [],
     })
@@ -513,6 +685,7 @@ def api(_integration_app, db):
     # (run 35697303667) while the same tree was green on a slower machine here. reset() is
     # already the method the unlock endpoints use.
     _reset_api_rate_window()
+    _reset_verify_password_window()
     _reset_guest_index()
 
     client = _integration_app.test_client()
@@ -545,6 +718,7 @@ def api(_integration_app, db):
         for _registry in ('pbs_managers', 'vmware_managers'):
             getattr(ppglobals, _registry, {}).clear()
         _reset_api_rate_window()
+        _reset_verify_password_window()
         _reset_guest_index()
 
 

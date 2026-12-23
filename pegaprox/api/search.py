@@ -18,7 +18,7 @@ from pegaprox.utils.audit import log_audit
 
 from pegaprox.utils.rbac import (
     has_permission, filter_clusters_for_user, user_can_access_vm,
-    get_user_clusters,
+    get_user_clusters, user_vm_access,
 )
 from pegaprox.api.helpers import (get_connected_manager, safe_error, check_cluster_access, scope_vm_rows,
                                   caller_guest_nodes)
@@ -164,7 +164,8 @@ def global_search():
     
     Also supports prefix filters like tag:web, node:pve1, ip:192.168, status:running,
     mac:bc:24:11, notes:backup, name:web, id:100 or id:100-199, type:vm|ct|node,
-    cluster:lab, pool:dev
+    cluster:lab, pool:dev, lock:backup (the guest's config lock, lock:any for any) and
+    ha:error (its Proxmox VE HA state, ha:managed for any HA resource)
     You can combine tags with comma: tag:web,production (AND logic)
 
     Terms combine with AND, OR and NOT (or a '-' in front), terms side by side are ANDed,
@@ -342,6 +343,9 @@ def _search_facts(r, cluster_id, cluster_name, indexed):
         'cluster_name': cluster_name,
         'cluster': str(cluster_name).lower(),
         'pool': str(r.get('pool') or '').lower(),
+        # PVE's own of the guest list row (cluster/resources), for lock: and ha:
+        'lock': str(r.get('lock') or '').lower(),
+        'ha': str(r.get('hastate') or '').lower(),
         # what the guest search index knows of this guest: MACs, notes, the
         # static IPs of its config. A hit there says which value it was
         'entry': entry,
@@ -768,12 +772,15 @@ def get_cluster_tags(cluster_id):
     # NS Aug 2026 (Aikido #469089237) — only count tags of VMs the caller may access, so a
     # pool-scoped user (who reaches the cluster via the pool fallback) can't enumerate tag
     # names/usage of VMs outside their scope. Admins pass user_can_access_vm unchanged.
+    # MK Dec 2026 - the account read once for every guest of the cluster (user_vm_access); per
+    # guest the full gate was seconds of blocked hub at 10k guests
     from pegaprox.utils.auth import build_authz_user
     _tag_user = build_authz_user(request.session.get('user', ''), request.session)
+    _tag_may_view = user_vm_access(_tag_user, cluster_id, 'vm.view')
 
     def _tag_vm_visible(vmid_str):
         try:
-            return user_can_access_vm(_tag_user, cluster_id, int(str(vmid_str).split(':')[0]), 'vm.view')
+            return _tag_may_view(int(str(vmid_str).split(':')[0]))
         except (ValueError, TypeError):
             return False
 
@@ -964,13 +971,14 @@ def search_vms_by_tag():
         
         mgr = cluster_managers.get(cluster_id)
         cluster_name = mgr.config.name if mgr else cluster_id
+        may_view = user_vm_access(user_data, cluster_id, 'vm.view')
         
         for vm_key, vm_tags in cluster_tags.items():
             # sec (private disclosure Sep 2026) — don't reveal tagged VMs outside the caller's
             # grant. Same per-VM gate as get_cluster_tags; a pool-/ACL-scoped user is confined,
             # admins/plain operators pass. vm_key is 'vmid' (occasionally 'vmid:type').
             try:
-                if not user_can_access_vm(user_data, cluster_id, int(str(vm_key).split(':')[0]), 'vm.view'):
+                if not may_view(int(str(vm_key).split(':')[0])):
                     continue
             except (ValueError, TypeError):
                 continue

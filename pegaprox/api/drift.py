@@ -220,8 +220,11 @@ def _fetch_state(mgr, cluster_id):
                     out.unread_scopes.add(('firewall', f"guest/{t}/{vmid}"))
                     continue
                 cfg = resp.json().get('data') or {}
-                # the search index takes the same read (MAC, notes, configured IPs)
-                guest_index.ingest(cluster_id, t, vmid, cfg)
+                # the search index takes the same read (MAC, notes, configured IPs); the
+                # state the list shows is kept with it (a guest in another state now is
+                # read again before its disks are handed out). And the node it was read on:
+                # a guest made anew on the id on another node gets none of its notes (#1225)
+                guest_index.ingest(cluster_id, t, vmid, cfg, r.get('status'), node)
                 clean = _strip_volatile(cfg, _VM_VOLATILE_KEYS)
                 out.append(('vm_config', f"{t}/{vmid}", clean))
                 if _guest_firewall_on(cfg):
@@ -414,6 +417,11 @@ def _fetch_ha(mgr, out):
     got = False
     code, rows = _api_data(mgr, '/cluster/ha/rules')
     if code == 200 and isinstance(rows, list):
+        # MK Nov 2026 - PVE 9.3 fills in affinity=positive on every node-affinity rule. That is
+        # the default and no change of the rule; a negative one still shows
+        rows = [{k: v for k, v in r.items() if k != 'affinity'}
+                if isinstance(r, dict) and r.get('type') == 'node-affinity' and r.get('affinity') == 'positive'
+                else r for r in rows]
         out.append(('ha_rules', 'rules', _keyed(rows, 'rule', _HA_VOLATILE)))
         got = True
     elif code in (404, 501):

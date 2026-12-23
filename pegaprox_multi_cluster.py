@@ -49,6 +49,9 @@ import os
 import sys
 
 USE_GEVENT = os.environ.get('PEGAPROX_NO_GEVENT', '').lower() not in ('1', 'true', 'yes')
+# the QNetd sidecar (`qnetd run|health`) is a plain supervisor with threads: no app, no gevent
+if sys.argv[1:2] == ['qnetd']:
+    USE_GEVENT = False
 # MK Nov 2026 - with --print-key stdout is the key and nothing else, it goes into
 # systemd-creds. The lines below came out after it in a pipe.
 _SAY = sys.stderr if '--print-key' in sys.argv else sys.stdout
@@ -142,18 +145,16 @@ def print_system_requirements():
 ║  • Use Redis for session storage in multi-node setups (future)               ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  Network Requirements:                                                        ║
-║  • Port 5000: Main API & Web UI (configurable via PEGAPROX_PORT)             ║
-║  • Port 5001: VNC WebSocket (noVNC console) - auto: main_port + 1            ║
-║  • Port 5002: SSH WebSocket (Node shell) - auto: main_port + 2               ║
-║  • HTTPS recommended (--ssl-cert/--ssl-key or auto-generated)                ║
+║  • Port 5000: Web UI, API and consoles (Settings > Server, or --set-port N)  ║
+║  • Ports 5001/5002: consoles only, for older proxies and firewall rules;     ║
+║    PEGAPROX_LEGACY_CONSOLE_PORTS=0 closes them                                 ║
+║  • HTTPS: own certificate or ACME in Settings > Server, else self-signed     ║
 ║  • Access to all Proxmox nodes on port 8006                                  ║
-║  • Self-signed certs: Users must accept cert on ports 5001/5002 separately   ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  Dependencies:                                                                ║
 ║  • Python 3.8+ (3.10+ recommended)                                           ║
 ║  • Flask, flask-sock, requests, urllib3                                      ║
 ║  • paramiko (for SSH shell)                                                  ║
-║  • websockets (for VNC and SSH WebSocket servers)                            ║
 ║  • gevent (optional, for better performance)                                 ║
 ║  • websocket-client (for Proxmox VNC proxy)                                  ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
@@ -165,6 +166,27 @@ def download_static_files():
     # Import from the package
     from pegaprox.app import download_static_files as _download
     return _download()
+
+
+def qnetd_command(args):
+    """`qnetd run|health`: the QNetd sidecar of the Docker setup (docs/qdevice.md). All of it
+    lives in the helper the QNetd hosts run, loaded from this tree."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, 'packaging', 'qnetd', 'pegaprox-qnetd-helper'),
+                 '/usr/lib/pegaprox/qnetd/pegaprox-qnetd-helper'):
+        if os.path.isfile(path):
+            break
+    else:
+        print('pegaprox-qnetd: the QNetd helper is not part of this install', file=sys.stderr)
+        return 1
+    # no __pycache__ next to a helper that also runs as root
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader('pegaprox_qnetd_helper', path)
+    helper = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(helper)
+    return helper.sidecar_main(args)
 
 
 if __name__ == '__main__':
@@ -179,6 +201,10 @@ if __name__ == '__main__':
                                install=os.environ.get('PEGAPROX_WITNESS_INSTALL')
                                or ('docker' if _in_image else 'manual'),
                                again=[sys.executable, os.path.abspath(__file__), 'witness']))
+    # MK Oct 2026 - the QNetd sidecar: corosync-qnetd plus the helper socket the PegaProx
+    # container signs cluster certificates through. Never starts the app either
+    if len(sys.argv) > 1 and sys.argv[1] == 'qnetd':
+        sys.exit(qnetd_command(sys.argv[2:]))
     if '--requirements' in sys.argv:
         print_system_requirements()
     elif '--download-static' in sys.argv:
@@ -230,6 +256,7 @@ Options:
   --set-port N      write the listen port into the database (from the next start on)
   --help, -h        this message
   witness ...       the witness of an automatic group instead (witness --help)
+  qnetd run|health  the QNetd sidecar of the Docker setup (docs/qdevice.md)
 
 Env vars:
   PEGAPROX_DB_KEY            master key (urlsafe-base64 or hex)
@@ -238,7 +265,7 @@ Env vars:
   PEGAPROX_ALLOWED_ORIGINS   cors origins
   PEGAPROX_MAX_REQUEST_SIZE  max API request size (default 10MB)
   PEGAPROX_MAX_UPLOAD_SIZE   max file upload size (default 4GB)
-  PEGAPROX_HTTP_PORT         http port for redirect (default 80)
+  PEGAPROX_HTTP_PORT         extra http port for the redirect (default none)
         """)
     else:
         debug_mode = '--debug' in sys.argv

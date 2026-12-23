@@ -308,7 +308,8 @@ def test_the_ha_status_says_so_when_a_confined_callers_guests_cannot_be_read(who
 
 SCOPE_GATES = ('require_unconfined', 'require_guest_node', 'caller_guest_nodes', 'scope_vm_rows',
                'user_can_access_vm', 'caller_is_scoped', 'sees_whole_maintenance',
-               '_dir_mapping_manager', '_ha_sid_authorized', '_job_for_caller', 'ha_status_answer')
+               '_dir_mapping_manager', '_ha_sid_authorized', '_job_for_caller', 'ha_status_answer',
+               '_node_shell_authz')
 # reads that answer every caller with cluster access alike, and why
 OPEN_ON_PURPOSE = {
     # counts and totals of the whole cluster, no node and no guest named
@@ -317,8 +318,6 @@ OPEN_ON_PURPOSE = {
     'vms.get_next_vmid_for_node_api',
     # the SMBIOS strings PegaProx writes into new guests, no data of a host
     'nodes.get_smbios_autoconfig',
-    # admin.settings, which no tenant role template carries: the BMC endpoints of the nodes
-    'nodes.list_bmc_endpoints_api', 'nodes.get_bmc_endpoint_api',
 }
 
 

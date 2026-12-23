@@ -10,7 +10,9 @@ PegaProxApiErrors.SESSION_LOST. Any other 401 goes to the caller as an error, an
 /auth/check is asked once whether the session is really gone (#144 keeps working behind a
 proxy that answers 401 on its own). The server view shows what the server answered: for
 UPSTREAM_AUTH that it refused the stored credentials, with the server's words and a way to
-its settings; edit and remove stay in the header, in both layouts.
+its settings; edit and remove stay in the header, in both layouts. Corporate Redesigned (which an
+account on 'corporate' gets since 1.6) has remove in the menu of the head of its ESXi page and asks
+in a dialog of its own (tests/test_esxi_page_corp_redesigned_ui.py).
 
 Source checks read web/src and the bundle; the runtime tests drive the built bundle in
 headless Chromium against the fake server of tests/test_ha_ui.py, the way the other *_ui.py
@@ -25,7 +27,7 @@ from test_ha_ui import SSE_TOKEN, _App, _FakeServer, _classes, _wait_for_call, b
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.environ.get('PEGAPROX_SHOTS', '')
-LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it']
+LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 KEYS = ['esxiCredentialsRefused', 'esxiCredentialsHint', 'esxiEditServer', 'esxiRemoveServer']
 REFUSED = 'The ESXi server refused the stored credentials (HTTP 401)'
 SERVER = {'id': 'v1', 'name': 'lab esxi', 'host': 'esx1.lab', 'port': 443, 'username': 'root',
@@ -163,6 +165,32 @@ def _open_server(app):
     return page
 
 
+def _cr(page):
+    return page.evaluate("() => document.body.getAttribute('data-corp-variant') === 'redesigned'")
+
+
+def _edit_dialog(page):
+    """The server dialog: Modern's, or the connection dialog of Corporate Redesigned (cr_esxi_source.js),
+    with the word of its save button"""
+    if _cr(page):
+        dialog = page.locator('[data-cr-upd-dialog="esxi-connect"]')
+        dialog.wait_for(timeout=3000)
+        assert dialog.locator('.cr-sp-title').inner_text().strip() == 'Connection to lab esxi'
+        return dialog, 'Save'
+    dialog = page.locator('div.fixed', has_text='Edit ESXi Server').last
+    dialog.wait_for(timeout=3000)
+    return dialog, 'Update'
+
+
+def _remove(page):
+    """Remove server: a button in the Modern header, an item of the head's menu on the page of Corporate Redesigned"""
+    if _cr(page):
+        page.locator('[data-esxi-host-menu]').click()
+    remove = page.locator('[data-esxi-remove]')
+    remove.wait_for(timeout=3000)
+    return remove
+
+
 # the overlay by what it is, a portal on top of everything that says so, so the check also
 # reads a bundle from before #1142 that had no data attribute on it
 OVERLAY_JS = """() => Array.from(document.querySelectorAll('body > div.fixed'))
@@ -187,10 +215,12 @@ def test_runtime_a_refused_esxi_password_keeps_the_user_in_and_says_why(open_app
     assert page.locator('[data-esxi-error-message]').inner_text().strip() == REFUSED
     assert 'Check the user name and password in the settings of this server, or remove it.' in text
     # clicking around the server keeps the session: tabs, refresh
-    page.locator('[data-esxi-remove]').wait_for(timeout=3000)
+    _remove(page)
+    if _cr(page):
+        page.keyboard.press('Escape')
     page.locator('[data-esxi-edit]').first.click()
-    page.get_by_text('Edit ESXi Server').first.wait_for(timeout=3000)
-    page.get_by_role('button', name='Cancel').first.click()
+    dialog, _ = _edit_dialog(page)
+    dialog.get_by_role('button', name='Cancel').first.click()
     n = app.server.calls.count(('GET', '/api/vmware/v1/vms'))
     panel.locator('button', has_text='Reconnect').click()
     page.wait_for_timeout(800)
@@ -205,13 +235,12 @@ def test_runtime_the_failing_server_can_be_fixed(open_app, layout):
     app = open_app(layout=layout)
     page = _open_server(app)
     page.locator('[data-esxi-error-edit]').click()
-    dialog = page.locator('div.fixed', has_text='Edit ESXi Server').last
-    dialog.wait_for(timeout=3000)
+    dialog, save = _edit_dialog(page)
     dialog.locator('input[type="password"]').fill('the-new-password')
     # the server takes it: the next read lists the guests
     app.server.extra[('GET', '/api/vmware/v1/vms')] = (200, [{'vm': 'vm-1', 'name': 'web01',
                                                                'power_state': 'POWERED_ON'}])
-    dialog.locator('button', has_text='Update').click()
+    dialog.locator('button', has_text=save).click()
     assert _wait_for_call(app, ('PUT', '/api/vmware/v1'))
     body = app.server.bodies['/api/vmware/v1'][-1]
     assert body['password'] == 'the-new-password' and body['host'] == 'esx1.lab'
@@ -229,8 +258,7 @@ def test_runtime_the_fixed_server_is_read_again_as_a_whole(open_app, layout):
     app = open_app(layout=layout)
     page = _open_server(app)
     page.locator('[data-esxi-error-edit]').click()
-    dialog = page.locator('div.fixed', has_text='Edit ESXi Server').last
-    dialog.wait_for(timeout=3000)
+    dialog, save = _edit_dialog(page)
     dialog.locator('input[type="password"]').fill('the-new-password')
     for what, rows in (('vms', [{'vm': 'vm-1', 'name': 'web01', 'power_state': 'POWERED_ON'}]),
                        ('hosts', [{'host': 'host-1', 'name': 'esx1.lab'}]),
@@ -238,13 +266,18 @@ def test_runtime_the_fixed_server_is_read_again_as_a_whole(open_app, layout):
                        ('networks', [{'network': 'net-1', 'name': 'VM Network'}]),
                        ('clusters', [])):
         app.server.extra[('GET', f'/api/vmware/v1/{what}')] = (200, rows)
-    dialog.locator('button', has_text='Update').click()
+    dialog.locator('button', has_text=save).click()
     assert _wait_for_call(app, ('PUT', '/api/vmware/v1'))
     page.get_by_text('web01').first.wait_for(timeout=5000)
-    # well before the minute of the hosts and datastores poll
-    page.get_by_text('Hosts: 1').first.wait_for(timeout=3000)
-    page.get_by_text('Datastores: 1').first.wait_for(timeout=3000)
-    page.locator('button', has_text='Networks').first.click()
+    # well before the minute of the hosts and datastores poll; the page of Corporate Redesigned has the
+    # count beside its word, and the networks in its Source tab
+    cr = _cr(page)
+    for kind, word in (('hosts', 'Hosts'), ('datastores', 'Datastores')):
+        page.locator(f'[data-esxi-count="{kind}"]', has_text='1' if cr else f'{word}: 1').first.wait_for(timeout=3000)
+    if cr:
+        page.locator('[data-esxi-tab="source"]').click()
+    else:
+        page.locator('button', has_text='Networks').first.click()
     page.get_by_text('VM Network').first.wait_for(timeout=3000)
     assert _signed_in(app)
     assert not app.errors, app.errors
@@ -284,8 +317,13 @@ def test_runtime_the_failing_server_can_be_removed(open_app, layout):
     page = _open_server(app)
     page.locator('[data-esxi-error="UPSTREAM_AUTH"]').wait_for(timeout=5000)
     app.server.extra[('GET', '/api/vmware')] = (200, [])
-    page.once('dialog', lambda d: d.accept())
-    page.locator('[data-esxi-remove]').click()
+    if _cr(page):
+        # a question of the page, no confirm() of the browser
+        _remove(page).click()
+        page.locator('[data-cr-nc-confirm-go="esxi-remove"]').click()
+    else:
+        page.once('dialog', lambda d: d.accept())
+        _remove(page).click()
     assert _wait_for_call(app, ('DELETE', '/api/vmware/v1'))
     page.wait_for_timeout(800)
     assert page.locator('button', has_text='lab esxi').count() == 0
@@ -333,6 +371,6 @@ def test_runtime_it_speaks_german(open_app):
     panel.wait_for(timeout=5000)
     assert 'Der ESXi-Server hat die gespeicherten Zugangsdaten abgelehnt' in panel.inner_text()
     assert panel.locator('button', has_text='Server bearbeiten').count() == 1
-    assert page.locator('[data-esxi-remove]').get_attribute('title') == 'Server entfernen'
+    assert _remove(page).inner_text().strip() == 'ESXi-Host entfernen'
     _shot(page, 'corporate_esxi_credentials_refused_de.png')
     assert not app.errors, app.errors

@@ -11,6 +11,7 @@ from pegaprox.models.permissions import *
 from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import require_auth, load_users, save_users
+from pegaprox.api.federation import refuse_foreign
 from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117 log-injection): user-input from URL params + request
 # body lands in the four loggers below — wrap with _sl so CRLF can't forge new
@@ -20,9 +21,9 @@ from pegaprox.utils.rbac import (
     get_user_permissions, get_vm_acls, acl_grants_user,
     get_pool_membership_cache, invalidate_pool_cache,
     get_user_effective_role, get_role_permissions_for_user,
-    DEFAULT_TENANT_ID, acts_as_admin,
+    DEFAULT_TENANT_ID, acts_as_admin, get_acting_role,
 )
-from pegaprox.api.helpers import check_cluster_access, safe_error, parse_pve_error, caller_acts_as_admin, find_user_key
+from pegaprox.api.helpers import check_cluster_access, safe_error, parse_pve_error, caller_acts_as_admin, find_user_key, unambiguous_account
 
 bp = Blueprint('static_files', __name__)
 
@@ -396,10 +397,50 @@ def check_pool_permission(cluster_id: str, vmid: int, vm_type: str, required_per
     return required_perm in pool_perms
 
 
-@bp.route('/api/users/<username>/vm-access', methods=['GET'])
+def _vm_access_lister():
+    """caller_sees(cluster_id, vmid) for the VM access list: whether the caller may read that
+    guest's ACL row, as the ACL routes of the cluster answer it (cluster reach, and the guest
+    itself when the caller is confined there; an ESXi server's guest as its gate has it). A
+    global admin sees every row. Each cluster is weighed once. MK Dec 2026 (#635)"""
+    if caller_acts_as_admin():
+        return lambda cluster_id, vmid: True
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import user_vm_access, vmware_vm_access
+    from pegaprox.api.helpers import caller_is_scoped
+    caller = build_authz_user(request.session.get('user', ''), request.session)
+    per_cluster = {}
+
+    def _weigh(cluster_id):
+        try:
+            if cluster_id.startswith('vmware:'):
+                may = vmware_vm_access(caller, cluster_id[len('vmware:'):], 'vmware.vm.view')
+                return lambda vmid: may(str(vmid))
+            if not check_cluster_access(cluster_id)[0]:
+                return None
+            if not caller_is_scoped(caller, cluster_id):
+                return lambda vmid: True
+            may = user_vm_access(caller, cluster_id, 'vm.view')
+            return lambda vmid: str(vmid).lstrip('-').isdigit() and may(int(vmid))
+        except Exception as e:
+            logging.error(f"[VM-ACL] the caller's reach on {cluster_id} did not read: {e}")
+            return None
+
+    def caller_sees(cluster_id, vmid):
+        if cluster_id not in per_cluster:
+            per_cluster[cluster_id] = _weigh(str(cluster_id))
+        weigh = per_cluster[cluster_id]
+        return bool(weigh and weigh(vmid))
+    return caller_sees
+
+
+@bp.route('/api/users/<path:username>/vm-access', methods=['GET'])
 @require_auth(perms=['admin.users'])
+@unambiguous_account
 def get_user_vm_access(username):
-    """Get all VMs a user has explicit access to"""
+    """Get all VMs a user has explicit access to: the VM ACL rows that name the account, a
+    group of it (as its last sign-in stored them) or '*'. Each entry says which by `via`:
+    'user', 'group' (with the row's `groups` that matched) or 'wildcard'. A caller who is no
+    global admin gets the rows of the guests they may look up themselves."""
     users = load_users()
     username = find_user_key(users, username)  # exact key, then lower-cased (#1141)
     if username is None:
@@ -413,24 +454,48 @@ def get_user_vm_access(username):
 
     acls = get_vm_acls()
     access = []
-    
+    # MK Dec 2026 - the rows naming one of the account's directory groups as well. A list
+    # without them because the groups could not be read would say less than the account holds (#635)
+    from pegaprox.utils.rbac import acl_row_groups, acl_group_keys_for
+    try:
+        gkeys = acl_group_keys_for([a for rows in acls.values() for a in (rows or {}).values()],
+                                   username)
+    except Exception as e:
+        logging.error(f"[VM-ACL] directory groups of '{username}' unread: {e}")
+        return jsonify({'error': 'The directory groups of this account could not be read',
+                        'code': 'GROUPS_UNREAD'}), 503
+
+    # MK Dec 2026 - and only the guests the caller could look up themselves. The tenant of the
+    # account was the whole check, and a row on another tenant's cluster naming the account, or
+    # now a group of it, came back with its cluster, guest and rights to a tenant admin. (#635)
+    caller_sees = _vm_access_lister()
+
     for cluster_id, cluster_acls in acls.items():
         for vmid, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
-                access.append({
+            if acl_grants_user(acl, username, gkeys) and caller_sees(cluster_id, vmid):
+                entry = {
                     'cluster_id': cluster_id,
-                    'vmid': int(vmid),
+                    # an ESXi guest's id is no number
+                    'vmid': int(vmid) if str(vmid).lstrip('-').isdigit() else vmid,
                     'permissions': acl.get('permissions', []),
-                    'inherit_role': acl.get('inherit_role', True)
-                })
+                    'inherit_role': acl.get('inherit_role', True),
+                    'via': 'user',
+                }
+                if username not in (acl.get('users') or []):
+                    matched = [g for g in acl_row_groups(acl) if g.strip().lower() in gkeys]
+                    entry['via'] = 'group' if matched else 'wildcard'
+                    if matched:
+                        entry['groups'] = matched
+                access.append(entry)
     
     return jsonify(access)
 
 
 # ==================== PER-TENANT USER PERMISSIONS ====================
 
-@bp.route('/api/users/<username>/permissions', methods=['GET'])
+@bp.route('/api/users/<path:username>/permissions', methods=['GET'])
 @require_auth(perms=['admin.users'])
+@unambiguous_account
 def get_user_perms(username):
     """Get effective permissions for a user"""
     users = load_users()
@@ -534,8 +599,9 @@ def _permission_list(value):
     return None
 
 
-@bp.route('/api/users/<username>/permissions', methods=['PUT'])
+@bp.route('/api/users/<path:username>/permissions', methods=['PUT'])
 @require_auth(perms=['admin.users'])
+@unambiguous_account
 def set_user_perms(username):
     """Set user-specific permissions (global or per-tenant)"""
     global users_db
@@ -545,6 +611,11 @@ def set_user_perms(username):
     
     if username is None:
         return jsonify({'error': 'User not found'}), 404
+    
+    # Federation Phase 2: a mirrored user's permissions are the home's to set
+    denied = refuse_foreign('users', (username,), f'User {username}')
+    if denied:
+        return denied
     
     data = request.json or {}
     tenant_id = data.get('tenant_id')  # if set, update tenant-specific perms
@@ -639,8 +710,9 @@ def set_user_perms(username):
     })
 
 
-@bp.route('/api/users/<username>/tenant-permissions/<tenant_id>', methods=['DELETE'])
+@bp.route('/api/users/<path:username>/tenant-permissions/<tenant_id>', methods=['DELETE'])
 @require_auth(perms=['admin.users'])
+@unambiguous_account
 def remove_user_tenant_perms(username, tenant_id):
     """Remove tenant-specific permissions for a user (revert to global)"""
     global users_db
@@ -649,6 +721,11 @@ def remove_user_tenant_perms(username, tenant_id):
     
     if username is None:
         return jsonify({'error': 'User not found'}), 404
+
+    # Federation Phase 2: a mirrored user's permissions are the home's to change
+    denied = refuse_foreign('users', (username,), f'User {username}')
+    if denied:
+        return denied
 
     # MK Jun 2026 (sec-review): tenant-scoped admins can only touch their own tenant
     if not caller_acts_as_admin():
@@ -680,15 +757,17 @@ def get_my_permissions():
     # the owner's role and the UI offered actions the backend then refused.
     user = build_authz_user(request.session.get('user', ''), request.session)
     tenant_id = request.args.get('tenant_id', user.get('tenant_id', DEFAULT_TENANT_ID))
-    # For an API-token session, report the TOKEN's role everywhere: get_user_effective_role reads
-    # user['role'], which is still the owner's, so hand it a record already floored to the token.
-    scoped = dict(user, role=user.get('effective_role', user.get('role')))
+    # For an API-token session, report the TOKEN's role everywhere. Swapping user['role'] for
+    # the token's was not enough: get_user_effective_role reads the owner's tenant override
+    # first, so a viewer token of an owner with an admin override was told 'admin' here.
+    is_token = bool(user.get('_token_owner_capped'))
 
     return jsonify({
-        'role': scoped.get('role'),
-        'effective_role': get_user_effective_role(scoped, tenant_id),
+        'role': user.get('effective_role', user.get('role')),
+        'effective_role': get_acting_role(user, tenant_id),
         'tenant_id': tenant_id,
-        'tenant_permissions': user.get('tenant_permissions', {}),
+        # the owner's overrides are the owner's, a token does not act with them
+        'tenant_permissions': {} if is_token else user.get('tenant_permissions', {}),
         'permissions': get_user_permissions(user, tenant_id)
     })
 
