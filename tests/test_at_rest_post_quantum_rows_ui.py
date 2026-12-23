@@ -145,12 +145,13 @@ CASES = {
     'plain armv7l': ('en', PLAIN_ARM, [
         (YELLOW, 'Database (pegaprox.db): plain SQLite, not encrypted as a whole '
                  '(sqlcipher3 is not installed on armv7l with Python 3.11.2)'),
-        (YELLOW, 'Sealed fields: 3 value(s) still in the Fernet format (AES-128), the next start seals them with AES-256-GCM'),
+        (YELLOW, 'Sealed fields: 3 value(s) still in the Fernet format (AES-128), the next start tries again to seal them '
+                 'with AES-256-GCM'),
         (YELLOW, 'Sealed fields: 1 value(s) in the Fernet format do not open with the keys of this instance and stay '
                  'as they are: enter them again to seal them with AES-256-GCM'),
         (GREEN, 'Master key: post-quantum grade, 256-bit symmetric (in the config directory)'),
-        (YELLOW, 'Files of older versions: users.enc still in the Fernet format (AES-128), the next start seals them '
-                 'with AES-256-GCM'),
+        (YELLOW, 'Files of older versions: users.enc still in the Fernet format (AES-128), the next start tries again to '
+                 'seal them with AES-256-GCM'),
         (GREY, 'The master key sits in the config directory next to the database, so a copy of that directory holds '
                'both. /etc/pegaprox/secret.key or a systemd credential keeps them apart (docs/SECURITY.md).'),
         (GREY, NOTE)],
@@ -265,17 +266,21 @@ EVERY_KIND = {'cipher': 'AES-256-GCM', 'legacy_left': 1, 'undecryptable': 0, 'pl
 
 @pytest.mark.parametrize('lang,standby,want', [
     ('en', False, [
-        'Sealed fields: 1 value(s) still in the Fernet format (AES-128), the next start seals them with AES-256-GCM',
-        'Sealed fields: 2 value(s) stored in the clear by an older version, the next start seals them with AES-256-GCM',
-        'Sealed fields: 1 place(s) of sealed values could not be read, so what they hold is not known: the log of '
-        'the start says why']),
+        'Sealed fields: 1 value(s) still in the Fernet format (AES-128), the next start tries again to seal them with '
+        'AES-256-GCM',
+        'Sealed fields: 2 value(s) stored in the clear by an older version, the next start tries again to seal them '
+        'with AES-256-GCM',
+        'Sealed fields: 1 place(s) in the database could not be read, so what they hold is not known: the server log '
+        'says why']),
     ('de', True, [
         'Versiegelte Felder: 1 Wert(e) im Fernet-Format (AES-128) in den Tabellen, die dieser Standby für seinen '
-        'Active hält; die nächste Synchronisierung bringt sie mit AES-256-GCM versiegelt',
+        'Active hält; die erste Synchronisierung, nachdem der Active sie versiegelt hat, bringt sie mit AES-256-GCM '
+        'versiegelt',
         'Versiegelte Felder: 2 Wert(e) von einer älteren Version im Klartext in den Tabellen, die dieser Standby für '
-        'seinen Active hält; die nächste Synchronisierung bringt sie mit AES-256-GCM versiegelt',
-        'Versiegelte Felder: 1 Stelle(n) mit versiegelten Werten ließen sich nicht lesen, was dort liegt, ist also '
-        'nicht bekannt: das Log des Starts sagt, warum']),
+        'seinen Active hält; die erste Synchronisierung, nachdem der Active sie versiegelt hat, bringt sie mit '
+        'AES-256-GCM versiegelt',
+        'Versiegelte Felder: 1 Stelle(n) in der Datenbank ließen sich nicht lesen, was dort liegt, ist also nicht '
+        'bekannt: das Server-Log sagt, warum']),
 ])
 def test_runtime_every_kind_of_value_left_has_a_line_of_its_own(chromium, lang, standby, want):
     fields = dict(EVERY_KIND, reason_args=dict(EVERY_KIND['reason_args'], standby=standby))

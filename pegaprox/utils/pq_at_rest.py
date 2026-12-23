@@ -65,6 +65,20 @@ def _fernets(extra=()):
     return out + [f for f in extra if f is not None]
 
 
+def key_file_fernet():
+    """The Fernet of the key file beside the database (what db.py holds as db.fernet), read
+    and never made: for the readers of the legacy files that run without the database. The
+    master key may sit in another tier by now, so its Fernet (_fernets) is not this one.
+    None when there is no such file or it holds no key."""
+    try:
+        from cryptography.fernet import Fernet
+        from pegaprox.core import db as dbmod
+        with open(dbmod.KEY_FILE, 'rb') as fh:
+            return Fernet(fh.read())
+    except Exception:
+        return None
+
+
 def seal_file_bytes(plain: bytes, key=None) -> bytes:
     """`plain` sealed for a legacy file. Raises RuntimeError without a master key."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -176,13 +190,24 @@ def reseal_legacy_files(paths, fernets=()) -> dict:
 
 def _keys_mark(fernets):
     """The keys a file's state depends on besides the file: the master key and the Fernet keys
-    the caller passes, as digests. Another key reads the file again."""
+    the caller passes, as digests. Another key reads the file again. None when a key has no
+    bytes to tell it by (a MultiFernet, another version of cryptography): two such keys would
+    get one mark, so the file is read each time instead."""
     def digest(b):
-        return hashlib.sha256(b).hexdigest()[:16] if isinstance(b, (bytes, bytearray)) else None
+        return hashlib.sha256(b).hexdigest()[:16]
+    keys = []
+    for f in fernets or ():
+        if f is None:
+            continue
+        sk, ek = getattr(f, '_signing_key', None), getattr(f, '_encryption_key', None)
+        if not isinstance(sk, (bytes, bytearray)) or not isinstance(ek, (bytes, bytearray)):
+            return None
+        keys.append(digest(bytes(sk) + bytes(ek)))
     mk = _master()
-    return (digest(mk.key_raw) if mk is not None else None,
-            tuple(digest(getattr(f, '_signing_key', b'') + getattr(f, '_encryption_key', b''))
-                  for f in fernets or () if f is not None))
+    raw = getattr(mk, 'key_raw', None) if mk is not None else None
+    if mk is not None and not isinstance(raw, (bytes, bytearray)):
+        return None
+    return (digest(bytes(raw)) if raw is not None else None, tuple(keys))
 
 
 def _file_state(path, fernets):
@@ -190,8 +215,9 @@ def _file_state(path, fernets):
         st = os.stat(path)
     except OSError:
         return None
-    mark = (path, st.st_mtime_ns, st.st_size, _keys_mark(fernets))
-    state = _FILE_STATES.get(mark)
+    keys = _keys_mark(fernets)
+    mark = None if keys is None else (path, st.st_mtime_ns, st.st_size, keys)
+    state = _FILE_STATES.get(mark) if mark is not None else None
     if state is None:
         try:
             with open(path, 'rb') as fh:
@@ -203,9 +229,10 @@ def _file_state(path, fernets):
             state = 'sealed' if blob.startswith(FILE_MAGIC) else 'fernet'
         except ValueError:
             state = 'undecryptable'
-        if len(_FILE_STATES) > 64:
-            _FILE_STATES.clear()
-        _FILE_STATES[mark] = state
+        if mark is not None:
+            if len(_FILE_STATES) > 64:
+                _FILE_STATES.clear()
+            _FILE_STATES[mark] = state
     return state
 
 

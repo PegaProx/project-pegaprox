@@ -98,9 +98,9 @@ def _load_config_legacy():
     # AES-256-GCM once a start has sealed it again, the old Fernet seal before
     if os.path.exists(CONFIG_FILE_ENCRYPTED):
         try:
-            from pegaprox.utils.pq_at_rest import open_legacy_file
+            from pegaprox.utils.pq_at_rest import open_legacy_file, key_file_fernet
             # the key file's Fernet too, as db.py passes it: the master key may sit elsewhere now
-            config = json.loads(open_legacy_file(CONFIG_FILE_ENCRYPTED, (get_fernet(),)).decode('utf-8'))
+            config = json.loads(open_legacy_file(CONFIG_FILE_ENCRYPTED, (key_file_fernet(),)).decode('utf-8'))
             if config:
                 logging.info(f"✓ Loaded {len(config)} clusters from legacy encrypted file")
                 return config

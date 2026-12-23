@@ -3901,7 +3901,7 @@ class PegaProxDB:
             self._legacy_counted = None
         conn = self.conn
         cur = conn.cursor()
-        held = set()
+        held, local_setting = set(), None
         try:
             from pegaprox.core import ha
             # at a start this runs before main() reads the HA state (check_markers_at_boot):
@@ -3915,9 +3915,20 @@ class PegaProxDB:
                         ha._state = None
             if standby:
                 held, out['standby'] = set(ha.SYNC_TABLES), True
+                local_setting = ha._is_local_setting
         except Exception as e:
             logging.warning(f"[AT-REST] the HA role cannot be read ({e}), nothing is written")
             write = False
+
+        def holds(table, key=None):
+            # MK Dec 2026 - a table a standby keeps for its active is the active's to seal. The
+            # settings that describe this host (acme_* among them) are the standby's own: the
+            # sync never replaces them, so no sync brings them sealed either
+            if table not in held:
+                return False
+            return not (table == 'server_settings' and local_setting is not None
+                        and isinstance(key, str) and local_setting(key))
+
         # a transaction of the caller is not ours to commit
         if write and conn.in_transaction:
             logging.warning("[AT-REST] a transaction is open on this connection: nothing is sealed "
@@ -3993,7 +4004,7 @@ class PegaProxDB:
                 except (TypeError, ValueError):
                     value, encoded = raw, False
                 opened, bad = [], []
-                seal = write and table not in held
+                seal = write and not holds(table, key)
                 new_value = self._reseal_tree(value, opened, bad, seal)
                 if bad:
                     note(label, 'undecryptable', len(bad))
@@ -4030,7 +4041,7 @@ class PegaProxDB:
                 if not isinstance(value, str) or not value or value == '********' \
                         or value.startswith(('aes256:', 'fedk1:', self._FERNET_PREFIX)):
                     continue
-                if not write or 'server_settings' in held:
+                if not write or holds('server_settings', key):
                     note(label, 'plaintext_left')
                     continue
                 new = self._encrypt(value)

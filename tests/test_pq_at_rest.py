@@ -617,11 +617,14 @@ def test_a_standby_counts_the_shared_rows_writes_none_and_still_reads_them(legac
     # the shared tables are the active's: untouched, and they read as before
     assert _col(db, 'users', 'totp_secret_encrypted', 'username', 'alice') == token
     assert _everything(db) == EXPECTED
-    # a table of its own is sealed again
+    # a table of its own is sealed again, and the settings of its own host (acme_*), which
+    # the sync never replaces
     assert db.conn.execute('SELECT secret_encrypted FROM later_vault').fetchone()[0].startswith('aes256:')
+    for key in ('acme_dns_rfc2136_secret', 'acme_dns_cloudflare_token'):
+        assert json.loads(_setting_raw(db, key)).startswith('aes256:'), key
     fields = pq_at_rest.at_rest_status(db)['fields']
     assert fields['reason_code'] == 'legacy_left_standby'
-    assert fields['legacy_left'] == 25 and fields['reason_args']['standby'] is True
+    assert fields['legacy_left'] == 23 and fields['reason_args']['standby'] is True
 
 
 def test_once_it_leads_the_next_start_seals_them(legacy, standby):
@@ -1107,6 +1110,31 @@ def test_a_standby_counts_a_clear_secret_setting_and_writes_none(clear_settings,
     assert json.loads(_setting_raw(clear_settings, 'smtp_password')) == 'mail-pw'
 
 
+def test_a_standby_seals_the_settings_of_its_own_host_and_leaves_the_actives(clear_settings, standby):
+    """The acme_* settings describe the host (ha.LOCAL_SETTING_PREFIXES): the sync keeps a
+    standby's own and never brings the active's, so a standby that left them as they are
+    kept them in the clear for good. It seals those itself; the replicated ones stay the
+    active's, counted."""
+    db = clear_settings
+    _raw_setting(db, 'acme_dns_cloudflare_token', json.dumps('cf-token'))
+    _raw_setting(db, 'acme_dns_rfc2136_secret', json.dumps(db.fernet.encrypt(b'tsig-secret').decode()))
+    _raw_setting(db, 'oidc_client_secret', json.dumps(db.fernet.encrypt(b'oidc-secret').decode()))
+    standby('standby')
+
+    got = db.reseal_legacy_values()
+
+    for key, plain in (('acme_dns_cloudflare_token', 'cf-token'), ('acme_dns_rfc2136_secret', 'tsig-secret')):
+        assert json.loads(_setting_raw(db, key)).startswith('aes256:'), key
+        assert db._decrypt(db.get_server_setting(key)) == plain
+        assert not any(got['where'].get(f'server_settings.{key}', {}).values()), got['where']
+    # the active's rows: as they were, and counted
+    assert json.loads(_setting_raw(db, 'smtp_password')) == 'mail-pw'
+    assert json.loads(_setting_raw(db, 'oidc_client_secret')).startswith('gAAAA')
+    assert got['where']['server_settings.smtp_password']['plaintext_left'] == 1
+    assert got['where']['server_settings.oidc_client_secret']['legacy_left'] == 1
+    assert got['standby'] is True
+
+
 def test_a_place_that_cannot_be_read_is_not_counted_as_sealed(db, monkeypatch):
     real = db._sealed_columns
     monkeypatch.setattr(db, '_sealed_columns', lambda cur: list(real(cur)) + [('ghost', 'x_encrypted')])
@@ -1135,17 +1163,57 @@ def test_the_file_state_follows_another_master_key(db, files, monkeypatch):
     assert pq_at_rest._file_state(p, (db.fernet,)) == 'undecryptable'
 
 
-def test_the_old_readers_take_the_key_file_beside_another_master_key(db, files, monkeypatch):
-    """config.py and audit.py read the legacy files with the key file's Fernet as db.py does,
-    so a master key that moved to another tier does not leave a file sealed with it unread."""
-    from pegaprox.core import config as cfgmod
-    from pegaprox.utils import audit as auditmod
-    raw = os.urandom(32)
+def _another_master_key():
     import base64
+    raw = os.urandom(32)
     other = keystore.MasterKey.__new__(keystore.MasterKey)
     object.__setattr__(other, 'key_raw', raw)
     object.__setattr__(other, 'key_b64', base64.urlsafe_b64encode(raw))
-    monkeypatch.setattr(pq_at_rest, '_master', lambda: other)
+    return other
+
+
+def test_the_old_readers_take_the_key_file_beside_another_master_key(db, files, monkeypatch):
+    """config.py and audit.py read the legacy files with the key file's Fernet as db.py does
+    (db.fernet), so a master key that moved to another tier does not leave a file sealed with
+    the key file unread. The key moves for every reader of it, the key store included:
+    get_fernet() resolves through load_master_key, and with only that patched in pq_at_rest a
+    reader passing get_fernet() still opened the files with the key that had moved."""
+    from pegaprox.core import config as cfgmod
+    from pegaprox.utils import audit as auditmod
+    for name in ('clusters.enc', 'audit.log.enc'):
+        with open(files[name], 'wb') as fh:
+            fh.write(db.fernet.encrypt(json.dumps(LEGACY_FILES[name]).encode()))
+    other = _another_master_key()
+    monkeypatch.setattr(keystore, 'load_master_key', lambda *a, **kw: other)
+    monkeypatch.setattr(keystore, 'peek_master_key', lambda *a, **kw: other)
+    pq_at_rest._FILE_STATES.clear()
+    # the master key is not the key file's any more
+    assert cfgmod.get_fernet()._signing_key != db.fernet._signing_key
+    assert pq_at_rest._master() is other
 
     assert cfgmod._load_config_legacy() == LEGACY_FILES['clusters.enc']
     assert auditmod._load_audit_log_legacy() == len(LEGACY_FILES['audit.log.enc'])
+
+
+def test_the_key_file_is_read_and_never_made(db, monkeypatch, tmp_path):
+    monkeypatch.setattr(dbmod, 'KEY_FILE', str(tmp_path / 'none' / '.pegaprox.key'))
+    assert pq_at_rest.key_file_fernet() is None
+    assert not os.path.exists(dbmod.KEY_FILE)
+
+
+def test_keys_that_cannot_be_told_apart_are_read_each_time(db, files):
+    """A key without the bytes _keys_mark digests (a MultiFernet, another version of
+    cryptography) bypasses the cache. With one mark for all of them, the state read with the
+    key that opens the file was handed out for another that does not."""
+    from cryptography.fernet import Fernet, MultiFernet
+    p = files['clusters.enc']
+    own = Fernet(Fernet.generate_key())
+    with open(p, 'wb') as fh:
+        fh.write(own.encrypt(b'{}'))
+    pq_at_rest._FILE_STATES.clear()
+
+    assert pq_at_rest._file_state(p, (MultiFernet([own]),)) == 'fernet'
+    assert pq_at_rest._file_state(p, (MultiFernet([Fernet(Fernet.generate_key())]),)) == 'undecryptable'
+    # keys it can tell apart are still cached
+    assert pq_at_rest._file_state(p, (own,)) == 'fernet'
+    assert len(pq_at_rest._FILE_STATES) == 1

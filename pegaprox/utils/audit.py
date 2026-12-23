@@ -42,9 +42,9 @@ def _load_audit_log_legacy():
     # MK Dec 2026 - AES-256-GCM once a start has sealed it again, the old Fernet seal before
     if os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
         try:
-            from pegaprox.utils.pq_at_rest import open_legacy_file
-            from pegaprox.core.config import get_fernet
-            n = len(json.loads(open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED, (get_fernet(),)).decode('utf-8')))
+            from pegaprox.utils.pq_at_rest import open_legacy_file, key_file_fernet
+            # the key file's Fernet, as db.py passes it: the master key may sit elsewhere now
+            n = len(json.loads(open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED, (key_file_fernet(),)).decode('utf-8')))
             logging.info(f"Loaded {n} audit entries from legacy encrypted file")
             return n
         except:
