@@ -31,6 +31,7 @@
     "docs/ha-witness.md",
     "docs/history-retention.md",
     "docs/multi-cluster-evpn.md",
+    "docs/node-endpoints.md",
     "docs/ocfs2.md",
     "docs/openapi.json",
     "docs/openapi.md",
