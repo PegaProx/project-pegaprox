@@ -1187,33 +1187,50 @@ def test_the_old_readers_take_the_key_file_beside_another_master_key(db, files, 
     monkeypatch.setattr(keystore, 'load_master_key', lambda *a, **kw: other)
     monkeypatch.setattr(keystore, 'peek_master_key', lambda *a, **kw: other)
     pq_at_rest._FILE_STATES.clear()
-    # the master key is not the key file's any more
-    assert cfgmod.get_fernet()._signing_key != db.fernet._signing_key
+    # the master key is not the key file's any more: what it seals the key file does not open
+    from cryptography.fernet import InvalidToken
+    with pytest.raises(InvalidToken):
+        db.fernet.decrypt(cfgmod.get_fernet().encrypt(b'x'))
     assert pq_at_rest._master() is other
 
     assert cfgmod._load_config_legacy() == LEGACY_FILES['clusters.enc']
     assert auditmod._load_audit_log_legacy() == len(LEGACY_FILES['audit.log.enc'])
 
 
-def test_the_key_file_is_read_and_never_made(db, monkeypatch, tmp_path):
+def test_the_key_file_is_read_and_never_made(monkeypatch, tmp_path):
+    # without the db fixture: it restores KEY_FILE at its teardown, and this patch, undone
+    # after it, put the path of a removed directory back for every test after it
     monkeypatch.setattr(dbmod, 'KEY_FILE', str(tmp_path / 'none' / '.pegaprox.key'))
     assert pq_at_rest.key_file_fernet() is None
     assert not os.path.exists(dbmod.KEY_FILE)
 
 
-def test_keys_that_cannot_be_told_apart_are_read_each_time(db, files):
-    """A key without the bytes _keys_mark digests (a MultiFernet, another version of
-    cryptography) bypasses the cache. With one mark for all of them, the state read with the
-    key that opens the file was handed out for another that does not."""
+class _OnlyDecrypt:
+    """A key as cryptography 51 hands it out: it decrypts, its bytes are not to be read."""
+    def __init__(self, f):
+        self._f = f
+
+    def decrypt(self, token):
+        return self._f.decrypt(token)
+
+
+def test_keys_whose_bytes_cannot_be_read_are_told_by_the_object(db, files):
+    """cryptography 51 keeps a Fernet's key in Rust, and a MultiFernet has none of its own: with
+    b'' for each, every such key got one mark, and the state read with the key that opens the
+    file was handed out for another that does not. They are told by the object now, and the
+    same object (db.fernet at each status read) still finds its entry."""
     from cryptography.fernet import Fernet, MultiFernet
     p = files['clusters.enc']
     own = Fernet(Fernet.generate_key())
     with open(p, 'wb') as fh:
         fh.write(own.encrypt(b'{}'))
     pq_at_rest._FILE_STATES.clear()
+    opens, other = _OnlyDecrypt(own), MultiFernet([Fernet(Fernet.generate_key())])
 
-    assert pq_at_rest._file_state(p, (MultiFernet([own]),)) == 'fernet'
-    assert pq_at_rest._file_state(p, (MultiFernet([Fernet(Fernet.generate_key())]),)) == 'undecryptable'
-    # keys it can tell apart are still cached
+    assert pq_at_rest._file_state(p, (opens,)) == 'fernet'
+    assert pq_at_rest._file_state(p, (other,)) == 'undecryptable'
+    assert pq_at_rest._file_state(p, (opens,)) == 'fernet'
+    assert len(pq_at_rest._FILE_STATES) == 2
+    # keys whose bytes it reads are digested as before
     assert pq_at_rest._file_state(p, (own,)) == 'fernet'
-    assert len(pq_at_rest._FILE_STATES) == 1
+    assert len(pq_at_rest._FILE_STATES) == 3

@@ -188,11 +188,28 @@ def reseal_legacy_files(paths, fernets=()) -> dict:
     return out
 
 
+class _ByIdentity:
+    """A key told by the object itself: equal only to itself, and held by the mark, so its id
+    is not given to another object while the entry lives."""
+    __slots__ = ('obj',)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __hash__(self):
+        return id(self.obj)
+
+    def __eq__(self, other):
+        return isinstance(other, _ByIdentity) and other.obj is self.obj
+
+
 def _keys_mark(fernets):
     """The keys a file's state depends on besides the file: the master key and the Fernet keys
-    the caller passes, as digests. Another key reads the file again. None when a key has no
-    bytes to tell it by (a MultiFernet, another version of cryptography): two such keys would
-    get one mark, so the file is read each time instead."""
+    the caller passes, as digests. Another key reads the file again. A key whose bytes cannot
+    be read (cryptography 51 keeps them in Rust, a MultiFernet) is told by the object: with
+    b'' for each, all of them shared one mark. Another object of the same key reads the file
+    again, db.fernet is the same object at each status read. None when the master key has
+    no bytes to tell it by: the file is read each time then."""
     def digest(b):
         return hashlib.sha256(b).hexdigest()[:16]
     keys = []
@@ -200,9 +217,10 @@ def _keys_mark(fernets):
         if f is None:
             continue
         sk, ek = getattr(f, '_signing_key', None), getattr(f, '_encryption_key', None)
-        if not isinstance(sk, (bytes, bytearray)) or not isinstance(ek, (bytes, bytearray)):
-            return None
-        keys.append(digest(bytes(sk) + bytes(ek)))
+        if isinstance(sk, (bytes, bytearray)) and isinstance(ek, (bytes, bytearray)):
+            keys.append(digest(bytes(sk) + bytes(ek)))
+        else:
+            keys.append(_ByIdentity(f))
     mk = _master()
     raw = getattr(mk, 'key_raw', None) if mk is not None else None
     if mk is not None and not isinstance(raw, (bytes, bytearray)):
