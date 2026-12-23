@@ -8571,13 +8571,13 @@
                                         </div>
                                         <p className="text-xs text-gray-500">{oidcConfig.oidc_provider === 'entra' ? 'Map Entra groups to PegaProx roles. Use group Object IDs (Azure Portal ↑ Groups ↑ Overview).' : 'Map provider groups to PegaProx roles (including custom roles).'}</p>
                                         <div className="space-y-1.5">
-                                            <label className="block text-sm text-gray-400">{t('oidcGroupsClaim')}</label>
-                                            <input type="text" data-oidc="groups-claim"
+                                            <label htmlFor="oidc-groups-claim" className="block text-sm text-gray-400">{t('oidcGroupsClaim')}</label>
+                                            <input type="text" id="oidc-groups-claim" data-oidc="groups-claim" aria-describedby="oidc-groups-claim-hint"
                                                 value={oidcConfig.oidc_groups_claim || ''}
                                                 onChange={e => setOidcConfig(prev => ({...prev, oidc_groups_claim: e.target.value}))}
                                                 placeholder="groups"
                                                 className="w-full bg-proxmox-darker border border-proxmox-border rounded p-2 text-sm font-mono text-white" />
-                                            <p className="text-[11px] text-gray-500 leading-snug">
+                                            <p id="oidc-groups-claim-hint" className="text-[11px] text-gray-500 leading-snug">
                                                 {t('oidcGroupsClaimHint')}
                                             </p>
                                         </div>
