@@ -156,7 +156,7 @@ def _xcpng_to_pve(monkeypatch, how):
     monkeypatch.setattr(xhm, '_resolve_pve_node_ip', lambda m, n: '10.0.0.9')
     monkeypatch.setattr(xhm, '_next_pve_vmid', lambda m: 900)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **kw: node)
-    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h: 'pw')
+    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h, node=None: 'pw')
     monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     exports = []
 
@@ -294,7 +294,7 @@ def _pve_to_xcpng(monkeypatch, how):
     monkeypatch.setattr(xhm, '_pve_node_exec',
                         lambda m, n, cmd, timeout=600, **kw: (0, f"/dev/pve/{cmd.rsplit(':', 1)[1]}\n", ''))
     monkeypatch.setattr(xhm, '_resolve_pve_node_ip', lambda m, n: '10.0.0.9')
-    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h: 'pw')
+    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h, node=None: 'pw')
     shell = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (
         MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')), close=lambda: None)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: shell)

@@ -16,6 +16,7 @@ from datetime import datetime
 
 from pegaprox.globals import cluster_managers, _xhm_migrations
 from pegaprox.core import ha_transport
+from pegaprox.models.tasks import ssh_port_of
 from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, is_ipv6_literal, node_login
 from pegaprox.utils.sanitization import validate_ssh_user, scrub_session_id
 from pegaprox.utils.realtime import broadcast_sse
@@ -818,10 +819,7 @@ def _run_xcpng_to_pve(task):
                                    + _volumes_left(task, imported_volumes))
                     return
 
-                pve_user = node_login(tgt_mgr.config)
-                pve_pass = ssh_password_to(tgt_mgr, pve_host)
-                pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-                pve_port = int(getattr(tgt_mgr.config, 'ssh_port', 22))
+                pve_user, pve_pass, pve_key, pve_port = _pve_login(tgt_mgr, pve_host, task.target_node)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1372,10 +1370,7 @@ def _run_pve_to_xcpng(task):
             try:
                 # read per disk, before the export starts: no session of an earlier disk
                 session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
-                pve_user = node_login(src_mgr.config)
-                pve_pass = ssh_password_to(src_mgr, pve_host)
-                pve_key = getattr(src_mgr.config, 'ssh_key', '')
-                pve_port = int(getattr(src_mgr.config, 'ssh_port', 22))
+                pve_user, pve_pass, pve_key, pve_port = _pve_login(src_mgr, pve_host, task.source_node)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1780,11 +1775,29 @@ def _next_pve_vmid(pve_mgr):
     return None
 
 
+def _pve_login(pve_mgr, host, node):
+    """(user, password, key, port) a migration leg logs in to the Proxmox VE node `node`
+    at `host` with. One place for the three legs: the password and the port are picked
+    for the same node at the same address, and behind one forward for several nodes the
+    port is what names the node."""
+    cfg = pve_mgr.config
+    return (node_login(cfg), ssh_password_to(pve_mgr, host, node),
+            getattr(cfg, 'ssh_key', ''), ssh_port_of(cfg, node, host))
+
+
 def _resolve_pve_node_ip(pve_mgr, node_name):
     """Get the SSH-reachable IP of a Proxmox node. Tries API, then cluster host.
     Always the plain address, never '[addr]': it goes to paramiko and the host-key pin."""
     # the node's own addresses go into the manager's address book, for its password (#1136)
     from pegaprox.core import node_creds
+    # an address node_endpoints gives the node goes first, and into no address book: one
+    # forward can stand for several nodes (manager.node_for_address). For a node of the
+    # cluster only, the name comes with the request: the entry of a node that left
+    # would get this cluster's login
+    in_map = getattr(pve_mgr, 'configured_host', None)
+    configured = in_map(node_name) if callable(in_map) else None
+    if configured:
+        return configured
     try:
         nr = pve_mgr._api_get(
             f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{node_name}/network")
@@ -2488,10 +2501,7 @@ def _run_esxi_to_pve(task):
         if not validate_ssh_user(esxi_user):
             task.set_phase('failed', 'The SSH user of the ESXi source is not a valid user name')
             return
-        pve_user = node_login(tgt_mgr.config)
-        pve_pass = ssh_password_to(tgt_mgr, pve_host)
-        pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-        pve_port = int(getattr(tgt_mgr.config, 'ssh_port', 22))
+        pve_user, pve_pass, pve_key, pve_port = _pve_login(tgt_mgr, pve_host, task.target_node)
 
         imported_volumes = []
         mount_base = f"{task.scratch}/mnt"

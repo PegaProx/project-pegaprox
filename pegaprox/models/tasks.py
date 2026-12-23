@@ -4,6 +4,7 @@ PegaProx Task Models - Layer 0
 No pegaprox imports allowed.
 """
 
+import ipaddress
 import math
 from datetime import datetime
 
@@ -25,6 +26,166 @@ def balancer_cooldown(value):
     except (TypeError, ValueError):
         return BALANCER_COOLDOWN_DEFAULT
     return min(max(secs, BALANCER_COOLDOWN_MIN), BALANCER_COOLDOWN_MAX)
+
+
+def endpoint_port(value):
+    """A port as a plain int inside 1..65535, or None when it is unset or unusable."""
+    # bool is an int in Python and True would become port 1. A fractional number is not
+    # a port either, and int() would quietly make 2201.5 into 2201.
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    if port != value and str(value).strip() != str(port):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def endpoint_host(value):
+    """An address as a bare host, or None.
+
+    Only the shape is judged here, not whether it resolves. A scheme, a path or a
+    port glued to the address are all rejected rather than cleaned up: an endpoint
+    is dialled by several call paths that each build their own URL, and one of them
+    would end up with "https://host:2201:8006".
+    """
+    if not isinstance(value, str):
+        return None
+    host = value.strip().strip("[]")
+    if not host or len(host) > 255:
+        return None
+    if any(c in host for c in " \t/\\@?#"):
+        return None
+    # "host:2201" is a host and a port, and the port has its own field. One colon is
+    # that; an IPv6 address has at least two and keeps them.
+    if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
+        return None
+    return host
+
+
+def normalize_node_endpoints(raw):
+    """{node: {host, ssh_port, api_port}} with everything unusable dropped.
+
+    An entry that overrides nothing is dropped too, so the stored map only ever holds
+    nodes that actually deviate. Never raises: a malformed map costs the override, not
+    the cluster.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    endpoints = {}
+    for node, spec in raw.items():
+        if not isinstance(node, str) or not node.strip():
+            continue
+        if not isinstance(spec, dict):
+            continue
+        entry = {}
+        host = endpoint_host(spec.get("host"))
+        if host:
+            entry["host"] = host
+        for key in ("ssh_port", "api_port"):
+            port = endpoint_port(spec.get(key))
+            if port is not None:
+                entry[key] = port
+        if entry:
+            endpoints[node.strip()] = entry
+    return endpoints
+
+
+def node_endpoint_of(config, node_name) -> dict:
+    """What a cluster overrides for one node: {host?, ssh_port?, api_port?}.
+
+    Empty for every node of an ordinary cluster, which is all of them until an operator
+    fills the map in, so the lookup stays off the hot paths by being a dict miss rather
+    than a probe. The name as the cluster spells it: which entry a node gets decides
+    where the credential goes, so no second spelling of the name reaches an entry.
+    """
+    if not node_name or not isinstance(node_name, str):
+        return {}
+    entry = (getattr(config, 'node_endpoints', None) or {}).get(node_name)
+    return entry if isinstance(entry, dict) else {}
+
+
+def same_host(a, b):
+    """Whether two spellings of an address are the same one: case, URL brackets, the
+    trailing dot of a name and the spellings of one IP literal (2001:db8::10 and
+    2001:DB8:0::10) aside. A miss here dials the node's address on the cluster's port,
+    which behind a forward is another listener."""
+    def norm(h):
+        h = str(h or '').strip()
+        if h.startswith('[') and h.endswith(']'):
+            h = h[1:-1]
+        try:
+            return ipaddress.ip_address(h).compressed
+        except ValueError:
+            return h.rstrip('.').lower()
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _cluster_port(config, kind):
+    default = 22 if kind == 'ssh_port' else 8006
+    try:
+        port = int(getattr(config, kind, default) or default)
+    except (TypeError, ValueError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
+def _port_of(config, node_name, host, kind):
+    entry = node_endpoint_of(config, node_name)
+    # judged as the save judges it: a map can reach the config without passing
+    # normalize_node_endpoints, and int() made True into port 1 and 70000 into a port
+    port = endpoint_port(entry.get(kind))
+    if port and host and entry.get('host') and not same_host(host, entry['host']):
+        port = None
+    return port or _cluster_port(config, kind)
+
+
+def ssh_port_of(config, node_name=None, host=None) -> int:
+    """The SSH port to dial one node at, its own or the cluster's.
+
+    `host` is the address about to be dialled. A node whose entry names a host has its
+    own port only there: at another address of it (the one it reports, a transfer
+    address) it answers on the cluster's port."""
+    return _port_of(config, node_name, host, 'ssh_port')
+
+
+def api_port_of(config, node_name=None, host=None) -> int:
+    """The API port to dial one node at, its own or the cluster's. `host` as for
+    ssh_port_of: an entry's port goes with the entry's address only."""
+    return _port_of(config, node_name, host, 'api_port')
+
+
+def is_endpoint_host(config, host) -> bool:
+    """Whether node_endpoints names `host` as the address of a node. Such an address can
+    stand in front of several nodes, one port each, so the address alone names none."""
+    return bool(host) and any(isinstance(e, dict) and same_host(host, e.get('host'))
+                              for e in (getattr(config, 'node_endpoints', None) or {}).values())
+
+
+def endpoint_nodes_at(config, host, port, kind='ssh_port') -> set:
+    """The nodes whose entry names `host` as their address and answer there on `port`
+    (their own `kind` port, the cluster's where the entry has none)."""
+    if not host:
+        return set()
+    return {n for n, e in (getattr(config, 'node_endpoints', None) or {}).items()
+            if isinstance(e, dict) and same_host(host, e.get('host'))
+            and _port_of(config, n, host, kind) == port}
+
+
+def endpoint_fails_over(config, node_name) -> bool:
+    """Whether the address an entry gives `node_name` may stand in for the cluster host.
+
+    After a failover every leg that dials the connected host takes the cluster's ports
+    with it (the API, the console tunnel, the SSH fallbacks of Ceph, HA and the storage
+    rescan). An entry where either port differs from the cluster's has another listener
+    behind the cluster's port at that address, the forward's own sshd for one, so it
+    stays a node address and never becomes the cluster's."""
+    entry = node_endpoint_of(config, node_name)
+    host = entry.get('host')
+    return bool(host) and all(_port_of(config, node_name, host, k) == _cluster_port(config, k)
+                              for k in ('ssh_port', 'api_port'))
 
 
 # MK: the score above which a node trends to overload. A row from before the
@@ -205,6 +366,11 @@ class PegaProxConfig:
                 self.api_port = 8006
         except (TypeError, ValueError):
             self.api_port = 8006
+        # A node is normally reached at the address it reports for itself and at the
+        # cluster's ssh_port/api_port. Where that is not true -- a NAT forward per node
+        # in front of one public address, a node behind its own firewall -- the node
+        # gets an entry here and that entry wins over discovery for it.
+        self.node_endpoints = normalize_node_endpoints(cluster_data.get('node_endpoints', {}))
         self.ha_settings = cluster_data.get('ha_settings', {})
         self.excluded_nodes = cluster_data.get('excluded_nodes', [])
         self.smbios_autoconfig = cluster_data.get('smbios_autoconfig', {})

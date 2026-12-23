@@ -67,7 +67,7 @@ def copied(db, monkeypatch):
         return (0, hit[0] + '\n', '') if hit else (1, '', 'no such volume')
     monkeypatch.setattr(xhm, '_pve_node_exec', node_exec)
     monkeypatch.setattr(xhm, '_resolve_pve_node_ip', lambda m, n: '10.0.0.9')
-    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h: 'pw')
+    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h, node=None: 'pw')
     shell = types.SimpleNamespace(
         exec_command=lambda cmd, timeout=None: node.append(cmd) or (
             MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')),

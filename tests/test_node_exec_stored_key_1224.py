@@ -178,6 +178,27 @@ def test_the_configured_ssh_user_is_the_login_for_the_key_too(monkeypatch):
     assert m.connects[0][1]['login'] == 'pegaprox'
 
 
+def test_the_password_leg_dials_the_port_of_the_node_too(monkeypatch):
+    """Behind a per-node forward the node's address is the forward's, and its port 22 is
+    not the node: the password must go to the node's own port."""
+    seen = []
+    monkeypatch.setattr(ssh_mod, '_ssh_exec', lambda host, user, pw, cmd, **k: seen.append(k.get('port')) or (0, 'ok', ''))
+    m = _Mgr(answers=['auth'], pass_='pw', user='root@pam', ssh_key='')
+    m.config.ssh_port = 22
+    m.config.node_endpoints = {'pve2': {'ssh_port': 2202}}
+    ssh_mod._pve_node_exec(m, 'pve2', 'true')
+    assert seen == [2202]
+
+
+def test_the_key_leg_names_the_node_so_a_port_of_its_own_is_dialled(monkeypatch):
+    """node_endpoints: several nodes can sit behind one address on different ports, so
+    _ssh_connect needs the node name to pick the port."""
+    _no_password_leg(monkeypatch)
+    m = _Mgr(answers=[_Client(out=b'ok')])
+    ssh_mod._pve_node_exec(m, 'pve2', 'true')
+    assert m.connects[0][1]['node'] == 'pve2'
+
+
 def test_the_exit_status_and_stderr_come_back_as_the_node_said_them(monkeypatch):
     _no_password_leg(monkeypatch)
     m = _Mgr(answers=[_Client(out=b'', err=b'pvesm: storage does not exist\n', rc=2)])
@@ -698,7 +719,11 @@ def test_a_name_the_cluster_does_not_list_gets_neither_key_nor_password(db, monk
     seen = []
     _fake_paramiko(monkeypatch, seen, refuse=bool(cfg))
     m = _listing_manager({'pve1': {'node': 'pve1'}}, **cfg)
-    assert m._get_node_ip(EVIL) == EVIL, 'the lookup no longer resolves it, the test proves nothing'
+    # The lookup's DNS step asks for listed names only now, so it gives EVIL nothing. The
+    # exec path has to refuse the name on its own all the same: let the lookup answer it.
+    assert m._get_node_ip(EVIL) is None
+    real = m._get_node_ip
+    monkeypatch.setattr(m, '_get_node_ip', lambda n: EVIL if n == EVIL else real(n))
     ssh_mod._node_ip_cache.clear()
     rc, out, err = ssh_mod._pve_node_exec(m, EVIL, 'echo screendump /tmp/x | qm monitor 101')
     assert rc == 1 and 'not a node of this cluster' in err, err

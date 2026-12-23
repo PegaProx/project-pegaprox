@@ -16,7 +16,9 @@ from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
 from pegaprox.models.tasks import (PegaProxConfig, balancer_cooldown, BALANCER_COOLDOWN_MIN,
-                                   BALANCER_COOLDOWN_MAX, PREDICTIVE_THRESHOLD_DEFAULT)
+                                   BALANCER_COOLDOWN_MAX, PREDICTIVE_THRESHOLD_DEFAULT,
+                                   normalize_node_endpoints, endpoint_host, endpoint_port,
+                                   endpoint_fails_over, same_host)
 from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.core.cache import StorageDataCache
@@ -176,6 +178,9 @@ def get_clusters():
                 'ha_enabled': mgr.config.ha_enabled,
                 'fallback_hosts': mgr.config.fallback_hosts,
                 'excluded_nodes': getattr(mgr.config, 'excluded_nodes', []),
+                'node_endpoints': getattr(mgr.config, 'node_endpoints', {}) or {},
+                'ssh_port': getattr(mgr.config, 'ssh_port', 22) or 22,
+                'api_port': getattr(mgr.config, 'api_port', 8006) or 8006,
                 'current_host': getattr(mgr, '_original_host', None) or getattr(mgr, 'current_host', None),
                 'last_run': mgr.last_run.isoformat() if mgr.last_run else None,
                 'api_token_active': bool(getattr(mgr, '_using_api_token', False)),
@@ -369,6 +374,9 @@ def add_cluster():
     _sfx_err = _node_ui_suffix_error(data)
     if _sfx_err:
         return _sfx_err
+    _ne_err = _node_endpoints_error(data)
+    if _ne_err:
+        return _ne_err
 
     for key in _NOT_FROM_THE_BODY:
         data.pop(key, None)
@@ -1258,6 +1266,9 @@ def reconfigure_cluster(cluster_id):
     if _xn_err:
         return _xn_err
     data.setdefault('transfer_network', getattr(old_mgr.config, 'transfer_network', '') or '')
+    _ne_err = _node_endpoints_error(data)
+    if _ne_err:
+        return _ne_err
     _sfx_err = _node_ui_suffix_error(data)
     if _sfx_err:
         return _sfx_err
@@ -1315,6 +1326,11 @@ def reconfigure_cluster(cluster_id):
             moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
             if moved:
                 cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved)
+            elif 'node_endpoints' in data:
+                cleared = _drop_moved_node_passwords(
+                    cluster_id, data.get('name') or cluster_id,
+                    getattr(old_mgr.config, 'node_endpoints', None) or {},
+                    getattr(new_config, 'node_endpoints', None) or {})
 
         # Stop old manager, swap in new one
         try:
@@ -1485,8 +1501,42 @@ _KEPT_BY_RECONFIGURE = (
     'ssh_user', 'ssh_port', 'ssh_disabled', 'api_port', 'excluded_nodes', 'smbios_autoconfig',
     'vnc_tunnel', 'latitude', 'longitude', 'location_label', 'node_ui_suffix',
     'predictive_balancing', 'predictive_threshold', 'balance_cpu_weight', 'balance_mem_weight',
-    'balance_io_weight', 'cpu_baseline', 'backup_sla_max_age_hours',
+    'balance_io_weight', 'cpu_baseline', 'backup_sla_max_age_hours', 'node_endpoints',
 )
+
+
+def _listeners(cfg):
+    """(address, port) of every listener the cluster's credential already goes to: its host
+    and fallback hosts on its SSH and API ports, each node endpoint's host on that node's."""
+    ssh, api = int(getattr(cfg, 'ssh_port', 22) or 22), int(getattr(cfg, 'api_port', 8006) or 8006)
+    hosts = [cfg.host] + list(getattr(cfg, 'fallback_hosts', None) or [])
+    pairs = {(_host_key(h), p) for h in hosts if h for p in (ssh, api)}
+    for e in (getattr(cfg, 'node_endpoints', None) or {}).values():
+        if e.get('host'):
+            pairs.add((_host_key(e['host']), e.get('ssh_port') or ssh))
+            pairs.add((_host_key(e['host']), e.get('api_port') or api))
+    return pairs
+
+
+def _endpoints_moved(old_cfg, new, ssh, api):
+    """Whether a replacement node_endpoints map moves where a credential is offered: an
+    entry that changed and names an (address, port) the cluster does not use yet, or a
+    changed port on a node at its own address (another listener there, a removed
+    override included). Taking a host away is no move, the node goes back to its own
+    address. `ssh` and `api` are the cluster's ports after the change."""
+    known = _listeners(old_cfg)
+    current = getattr(old_cfg, 'node_endpoints', None) or {}
+    for node in set(current) | set(new):
+        old_e, new_e = current.get(node) or {}, new.get(node) or {}
+        if new_e == old_e:
+            continue
+        if new_e.get('host'):
+            host = _host_key(new_e['host'])
+            if not {(host, new_e.get('ssh_port') or ssh), (host, new_e.get('api_port') or api)} <= known:
+                return True
+        elif any(new_e.get(k) != old_e.get(k) for k in ('ssh_port', 'api_port')):
+            return True
+    return False
 
 
 def _moved_by_reconfigure(old, new, data):
@@ -1511,6 +1561,10 @@ def _moved_by_reconfigure(old, new, data):
         moved.append('ssh_port')
     if getattr(old, 'ssl_verification', False) and not getattr(new, 'ssl_verification', False):
         moved.append('ssl_verification')
+    # a map the body leaves out is the old one (_KEPT_BY_RECONFIGURE), no move
+    if 'node_endpoints' in data and _endpoints_moved(old, getattr(new, 'node_endpoints', None) or {},
+                                                     port(new), int(getattr(new, 'api_port', 8006) or 8006)):
+        moved.append('node_endpoints')
     return moved
 
 
@@ -1834,9 +1888,17 @@ def repin_cluster_host_keys(cluster_id):
         for (_cid, _node), val in list(_node_ip_cache.items()):
             if _cid != cluster_id and val and val[0]:
                 shared.setdefault(val[0], set()).add(_cid)
+        # the addresses node_endpoints gives nodes, pinned per port; one forward can serve
+        # another cluster as well
+        own_eps, ep_ports = _endpoint_pins(mgr)
+        hosts |= own_eps
+        for _cid, _other in list(cluster_managers.items()):
+            if _cid != cluster_id:
+                for h in _endpoint_pins(_other)[0]:
+                    shared.setdefault(h, set()).add(_cid)
         kept = {h for h in hosts if mine is not None and not shared.get(h, set()) <= set(mine)}
         hosts -= kept
-        removed = remove_host_keys(hosts, ports=[getattr(mgr.config, 'ssh_port', 22) or 22])
+        removed = remove_host_keys(hosts, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports])
         logging.info(f"[SSH] host-key re-pin for cluster {cluster_id}: dropped {removed} pin(s) "
                      f"across {len(hosts)} host(s) — next connect re-learns")
         log_audit(request.session['user'], 'cluster.ssh_host_keys_repinned',
@@ -2412,9 +2474,15 @@ def delete_cluster(cluster_id):
         for (_cid, _node), val in list(_node_ip_cache.items()):
             if _cid != cluster_id and val and val[0]:
                 still_pinned.add(val[0])
+        # the node_endpoints addresses too, per port, unless another cluster dials them
+        own_eps, ep_ports = _endpoint_pins(mgr)
+        hosts_to_clean |= own_eps
+        for _cid, _other in list(cluster_managers.items()):
+            if _cid != cluster_id:
+                still_pinned |= _endpoint_pins(_other)[0]
         hosts_to_clean -= still_pinned
 
-        n_removed = remove_host_keys(hosts_to_clean, ports=[getattr(mgr.config, 'ssh_port', 22) or 22])
+        n_removed = remove_host_keys(hosts_to_clean, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports])
         if n_removed:
             logging.info(f"Removed {n_removed} SSH host-key pin(s) for deleted cluster {cluster_id}")
         if still_pinned:
@@ -3464,6 +3532,7 @@ ALLOWED_CONFIG_FIELDS = {
     'proxlb_pins_auto_migrate',  # opt-in: migrate guests back onto their plb_pin_ node
     'proxlb_pins_strict',  # opt-in: a pin also vetoes a maintenance evacuation
     'node_ui_suffix',  # MK Aug 2026 (#689) — FQDN suffix for "Open in Proxmox" node links
+    'node_endpoints',  # per-node address/port overrides, see docs/node-endpoints.md
     'transfer_network',  # MK Oct 2026 - CIDR for remote migrations into this cluster
 }
 
@@ -3576,6 +3645,68 @@ def _node_ui_suffix_error(data):
     return None
 
 
+def _endpoint_pins(mgr):
+    """(addresses, SSH ports) node_endpoints gives the nodes of a manager's cluster: their
+    host keys are pinned as [address]:port, one per node behind a shared forward."""
+    hosts, ports = set(), set()
+    for e in (getattr(getattr(mgr, 'config', None), 'node_endpoints', None) or {}).values():
+        if isinstance(e, dict) and e.get('host'):
+            hosts.add(e['host'])
+            if e.get('ssh_port'):
+                ports.add(e['ssh_port'])
+    return hosts, sorted(ports)
+
+
+NODE_ENDPOINTS_MAX = 512   # as many nodes as excluded_nodes takes
+
+
+def node_endpoints_problem(raw):
+    """What is wrong with a node_endpoints map, None when it is {node: {host?, ssh_port?,
+    api_port?}} with node names, host names or addresses and ports. The cluster routes and
+    the backup restore ask the same."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return 'node_endpoints must be an object keyed by node name'
+    if len(raw) > NODE_ENDPOINTS_MAX:
+        return f'node_endpoints takes at most {NODE_ENDPOINTS_MAX} nodes'
+    from pegaprox.core import node_creds
+    for node, spec in raw.items():
+        if not node_creds.node_name_ok(node):
+            return 'node_endpoints keys must be node names'
+        if not isinstance(spec, dict):
+            return f"node_endpoints[{node}] must be an object"
+        unknown = set(spec) - {'host', 'ssh_port', 'api_port'}
+        if unknown:
+            return f"node_endpoints[{node}]: unknown field {sorted(unknown)[0]!r}"
+        host = spec.get('host')
+        if host not in (None, '') and not (endpoint_host(host) and validate_host_address(host.strip())):
+            return (f"node_endpoints[{node}]: host must be a bare host name or address, "
+                    f"without scheme, path or port")
+        for key in ('ssh_port', 'api_port'):
+            port = spec.get(key)
+            if port not in (None, '') and endpoint_port(port) is None:
+                return f"node_endpoints[{node}]: {key} must be a port between 1 and 65535"
+    return None
+
+
+def _node_endpoints_error(data):
+    """A 400 when the body sets node_endpoints to anything node_endpoints_problem refuses.
+    Normalises it in place.
+
+    Rejected rather than quietly dropped: an operator who mistypes a port here would
+    otherwise be told the cluster saved fine and find PegaProx still dialling the old
+    one, which is the failure this map exists to end.
+    """
+    if 'node_endpoints' not in data:
+        return None
+    problem = node_endpoints_problem(data['node_endpoints'])
+    if problem:
+        return jsonify({'error': problem}), 400
+    data['node_endpoints'] = normalize_node_endpoints(data['node_endpoints'])
+    return None
+
+
 def _ssh_user_error(data):
     """A 400 when the body names an ssh_user that is no login name. Normalises it in
     place; empty means the default user."""
@@ -3650,6 +3781,15 @@ def _config_edit_checks(mgr, data):
             old_port = 22
         if data['ssh_port'] != old_port:
             moved.append('ssh_port')
+    # An endpoint map moves the credential exactly as host and ssh_port do: the cluster
+    # password or token secret is offered at every address PegaProx dials a node at, and
+    # the port decides which listener receives it. A listener the cluster does not use
+    # yet, so the same rule -- type the credential again. _node_endpoints_error has
+    # already checked and normalised the map by the time this runs.
+    if 'node_endpoints' in data:
+        ssh = data.get('ssh_port') or int(getattr(cfg, 'ssh_port', 22) or 22)
+        if _endpoints_moved(cfg, data.get('node_endpoints') or {}, ssh, int(getattr(cfg, 'api_port', 8006) or 8006)):
+            moved.append('node_endpoints')
     if 'ssl_verification' in data and getattr(cfg, 'ssl_verification', False) \
             and not data.get('ssl_verification'):
         moved.append('ssl_verification')
@@ -3667,7 +3807,10 @@ def _config_edit_checks(mgr, data):
     if not creds['pass_'] and not creds['api_token_secret']:
         return (jsonify({'error': 'Re-enter the cluster password (pass) or the API token secret '
                                   '(api_token_secret) to change ' + ', '.join(moved) + '.',
-                         'code': 'CREDENTIAL_REQUIRED'}), 400), None
+                         'code': 'CREDENTIAL_REQUIRED',
+                         # which one this cluster logs in with, for a form that asks for
+                         # one secret: a token secret sent as pass replaces the token
+                         'credential_field': 'api_token_secret' if token_user else 'pass'}), 400), None
     return None, {'creds': creds, 'moved': moved}
 
 
@@ -3687,6 +3830,29 @@ def _drop_node_passwords(cluster_id, cluster_name, moved):
         log_audit(usr, 'cluster.node_credential_removed',
                   f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
                   f"{', '.join(moved)} changed and they were not entered again", cluster=cluster_name)
+    return gone
+
+
+def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps):
+    """The own root passwords (#1136) of the nodes an edit of node_endpoints points at
+    another address or port. Each went to its node's old listener only, and where several
+    nodes share one forward a port is all that tells them apart: an entry that moved,
+    a swap of two ports included, takes its node's password along nowhere. Nobody typed
+    them again, so they go, as _drop_node_passwords does for a move of the cluster.
+    Returns the nodes that lost theirs."""
+    from pegaprox.core import node_creds
+    changed = {n for n in set(old_eps) | set(new_eps) if (old_eps.get(n) or {}) != (new_eps.get(n) or {})}
+    if not changed:
+        return []
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    gone = sorted(r['node'] for r in node_creds.state(cluster_id)
+                  if r.get('has_password') and r.get('node') in changed)
+    for node in gone:
+        node_creds.clear(cluster_id, node, usr)
+    if gone:
+        log_audit(usr, 'cluster.node_credential_removed',
+                  f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
+                  f"their node_endpoints entry changed and they were not entered again", cluster=cluster_name)
     return gone
 
 
@@ -3711,10 +3877,34 @@ def _rebind(mgr, rebind, cluster_id):
         reset()
 
 
-def _with_cleared(body, rebind):
+def _leave_a_dropped_endpoint(mgr, old_eps):
+    """After an edit of node_endpoints. A manager that failed over to an address the old
+    map gave a node, and that the new one no longer lets stand in for the cluster host
+    (taken away, or a port of its own now), logs in afresh on its next call. Taking an
+    entry away needs no credential, the node goes back to its own address, so nothing may
+    keep dialling the old one on the cluster's ports."""
+    here = getattr(mgr, '_original_host', None) or getattr(mgr, 'current_host', None)
+    if not here or not any(isinstance(e, dict) and same_host(here, e.get('host')) for e in old_eps.values()):
+        return
+    cfg = mgr.config
+    if any(same_host(here, h) for h in [cfg.host] + list(getattr(cfg, 'fallback_hosts', None) or [])):
+        return
+    if any(same_host(here, e.get('host')) and endpoint_fails_over(cfg, n)
+           for n, e in (getattr(cfg, 'node_endpoints', None) or {}).items()):
+        return
+    for attr in ('_ticket', '_csrf_token', '_original_host'):
+        if hasattr(mgr, attr):
+            setattr(mgr, attr, None)
+    mgr.current_host = None
+    mgr.is_connected = False
+
+
+def _with_cleared(body, rebind, cleared=None):
     """The response of an edit, naming the nodes whose own password it cleared."""
     if rebind and rebind.get('node_passwords_cleared'):
         body['node_passwords_cleared'] = rebind['node_passwords_cleared']
+    elif cleared:
+        body['node_passwords_cleared'] = cleared
     return body
 
 
@@ -3750,19 +3940,27 @@ def update_cluster_config(cluster_id):
     _xn_err = _transfer_network_error(data, mgr) or _node_ui_suffix_error(data)
     if _xn_err:
         return _xn_err
+    _ne_err = _node_endpoints_error(data)
+    if _ne_err:
+        return _ne_err
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
     if rebind:
         _rebind(mgr, rebind, cluster_id)
+    ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
+        cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
 
     # update config - only allowed fields
     updated = []
+    old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
     for key, value in data.items():
         if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
             old = getattr(mgr.config, key)
             setattr(mgr.config, key, value)
             updated.append(key)
+    if 'node_endpoints' in updated:
+        _leave_a_dropped_endpoint(mgr, old_eps)
 
     save_config()
 
@@ -3773,7 +3971,7 @@ def update_cluster_config(cluster_id):
     log_audit(usr, 'cluster.config_changed', f"Cluster {mgr.config.name} config updated: {', '.join(updated)}")
 
     return jsonify(_with_cleared({'message': 'Configuration updated successfully',
-                                  'updated_fields': updated}, rebind))
+                                  'updated_fields': updated}, rebind, ep_cleared))
 
 @bp.route('/api/clusters/<cluster_id>/config', methods=['PATCH'])
 @require_auth(perms=['cluster.config'])
@@ -3807,17 +4005,25 @@ def update_cluster_config_live(cluster_id):
     _xn_err = _transfer_network_error(data, mgr) or _node_ui_suffix_error(data)
     if _xn_err:
         return _xn_err
+    _ne_err = _node_endpoints_error(data)
+    if _ne_err:
+        return _ne_err
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
     if rebind:
         _rebind(mgr, rebind, cluster_id)
+    ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
+        cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
 
     updated = []
+    old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
     for key, value in data.items():
         if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
             setattr(mgr.config, key, value)
             updated.append(key)
+    if 'node_endpoints' in updated:
+        _leave_a_dropped_endpoint(mgr, old_eps)
 
     save_config()
     usr = getattr(request, 'session', {}).get('user', 'system')
@@ -3831,7 +4037,7 @@ def update_cluster_config_live(cluster_id):
                   f"{', '.join(updated)}")
 
     return jsonify(_with_cleared({'message': 'Configuration updated successfully',
-                                  'updated_fields': updated}, rebind))
+                                  'updated_fields': updated}, rebind, ep_cleared))
 
 
 @bp.route('/api/clusters/<cluster_id>/cpu-compatibility', methods=['GET'])

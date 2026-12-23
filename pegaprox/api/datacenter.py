@@ -1053,7 +1053,7 @@ def login_iscsi_target(cluster_id, node):
             return jsonify({'error': f'Unknown or unreachable node {node!r}'}), 400
 
         # Connect via paramiko
-        ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0)
+        ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0, node=node)
         if not ssh:
             return jsonify({'error': f'SSH connection failed to {node} ({node_ip}). Check credentials.'}), 400
 

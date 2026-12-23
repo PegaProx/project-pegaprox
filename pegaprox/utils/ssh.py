@@ -15,6 +15,7 @@ import hashlib
 
 from pegaprox.constants import SSH_MAX_CONCURRENT
 from pegaprox.utils.ssh_security import apply_host_key_policy, persist_host_keys, verify_transport_host_key
+from pegaprox.models.tasks import ssh_port_of, node_endpoint_of
 from pegaprox.globals import (
     _ssh_active_connections, _ssh_connection_lock,
     cluster_managers,
@@ -378,6 +379,8 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
     cluster whose nodes listen elsewhere got no node command from this path. For any
     other port the pin is looked up and stored as [host]:port, the name paramiko and
     OpenSSH give it.
+    A node behind a per-node forward (node_endpoints) answers on a port of its own,
+    and its address then belongs to the forward, whose port 22 is not the node.
 
     cluster_id: the Proxmox VE cluster the host is a node of, whose federation lease a
     command needs; None for any other host (an ESXi server, a QNetd host).
@@ -697,10 +700,11 @@ def node_login(config):
     return (user.strip() if isinstance(user, str) else '') or 'root'
 
 
-def node_ssh_port(config):
-    """The port every SSH path dials this cluster's nodes on: the cluster's ssh_port, 22
-    when none is set (the save route only takes 1..65535)."""
-    return _port_or_22(getattr(config, 'ssh_port', 22))
+def node_ssh_port(config, node=None, host=None):
+    """The port every SSH path dials this cluster's nodes on: the node's own where it has
+    one (node_endpoints, see ssh_port_of), else the cluster's ssh_port, 22 when none is
+    set (the save route only takes 1..65535)."""
+    return _port_or_22(ssh_port_of(config, node, host))
 
 
 def ssh_password_for(config):
@@ -733,16 +737,17 @@ def ssh_password_for(config):
     return getattr(config, 'pass_', '') or ''
 
 
-def ssh_password_to(mgr, host):
+def ssh_password_to(mgr, host, node=None):
     """The password an SSH login to `host` of this manager's cluster may offer, '' for none.
 
     MK Oct 2026 (#1136) - the node at `host` gets its own root password where it has one,
     the cluster's otherwise (PegaProxManager.ssh_password_to_offer). For the paths outside
     the manager that build their own login; config.pass_ directly stays wrong there too.
+    `node`: the node the login dials there, the same one its port was picked for.
     """
     offer = getattr(mgr, 'ssh_password_to_offer', None)
     if callable(offer):
-        found = offer(host)
+        found = offer(host) if node is None else offer(host, node)
         if isinstance(found, str):
             return found
     return ssh_password_for(getattr(mgr, 'config', None))
@@ -899,7 +904,7 @@ def _stored_key_exec(pve_mgr, node, host, user, cmd, timeout, fallback, stdin_da
     try:
         client = pve_mgr._ssh_connect(host, retries=1, connect_timeout=8, failure=failure,
                                       login=user, quiet=True, guard_asked=True,
-                                      queue_wait=min(120, max(10, int(timeout))))
+                                      queue_wait=min(120, max(10, int(timeout))), node=node)
     except Exception as e:
         client, failure = None, {'kind': 'error', 'detail': str(e)}
     if client is not None:
@@ -998,9 +1003,15 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
     # Resolve node IP: check cache, then API, then hostname, then cluster host
     node_host = None
     cache_key = (pve_mgr.id, node)
+    # an address node_endpoints gives the node is read from the config each time and kept
+    # out of the cache: an entry changed or taken away counts from the next command, not
+    # after five minutes of dialling the old address on the cluster's port
+    configured = node_endpoint_of(getattr(pve_mgr, 'config', None), node).get('host')
+    if configured:
+        node_host = configured
 
     # Check cache first (5 min TTL)
-    if cache_key in _node_ip_cache:
+    if not node_host and cache_key in _node_ip_cache:
         cached_ip, cached_time = _node_ip_cache[cache_key]
         if time.time() - cached_time < 300:
             node_host = cached_ip
@@ -1028,7 +1039,8 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
         return 1, '', f"cannot resolve reachable IP for node '{node}'"
 
     # Cache the resolved IP
-    _node_ip_cache[cache_key] = (node_host, time.time())
+    if not configured:
+        _node_ip_cache[cache_key] = (node_host, time.time())
 
     # MK Sep 2026 — two things were wrong with the identity used here, and both end the
     # same way: a failed root login on somebody's hypervisor, repeated on every call.
@@ -1071,8 +1083,8 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
         # token WE minted (#110) keeps its password, and blanking it here took node
         # commands away from the most common configuration we have.
         _token_auth = '!' in (getattr(pve_mgr.config, 'user', '') or '')
-        # the node's own password where it has one (#1136)
-        _ssh_pass = ssh_password_to(pve_mgr, node_host)
+        # the node's own password where it has one (#1136), for the port picked below
+        _ssh_pass = ssh_password_to(pve_mgr, node_host, node)
         settled, _key_note = _stored_key_exec(pve_mgr, node, node_host, _ssh_user, cmd,
                                               timeout, fallback=bool(_ssh_pass),
                                               stdin_data=stdin_data)
@@ -1096,7 +1108,7 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
             return 1, '', f"cannot run node commands on '{node}': {_why}"
         rc, out, err = _ssh_exec(node_host, _ssh_user, _ssh_pass, cmd,
                                   timeout=timeout, use_controlmaster=use_controlmaster,
-                                  stdin_data=stdin_data, port=node_ssh_port(pve_mgr.config),
+                                  stdin_data=stdin_data, port=node_ssh_port(pve_mgr.config, node, node_host),
                                   cluster_id=getattr(pve_mgr, 'id', None))
         # SSH error patterns that indicate the node itself is dead, not the cmd
         looks_like_node_down = (

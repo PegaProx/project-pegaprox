@@ -741,7 +741,7 @@ def test_reboot_now_says_sent_only_once_the_command_went_out(monkeypatch, transp
     m = object.__new__(MG.PegaProxManager)
     m.logger, m.id = logging.getLogger('test'), 'c1'
     m._get_node_ip = lambda node: '10.0.0.12'
-    m._ssh_connect = lambda ip, failure=None: _Ssh(transport)
+    m._ssh_connect = lambda ip, failure=None, **kw: _Ssh(transport)
     monkeypatch.setattr(MG, '_read_capped', lambda f: '0\n')
     monkeypatch.setattr(ha_transport, 'guard_ssh', lambda *a, **kw: False)
     got, why = m.reboot_node_now('node2')
@@ -794,7 +794,7 @@ def test_reboot_now_says_not_sent_when_the_node_said_no(monkeypatch, chan, sent)
     m.logger, m.id = logging.getLogger('test'), 'c1'
     m._get_node_ip = lambda node: '10.0.0.12'
     transport = types.SimpleNamespace(open_session=lambda: chan, is_active=lambda: True)
-    m._ssh_connect = lambda ip, failure=None: _Ssh(transport)
+    m._ssh_connect = lambda ip, failure=None, **kw: _Ssh(transport)
     monkeypatch.setattr(MG, '_read_capped', lambda f: '1000\n')
     monkeypatch.setattr(ha_transport, 'guard_ssh', lambda *a, **kw: False)
     monkeypatch.setattr(MG.time, 'sleep', lambda s: gevent.sleep(0))

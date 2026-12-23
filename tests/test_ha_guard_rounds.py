@@ -656,6 +656,7 @@ def test_a_serving_member_reads_a_node_over_ssh_in_a_get(auto, seed, monkeypatch
     auto.form(seed)
     m = pve()
     m._get_node_ip = lambda node: '10.0.0.11'
+    m.member_node_ip = lambda node: '10.0.0.11'
     monkeypatch.setitem(cluster_managers, 'c1', m)
     for n in 'ab':
         hits.clear()

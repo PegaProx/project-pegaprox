@@ -134,7 +134,7 @@ def _run(monkeypatch, paths, codes=()):
         return 0, paths[cmd.split()[-1]] + '\n', ''
     monkeypatch.setattr(xhm, '_pve_node_exec', node_exec)
     monkeypatch.setattr(xhm, '_resolve_pve_node_ip', lambda m, n: '10.0.0.9')
-    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h: 'pw')
+    monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h, node=None: 'pw')
     shell = types.SimpleNamespace(
         exec_command=lambda cmd, timeout=None: sent.append(cmd) or (
             MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')),

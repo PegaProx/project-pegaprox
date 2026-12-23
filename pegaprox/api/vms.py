@@ -21,6 +21,7 @@ from flask import Blueprint, jsonify, request, g, current_app, Response
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
+from pegaprox.models.tasks import ssh_port_of, node_endpoint_of
 from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import (require_auth, load_users, validate_session, build_authz_user,
@@ -2404,7 +2405,7 @@ def restore_backup_file(cluster_id, node, vm_type, vmid):
                                         f'Guest agent file-write failed: {parse_pve_error(agent_resp.text)}')
         else:
             ssh_failure = {}
-            ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0, failure=ssh_failure)
+            ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0, failure=ssh_failure, node=node)
             if not ssh:
                 why = ssh_failure.get('kind') or 'error'
                 return jsonify({'error': f'SSH to node {node} failed ({why})', 'code': 'SSH_FAILED'}), 502
@@ -4337,12 +4338,17 @@ def remove_node_from_cluster(cluster_id, node_name):
         
         online_node = None
         online_node_ip = None
+        online_as = None   # whose port and password go with online_node_ip
         
         for node in nodes:
             if node.get('node') != node_name and node.get('status') == 'online':
                 online_node = node.get('node')
+                online_node_ip = mgr._get_node_ip(online_node)
+                # its own SSH port goes with its own address, not with the cluster host
+                online_as = online_node if online_node_ip else None
+                online_port = ssh_port_of(cluster_config, online_node, online_node_ip) if online_node_ip else ssh_port
                 # plain address for paramiko and the pin, an IPv6 one may come bracketed
-                online_node_ip = bare_host(mgr._get_node_ip(online_node) or cluster_config.host)
+                online_node_ip = bare_host(online_node_ip or cluster_config.host)
                 break
         
         if not online_node:
@@ -4353,13 +4359,14 @@ def remove_node_from_cluster(cluster_id, node_name):
         # would return wrong/stale data, potentially wiping another node's config!
         removed_node_ip = mgr._get_node_ip(node_name) if hasattr(mgr, '_get_node_ip') else None
         removed_node_ip = bare_host(removed_node_ip) or None
+        removed_port = ssh_port_of(cluster_config, node_name, removed_node_ip)
         logging.info(f"[RemoveNode] Pre-resolved IP for {node_name}: {removed_node_ip}")
         # its password too, while it is still a member (#1136)
-        removed_node_password = ssh_password_to(mgr, removed_node_ip) if removed_node_ip else ''
+        removed_node_password = ssh_password_to(mgr, removed_node_ip, node_name) if removed_node_ip else ''
         
         # Connect to an online node via SSH (its commands ask the transport guard, #625).
         # Each of the two nodes gets its own password where it has one (#1136)
-        ssh_password = ssh_password_to(mgr, online_node_ip)
+        ssh_password = ssh_password_to(mgr, online_node_ip, online_as)
         ssh = secure_ssh_client(paramiko, cluster_id=cluster_id)
         
         # Try SSH key first, then password
@@ -4379,13 +4386,13 @@ def remove_node_from_cluster(cluster_id, node_name):
                     except:
                         continue
                 if pkey:
-                    ssh.connect(online_node_ip, port=ssh_port, username=ssh_user, pkey=pkey, timeout=30)
+                    ssh.connect(online_node_ip, port=online_port, username=ssh_user, pkey=pkey, timeout=30)
                     connected = True
             except Exception as key_err:
                 logging.debug(f"[RemoveNode] SSH key auth failed: {key_err}")
         
         if not connected and ssh_password:
-            ssh.connect(online_node_ip, port=ssh_port, username=ssh_user, password=ssh_password, timeout=30)
+            ssh.connect(online_node_ip, port=online_port, username=ssh_user, password=ssh_password, timeout=30)
             connected = True
         
         if not connected:
@@ -4441,13 +4448,13 @@ def remove_node_from_cluster(cluster_id, node_name):
                             # no persist here: this connects to a node being REMOVED —
                             # pinning its key would wrongly reject-on-change if the node
                             # is later reinstalled and re-added.
-                            ssh_cleanup.connect(removed_node_ip, port=ssh_port, username=ssh_user, pkey=pkey, timeout=15)
+                            ssh_cleanup.connect(removed_node_ip, port=removed_port, username=ssh_user, pkey=pkey, timeout=15)
                             cleanup_connected = True
                     except:
                         pass
                 if not cleanup_connected and ssh_password:
                     try:
-                        ssh_cleanup.connect(removed_node_ip, port=ssh_port, username=ssh_user, password=ssh_password, timeout=15)
+                        ssh_cleanup.connect(removed_node_ip, port=removed_port, username=ssh_user, password=ssh_password, timeout=15)
                         cleanup_connected = True
                     except:
                         pass
@@ -4654,7 +4661,7 @@ def node_action_api(cluster_id, node_name, action):
         if not node_ip:
             return jsonify({'error': f'Could not determine IP for {node_name}'}), 500
         
-        ssh = mgr._ssh_connect(node_ip)
+        ssh = mgr._ssh_connect(node_ip, node=node_name)
         if not ssh:
             if not getattr(mgr.config, 'ssh_key', ''):
                 return jsonify({'error': 'SSH connection failed'}), 500
@@ -10543,8 +10550,12 @@ def _replace_refusal(source_mgr, source_node, vm_type, target_mgr, target_node, 
 # #174 aderumier — incremental cross-cluster replication (RBD)
 # ============================================================================
 
-def _xcincr_node_ip(mgr, node):
+def _xcincr_node_ip(mgr, node, own=False):
     """Resolve a cluster node name to an IP for SSH (cluster/status), or None.
+
+    `own`: for a member that node_endpoints gives an address of its own, that one, the
+    address PegaProx reaches it at. Without it the address the node reports, which is
+    what the transfer network check and the pin of a transfer address go by.
 
     MK Sep 2026 — this used to hand the name straight back when cluster/status did not
     list it. The name comes off the stored replication job, where it was supplied when
@@ -10559,6 +10570,10 @@ def _xcincr_node_ip(mgr, node):
         if r.status_code == 200:
             for it in r.json().get('data', []):
                 if it.get('type') == 'node' and it.get('name') == node and it.get('ip'):
+                    if own:
+                        configured = node_endpoint_of(getattr(mgr, 'config', None), node).get('host')
+                        if configured:
+                            return configured
                     return it['ip']
     except Exception:
         pass
@@ -10594,6 +10609,9 @@ def _xcincr_ssh(mgr, node, job_id):
     via = transfer_ssh_address(mgr, node, mgmt_ip)
     if via:
         failure = {}
+        # No `node` here on purpose: a transfer address is the node's own address on the
+        # transfer network and is dialled directly, so it answers on the cluster's SSH
+        # port, not on whatever forwards the node's management address.
         client = mgr._ssh_connect(via, retries=1, connect_timeout=10, failure=failure,
                                   pinned_as=mgmt_ip)
         if client:
@@ -10603,7 +10621,11 @@ def _xcincr_ssh(mgr, node, job_id):
         logging.warning(f"[XCINCR] Job {job_id}: transfer address {via} of {node} not used "
                         f"({failure.get('kind') or 'error'}: {failure.get('detail') or 'no connection'}) - "
                         f"relaying over its management address {mgmt_ip}")
-    return mgr._ssh_connect(mgmt_ip)
+    # a member reached at an address of its own (node_endpoints) is dialled there with
+    # its own port, the address it reports with the cluster's (ssh_port_of)
+    if node_endpoint_of(getattr(mgr, 'config', None), node).get('host'):
+        mgmt_ip = _xcincr_node_ip(mgr, node, own=True)
+    return mgr._ssh_connect(mgmt_ip, node=node) if mgmt_ip else None
 
 
 def _xcincr_rbd_pool(ssh, storage):
@@ -13891,8 +13913,8 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         ssh.connect(
             hostname=_ssh_host,
             # the cluster's ssh_port as every SSH path reads it, 22 for a stored value that
-            # is no port (the console server on port+2 did the same)
-            port=node_ssh_port(manager.config),
+            # is no port; the node's own where node_endpoints gives it one at this address
+            port=node_ssh_port(manager.config, node, _ssh_host),
             username=ssh_user,
             timeout=30,
             allow_agent=False,

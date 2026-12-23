@@ -549,11 +549,11 @@ def _sync_manager(addresses):
     m.get_node_status = lambda: {'pve1': {'status': 'online'}, 'pve2': {'status': 'online'}}
     m.member_node_ip = lambda n: addresses[n]
     m._resolve_storage_path = lambda *a, **k: '/var/lib/vz/template/iso'
-    m.ssh_password_to_offer = lambda host=None: ''
-    m._own_password_at = lambda host: ''
+    m.ssh_password_to_offer = lambda host=None, node=None: ''
+    m._own_password_at = lambda host, node=None, kind='ssh_port': ''
     sent = []
 
-    def connect(ip):
+    def connect(ip, **kw):
         client = MagicMock()
 
         def exec_command(cmd, timeout=None):

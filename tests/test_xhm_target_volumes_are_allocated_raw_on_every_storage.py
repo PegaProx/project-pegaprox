@@ -282,7 +282,7 @@ def _common(monkeypatch, node, pve):
     monkeypatch.setattr(xhm, '_resolve_pve_node_ip', lambda mgr, n: '10.0.0.9')
     monkeypatch.setattr(xhm, '_next_pve_vmid', lambda mgr: VMID)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **kw: node)
-    monkeypatch.setattr(xhm, 'ssh_password_to', lambda mgr, host: 'pw')
+    monkeypatch.setattr(xhm, 'ssh_password_to', lambda mgr, host, node=None: 'pw')
     monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     monkeypatch.setattr(v2p, '_pve_node_exec', _ceph_storage_config)
 

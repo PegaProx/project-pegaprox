@@ -958,6 +958,12 @@ def _node_address(mgr, node_name):
     fresh (its 5 minutes), else one lookup, which goes into that cache so the read takes
     it from there and does not look it up again."""
     from pegaprox.utils.ssh import _node_ip_cache
+    from pegaprox.models.tasks import node_endpoint_of
+    # an address node_endpoints gives the node: what _pve_node_exec dials, and it keeps
+    # that out of its cache, so no copy goes in here either
+    configured = node_endpoint_of(getattr(mgr, 'config', None), node_name).get('host')
+    if configured:
+        return configured
     key = (getattr(mgr, 'id', None), node_name)
     hit = _node_ip_cache.get(key)
     if hit and hit[0] and time.time() - hit[1] < 300:

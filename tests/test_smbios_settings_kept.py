@@ -101,6 +101,7 @@ def _deploy(env, monkeypatch, route):
     monkeypatch.setattr(nodes, '_ssh_write_file', lambda ssh, path, content, mode=None: written.update({path: content}))
     monkeypatch.setattr(nodes, '_ssh_run_checked', lambda ssh, cmd, timeout=30: ('', ''))
     env.mgr._get_node_ip.return_value = '10.0.0.11'
+    env.mgr.member_node_ip.return_value = '10.0.0.11'   # the per-node route, a member only
     env.mgr._ssh_connect.return_value = _Ssh()
     status = env.mgr._create_session.return_value.get.return_value
     status.status_code = 200

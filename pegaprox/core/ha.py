@@ -1609,7 +1609,7 @@ _REFRESH_CLUSTER_FIELDS = (
     'vnc_tunnel', 'proxlb_tags_enabled', 'proxlb_pins_auto_migrate', 'proxlb_pins_strict',
     'node_ui_suffix', 'backup_sla_max_age_hours', 'transfer_network',
     'latitude', 'longitude', 'location_label', 'fallback_hosts', 'smbios_autoconfig',
-    'pve_cluster_id',
+    'pve_cluster_id', 'node_endpoints',
 )
 _REFRESH_SERVER_FIELDS = ('name', 'notes', 'linked_clusters')
 
@@ -1708,7 +1708,7 @@ def _refresh_managers():
     PVE manager otherwise only reads at its start. Returns how many values changed."""
     from pegaprox import globals as g
     from pegaprox.core.db import get_db
-    from pegaprox.models.tasks import predictive_threshold
+    from pegaprox.models.tasks import predictive_threshold, normalize_node_endpoints
     db = get_db()
     changed = 0
     for cid, data in (db.get_all_clusters() or {}).items():
@@ -1724,6 +1724,9 @@ def _refresh_managers():
             if key == 'predictive_threshold':
                 # the row of an older cluster holds 0.0 or NULL, its manager runs the default
                 value = predictive_threshold(value)
+            elif key == 'node_endpoints':
+                # what a manager is built from (PegaProxConfig), not the row as it reads
+                value = normalize_node_endpoints(value)
             if getattr(cfg, key) != value:
                 setattr(cfg, key, value)
                 changed += 1

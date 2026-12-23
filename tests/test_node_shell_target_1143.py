@@ -416,7 +416,8 @@ def down(monkeypatch):
 
 def _looking_up(host, config_host=None, local='pve10'):
     """What PegaProxManager._get_node_ip_impl reads: cluster/status names the node it is
-    connected through, every other read of the node fails."""
+    connected through, the node list holds pve1 and pve2 besides it, every other read of
+    the node fails."""
     import logging
 
     def api_get(url, **kw):
@@ -426,6 +427,7 @@ def _looking_up(host, config_host=None, local='pve10'):
         return _Answer(595)
     return types.SimpleNamespace(
         is_connected=True, host=host, api_port=8006, logger=logging.getLogger('test'),
+        nodes={local: {}, 'pve1': {}, 'pve2': {}},
         config=types.SimpleNamespace(host=config_host or host, ssh_port=22, ssh_disabled=False),
         _api_get=api_get)
 
@@ -438,6 +440,19 @@ def test_a_host_whose_name_merely_contains_the_node_is_not_the_node(down, host):
     from pegaprox.core.manager import PegaProxManager
     assert PegaProxManager._get_node_ip_impl(_looking_up(host), 'pve1') is None
     assert down['names'] == ['pve1']
+
+
+def test_the_lookup_asks_dns_only_for_a_name_the_node_list_holds(down):
+    """The DNS step answered any name, and the names come from URLs and bodies too: the
+    address it found got the cluster's login. A name the list does not hold is looked up
+    nowhere, nor is any name while there is no list."""
+    from pegaprox.core.manager import PegaProxManager
+    fake = _looking_up('pve10.lab')
+    assert PegaProxManager._get_node_ip_impl(fake, 'evil.example') is None
+    assert down['names'] == []
+    fake.nodes = {}
+    assert PegaProxManager._get_node_ip_impl(fake, 'pve1') is None
+    assert down['names'] == []
 
 
 def test_in_a_failover_the_configured_host_is_not_the_one_connected_to(down):

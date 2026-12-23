@@ -460,7 +460,9 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
 
     ssh = None
     try:
-        ssh = mgr._ssh_connect(target_host)
+        # the node only with its own address: where the cluster host stands in, an entry
+        # with a port and no address would take that port to whichever node answers there
+        ssh = mgr._ssh_connect(target_host, node=node if node_ip else None)
         if not ssh:
             _update_dep(dep_id, status='failed', error='SSH connect failed',
                         finished_at=_now_iso())
