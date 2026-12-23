@@ -2875,7 +2875,8 @@ class PegaProxManager:
         """The address node_endpoints gives `node_name`, or None. Only for a node the
         cluster lists: an entry outlives the node it was written for, and a request that
         names that node would get the cluster's login sent to an address that is no
-        member's. A node list not read yet refuses nobody, as in member_node_ip."""
+        member's. A node list not read yet refuses nobody here: the address is one an
+        admin wrote, not one a caller picked (member_node_ip refuses every name then)."""
         host = node_endpoint_of(self.config, node_name).get('host')
         if not host:
             return None
@@ -15437,16 +15438,26 @@ echo "AGENT_INSTALLED_OK"
         host of the caller's choosing. Reachable at node.view and storage.upload, both builtin
         ROLE_USER permissions.
 
-        Returns None when the name is not a member or cannot be resolved. Callers must treat
-        None as "refuse", never as "use the name".
+        Returns None when the name is not a member, when the node list cannot be read, or
+        when the name cannot be resolved. Callers must treat None as "refuse", never as "use
+        the name".
         """
         if not node_name or not isinstance(node_name, str):
             return None
         try:
             members = self.nodes or {}
+            if not members and not self.is_connected and self.connect_to_proxmox():
+                # the list comes with the connection, a manager that just started has neither
+                members = self.nodes or {}
         except Exception:
             members = {}
-        if members and node_name not in members:
+        # MK Dec 2026 - a list nobody could read is no answer: _get_node_ip ends with a DNS
+        # lookup of any name, so "no list" let a node.view caller name the host that got the
+        # cluster's login. Refuse, as the XCP-ng and Incus managers do.
+        if not members:
+            self.logger.warning(f"[NodeIP] node list unread, refusing node name '{node_name}'")
+            return None
+        if node_name not in members:
             self.logger.warning(f"[NodeIP] refusing non-member node name '{node_name}'")
             return None
         return self._get_node_ip(node_name)
@@ -15846,25 +15857,34 @@ echo "AGENT_INSTALLED_OK"
             # ================================================================
             # STEP 6: DNS / hostname fallback
             # ================================================================
+            # MK Dec 2026 - DNS answers for any name, the node list only for the cluster's
+            # nodes. The names come from URLs and bodies too, and the address found here is
+            # where the cluster's login goes, so a name the list does not hold (or no list)
+            # is looked up nowhere.
             try:
-                # Use getaddrinfo instead of gethostbyname (supports both IPv4+IPv6)
-                import socket
-                addrs = socket.getaddrinfo(node_name, 8006, socket.AF_UNSPEC, socket.SOCK_STREAM)
-                for af, socktype, proto, canonname, sa in addrs:
-                    ip = sa[0]
-                    if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                        if _quick_probe(ip, port=probe_port):
-                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'})")
+                listed = self.nodes or {}
+            except Exception:
+                listed = {}
+            if node_name in listed:
+                try:
+                    # Use getaddrinfo instead of gethostbyname (supports both IPv4+IPv6)
+                    import socket
+                    addrs = socket.getaddrinfo(node_name, 8006, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                    for af, socktype, proto, canonname, sa in addrs:
+                        ip = sa[0]
+                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
+                            if _quick_probe(ip, port=probe_port):
+                                self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'})")
+                                return ip
+                    # If probe failed, return first result anyway - but not the connected
+                    # host's address either, same as the loop above
+                    for af, socktype, proto, canonname, sa in addrs:
+                        ip = sa[0]
+                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
+                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, no probe)")
                             return ip
-                # If probe failed, return first result anyway - but not the connected
-                # host's address either, same as the loop above
-                for af, socktype, proto, canonname, sa in addrs:
-                    ip = sa[0]
-                    if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                        self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, no probe)")
-                        return ip
-            except (socket.gaierror, OSError):
-                pass
+                except (socket.gaierror, OSError):
+                    pass
 
             # NS Apr 2026 (PR #324): only fall back to the connected host when
             # the requested node is literally that host -- otherwise multi-node

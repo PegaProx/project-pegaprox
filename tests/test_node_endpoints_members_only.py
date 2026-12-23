@@ -12,6 +12,7 @@ They go through member_node_ip now, after the name check the other SSH-fronted n
 routes have.
 MK Dec 2026 (#1333 review)
 """
+import time
 import types
 
 import pytest
@@ -45,6 +46,31 @@ def test_the_entry_of_a_node_that_left_is_no_address():
 def test_a_node_list_not_read_yet_refuses_nobody():
     """Right after a start, with the registered host down, the entry is all there is."""
     assert _mgr(listed=()).configured_host('gone') == PUBLIC
+
+
+def test_a_node_list_nobody_could_read_refuses_every_name(monkeypatch):
+    """member_node_ip let every name through to _get_node_ip while the list was unread, and
+    that lookup ended with DNS: right after a start a node.view caller still named the host
+    that got the cluster's login."""
+    m = _mgr(listed=())
+    tried = []
+    monkeypatch.setattr(m, 'connect_to_proxmox', lambda *a, **k: tried.append(1) or False)
+    monkeypatch.setattr(m, '_get_node_ip', lambda n: pytest.fail(f'{n} was looked up'))
+    assert m.member_node_ip('evil.example') is None
+    assert m.member_node_ip('node01') is None
+    assert tried, 'it did not try to read the list first'
+
+
+def test_a_manager_that_just_started_reads_the_list_before_it_answers(monkeypatch):
+    m = _mgr(listed=())
+
+    def connect(*a, **k):
+        m._cached_node_dict, m._nodes_cache_time = {'node01': {}}, time.time()
+        return True
+    monkeypatch.setattr(m, 'connect_to_proxmox', connect)
+    monkeypatch.setattr(m, '_get_node_ip', lambda n: '10.40.0.11')
+    assert m.member_node_ip('node01') == '10.40.0.11'
+    assert m.member_node_ip('evil.example') is None
 
 
 def test_the_resolver_does_not_answer_with_the_entry_of_a_node_that_left(monkeypatch):

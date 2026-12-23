@@ -719,7 +719,11 @@ def test_a_name_the_cluster_does_not_list_gets_neither_key_nor_password(db, monk
     seen = []
     _fake_paramiko(monkeypatch, seen, refuse=bool(cfg))
     m = _listing_manager({'pve1': {'node': 'pve1'}}, **cfg)
-    assert m._get_node_ip(EVIL) == EVIL, 'the lookup no longer resolves it, the test proves nothing'
+    # The lookup's DNS step asks for listed names only now, so it gives EVIL nothing. The
+    # exec path has to refuse the name on its own all the same: let the lookup answer it.
+    assert m._get_node_ip(EVIL) is None
+    real = m._get_node_ip
+    monkeypatch.setattr(m, '_get_node_ip', lambda n: EVIL if n == EVIL else real(n))
     ssh_mod._node_ip_cache.clear()
     rc, out, err = ssh_mod._pve_node_exec(m, EVIL, 'echo screendump /tmp/x | qm monitor 101')
     assert rc == 1 and 'not a node of this cluster' in err, err
