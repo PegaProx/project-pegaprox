@@ -219,16 +219,35 @@ def test_the_upload_asks_the_guards_before_and_once_connected(mgr, lab, monkeypa
         if len(asked) == refuse_at:
             raise IncusError('refused at the exit', code='TEST_REFUSED')
 
+    sent = []
+
+    class Recorded:
+        # the TLS socket as it is, with every byte that goes out counted
+        def __init__(self, sock):
+            self._sock = sock
+
+        def sendall(self, data, *a):
+            sent.append(len(data))
+            return self._sock.sendall(data, *a)
+
+        def send(self, data, *a):
+            sent.append(len(data))
+            return self._sock.send(data, *a)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
     client = mgr._client
     real_open = client.open_tls_socket
     monkeypatch.setattr(ha_transport, 'guard_request', guard)
-    monkeypatch.setattr(client, 'open_tls_socket', lambda *a, **kw: opened.append(1) or real_open(*a, **kw))
+    monkeypatch.setattr(client, 'open_tls_socket', lambda *a, **kw: opened.append(1) or Recorded(real_open(*a, **kw)))
     with pytest.raises(IncusError, match='refused at the exit'):
         client.upload('/1.0/storage-pools/local/volumes/custom', io.BytesIO(b'g' * 4096), length=4096,
                       headers={'X-Incus-type': 'iso', 'X-Incus-name': 'guarded.iso'})
     assert asked == [('POST', False), ('POST', True)][:refuse_at]
     assert len(opened) == refuse_at - 1
-    assert not any(u.get('complete') for u in lab.uploads)
+    # not a header went out, let alone the body
+    assert sent == [] and lab.uploads == []
 
 
 def test_a_pull_that_failed_logs_one_line(app_lab, seed, monkeypatch, caplog):
