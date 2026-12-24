@@ -265,6 +265,28 @@ def test_an_upgrade_answered_with_a_redirect_is_no_socket(fake, client):
     assert call.query == {'type': 'lifecycle,operation', 'all-projects': 'true'}
 
 
+def test_a_redirect_said_by_an_exception_is_a_redirect_too(fake, client, monkeypatch):
+    """websocket-client 1.9.2 raises 'Redirect limit exhausted' on a 3xx with redirect_limit=0,
+    where 1.9.0 handed the socket back with that status. Either way it is no socket and it is
+    said as a redirect, not as Incus out of reach. The 1.9.2 way is played here on any version."""
+    import websocket
+    real = websocket.WebSocket.connect
+
+    def connect(self, url, **options):
+        real(self, url, **options)
+        got = getattr(self.handshake_response, 'status', 101)
+        if 300 <= got < 400:
+            self.shutdown()
+            raise websocket.WebSocketException('Redirect limit exhausted')
+    monkeypatch.setattr(websocket.WebSocket, 'connect', connect)
+    fake.fail('/1.0/events', kind='redirect', method='GET', exact=True, status=307)
+    with pytest.raises(IncusError) as e:
+        client.open_events_socket({'type': 'lifecycle'})
+    assert e.value.code == 'INCUS_REDIRECT' and e.value.status == 307
+    assert 'does not follow' in e.value.message
+    assert len(fake.calls_to('/1.0/events', 'GET')) == 1
+
+
 @pytest.mark.parametrize('params', [{'project': 'default', 'all-projects': 'true'}, {'type': 'lifecycle,secret'},
                                     {'type': 'operation', 'target': 'incus1'}, {'project': 'a/b'}])
 def test_the_event_stream_takes_only_what_incus_takes(fake, client, params):
