@@ -307,6 +307,23 @@ def host_refusal(host, port, allow_private=False, lan_only=False):
     return ''
 
 
+def _public_from_here(url):
+    """Why an Incus member is not sent to `url` in air-gap mode: an address its host resolves
+    to from here is public. A name this host cannot resolve is left to the members, which
+    pull with their own resolver (a LAN mirror known to their DNS only)."""
+    _, host, port = _origin(url)
+    host = bare_host(host)
+    try:
+        addrs = [host] if _is_ip(host) else _resolve(host, port)
+    except (OSError, UnicodeError):
+        return ''
+    for a in addrs:
+        why = address_refusal(a, True, lan_only=True)
+        if why:
+            return f'{host}: {why}'
+    return ''
+
+
 def _is_ip(text):
     try:
         ipaddress.ip_address(text)
@@ -1016,7 +1033,7 @@ class IncusCatalogMixin:
             # as the catalogue read: in air-gap mode no Incus member is sent to the internet either,
             # and a remote marked as a mirror on the LAN has to resolve to the LAN (as seen from here)
             why = 'not marked as a mirror on the LAN' if rem.get('allow_private') is not True else \
-                host_refusal(_origin(rem['url'])[1], _origin(rem['url'])[2], True, lan_only=True)
+                _public_from_here(rem['url'])
             if why:
                 return _refused(f'Air-gap mode is on: no image is pulled from {rem["name"]} ({why})',
                                 'INCUS_AIR_GAP', 409)

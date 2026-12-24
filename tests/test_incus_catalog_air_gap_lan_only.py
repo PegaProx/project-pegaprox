@@ -96,3 +96,16 @@ def test_a_pull_from_a_lan_mirror_on_the_lan_goes_out_in_air_gap_mode(mgr, lab, 
     assert r.get('code') != 'INCUS_AIR_GAP', r
     assert any(c.method == 'POST' and c.path.startswith('/1.0/images') for c in lab.calls), [
         (c.method, c.path) for c in lab.calls]
+
+
+def test_a_mirror_name_only_the_members_resolve_is_pulled_from_in_air_gap_mode(mgr, lab, air_gapped, monkeypatch):
+    """A LAN mirror known to the DNS of the members only: PegaProx cannot tell its address and
+    leaves the name to them, as it holds no public address it could refuse."""
+    def nowhere(host, port):
+        raise OSError('Name or service not known')
+
+    monkeypatch.setattr(incus_catalog, '_resolve', nowhere)
+    lab.clear_calls()
+    r = mgr.pull_image('mirror', 'debian/13', 'container', caller=ADMIN)
+    assert r.get('code') != 'INCUS_AIR_GAP', r
+    assert any(c.method == 'POST' and c.path.startswith('/1.0/images') for c in lab.calls)
