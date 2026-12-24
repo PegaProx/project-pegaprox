@@ -3330,9 +3330,9 @@ class XcpngManager:
 
     def update_node_dns(self, node, dns_config):
         # MK: validate input to prevent shell injection
-        _dns_re = re.compile(r'^[a-zA-Z0-9\.\-:]+$')
+        _dns_re = re.compile(r'^[a-zA-Z0-9\.\-:]+\Z')
         search = dns_config.get('search', '').strip()
-        if search and not re.match(r'^[a-zA-Z0-9\.\- ]+$', search):
+        if search and not re.match(r'^[a-zA-Z0-9\.\- ]+\Z', search):
             return {'success': False, 'error': 'Invalid search domain'}
         lines = []
         if search:
@@ -3386,7 +3386,7 @@ class XcpngManager:
 
     def update_node_time(self, node, timezone):
         # validate timezone - only allow safe chars (e.g. "Europe/Berlin", "US/Eastern")
-        if not re.match(r'^[a-zA-Z0-9_/\-\+]+$', timezone):
+        if not re.match(r'^[a-zA-Z0-9_/\-\+]+\Z', timezone):
             return {'success': False, 'error': f'Invalid timezone: {timezone}'}
         # timedatectl is available on XCP-ng 8.x
         rc, _, err = self._ssh_exec(node, f"timedatectl set-timezone '{timezone}' 2>&1")
@@ -4260,7 +4260,7 @@ echo DONE""",
     def get_node_disks(self, node):
         """List physical disks on a node via lsblk. Returns same-ish shape as Proxmox."""
         # LW: validate node name against injection
-        if not re.match(r'^[a-zA-Z0-9\-_.]+$', node):
+        if not re.match(r'^[a-zA-Z0-9\-_.]+\Z', node):
             return []
         # resolved strictly, as for the wipe: the pool host's disks must never be listed
         # under another node, where Wipe Disk would then erase a disk of that node
@@ -4322,7 +4322,7 @@ echo DONE""",
     def get_node_disk_smart(self, node, disk):
         """SMART data for a specific disk."""
         # validate disk path to prevent injection
-        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)$', disk):
+        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)\Z', disk):
             return {'error': f'Invalid disk name: {disk}'}
         rc, out, err = self._ssh_exec(node, f"smartctl -a /dev/{disk} --json 2>/dev/null", timeout=30)
         if rc == -1:
@@ -4339,7 +4339,7 @@ echo DONE""",
         # the Disks tab sends the devpath, /dev/<name>, as for the wipe
         if disk.startswith('/dev/'):
             disk = disk[len('/dev/'):]
-        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)$', disk):
+        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)\Z', disk):
             return {'success': False, 'error': f'Invalid disk: {disk}'}
         # sgdisk -Z erases the disk just like wipefs, so the host is resolved as strictly
         host_ip = self.member_node_ip(node)
@@ -4356,7 +4356,7 @@ echo DONE""",
         # the disk list gives devpath as /dev/<name>, and the Disks tab sends that
         if disk.startswith('/dev/'):
             disk = disk[len('/dev/'):]
-        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)$', disk):
+        if not re.match(r'^(sd[a-z]+|nvme\d+n\d+|hd[a-z]+|vd[a-z]+)\Z', disk):
             return {'success': False, 'error': f'Invalid disk: {disk}'}
         # _get_host_ip answers the pool address for a name it cannot find; a wipe must not
         # run there, so the host is resolved strictly, as for the node shell (#1143)
@@ -4441,7 +4441,7 @@ echo DONE""",
     def create_sr_lvm(self, node, name, device):
         """Create local LVM SR on a specific disk."""
         # MK: validate device path
-        if not re.match(r'^/dev/[a-zA-Z0-9/]+$', device):
+        if not re.match(r'^/dev/[a-zA-Z0-9/]+\Z', device):
             return {'success': False, 'error': f'Invalid device path: {device}'}
         api, host_ref = self._resolve_host(node)
         if not host_ref:
@@ -4461,7 +4461,7 @@ echo DONE""",
 
     def create_sr_ext(self, node, name, device):
         """Local EXT SR - simpler than LVM, good for single-disk setups."""
-        if not re.match(r'^/dev/[a-zA-Z0-9/]+$', device):
+        if not re.match(r'^/dev/[a-zA-Z0-9/]+\Z', device):
             return {'success': False, 'error': f'Invalid device: {device}'}
         api, host_ref = self._resolve_host(node)
         if not host_ref:

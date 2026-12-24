@@ -96,9 +96,9 @@ def _walk_osd_nodes(node, parent_host, out):
 
 # MK: Mar 2026 - Input validators for rbd mirror commands
 # Pool/image names go into shell commands via SSH, so we MUST validate
-_POOL_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}$')
-_IMAGE_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,127}$')
-_SCHED_RE = re.compile(r'^\d+[mhd]$')  # e.g. 5m, 1h, 1d
+_POOL_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}\Z')
+_IMAGE_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,127}\Z')
+_SCHED_RE = re.compile(r'^\d+[mhd]\Z')  # e.g. 5m, 1h, 1d
 
 def _valid_pool(name):
     return bool(name and _POOL_RE.match(name))
@@ -1322,9 +1322,9 @@ def add_mirror_peer(cluster_id, pool):
     if not site:
         return jsonify({'error': 'site_name is required'}), 400
     # MK: validate client/site to prevent injection
-    if not re.match(r'^[a-zA-Z0-9._\-]+$', client):
+    if not re.match(r'^[a-zA-Z0-9._\-]+\Z', client):
         return jsonify({'error': 'Invalid client name'}), 400
-    if not re.match(r'^[a-zA-Z0-9._\-]+$', site):
+    if not re.match(r'^[a-zA-Z0-9._\-]+\Z', site):
         return jsonify({'error': 'Invalid site name'}), 400
 
     node, node_err = _get_any_online_node(manager)
@@ -1334,7 +1334,7 @@ def add_mirror_peer(cluster_id, pool):
     cmd = f'mirror pool peer add {pool} {client}@{site}'
     if mon_host:
         # LW: mon_host can have commas/colons for multiple monitors
-        if not re.match(r'^[a-zA-Z0-9._:\-,/\[\]]+$', mon_host):
+        if not re.match(r'^[a-zA-Z0-9._:\-,/\[\]]+\Z', mon_host):
             return jsonify({'error': 'Invalid monitor host format'}), 400
         cmd += f' --mon-host {mon_host}'
 
@@ -1357,7 +1357,7 @@ def remove_mirror_peer(cluster_id, pool, uuid):
     if not _valid_pool(pool):
         return jsonify({'error': 'Invalid pool name'}), 400
     # MK: UUID format validation
-    if not re.match(r'^[a-f0-9\-]{36}$', uuid):
+    if not re.match(r'^[a-f0-9\-]{36}\Z', uuid):
         return jsonify({'error': 'Invalid peer UUID'}), 400
 
     manager, error = get_connected_manager(cluster_id)

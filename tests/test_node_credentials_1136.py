@@ -300,7 +300,7 @@ def test_the_node_command_shell_out_uses_the_node_password(stored, monkeypatch):
     ssh_mod._node_ip_cache.clear()
 
 
-def _sync_to(m, target, scp_rc=0):
+def _sync_to(m, target, scp_rc=0, path='/var/lib/vz/template/iso'):
     """sync_content_to_nodes pve1 -> target; what each node's shell got (host, cmd, stdin)
     and every host dialled from here."""
     log, dialled = [], []
@@ -325,7 +325,7 @@ def _sync_to(m, target, scp_rc=0):
     m._get_syncable_storage = lambda *a, **k: ({}, None)
     m.get_node_status = lambda: dict(MEMBERS, pve3={'status': 'online'})
     m.member_node_ip = lambda n: {'pve1': A, 'pve2': B, 'pve3': C}[n]
-    m._resolve_storage_path = lambda *a, **k: '/var/lib/vz/template/iso'
+    m._resolve_storage_path = lambda *a, **k: path
     m._ssh_connect = connect
     res = m.sync_content_to_nodes('pve1', 'local', 'debian.iso', target_nodes=[target])
     return log, dialled, res
@@ -342,6 +342,22 @@ def test_the_content_sync_hands_the_source_no_password_of_a_target_with_its_own(
     assert scp and 'BatchMode=yes' in scp[0] and 'sshpass' not in scp[0], on_source
     assert not any(PW_B in w or 'cluster-pw' in w for _c, w in on_source)
     assert res[0]['success'] and res[0]['method'] == 'scp'
+
+
+def test_the_content_sync_quotes_the_storage_path_on_the_target(stored):
+    """The path is the one Proxmox VE has for the storage. The check for the file and the
+    mkdir on the target put it into single quotes as it was, so a quote in it ended them."""
+    import shlex
+    m = _mgr()
+    _placed()
+    odd = "/mnt/x';touch /tmp/pwn;'"
+    log, _dialled, _res = _sync_to(m, 'pve2', path=odd)
+    on_target = [cmd for host, cmd, _w in log if host == B and cmd.startswith(('test -f', 'mkdir'))]
+    assert on_target, log
+    for cmd in on_target:
+        words = shlex.split(cmd)
+        assert words[2] in (f'{odd}/debian.iso', odd), (cmd, words)
+        assert 'touch' not in words, words
 
 
 def test_without_node_keys_the_relay_logs_in_to_each_side_from_here(stored):

@@ -6922,7 +6922,7 @@ class PegaProxManager:
                 result['error'] = 'node not reachable'
                 return result
             # check if ceph is even installed
-            cmd = "which ceph >/dev/null 2>&1 && ceph osd set norebalance 2>&1 && ceph osd add-noout " + node_name + " 2>&1 && echo CEPH_OK || echo CEPH_SKIP"
+            cmd = "which ceph >/dev/null 2>&1 && ceph osd set norebalance 2>&1 && ceph osd add-noout " + shlex.quote(node_name) + " 2>&1 && echo CEPH_OK || echo CEPH_SKIP"
             out = self._ssh_node_output(node_name, cmd, timeout=30)
             if out and 'CEPH_OK' in out:
                 result['present'] = True
@@ -7034,7 +7034,7 @@ class PegaProxManager:
         """Remove ceph noout+norebalance after maintenance (#141)
         NS Mar 2026: try target node first, fall back to any online node
         (ceph commands are cluster-wide, same as ha-manager)"""
-        cmd_raw = "which ceph >/dev/null 2>&1 && ceph osd rm-noout " + node_name + " 2>&1 && ceph osd unset norebalance 2>&1 && echo CEPH_OK || echo CEPH_SKIP"
+        cmd_raw = "which ceph >/dev/null 2>&1 && ceph osd rm-noout " + shlex.quote(node_name) + " 2>&1 && ceph osd unset norebalance 2>&1 && echo CEPH_OK || echo CEPH_SKIP"
         try:
             # try target node
             out = self._ssh_node_output(node_name, cmd_raw, timeout=30)
@@ -7320,7 +7320,7 @@ class PegaProxManager:
             ssh_user = node_login(self.config)
             # non-root PAM users need sudo for ha-manager
             prefix = "sudo " if ssh_user != 'root' else ""
-            cmd = f"{prefix}ha-manager crm-command node-maintenance enable {node_name}"
+            cmd = f"{prefix}ha-manager crm-command node-maintenance enable {shlex.quote(node_name)}"
             self.logger.info(f"[MAINT] Trying native HA for {node_name} (user={ssh_user})")
 
             ok = False
@@ -8048,7 +8048,7 @@ class PegaProxManager:
 
             ssh_user = node_login(self.config)
             prefix = "sudo " if ssh_user != 'root' else ""
-            cmd = f"{prefix}ha-manager crm-command node-maintenance disable {node_name}"
+            cmd = f"{prefix}ha-manager crm-command node-maintenance disable {shlex.quote(node_name)}"
             ssh_key = getattr(self.config, 'ssh_key', '')
 
             # build list of (IP, node) to try: target node first, then other cluster nodes.
@@ -14481,7 +14481,7 @@ echo "AGENT_INSTALLED_OK"
                 
                 # Command to preempt the failed node's registration
                 # sg_persist --out --preempt --param-sark=<failed_key> --prout-type=5 <device>
-                fence_cmd = f"sg_persist --out --preempt --param-sark={failed_key} --prout-type=5 {disk} 2>&1"
+                fence_cmd = f"sg_persist --out --preempt --param-sark={shlex.quote(str(failed_key))} --prout-type=5 {shlex.quote(str(disk))} 2>&1"
                 
                 # Run on surviving node
                 success = bool(ssh_password) and self._ssh_run_command_with_password(
@@ -21328,7 +21328,7 @@ echo "AGENT_INSTALLED_OK"
             # check if file already exists
             try:
                 ssh_chk = self._ssh_connect(tgt_ip, node=tgt_node)
-                _, out, _ = ssh_chk.exec_command(f"test -f '{tgt_path}/{filename}' && echo EXISTS", timeout=10)
+                _, out, _ = ssh_chk.exec_command(f"test -f {shlex.quote(f'{tgt_path}/{filename}')} && echo EXISTS", timeout=10)
                 out.channel.recv_exit_status()
                 if 'EXISTS' in out.read().decode(errors='replace'):
                     results.append({'node': tgt_node, 'success': True, 'skipped': True})
@@ -21341,7 +21341,7 @@ echo "AGENT_INSTALLED_OK"
             # ensure target directory exists
             try:
                 ssh_mk = self._ssh_connect(tgt_ip, node=tgt_node)
-                ssh_mk.exec_command(f"mkdir -p '{tgt_path}'", timeout=10)
+                ssh_mk.exec_command(f"mkdir -p {shlex.quote(tgt_path)}", timeout=10)
                 ssh_mk.close()
             except:
                 pass
@@ -21365,7 +21365,6 @@ echo "AGENT_INSTALLED_OK"
                 # it uses that node's own ~/.ssh/known_hosts, not the hub's. Just harden
                 # accept-new (reject a changed target key) rather than pinning the hub file.
                 _hkc, _ = cli_hostkey_opts()
-                import shlex
                 # MK Jul 2026 — never put the password on the remote argv. `sshpass -p <pw>`
                 # (and any pw baked into the command string) is visible in `ps` on the SOURCE
                 # node to any local user for the duration of the sync — same leak class as the
