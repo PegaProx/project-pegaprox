@@ -6,16 +6,25 @@ Walked over the url_map of the real app with a real IncusManager on the protocol
 walk is checked first against a regression planted on purpose: a PVE route let through the
 gate has to show up as a failure, or the walk proves nothing.
 
+Phase 2 lists the writes: with the empty bodies of the walk none of them may reach Incus.
+The template list reads the catalogue of the image remote, which the walk puts in place
+instead of reading images.linuxcontainers.org; the terminal socket runs with a page that
+says nothing (the test client has no socket to hand flask-sock).
+
 MK Dec 2026 (#542)
 """
+import contextlib
+import json
 import re
+from unittest import mock
 
+import flask_sock
 import pytest
 
 import pegaprox.globals as ppglobals
 from _incus_env import stop_incus_managers, store, trusted_identity, manager_from_db
 from _incus_fake import IncusFake
-from pegaprox.core import incus_routes
+from pegaprox.core import incus_catalog, incus_routes
 from pegaprox.core.config import save_config
 from test_ha_api import _admin
 
@@ -72,15 +81,48 @@ _UPGRADE = {'Upgrade': 'websocket', 'Connection': 'Upgrade', 'Sec-WebSocket-Vers
             'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ=='}
 
 
+class _Page:
+    """The page's end of a WebSocket route. flask-sock takes the socket from the WSGI
+    environment, which the test client has none of ('Cannot obtain socket from WSGI
+    environment.'): the route runs with this one, which says nothing and is gone at once,
+    and keeps what the route sent it."""
+    mode = 'werkzeug'           # flask-sock answers with a plain response then
+    connected = False
+
+    def __init__(self, *_a, **_kw):
+        self.sent, self.closed = [], None
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def receive(self, timeout=None):
+        return None
+
+    def close(self, reason=None, message=None):
+        # flask-sock closes it once more after the route
+        self.closed = self.closed or (reason, message)
+
+
 def _hit(client, rule, method, websocket=False):
-    """The status a route answers with, or what it raised (TESTING lets an exception out)."""
+    """The status a route answers with, or what it raised (TESTING lets an exception out).
+    A WebSocket route signs in with the walk's session (?session=, as the legacy page did)
+    and answers what it sent the page: {'sent': [...], 'closed': (code, text)}."""
     kw = {} if method == 'GET' else {'json': {}}
+    url = _url(rule)
+    pages = []
+    socket = contextlib.nullcontext()
     if websocket:
         kw['headers'] = dict(_UPGRADE)
+        if getattr(client, 'session_id', None):
+            url += f'?session={client.session_id}'
+        socket = mock.patch.object(flask_sock, 'Server', lambda *a, **k: pages.append(_Page()) or pages[-1])
     try:
-        r = getattr(client, method.lower())(_url(rule), **kw)
+        with socket:
+            r = getattr(client, method.lower())(url, **kw)
     except Exception as e:
         return f'raised {type(e).__name__}', None
+    if websocket and pages:
+        return r.status_code, {'sent': pages[0].sent, 'closed': pages[0].closed}
     return r.status_code, r.get_json(silent=True)
 
 
@@ -114,8 +156,10 @@ def test_the_walk_sees_a_route_let_through_by_mistake(gate, monkeypatch):
     assert not refused and failures, (through, failures)
 
 
-def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake):
+def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake, monkeypatch):
     api, admin, mgr = gate
+    fetched = []
+    monkeypatch.setattr(incus_catalog, 'fetch_catalogue', lambda remote: fetched.append(remote['url']) or [_IMAGE])
     routes = _routes(api.app)
     endpoints = {r[2] for r in routes}
     # the walk has to see what it is meant to see
@@ -130,13 +174,77 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     # refused before the route ran: nothing reached the cluster
     assert fake.calls == []
 
-    # the listed ones run; the reads first, while the cluster is connected (a pause
-    # disconnects it, and a read answers 503 offline then), delete last
-    listed = sorted((r for r in routes if r[2] in incus_routes.INCUS_ENDPOINTS),
-                    key=lambda r: (r[2] == 'clusters.delete_cluster', r[1] != 'GET'))
+    # the listed ones run; the reads first, while the cluster is connected, then the writes
+    # of the guests, pools and networks. Their bodies are empty: none of them reaches Incus
+    listed = sorted((r for r in routes if r[2] in incus_routes.INCUS_ENDPOINTS and r[2] not in _ENTRY_WRITES),
+                    key=lambda r: r[1] != 'GET')
     refused, through, failures = _walk(admin, listed)
     assert not failures and not refused, (failures, refused)
+    assert [(c.method, c.path) for c in fake.calls if c.method != 'GET'] == []
+    # and what they read is Incus' API, nothing of Proxmox VE's
+    assert fake.calls and all(c.path == '/1.0' or c.path.startswith('/1.0/') for c in fake.calls), \
+        sorted({c.path for c in fake.calls})[:10]
+    statuses = {e: s for _m, _r, e, s in through}
+    assert statuses['storage.get_available_templates'] == 200
+    assert fetched == ['https://images.linuxcontainers.org'], 'the catalogue the walk put in place'
+
+    # then the entry itself (a re-configure enrols anew, a pause disconnects it, and a read
+    # answers 503 offline then), delete last
+    entry = sorted((r for r in routes if r[2] in _ENTRY_WRITES), key=lambda r: r[2] == 'clusters.delete_cluster')
+    assert {r[2] for r in entry} == _ENTRY_WRITES
+    refused, through, failures = _walk(admin, entry)
+    assert not failures and not refused, (failures, refused)
     assert ppglobals.cluster_managers.get(CID) is None
+
+
+# MK Dec 2026 - what phase 2 lists (#542): the gate is the only thing between these routes and
+# their Proxmox VE code, so one that drops out of INCUS_ENDPOINTS is refused again, never let
+# through by mistake; this keeps it from dropping out unnoticed
+PHASE2 = frozenset((
+    'vms.update_vm_config_api', 'vms.resize_vm_disk_api', 'vms.add_disk_api', 'vms.remove_disk_api',
+    'vms.set_cdrom_api', 'vms.add_network_api', 'vms.update_network_api', 'vms.remove_network_api',
+    'vms.create_vm_api', 'vms.create_container_api', 'vms.clone_vm_api', 'vms.delete_vm_api',
+    'vms.check_snapshot_capability_api', 'vms.get_snapshots_api', 'vms.create_snapshot_api',
+    'vms.delete_snapshot_api', 'vms.rollback_snapshot_api',
+    'vms.get_templates_api', 'storage.get_available_templates', 'storage.download_template',
+    'incus_catalog.get_catalog', 'incus_catalog.get_catalog_remotes', 'incus_catalog.pull_catalog_image',
+    'incus_catalog.get_catalog_pulls',
+    'vms.get_storage_list_api', 'vms.get_storage_list', 'vms.get_datastores', 'vms.get_datastore_content',
+    'vms.delete_datastore_content', 'vms.upload_to_datastore', 'vms.get_iso_list_api',
+    'datacenter.get_node_disks_api', 'incus_infra.pool_options', 'incus_infra.create_pool', 'incus_infra.delete_pool',
+    'vms.get_network_list_api', 'nodes.get_cluster_networks_api', 'incus_infra.create_network',
+    'incus_infra.delete_network', 'incus_infra.connection_check',
+    '__flask_sock.vm_terminal_websocket_proxy',
+))
+
+
+def test_the_routes_of_phase_2_are_listed():
+    assert not PHASE2 - incus_routes.INCUS_ENDPOINTS, sorted(PHASE2 - incus_routes.INCUS_ENDPOINTS)
+    # the image remotes are the installation's, outside /api/clusters/<id>: the gate does not cover them
+    assert not {'incus_catalog.get_image_remotes', 'incus_catalog.set_image_remotes'} & incus_routes.INCUS_ENDPOINTS
+
+
+# what changes the entry of the cluster, walked after the rest
+_ENTRY_WRITES = {'clusters.update_cluster_config', 'clusters.update_cluster_config_live', 'clusters.reconfigure_cluster',
+                 'clusters.pause_cluster', 'clusters.resume_cluster', 'clusters.delete_cluster'}
+# one image of the remote's catalogue, as incus_catalog.parse_products keeps it
+_IMAGE = {'alias': 'debian/13', 'aliases': ['debian/13'], 'os': 'Debian', 'release': '13', 'variant': 'default',
+          'arch': 'amd64', 'architecture': 'x86_64', 'version': '20261220_05:24', 'type': 'container', 'size': 1}
+
+
+def test_the_terminal_socket_is_walked_to_the_relay(gate, fake):
+    """The walk of the terminal socket goes past flask-sock and the route into the Incus
+    relay, whose manager refuses a vmid that is no guest of the cluster (the walk's 100)
+    before it opens anything."""
+    api, admin, _mgr = gate
+    [route] = [r for r in _routes(api.app) if r[2] == '__flask_sock.vm_terminal_websocket_proxy']
+    assert route[3], 'a WebSocket route'
+    fake.clear_calls()
+    status, page = _hit(admin, *route[:2], websocket=True)
+    assert status == 200, status
+    assert [json.loads(s) for s in page['sent']] == [{'status': 'error', 'message': 'VM 100 is no qemu guest'}], page
+    assert page['closed'][0] == 1008, page
+    assert [c for c in fake.calls if c.method != 'GET'] == []
 
 
 def test_the_gate_tells_nobody_who_is_not_signed_in_which_cluster_is_incus(gate):
@@ -218,13 +326,15 @@ def test_other_clusters_are_not_gated_and_their_registry_is_not_asked(gate, monk
 def test_the_power_and_task_routes_are_let_through_and_act(gate, fake):
     """Phase 1 lists the power route and the task routes: a stop goes to Incus through the
     gate and its task is listed, while the PVE routes next to them that act on guests stay
-    refused before they run (the node's bulk actions, a guest's migration)."""
+    refused before they run (the node's bulk actions, a guest's migration, its backup and
+    the move of a disk, which phase 2 leaves out)."""
     _api, admin, mgr = gate
     vmid = mgr.get_vm_resources()[0]['vmid']
     fake.clear_calls()
     for path, body in (('/nodes/incus1/guests/stopall', {'vmids': [vmid]}),
                        (f'/vms/incus1/lxc/{vmid}/migrate', {'target': 'incus2'}),
-                       (f'/vms/incus1/lxc/{vmid}/snapshots', {'snapname': 's1'})):
+                       (f'/vms/incus1/lxc/{vmid}/backups/create', {'storage': 'local'}),
+                       (f'/vms/incus1/lxc/{vmid}/disks/root/move', {'storage': 'local'})):
         r = admin.post(f'/api/clusters/{CID}{path}', json=body)
         assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS', path
     assert fake.calls == []
@@ -238,3 +348,21 @@ def test_the_power_and_task_routes_are_let_through_and_act(gate, fake):
         assert admin.get(f'/api/clusters/{CID}{path}').status_code == 200, path
     assert {'vms.vm_action_api', 'clusters.get_cluster_tasks', 'clusters.cancel_task', 'nodes.get_node_tasks_api',
             'nodes.get_node_task_log_api', 'nodes.get_node_task_status_api'} <= incus_routes.INCUS_ENDPOINTS
+
+
+def test_the_vm_acl_rows_of_a_guest_are_let_through_and_kept(gate, fake):
+    """Lab, Incus 7.0.2: the VM ACL routes answered NOT_ON_INCUS, so no row could name an Incus guest
+    and vm.exec reached no one but an admin. They are rows of our own database: written, read
+    and dropped through the gate, and nothing goes to Incus."""
+    _api, admin, mgr = gate
+    vmid = mgr.get_vm_resources()[0]['vmid']
+    fake.clear_calls()
+    url = f'/api/clusters/{CID}/vm-acls/{vmid}'
+    r = admin.put(url, json={'users': ['admin'], 'permissions': ['vm.console', 'vm.exec'], 'inherit_role': False})
+    assert r.status_code == 200, r.data
+    row = admin.get(url).get_json()
+    assert row['exists'] and row['permissions'] == ['vm.console', 'vm.exec'], row
+    assert [a['vmid'] for a in admin.get(f'/api/clusters/{CID}/vm-acls').get_json()] == [vmid]
+    assert admin.delete(url).status_code == 200
+    assert admin.get(url).get_json()['exists'] is False
+    assert fake.calls == []

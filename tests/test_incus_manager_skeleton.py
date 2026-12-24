@@ -26,9 +26,11 @@ CONTRACT = ('id', 'config', 'cluster_type', 'running', 'thread', 'stop_event', '
 READS = {'get_nodes': list, 'get_node_status': dict, 'get_vms': list, 'get_vm_resources': list,
          'get_storages': list, 'get_networks': list, 'get_tasks': list, 'get_cluster_status': dict}
 # defined only once they work: a stub turns an honest refusal into a silent failure
-# (vm_action works since the power actions, tests/test_incus_tasks_power.py)
-NOT_YET = ('start_vm', 'stop_vm', 'shutdown_vm', 'reboot_vm', 'backup_vm', 'create_snapshot',
-           'migrate_vm_manual', 'create_vm', 'delete_vm', 'get_vnc_ticket', 'enter_maintenance_mode',
+# (vm_action works since the power actions, tests/test_incus_tasks_power.py; the scheduler's
+# start_vm, stop_vm and shutdown_vm since phase 2, tests/test_incus_scheduled_actions.py;
+# MK Dec 2026 - create_vm, delete_vm and create_snapshot too, tests/test_incus_create_guest.py)
+NOT_YET = ('reboot_vm', 'backup_vm',
+           'migrate_vm_manual', 'get_vnc_ticket', 'enter_maintenance_mode',
            'start_node_update', '_create_session', '_api_get', 'api_port', 'run_balance_check')
 
 

@@ -345,11 +345,14 @@ EXITS = {
     ('pegaprox/api/pbs.py', 'auto_attach_pbs_to_clusters', 'socket'): (1, 'read'),
     ('pegaprox/api/pbs.py', 'storage_preflight', 'socket'): (2, 'read'),
     ('pegaprox/api/pbs.py', 'storage_preflight', 'http-session'): (1, 'login'),
-    # Incus: the client's session asks the guard, the certificate probe only reads; the
-    # TLS socket is for the console relays still to come, which give it their verdict
+    # Incus: the client's session asks the guard, the certificate probe only reads. MK Dec
+    # 2026 - phase 2: the TLS socket carries the upload, which asks the guards itself
+    # (ha_transport.guard_request), and the websockets of _open_ws: the console and exec of an
+    # operation the guarded POST started (the console class), and the event stream, a read
     ('pegaprox/core/incus_client.py', 'IncusClient._build', 'http-session'): (1, 'guard'),
     ('pegaprox/core/incus_client.py', 'probe_certificate', 'socket'): (1, 'read'),
-    ('pegaprox/core/incus_client.py', 'IncusClient.open_tls_socket', 'socket'): (1, 'unused'),
+    ('pegaprox/core/incus_client.py', 'IncusClient.open_tls_socket', 'socket'): (1, 'console'),
+    ('pegaprox/core/incus_client.py', 'IncusClient._open_ws', 'ws'): (1, 'console'),
     # BMC
     ('pegaprox/core/redfish.py', 'read_node_bmc_redfish._get', 'http-direct'): (1, 'read'),
     # SSH to nodes: the subprocess ladder goes through node_cmd, the paramiko one through
@@ -480,6 +483,9 @@ EXITS = {
     # ACME requests pass the URL guard before reaching this external CA session.
     ('pegaprox/core/acme.py', '_acme_request', 'http-session'): (1, 'external'),
     ('pegaprox/core/acme.py', '_cloudflare_api', 'http-direct'): (1, 'external'),
+    # MK Dec 2026 - Incus phase 2: the simplestreams catalogue of the image remotes an
+    # admin listed, a GET of no cluster (the pull itself goes through IncusClient)
+    ('pegaprox/core/incus_catalog.py', '_session', 'http-session'): (1, 'external'),
     ('pegaprox/api/siem.py', '_http_post', 'http-urllib'): (1, 'external'),
     ('pegaprox/api/push.py', '_send_one', 'http-urllib'): (1, 'external'),
     ('pegaprox/app.py', 'download_static_files', 'http-urllib'): (3, 'external'),
@@ -564,12 +570,13 @@ def test_the_inventory_counts_what_the_report_says():
     # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, the frames
     # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
     # answer at all that Site Recovery asks before it calls a site away, and the Incus client's
-    # session, its certificate probe and its TLS socket: 257 calls out of this
-    # process, 165 (function, kind) pairs in 150 functions; 45 of them guarded at the
+    # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
+    # the catalogue of the image remotes: 259 calls out of this
+    # process, 167 (function, kind) pairs in 152 functions; 45 of them guarded at the
     # exit and 88 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 257 and len(EXITS) == 165
-    assert len({(f, q) for f, q, _k in EXITS}) == 150
+    assert sum(n for n, _v in EXITS.values()) == 259 and len(EXITS) == 167
+    assert len({(f, q) for f, q, _k in EXITS}) == 152
     assert by['guard'] == 45 and by['client'] == 88
 
 
@@ -972,6 +979,12 @@ AUTOMATIONS = {
     # and the follower of an operation a user started: /wait on it, a GET of its guest, the
     # audit line of one that failed. The write itself went out in the request
     ('pegaprox/core/incus_tasks.py', 'IncusTasksMixin._spawn_follower'): (1, 'read'),
+    # MK Dec 2026 - Incus phase 2: the event stream (GET /1.0/events) and the passes it
+    # asks for, reads only; the page's side of a terminal relay and the pings of its control
+    # socket, a console the guarded POST started
+    ('pegaprox/core/incus_events.py', 'IncusEventsMixin._start_events'): (2, 'read'),
+    ('pegaprox/api/incus_console_api.py', '_pump'): (1, 'console'),
+    ('pegaprox/core/incus_console.py', 'TerminalSession.__init__'): (1, 'console'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),

@@ -127,7 +127,8 @@ def test_how_it_ended_and_on_which_member(mgr, fake):
     rows = _by_id(mgr)
     assert rows[ok.id]['status'] == 'OK' and rows[ok.id]['type'] == 'qmdestroy' and rows[ok.id]['endtime']
     assert (rows[bad.id]['status'], rows[bad.id]['exitstatus']) == ('failed', 'Instance is not running')
-    assert rows[other.id]['vmid'] is None and rows[other.id]['type'] == 'Downloading image'
+    # MK Dec 2026 - phase 2: an image pull is PVE's 'download' task, of no guest
+    assert rows[other.id]['vmid'] is None and rows[other.id]['type'] == 'download'
     assert mgr.get_task_log('incus2', bad.id).splitlines()[-1] == 'TASK ERROR: Instance is not running'
     on2 = mgr.get_node_tasks('incus2')
     assert {t['upid'] for t in on2} == {ok.id, bad.id}

@@ -67,26 +67,83 @@ What it speaks, checked against lxc/incus main and stable-6.0 (MK Dec 2026):
     may DELETE it, a restricted one gets 403 "Certificate is restricted" (Incus 7.0.2 in the
     lab, 23.12.2026: the source read before suggested it may).
   * restricted certificates: all-projects 403 "Certificate is restricted", another
-    project 403 'User does not have permission for project "x"'
+    project 403 'User does not have permission for project "x"'. Lab (Incus 7.0.2,
+    24.12.2026): a list (images, instances, operations) of another project answers 200 with
+    nothing in it and all-projects instances only the certificate's own, a single object 403
+    (instance, profile) or 404 (image) and a POST 403; the fake answers the images of another
+    project so, the other lists keep the 403
   * instances: recursion 0 (URLs, ?project= for non-default), 1 (objects), 2 (+ state,
     snapshots, backups); all-projects; location "none" on a standalone server; one
     instance with recursion=1 carries its state; an instance on an offline member is
     listed as status Error without config (instances_get.go resultErrListAppend)
   * PUT /instances/{n}/state is async, a wrong state fails the operation
   * operations: list grouped by lower-case status, /wait?timeout= answers the state at
-    the timeout, DELETE cancels when may_cancel
+    the timeout, DELETE cancels when may_cancel; updated_at moves with the metadata only, an
+    operation that ends keeps the one it had (lab, 7.0.2: a snapshot or a restart ends with
+    updated_at = created_at)
   * /1.0/metrics: Prometheus text of the running instances of one member (?target=),
     labels name, project, type
   * cluster member state: sysinfo (uptime, load_averages, total_ram, free_ram,
     shared_ram, buffered_ram, total_swap, free_swap, processes) and storage_pools
 Not verified against Incus, so kept as knobs: the answer of /1.0/cluster/members on a
 standalone server (standalone_members_error) and the error of an offline member's state.
+
+Phase 2 (MK Dec 2026, against lxc/incus main and stable-7.0 and probed on the lab, Incus
+7.0.2, 23.12.2026). Images, pools, volumes, the ISO import and networks are in
+_incus_fake_store.py, console, exec and events in _incus_fake_ws.py.
+  * members: add_member(..., internet=True, evacuated=False); self_member is the member that
+    got the request (default server_name): an evacuated one refuses POST /1.0/instances with
+    403 "Cluster member is evacuated", one without internet cannot pull
+  * the ETag of an instance hashes architecture, ephemeral, profiles, the local devices and
+    the local config with volatile (driver_common.go ETag); it changes on start
+    (volatile.last_state.power); a 412 says "ETag doesn't match: <current> vs <sent>"
+  * PATCH is a sync merge; a key set to "" is gone afterwards (Incus does not store empty
+    values, lab); a null device is 400 "type <nil> is not supported in *api.DevicesMap", so
+    a device goes by PUT only; PATCH with restore 400 "Can't call PATCH in restore mode"
+  * PUT is an async replace "Updating instance", volatile keys included: a VM that gets a
+    PUT without them loses them, a container fails "Volatile idmap keys can't be deleted by
+    the user" (lab); {restore} is async "Restoring snapshot". A new root size of a running VM
+    waits for its next start in volatile.<device>.apply_quota (lab, Incus 7.0.2); a VM with
+    migration.stateful=true takes no volume of a local pool, 400 'Failed add validation for
+    device "x": Only additional disks coming from a shared storage pool are supported with
+    migration.stateful=true' (lab, Incus 7.0.2)
+  * devices: an ISO or block volume on a container 500 'Failed add validation for device
+    "x": Custom ISO volumes cannot be used on containers' (block: "Custom block volumes ...");
+    an ISO or block volume with a path, a filesystem volume without one; a missing volume 404;
+    a second NIC on the same managed network 409 'Instance DNS name "n" conflict between ...'
+    (lab); a device without type 500 "Invalid devices: Device validation failed for ..."
+  * POST /1.0/instances: JSON (octet-stream is the backup import, not in the fake), 1 MiB
+    at most; no name gets a petname; profiles None = ["default"] (or the image's, the
+    source's), [] = none; a duplicate 500 'Instance "x" already exists', a target on a
+    standalone server 400 "Target only allowed when clustered", an unknown one 404 'Cluster
+    member "x" not found', copy without source 400 "Must specify a source instance", an
+    unknown alias 500 "No fingerprint prefix specified for the image" (all lab); the
+    instance is there from the POST on; "Creating instance" may not be cancelled, its
+    metadata has create_instance_from_image_unpack_progress and progress {stage, percent,
+    speed}; a server source pulls on the member it lands on (no internet: the operation
+    fails); a local image the member lacks comes from an online member that holds it
+  * snapshots: snap%d from the highest index on; a duplicate fails the operation 'Failed
+    creating instance snapshot record "snap0": Add snapshot info to the database: This
+    "Instance_snapshot" entry already exists'; stateful without migration.stateful fails it
+    (container and VM texts differ), on a stopped one "Unable to create a stateful snapshot.
+    The instance isn't running"; restricted.snapshots=block 500 'Project "p" doesn't allow
+    for snapshot creation' (lab); expires_at from the body or snapshots.expiry(.manual); a
+    stateful one of a VM fails "Stateful stop and snapshots require the instance limits.memory
+    be less than or equal to the root disk size.state property" when size.state (500MiB when
+    unset) is below limits.memory (1GiB when unset) (lab, Incus 7.0.2)
+  * rename of a running instance: the 202 comes, the operation fails "Renaming of running
+    instance not allowed"
+  * lifecycle events for what the API and the CLI helpers do, operation events on create
+    and end (see _incus_fake_ws.py)
+Knobs: fail_next_create(err), the fault kind 'lost' (the call happens, its answer is a
+reset), without_extensions=(...) on the constructor.
 """
 import base64
 import datetime
 import hashlib
 import io
 import json
+import random
 import re
 import secrets as _secrets
 import socket
@@ -105,15 +162,25 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import SSL
 
+from _incus_fake_store import REMOTE_DRIVERS, StoreMixin
+from _incus_fake_ws import (GIB, WsMixin, _async, _body, _byte_size, _bytes, _error, _inst_url, _int,
+                            _public, _recursion, _Reply, _rfc3339, _sync, is_upgrade)
+
 API_EXTENSIONS = [
     'storage_zfs_remove_snapshots', 'container_host_shutdown_timeout', 'certificate_update',
     'clustering', 'clustering_roles', 'clustering_evacuation', 'metrics', 'instances',
     'instance_all_projects', 'console_vga_type', 'migration_stateful', 'warnings',
     'instance_pool_move', 'projects_restricted_cluster_target', 'certificate_token',
+    # phase 2
+    'operation_wait', 'instance_create_start', 'custom_volume_iso', 'cloud_init', 'instance_get_full',
+    'images_all_projects', 'storage_volumes_all_projects', 'agent_config_drive',
 ]
 STATUS_CODES = {'Running': 103, 'Stopped': 102, 'Frozen': 110, 'Error': 112, 'Ready': 113}
 BODY_MAX = 8 << 20
-GIB = 1 << 30
+CREATE_BODY_MAX = 1 << 20
+IDMAP_KEYS = ('volatile.idmap.base', 'volatile.idmap.current', 'volatile.idmap.next', 'volatile.last_state.idmap')
+_IDMAP = '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},' \
+         '{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
 
 
 def make_server_cert(name='incus1', hosts=('127.0.0.1', 'localhost'), days=3650, expired=False):
@@ -155,11 +222,6 @@ def fingerprint_of(cert_pem):
         serialization.Encoding.DER)).hexdigest()
 
 
-def _rfc3339(ts=None):
-    dt = datetime.datetime.now(datetime.timezone.utc) if ts is None else ts
-    return dt.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-
-
 # ---------------------------------------------------------------------------
 # TLS through pyOpenSSL memory BIOs: Python's ssl cannot ask for a client certificate
 # without checking it against a CA, Incus asks for any (tls.RequestClientCert) and looks
@@ -171,32 +233,53 @@ class _Closed(Exception):
 
 
 class _TLSStream:
+    # MK Dec 2026 - a websocket reads in one thread while others write: the SSL object is
+    # used under _ssl only, records leave in order under _wlock, the socket read is outside both
     def __init__(self, sock, ctx):
         self.sock = sock
         self.conn = SSL.Connection(ctx, None)
         self.conn.set_accept_state()
+        self._ssl = threading.Lock()
+        self._wlock = threading.Lock()
 
-    def _flush(self):
+    def _drain(self):
+        out = []
         while True:
             try:
                 chunk = self.conn.bio_read(65536)
             except SSL.WantReadError:
-                return
+                break
             if not chunk:
-                return
-            self.sock.sendall(chunk)
+                break
+            out.append(chunk)
+        return b''.join(out)
+
+    def _flush(self, wait=True):
+        # a reader that finds a writer at work leaves the pending records to it: the writer
+        # drains the BIO after its own record, in order
+        if not self._wlock.acquire(blocking=wait):
+            return
+        try:
+            with self._ssl:
+                out = self._drain()
+            if out:
+                self.sock.sendall(out)
+        finally:
+            self._wlock.release()
 
     def _fill(self):
         data = self.sock.recv(65536)
-        if not data:
-            self.conn.bio_shutdown()
-            raise _Closed()
-        self.conn.bio_write(data)
+        with self._ssl:
+            if not data:
+                self.conn.bio_shutdown()
+                raise _Closed()
+            self.conn.bio_write(data)
 
     def handshake(self):
         while True:
             try:
-                self.conn.do_handshake()
+                with self._ssl:
+                    self.conn.do_handshake()
                 break
             except SSL.WantReadError:
                 self._flush()
@@ -209,11 +292,12 @@ class _TLSStream:
     def recv_into(self, buf):
         while True:
             try:
-                data = self.conn.recv(len(buf))
+                with self._ssl:
+                    data = self.conn.recv(len(buf))
                 buf[:len(data)] = data
                 return len(data)
             except SSL.WantReadError:
-                self._flush()
+                self._flush(wait=False)
                 try:
                     self._fill()
                 except (_Closed, OSError):
@@ -224,9 +308,12 @@ class _TLSStream:
     def sendall(self, data):
         view = memoryview(bytes(data))
         while view:
-            n = self.conn.send(bytes(view[:16384]))
+            with self._wlock:
+                with self._ssl:
+                    n = self.conn.send(bytes(view[:16384]))
+                    out = self._drain()
+                self.sock.sendall(out)
             view = view[n:]
-            self._flush()
 
 
 class _RawTLS(io.RawIOBase):
@@ -315,7 +402,7 @@ class OpPlan:
 
 class _Op:
     def __init__(self, fake, project, description, resources, location, plan, effect, cls='task',
-                 metadata=None):
+                 metadata=None, rollback=None, progress=None, requestor=None):
         self.id = str(uuid.uuid4())
         self.fake = fake
         self.project = project
@@ -325,6 +412,10 @@ class _Op:
         self.location = location or 'none'
         self.plan = plan
         self.effect = effect
+        self.rollback = rollback        # runs when the operation does not succeed
+        self.progress = progress        # (op, fraction done) -> metadata while it runs
+        self.requestor = requestor      # the client certificate that made it
+        self.ws = None                  # the OpSession of a websocket operation
         self.metadata = dict(metadata or plan.metadata or {})
         self.may_cancel = plan.may_cancel
         self.created = _rfc3339()
@@ -332,6 +423,7 @@ class _Op:
         self.status = 'Running'
         self.status_code = 103
         self.err = ''
+        self.started = fake.now()
         self.due = None if plan.hold else fake.now() + (fake.op_duration if plan.duration is None
                                                          else plan.duration)
         self.ended = None
@@ -344,6 +436,11 @@ class _Op:
                 self.effect()
             except Exception as e:  # what Incus answers in err
                 outcome, err = 'failure', str(e)
+        if outcome != 'success' and self.rollback is not None:
+            try:
+                self.rollback()
+            except Exception:
+                pass
         if outcome == 'success':
             self.status, self.status_code = 'Success', 200
         elif outcome == 'cancelled':
@@ -352,24 +449,26 @@ class _Op:
         else:
             self.status, self.status_code = 'Failure', 400
             self.err = err or 'Operation failed'
-        self.updated = _rfc3339()
+        # lab (7.0.2): the end leaves updated_at alone, only a change of the metadata moves it
         self.ended = self.fake.now()
+        self.fake._op_event(self)
 
-    def render(self):
+    def render(self, secrets=False):
+        md = dict(self.metadata) if self.metadata else {}
+        if self.progress is not None and self.status_code < 200 and self.due is not None:
+            span = max(1e-9, self.due - self.started)
+            md.update(self.progress(self, min(0.99, max(0.0, (self.fake.now() - self.started) / span))))
+            self.updated = _rfc3339()
+        if self.cls == 'websocket' and not secrets and not self.fake.leak_op_secrets:
+            # operations.go: the secrets of the fds are in the create answer only
+            for k in ('control', 'fs', 'criu', 'fds'):
+                md.pop(k, None)
         return {'id': self.id, 'class': self.cls, 'description': self.description,
                 'created_at': self.created, 'updated_at': self.updated, 'status': self.status,
                 'status_code': self.status_code, 'resources': self.resources,
-                'metadata': dict(self.metadata) if self.metadata else None,
-                'may_cancel': self.may_cancel, 'err': self.err, 'location': self.location}
-
-
-class _Reply(Exception):
-    """Raised by a route to answer with an error envelope."""
-
-    def __init__(self, status, message):
-        self.status = status
-        self.message = message
-        super().__init__(message)
+                'metadata': md,
+                'may_cancel': self.may_cancel and self.status_code < 200, 'err': self.err,
+                'location': self.location}
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +519,24 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve(self):
         fake = self.server.fake
         url = urlsplit(self.path)
+        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        path = unquote(url.path)
+        if self.command == 'GET' and fake.is_ws_path(url.path) and is_upgrade(self.headers):
+            call = Call('GET', path, url.path, query, b'', None, self.peer_fp, dict(self.headers.items()),
+                        self.peer_pem)
+            fake._log(call)
+            fault = fake._fault_for(call)
+            if fault is not None:
+                return fake._apply_fault(self, fault)
+            return fake.ws_serve(self, call)
+        if fake.is_volume_import(self.command, url.path, self.headers):
+            call = Call('POST', path, url.path, query, b'', None, self.peer_fp, dict(self.headers.items()),
+                        self.peer_pem)
+            fake._log(call)
+            return fake.iso_import(self, call)
         n = int(self.headers.get('Content-Length') or 0)
+        if n > BODY_MAX:
+            self.close_connection = True
         body = self.rfile.read(min(n, BODY_MAX)) if n else b''
         try:
             doc = json.loads(body) if body else None
@@ -431,6 +547,9 @@ class _Handler(BaseHTTPRequestHandler):
                     body, doc, self.peer_fp, dict(self.headers.items()), self.peer_pem)
         fake._log(call)
         fault = fake._fault_for(call)
+        if fault is not None and fault.kind == 'lost':
+            fake._answer(call)          # it happens, the answer never comes
+            return self._reset()
         if fault is not None:
             return fake._apply_fault(self, fault)
         status, headers, out = fake._answer(call)
@@ -471,13 +590,14 @@ class _Server(ThreadingHTTPServer):
 # the fake
 # ---------------------------------------------------------------------------
 
-class IncusFake:
+class IncusFake(StoreMixin, WsMixin):
     def __init__(self, server_name='incus1', clustered=True, version='7.0.1', cert=None,
-                 api_extensions=None, expired_cert=False):
+                 api_extensions=None, expired_cert=False, without_extensions=()):
         self.server_name = server_name
         self.clustered = clustered
         self.version = version
-        self.api_extensions = list(API_EXTENSIONS if api_extensions is None else api_extensions)
+        self.api_extensions = [e for e in (API_EXTENSIONS if api_extensions is None else api_extensions)
+                               if e not in set(without_extensions)]
         self.cert_pem, self.key_pem = cert or make_server_cert(server_name, expired=expired_cert)
         self.fingerprint = fingerprint_of(self.cert_pem)
         self.host = '127.0.0.1'
@@ -502,7 +622,11 @@ class IncusFake:
         self.networks = {}
         self.operations = {}
         self.op_plans = []
+        self._create_plans = []
+        self._self_member = None
         self._t0 = self.clock()
+        self._store_init()
+        self._ws_init()
         self._stop = threading.Event()
         self._conns = set()
         self._server = None
@@ -540,6 +664,7 @@ class IncusFake:
 
     def stop(self):
         self._stop.set()
+        self._ws_stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -567,6 +692,20 @@ class IncusFake:
 
     def now(self):
         return self.clock()
+
+    @property
+    def self_member(self):
+        """The member this server answers as: the one that gets a request (no forwarding)."""
+        if not self.clustered:
+            return 'none'
+        return self._self_member or self.server_name
+
+    @self_member.setter
+    def self_member(self, name):
+        self._self_member = name
+
+    def drop_extensions(self, *names):
+        self.api_extensions = [e for e in self.api_extensions if e not in names]
 
     def replace_server_cert(self, cert=None):
         """A new server certificate from the next connection on (ACME, `incus cluster
@@ -690,16 +829,18 @@ class IncusFake:
 
     def add_member(self, name, status='Online', message=None, url=None, roles=None, database=True,
                    architecture='x86_64', cpus=8, memory=32 * GIB, uptime=86400, load=(0.1, 0.2, 0.3),
-                   failure_domain='default', groups=('default',), pools=None):
+                   failure_domain='default', groups=('default',), pools=None, internet=True, evacuated=False):
+        status = 'Evacuated' if evacuated else status
         m = {'server_name': name, 'url': url or (f'https://{self.host}:{self.port}' if self.port else ''),
              'database': database, 'status': status,
-             'message': message or ('Fully operational' if status == 'Online' else 'No heartbeat'),
+             'message': message or {'Online': 'Fully operational', 'Evacuated': 'Unavailable due to maintenance'}.get(
+                 status, 'No heartbeat'),
              'roles': list(roles if roles is not None else (['database-leader', 'database'] if not self.members
                                                            else ['database'])),
              'architecture': architecture, 'failure_domain': failure_domain, 'description': '',
              'config': {}, 'groups': list(groups), '_url_set': bool(url),
              '_cpus': cpus, '_memory': memory, '_uptime': uptime, '_load': list(load),
-             '_pools': pools or {'local': (20 * GIB, 100 * GIB)}}
+             '_pools': pools or {'local': (20 * GIB, 100 * GIB)}, '_internet': bool(internet)}
         with self.lock:
             self.members[name] = m
         return m
@@ -730,27 +871,10 @@ class IncusFake:
             self.profiles[(project, name)] = prof
         return prof
 
-    def add_pool(self, name, driver='btrfs', status='Created', config=None):
-        pool = {'name': name, 'driver': driver, 'description': '', 'status': status,
-                'config': dict(config or {'source': '/var/lib/incus/disks/' + name + '.img'}),
-                'used_by': []}
-        with self.lock:
-            self.pools[name] = pool
-        return pool
-
-    def add_network(self, name, type='bridge', managed=True, config=None, status='Created'):
-        net = {'name': name, 'type': type, 'managed': managed, 'description': '',
-               'status': status if managed else '',
-               'config': dict(config if config is not None else (
-                   {'ipv4.address': '10.10.10.1/24', 'ipv4.nat': 'true'} if managed else {})),
-               'used_by': []}
-        with self.lock:
-            self.networks[name] = net
-        return net
-
     def add_instance(self, name, project='default', itype='container', status='Running', location=None,
                      config=None, devices=None, profiles=('default',), description='', load=None,
-                     uuid_=None, os_info=True):
+                     uuid_=None, os_info=True, agent=None):
+        """agent: a VM's incus-agent runs (exec works); defaults to os_info."""
         if project not in self.projects:
             self.add_project(project)
         cfg = {'image.os': 'Debian', 'image.release': 'trixie', 'image.architecture': 'amd64',
@@ -758,6 +882,10 @@ class IncusFake:
                'volatile.uuid': uuid_ or str(uuid.uuid4()),
                'volatile.last_state.power': 'RUNNING' if status == 'Running' else 'STOPPED'}
         cfg['volatile.uuid.generation'] = cfg['volatile.uuid']
+        if itype == 'container':
+            # an unprivileged container: its idmap keys may not be dropped by a PUT
+            cfg.update({'volatile.idmap.base': '0', 'volatile.idmap.current': _IDMAP,
+                        'volatile.idmap.next': _IDMAP, 'volatile.last_state.idmap': '[]'})
         cfg.update(config or {})
         if location is None:
             location = next(iter(self.members), 'none') if self.clustered else 'none'
@@ -770,7 +898,8 @@ class IncusFake:
                 '_load': dict({'cpu': 0.25, 'memory': 256 << 20, 'rx': 1000.0, 'tx': 500.0,
                                'read': 2000.0, 'write': 1000.0, 'disk': 2 * GIB}, **(load or {})),
                 '_t0': self.now(), '_ip': f'10.10.{(n // 250) % 250}.{n % 250 + 2}',
-                '_os_info': os_info, '_actions': []}
+                '_os_info': os_info, '_actions': [], '_snapshots': {},
+                '_agent': os_info if agent is None else bool(agent)}
         with self.lock:
             self.instances[(project, name)] = inst
         return inst
@@ -783,6 +912,8 @@ class IncusFake:
             inst = self.instances.pop((project, name))
             inst['name'] = new
             self.instances[(project, new)] = inst
+        self.lifecycle('instance-renamed', _inst_url(inst), project, new, context={'old_name': name},
+                       caller_fp='cli', location=inst['location'])
         return inst
 
     def move_instance(self, name, new_project, project='default'):
@@ -797,11 +928,22 @@ class IncusFake:
         cfg = {k: v for k, v in src['config'].items() if not k.startswith('volatile.')}
         return self.add_instance(new, project=new_project or project, itype=src['type'], status='Stopped',
                                  location=src['location'], config=cfg, devices=src['devices'],
-                                 profiles=src['profiles'])
+                                 profiles=src['profiles'], agent=src['_agent'])
+
+    def add_snapshot(self, name, snap, project='default', stateful=False, expires_at=None):
+        """A snapshot as `incus snapshot create` makes it behind PegaProx's back."""
+        inst = self.instance(name, project)
+        with self.lock:
+            inst['_snapshots'][snap] = self._snapshot_of(inst, snap, stateful, expires_at)
+        self.lifecycle('instance-snapshot-created', _inst_url(inst, 'snapshots', snap), project, f'{name}/{snap}',
+                       caller_fp='cli', location=inst['location'])
+        return inst['_snapshots'][snap]
 
     def delete_instance(self, name, project='default'):
         with self.lock:
-            return self.instances.pop((project, name))
+            inst = self.instances.pop((project, name))
+        self.lifecycle('instance-deleted', _inst_url(inst), project, name, caller_fp='cli', location=inst['location'])
+        return inst
 
     def seed_scale(self, members=200, instances=10000, projects=('default', 'tenant-a'), dup_every=10):
         """`members` members and `instances` instances spread over them and `projects`;
@@ -857,6 +999,7 @@ class IncusFake:
         with self.lock:
             self.operations[op.id] = op
             self.tokens[secret] = (op, request, expires_at)
+        self.issued_secrets.append(secret)
         token = {'client_name': name, 'fingerprint': self.fingerprint, 'addresses': addrs, 'secret': secret,
                  'expires_at': _rfc3339(expires_at) if expires_at else '0001-01-01T00:00:00Z'}
         return base64.b64encode(json.dumps(token).encode()).decode()
@@ -870,17 +1013,39 @@ class IncusFake:
             self.op_plans.append(plan)
         return plan
 
-    def _new_op(self, project, description, resources, location, effect, may_cancel=False):
+    def _new_op(self, project, description, resources, location, effect, may_cancel=False, cls='task',
+                hold=False, requestor=None, emit=True, progress=None, duration=None, rollback=None,
+                plans=None):
         with self.lock:
-            plan = self.op_plans.pop(0) if self.op_plans else OpPlan(may_cancel=may_cancel)
-            op = _Op(self, project, description, resources, location, plan, effect)
+            queue = self.op_plans if plans is None else plans
+            if cls == 'task' and queue:
+                plan = queue.pop(0)
+                if plan.duration is None and duration is not None:
+                    plan.duration = duration
+            else:
+                plan = OpPlan(may_cancel=may_cancel, hold=hold, duration=duration)
+            op = _Op(self, project, description, resources, location, plan, effect, cls=cls, rollback=rollback,
+                     progress=progress, requestor=requestor)
             self.operations[op.id] = op
+        if emit:
+            self._op_event(op, ('Pending', 105))
+            self._op_event(op)
         self._tick()
         return op
 
     def finish_operation(self, op_id, outcome='success', err=''):
         with self.lock:
-            self.operations[op_id].finish(outcome, err)
+            op = self.operations[op_id]
+        if op.ws is not None:
+            return op.ws.end(outcome, err)
+        with self.lock:
+            op.finish(outcome, err)
+
+    def fail_next_create(self, err='Failed creating instance from image: the fake was told to fail'):
+        """The next POST /1.0/instances gets its 202, its operation fails with err and the
+        instance goes again (Incus reverts the record)."""
+        with self.lock:
+            self._create_plans.append(OpPlan(outcome='failure', err=err))
 
     def settle(self, timeout=5.0):
         """Wait until no operation that is not held runs any more."""
@@ -911,6 +1076,9 @@ class IncusFake:
             return self._route(call)
         except _Reply as r:
             return _error(r.status, r.message)
+        except Exception as e:
+            # a slip of the fake is a 500 that says so, not a connection that hangs
+            return _error(500, f'the fake failed: {e!r}')
 
     def _caller(self, call):
         with self.lock:
@@ -963,10 +1131,13 @@ class IncusFake:
         if head == 'certificates':
             return self._certificates(call, rest[1:])
         caller = self._need_trust(call)
+        if head == 'events' and len(rest) == 1:
+            # gorilla answers a GET without upgrade itself, in plain text
+            return 400, {'Content-Type': 'text/plain; charset=utf-8'}, b'Bad Request\n'
         handler = {'projects': self._projects, 'cluster': self._cluster, 'instances': self._instances,
                    'operations': self._operations, 'metrics': self._metrics, 'resources': self._resources,
                    'storage-pools': self._pools, 'networks': self._networks,
-                   'profiles': self._profiles}.get(head)
+                   'profiles': self._profiles, 'images': self._images}.get(head)
         if handler is None:
             raise _Reply(404, 'not found')
         return handler(call, caller, rest[1:])
@@ -1200,6 +1371,11 @@ class IncusFake:
 
     def _instances(self, call, caller, rest):
         if not rest:
+            if call.method == 'POST':
+                project = self._project(call, caller)
+                if project is None:
+                    raise _Reply(400, 'all-projects is only for listing')
+                return self._create(call, caller, project)
             if call.method != 'GET':
                 raise _Reply(405, 'method not allowed')
             project = self._project(call, caller)
@@ -1227,7 +1403,21 @@ class IncusFake:
                     return _sync(self._state(inst))
             if call.method == 'PUT':
                 return self._state_put(call, inst)
+        if sub[0] == 'snapshots':
+            self._reachable(inst, call)
+            return self._snapshots(call, caller, inst, sub[1:])
+        if sub == ['console'] and call.method == 'POST':
+            self._reachable(inst, call)
+            return self._console_post(call, caller, inst)
+        if sub == ['exec'] and call.method == 'POST':
+            self._reachable(inst, call)
+            return self._exec_post(call, caller, inst)
         raise _Reply(404, 'not found')
+
+    def _reachable(self, inst, call=None):
+        # a write goes to the member of the instance
+        if self._on_offline_member(inst):
+            raise _Reply(500, f'Failed to connect to cluster member "{inst["location"]}"')
 
     def _on_offline_member(self, inst):
         m = self.members.get(inst['location'])
@@ -1241,39 +1431,71 @@ class IncusFake:
                              headers={'ETag': f'"{_etag(inst)}"'})
         body = call.json if isinstance(call.json, dict) else {}
         if call.method in ('PUT', 'PATCH'):
+            self._reachable(inst, call)
+            if call.json is not None and not isinstance(call.json, dict):
+                raise _Reply(400, 'json: cannot unmarshal into Go value of type api.InstancePut')
+            if any(v is None for v in (body.get('devices') or {}).values()):
+                raise _Reply(400, 'type <nil> is not supported in *api.DevicesMap')
+            if call.method == 'PATCH' and body.get('restore'):
+                raise _Reply(400, "Can't call PATCH in restore mode")
             match = (call.headers.get('If-Match') or '').strip('"')
             if match and match != _etag(inst):
-                raise _Reply(412, f'ETag doesn\'t match: {match} vs {_etag(inst)}')
+                raise _Reply(412, f'ETag doesn\'t match: {_etag(inst)} vs {match}')
             if call.method == 'PATCH':
                 with self.lock:
-                    _patch(inst, body)
-                return _sync(None)
+                    new = _patched(inst, body)
+                    problem = self._update_problem(inst, new)
+                    if problem:
+                        raise _Reply(*problem)
+                    _defer_root_quota(inst, new)
+                    _apply(inst, new)
+                self.lifecycle('instance-updated', _inst_url(inst), inst['project'], inst['name'],
+                               caller_fp=call.fingerprint, location=inst['location'])
+                return _sync({})
+            if body.get('restore'):
+                return self._restore(call, inst, str(body['restore']))
 
             def put():
                 with self.lock:
-                    _put(inst, body)
+                    new = _replaced(inst, body)
+                    problem = self._update_problem(inst, new)
+                    if problem:
+                        raise ValueError(problem[1])
+                    _defer_root_quota(inst, new)
+                    _apply(inst, new)
+                self.lifecycle('instance-updated', _inst_url(inst), inst['project'], inst['name'],
+                               caller_fp=call.fingerprint, location=inst['location'])
             return _async(self._new_op(inst['project'], 'Updating instance', _resources(inst),
                                        inst['location'], put))
         if call.method == 'DELETE':
+            self._reachable(inst, call)
             if inst['status'] != 'Stopped':
                 raise _Reply(400, 'Instance is running')
 
             def gone():
                 with self.lock:
                     self.instances.pop((inst['project'], inst['name']), None)
+                self.lifecycle('instance-deleted', _inst_url(inst), inst['project'], inst['name'],
+                               caller_fp=call.fingerprint, location=inst['location'])
             return _async(self._new_op(inst['project'], 'Deleting instance', _resources(inst),
                                        inst['location'], gone))
         if call.method == 'POST':
             new = body.get('name')
             if body.get('migration') or not new:
                 raise _Reply(400, 'Only a rename is supported by the fake')
-            if inst['status'] != 'Stopped':
-                raise _Reply(400, 'Renaming of running instance not allowed')
             if (inst['project'], new) in self.instances:
                 raise _Reply(409, f'Name "{new}" already in use')
+            old = inst['name']
 
             def rename():
-                self.rename_instance(inst['name'], new, project=inst['project'])
+                if inst['status'] != 'Stopped':
+                    raise ValueError('Renaming of running instance not allowed')
+                with self.lock:
+                    self.instances.pop((inst['project'], old))
+                    inst['name'] = new
+                    self.instances[(inst['project'], new)] = inst
+                self.lifecycle('instance-renamed', _inst_url(inst), inst['project'], new,
+                               context={'old_name': old}, caller_fp=call.fingerprint, location=inst['location'])
             return _async(self._new_op(inst['project'], 'Renaming instance', _resources(inst),
                                        inst['location'], rename))
         raise _Reply(405, 'method not allowed')
@@ -1294,6 +1516,9 @@ class IncusFake:
                 if action == 'start':
                     if st in ('Running', 'Frozen'):
                         raise ValueError('The instance is already running')
+                    conflict = self._nic_conflict(inst, self._expanded(inst)[1])
+                    if conflict:
+                        raise ValueError(f'Failed start validation for device "{conflict[0]}": {conflict[1]}')
                     _set_status(inst, 'Running', self.now())
                 elif action == 'stop':
                     if st == 'Stopped':
@@ -1311,8 +1536,452 @@ class IncusFake:
                     if st != 'Frozen':
                         raise ValueError('The instance is not frozen')
                     _set_status(inst, 'Running', self.now())
+            event = {'start': 'instance-started', 'restart': 'instance-restarted', 'freeze': 'instance-paused',
+                     'unfreeze': 'instance-resumed',
+                     'stop': 'instance-stopped' if body.get('force') else 'instance-shutdown'}[action]
+            self.lifecycle(event, _inst_url(inst), inst['project'], inst['name'], caller_fp=call.fingerprint,
+                           location=inst['location'])
         return _async(self._new_op(inst['project'], self._ACTIONS[action], _resources(inst),
                                    inst['location'], effect))
+
+    # create and copy (MK Dec 2026 - phase 2) -------------------------------------------
+
+    _PET_A = ('able', 'brave', 'calm', 'clever', 'eager', 'fair', 'gentle', 'glad', 'keen', 'lively', 'mild',
+              'neat', 'proud', 'quick', 'sharp', 'smart', 'sound', 'steady', 'vital', 'warm', 'wise')
+    _PET_B = ('badger', 'beetle', 'bison', 'crane', 'dingo', 'eagle', 'ferret', 'gecko', 'heron', 'ibis',
+              'jackal', 'koala', 'lemur', 'marten', 'newt', 'otter', 'panda', 'quail', 'raven', 'stoat')
+
+    def _petname(self, project):
+        rng = random.Random(len(self.instances) * 7919 + len(project))
+        for _ in range(101):
+            name = f'{rng.choice(self._PET_A)}-{rng.choice(self._PET_B)}'
+            if (project, name) not in self.instances:
+                return name
+        raise _Reply(500, "Couldn't generate a new unique name after 100 tries")
+
+    def _place(self, itype):
+        """The member a new instance lands on without target: the online one with the fewest
+        instances (GetCandidateMembers), None when there is none."""
+        if not self.clustered:
+            return 'none'
+        load = {n: 0 for n, m in self.members.items() if m['status'] == 'Online'}
+        for i in self.instances.values():
+            if i['location'] in load:
+                load[i['location']] += 1
+        return min(load, key=lambda n: load[n]) if load else None
+
+    def _local_image(self, project, src, itype):
+        store = self._image_project(project)
+        ref = src.get('fingerprint') or ''
+        if not ref and src.get('alias'):
+            a = self.image_aliases.get((store, src['alias']))
+            ref = a['target'] if a else ''
+        if not ref:
+            raise _Reply(500, 'No fingerprint prefix specified for the image')
+        hits = [i for (p, fp), i in self.images.items() if p == store and fp.startswith(ref)]
+        if not hits:
+            raise _Reply(404, 'Image not found')
+        if len(hits) > 1:
+            raise _Reply(500, 'More than one image matches')
+        return hits[0]
+
+    def _image_config(self, img):
+        cfg = {f'image.{k}': str(v) for k, v in (img.get('properties') or {}).items()}
+        cfg['volatile.base_image'] = img['fingerprint']
+        return cfg
+
+    def _create(self, call, caller, project):
+        if str(call.headers.get('Content-Type') or '').startswith('application/octet-stream'):
+            raise _Reply(400, 'the fake does not speak the backup import')
+        if len(call.body) > CREATE_BODY_MAX:
+            raise _Reply(400, 'http: request body too large')
+        if call.body and not isinstance(call.json, dict):
+            raise _Reply(400, 'invalid character in the JSON body')
+        body = _body(call)
+        if self.clustered and (self.members.get(self.self_member) or {}).get('status') == 'Evacuated':
+            raise _Reply(403, 'Cluster member is evacuated')
+        target = call.query.get('target') or ''
+        if target and not self.clustered:
+            raise _Reply(400, 'Target only allowed when clustered')
+        if target and target not in self.members:
+            raise _Reply(404, f'Cluster member "{target}" not found')
+        src = body.get('source') if isinstance(body.get('source'), dict) else {}
+        stype = src.get('type') or ''
+        itype = body.get('type') or 'container'
+        profiles = body.get('profiles')
+        image = source = snap = None
+        with self.lock:
+            if stype == 'copy':
+                if not src.get('source'):
+                    raise _Reply(400, 'Must specify a source instance')
+                sproj = src.get('project') or project
+                self._check_project(sproj, caller)
+                sname, _, snap = str(src['source']).partition('/')
+                source = self.instances.get((sproj, sname))
+                if source is None or (snap and snap not in source['_snapshots']):
+                    raise _Reply(404, 'Instance not found')
+                if body.get('type') and body['type'] != source['type']:
+                    raise _Reply(400, 'Instance type should not be specified or should match source type')
+                itype = source['type']
+                if profiles is None:
+                    profiles = list(source['profiles'])
+            elif stype == 'image':
+                if not src.get('server'):
+                    image = self._local_image(project, src, itype)
+                    if profiles is None:
+                        profiles = list(image['profiles'])
+                    itype = body.get('type') or image['type']
+            elif stype == 'migration':
+                raise _Reply(400, 'the fake does not speak migration')
+            elif stype != 'none':
+                raise _Reply(400, f'Unknown source type {stype}')
+            if itype not in ('container', 'virtual-machine'):
+                raise _Reply(400, f'Instance type not supported "{itype}"')
+            profiles = ['default'] if profiles is None else list(profiles)
+            seen = set()
+            for p in profiles:
+                if (self._profile_project(project), p) not in self.profiles:
+                    raise _Reply(500, f'Requested profile "{p}" doesn\'t exist')
+                if p in seen:
+                    raise _Reply(400, 'Duplicate profile found in request')
+                seen.add(p)
+            name = str(body.get('name') or '')
+            if not name:
+                name = self._petname(project)
+            elif (project, name) in self.instances:
+                raise _Reply(500, f'Instance "{name}" already exists')
+            member = target or self._place(itype)
+            if member is None:
+                raise _Reply(500, 'No cluster member available')
+            m = self.members.get(member) if self.clustered else None
+            if m is not None and m['status'] == 'Evacuated':
+                raise _Reply(403, 'Cluster member is evacuated')
+            if m is not None and m['status'] == 'Offline':
+                raise _Reply(500, f'Failed to connect to cluster member "{member}"')
+            if any(v is None for v in (body.get('devices') or {}).values()):
+                raise _Reply(400, 'type <nil> is not supported in *api.DevicesMap')
+            config = {str(k): str(v) for k, v in (body.get('config') or {}).items() if v not in ('', None)}
+            devices = {str(k): {str(a): str(b) for a, b in v.items()} for k, v in (body.get('devices') or {}).items()}
+            if source is not None:
+                base = source['_snapshots'][snap] if snap else source
+                config = dict({k: v for k, v in base['config'].items() if not k.startswith('volatile.')
+                               or k == 'volatile.base_image'}, **config)
+                devices = dict({k: dict(v) for k, v in base['devices'].items()}, **devices)
+            elif image is not None:
+                config = dict(self._image_config(image), **config)
+            inst = self.add_instance(name, project=project, itype=itype, status='Stopped', location=member,
+                                     config=config, devices=devices, profiles=profiles,
+                                     description=str(body.get('description') or ''),
+                                     agent=source['_agent'] if source is not None else stype == 'image')
+            for k in [k for k in inst['config'] if (k.startswith('image.') or k == 'volatile.base_image')
+                      and k not in config]:
+                inst['config'].pop(k)       # the defaults of add_instance, not what this source gives
+            inst['ephemeral'] = bool(body.get('ephemeral'))
+            inst['_creating'] = True
+        url = _inst_url(inst)
+        pool = (self._expanded(inst)[1].get('root') or {}).get('pool', '')
+        server, protocol = str(src.get('server') or ''), str(src.get('protocol') or 'incus')
+        alias = src.get('fingerprint') or src.get('alias') or ''
+        start = bool(body.get('start'))
+        copied = {sn: dict(v) for sn, v in source['_snapshots'].items()} if (
+            source is not None and not snap and not src.get('instance_only')) else {}
+
+        def progress(op, frac):
+            speed = 25_000_000
+            if server and frac < 0.5:
+                return {'download_progress': f'{int(frac * 200)}% ({_byte_size(speed)}/s)'}
+            pct = int(((frac - 0.5) * 2 if server else frac) * 100)
+            if source is not None:
+                return {'create_instance_from_copy_progress': f'Copying instance: {pct}%'}
+            return {'create_instance_from_image_unpack_progress': f'Unpacking image: {pct}% ({_byte_size(speed)}/s)',
+                    'progress': {'stage': 'create_instance_from_image_unpack', 'percent': str(pct),
+                                 'speed': str(speed)}}
+
+        def created():
+            img = image
+            if server:
+                spec = self._remote_lookup(server, alias, body.get('type') or itype, member)
+                img = self._pulled(spec, self._image_project(project), server, protocol, member, cached=True,
+                                   auto_update=True)
+            if img is not None and self.clustered and img['_members'] is not None and member not in img['_members']:
+                holders = [h for h in img['_members'] if (self.members.get(h) or {}).get('status') == 'Online']
+                if not holders:
+                    addr = (self.members.get(img['_members'][0]) or {}).get('url', '').split('://', 1)[-1] \
+                        if img['_members'] else ''
+                    raise ValueError(f'Failed creating instance from image: Failed transferring image '
+                                     f'"{img["fingerprint"]}" from "{addr}": the member "{img["_members"][0]}" '
+                                     f'is offline' if img['_members'] else 'Image not found')
+                img['_members'].append(member)
+            with self.lock:
+                problem = self._device_problem(inst, inst['devices'], 'create')
+                if problem:
+                    raise ValueError(problem[1])
+                if img is not None and image is None:
+                    inst['config'].update(self._image_config(img))
+                inst['_snapshots'].update(copied)
+                inst.pop('_creating', None)
+            if source is None:
+                op.metadata = {'create_instance_from_image_unpack_progress': 'Unpacking image',
+                               'progress': {'speed': '0', 'stage': 'create_instance_from_image_unpack'}}
+            self.lifecycle('instance-created', url, project, inst['name'], caller_fp=call.fingerprint,
+                           context={'location': member, 'storage-pool': pool, 'type': itype}, location=member)
+            if start:
+                with self.lock:
+                    conflict = self._nic_conflict(inst, self._expanded(inst)[1])
+                    if conflict:
+                        raise ValueError(f'Failed start validation for device "{conflict[0]}": {conflict[1]}')
+                    _set_status(inst, 'Running', self.now())
+                self.lifecycle('instance-started', url, project, inst['name'], caller_fp=call.fingerprint,
+                               location=member)
+
+        def undo():
+            with self.lock:
+                if inst.get('_creating') and self.instances.get((project, inst['name'])) is inst:
+                    self.instances.pop((project, inst['name']), None)
+
+        op = self._new_op(project, 'Creating instance', {'instances': [url]}, member, created,
+                          progress=progress, rollback=undo,
+                          plans=self._create_plans if self._create_plans else None)
+        return _async(op)
+
+    def _profile_project(self, project):
+        p = self.projects.get(project) or {}
+        return project if (p.get('config') or {}).get('features.profiles', 'true') == 'true' else 'default'
+
+    # devices ----------------------------------------------------------------------
+
+    def _nic_conflict(self, inst, devices, only=None):
+        """(device, text) of a NIC that shares a managed network with another NIC of the
+        same instance (nicBridged.checkAddressConflict); only: check this device alone."""
+        nics = sorted((k, d) for k, d in devices.items() if d.get('type') == 'nic' and (d.get('network') or d.get('parent')))
+        for k, d in nics:
+            if only is not None and k != only:
+                continue
+            net_name = d.get('network') or d.get('parent')
+            net = self.networks.get(net_name)
+            if net is None or not net['managed'] or net['config'].get('dns.mode') == 'none':
+                continue
+            for other, od in nics:
+                if other != k and (od.get('network') or od.get('parent')) == net_name:
+                    return k, (f'Instance DNS name "{inst["name"].lower()}" conflict between "{k}" and "{other}" '
+                               f'because both are connected to same network')
+        return None
+
+    def _device_problem(self, inst, devices, phase, changed=None):
+        """(status, text) Incus answers for the devices of inst, None when they pass.
+        changed: the names that are new or different (an update checks those)."""
+        for k, d in sorted(devices.items()):
+            if not d.get('type'):
+                return 500, (f'Invalid devices: Device validation failed for "{k}": Failed loading device "{k}": '
+                             f'Missing device type in config')
+        prefix = 'Failed add validation for device' if phase == 'update' else 'Invalid devices: Device validation failed for'
+        names = sorted(devices) if changed is None else sorted(changed)
+        _, expanded = self._expanded(dict(inst, devices=devices))
+        for k in names:
+            d = devices.get(k)
+            if d is None:
+                continue
+            if d['type'] == 'disk' and d.get('pool') and d.get('source') and d.get('path') != '/':
+                pool = self.pools.get(d['pool'])
+                if pool is None:
+                    return 404, f'{prefix} "{k}": Failed to get storage pool "{d["pool"]}": Storage pool not found'
+                store = self._volume_project(inst['project'])
+                vol = next((v for (p, proj, n, loc), v in self.volumes.items()
+                            if p == d['pool'] and proj == store and n == d['source'].split('/')[0]
+                            and loc in (inst['location'], '', 'none')), None)
+                if vol is None:
+                    return 404, f'{prefix} "{k}": Failed loading custom volume: Storage volume not found'
+                ct = inst['type'] == 'container'
+                if vol['content_type'] == 'block':
+                    if ct:
+                        return 500, f'{prefix} "{k}": Custom block volumes cannot be used on containers'
+                    if d.get('path'):
+                        return 500, f'{prefix} "{k}": Custom block volumes cannot have a path defined'
+                elif vol['content_type'] == 'iso':
+                    if ct:
+                        return 500, f'{prefix} "{k}": Custom ISO volumes cannot be used on containers'
+                    if d.get('path'):
+                        return 500, f'{prefix} "{k}": Custom ISO volumes cannot have a path defined'
+                elif not d.get('path'):
+                    return 500, f'{prefix} "{k}": Custom filesystem volumes require a path to be defined'
+                if not ct and pool.get('driver') not in REMOTE_DRIVERS and \
+                        str(self._expanded(inst)[0].get('migration.stateful', '')).lower() == 'true':
+                    # lab, Incus 7.0.2: a 400 for a volume of a local pool on such a VM
+                    return 400, (f'{prefix} "{k}": Only additional disks coming from a shared storage pool are '
+                                 f'supported with migration.stateful=true')
+            if d['type'] == 'nic' and phase == 'update':
+                conflict = self._nic_conflict(inst, expanded, only=k)
+                if conflict:
+                    return 409, f'{prefix} "{k}": {conflict[1]}'
+        return None
+
+    def _update_problem(self, inst, new):
+        """What an update to `new` (config, devices, profiles, ...) is refused with."""
+        for p in new['profiles']:
+            if (self._profile_project(inst['project']), p) not in self.profiles:
+                return 500, f"Requested profile '{p}' doesn't exist"
+        if len(set(new['profiles'])) != len(new['profiles']):
+            return 500, 'Duplicate profile found in request'
+        changed = [k for k, d in new['devices'].items() if inst['devices'].get(k) != d]
+        problem = self._device_problem(inst, new['devices'], 'update', changed)
+        if problem:
+            return problem
+        if inst['type'] == 'container':
+            for k in IDMAP_KEYS:
+                if k in inst['config'] and k not in new['config']:
+                    return 500, "Volatile idmap keys can't be deleted by the user"
+        old_root = next((d for d in inst['devices'].values() if d.get('type') == 'disk' and d.get('path') == '/'), {})
+        new_root = next((d for d in new['devices'].values() if d.get('type') == 'disk' and d.get('path') == '/'), {})
+        if inst['type'] == 'virtual-machine' and _bytes(new_root.get('size')) and \
+                _bytes(new_root.get('size')) < _bytes(old_root.get('size')):
+            return 500, 'Failed to update device "root": Block volumes cannot be shrunk: Cannot be shrunk'
+        return None
+
+    # snapshots ----------------------------------------------------------------------
+
+    def _snapshot_of(self, inst, snap, stateful=False, expires_at=None):
+        return {'name': snap, 'created_at': _rfc3339(), 'last_used_at': '0001-01-01T00:00:00Z',
+                'expires_at': expires_at or '0001-01-01T00:00:00Z', 'stateful': bool(stateful),
+                'architecture': inst['architecture'], 'ephemeral': inst['ephemeral'],
+                'profiles': list(inst['profiles']), 'config': dict(inst['config']),
+                'devices': {k: dict(v) for k, v in inst['devices'].items()}, 'description': '',
+                'size': 1 << 20}
+
+    def _snapshot_json(self, inst, sn):
+        d = dict(sn)
+        d['config'] = dict(sn['config'])
+        d['devices'] = {k: dict(v) for k, v in sn['devices'].items()}
+        d['expanded_config'], d['expanded_devices'] = self._expanded(dict(inst, config=sn['config'],
+                                                                          devices=sn['devices'],
+                                                                          profiles=sn['profiles']))
+        return d
+
+    def _next_snapshot_name(self, inst):
+        pattern = self._expanded(inst)[0].get('snapshots.pattern') or 'snap%d'
+        if pattern.count('%d') > 1:
+            raise _Reply(500, "Snapshot pattern may contain '%d' only once")
+        if '%d' not in pattern:
+            if pattern not in inst['_snapshots']:
+                return pattern
+            pattern += '-%d'
+        head, tail = pattern.split('%d', 1)
+        rx = re.compile('^' + re.escape(head) + r'(\d+)' + re.escape(tail))
+        nxt = 0
+        for name in inst['_snapshots']:
+            mt = rx.match(name)
+            if mt and int(mt.group(1)) >= nxt:
+                nxt = int(mt.group(1)) + 1
+        return pattern.replace('%d', str(nxt), 1)
+
+    def _snapshots(self, call, caller, inst, rest):
+        project = inst['project']
+        p = self.projects[project]['config']
+        if not rest:
+            if call.method == 'GET':
+                with self.lock:
+                    rows = list(inst['_snapshots'].values())
+                    if _recursion(call) == 0:
+                        return _sync([_inst_url(inst, 'snapshots', sn['name']) for sn in rows])
+                    return _sync([self._snapshot_json(inst, sn) for sn in rows])
+            if call.method != 'POST':
+                raise _Reply(405, 'method not allowed')
+            if p.get('restricted') == 'true' and p.get('restricted.snapshots') == 'block':
+                raise _Reply(500, f'Project "{project}" doesn\'t allow for snapshot creation')
+            body = _body(call)
+            with self.lock:
+                name = str(body.get('name') or '') or self._next_snapshot_name(inst)
+            if '/' in name or not re.match(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$', name):
+                raise _Reply(400, 'Invalid snapshot name: Name can only contain alphanumeric, dash, underscore '
+                                  'and dot characters')
+            expires = body.get('expires_at')
+            if not expires:
+                cfg = self._expanded(inst)[0]
+                expires = _expiry(cfg.get('snapshots.expiry.manual') or cfg.get('snapshots.expiry') or '')
+            stateful = bool(body.get('stateful'))
+
+            def snapshot():
+                with self.lock:
+                    if stateful:
+                        cfg = self._expanded(inst)[0]
+                        if cfg.get('migration.stateful') != 'true':
+                            raise ValueError('Stateful snapshots require that the instance has migration.stateful '
+                                             'be set to true' if inst['type'] == 'container' else
+                                             'Stateful snapshot requires migration.stateful to be set to true')
+                        if inst['status'] != 'Running':
+                            raise ValueError("Unable to create a stateful snapshot. The instance isn't running")
+                        if inst['type'] == 'virtual-machine':
+                            # lab (7.0.2): the RAM goes to the root disk, size.state (500MiB unset)
+                            # has to hold limits.memory (1GiB unset)
+                            root = next((d for d in self._expanded(inst)[1].values()
+                                         if d.get('type') == 'disk' and d.get('path') == '/'), {})
+                            if _bytes(root.get('size.state') or '500MiB') < _bytes(cfg.get('limits.memory') or '1GiB'):
+                                raise ValueError('Stateful stop and snapshots require the instance limits.memory be '
+                                                 'less than or equal to the root disk size.state property')
+                    if name in inst['_snapshots']:
+                        raise ValueError(f'Failed creating instance snapshot record "{name}": Add snapshot info '
+                                         f'to the database: This "Instance_snapshot" entry already exists')
+                    inst['_snapshots'][name] = self._snapshot_of(inst, name, stateful, expires)
+                self.lifecycle('instance-snapshot-created', _inst_url(inst, 'snapshots', name), project,
+                               f'{inst["name"]}/{name}', caller_fp=call.fingerprint, location=inst['location'])
+            return _async(self._new_op(project, 'Snapshotting instance',
+                                       {'instances': [_inst_url(inst)],
+                                        'instances_snapshots': [_inst_url(inst, 'snapshots', name)]},
+                                       inst['location'], snapshot))
+        snap = rest[0]
+        with self.lock:
+            sn = inst['_snapshots'].get(snap)
+        if sn is None or len(rest) > 1:
+            raise _Reply(404, 'Instance snapshot not found')
+        res = {'instances': [_inst_url(inst)], 'instances_snapshots': [_inst_url(inst, 'snapshots', snap)]}
+        if call.method == 'GET':
+            with self.lock:
+                return _sync(self._snapshot_json(inst, sn),
+                             headers={'ETag': '"%s"' % hashlib.sha256(json.dumps([sn['expires_at']]).encode()).hexdigest()})
+        if call.method == 'DELETE':
+            def gone():
+                with self.lock:
+                    inst['_snapshots'].pop(snap, None)
+                self.lifecycle('instance-snapshot-deleted', _inst_url(inst, 'snapshots', snap), project,
+                               f'{inst["name"]}/{snap}', caller_fp=call.fingerprint, location=inst['location'])
+            return _async(self._new_op(project, 'Deleting snapshot', res, inst['location'], gone))
+        if call.method in ('PUT', 'PATCH'):
+            body = _body(call)
+
+            def updated():
+                with self.lock:
+                    if 'expires_at' in body:
+                        sn['expires_at'] = body.get('expires_at') or '0001-01-01T00:00:00Z'
+            return _async(self._new_op(project, 'Updating snapshot', res, inst['location'], updated))
+        if call.method == 'POST':
+            new = str(_body(call).get('name') or '')
+            if not new or '/' in new:
+                raise _Reply(400, 'Invalid snapshot name')
+            if new in inst['_snapshots']:
+                raise _Reply(409, f'Name "{new}" already in use')
+
+            def renamed():
+                with self.lock:
+                    sn['name'] = new
+                    inst['_snapshots'] = {(new if k == snap else k): v for k, v in inst['_snapshots'].items()}
+            return _async(self._new_op(project, 'Renaming snapshot', res, inst['location'], renamed))
+        raise _Reply(405, 'method not allowed')
+
+    def _restore(self, call, inst, snap):
+        def restore():
+            with self.lock:
+                sn = inst['_snapshots'].get(snap.split('/')[-1])
+                if sn is None:
+                    raise ValueError(f'Snapshot {inst["name"]}/{snap} does not exist')
+                cfg = dict(sn['config'])
+                cfg['volatile.uuid.generation'] = str(uuid.uuid4())
+                cfg['volatile.last_state.power'] = inst['config'].get('volatile.last_state.power', 'STOPPED')
+                inst['config'] = cfg
+                inst['devices'] = {k: dict(v) for k, v in sn['devices'].items()}
+                inst['profiles'] = list(sn['profiles'])
+            self.lifecycle('instance-restored', _inst_url(inst), inst['project'], inst['name'],
+                           context={'snapshot': snap}, caller_fp=call.fingerprint, location=inst['location'])
+        return _async(self._new_op(inst['project'], 'Restoring snapshot', _resources(inst), inst['location'],
+                                   restore))
 
     def _expanded(self, inst):
         cfg, devs = {}, {}
@@ -1332,7 +2001,7 @@ class IncusFake:
         d['expanded_config'], d['expanded_devices'] = self._expanded(inst)
         if rec >= 2:
             d['state'] = self._state(inst)
-            d['snapshots'] = []
+            d['snapshots'] = [self._snapshot_json(inst, sn) for sn in inst['_snapshots'].values()]
             d['backups'] = []
         return d
 
@@ -1345,8 +2014,10 @@ class IncusFake:
         t = self._elapsed(inst)
         cfg, _ = self._expanded(inst)
         mem_total = _bytes(cfg.get('limits.memory')) or GIB
+        root = next((d for d in self._expanded(inst)[1].values() if d.get('type') == 'disk' and d.get('path') == '/'),
+                    {})
         st = {'status': inst['status'], 'status_code': inst['status_code'],
-              'disk': {'root': {'usage': int(load['disk']), 'total': 10 * GIB}},
+              'disk': {'root': {'usage': int(load['disk']), 'total': _bytes(root.get('size')) or 10 * GIB}},
               'memory': {'usage': int(load['memory']) if running else 0,
                          'usage_peak': int(load['memory'] * 1.2) if running else 0,
                          'total': mem_total, 'swap_usage': 0, 'swap_usage_peak': 0},
@@ -1399,8 +2070,14 @@ class IncusFake:
                         raise _Reply(400, 'Only running operations can be cancelled')
                     if not op.may_cancel:
                         raise _Reply(400, "This operation can't be cancelled")
-                    op.finish('cancelled')
-                return _sync(None)
+                if op.ws is not None:
+                    op.ws.end('cancelled')
+                else:
+                    with self.lock:
+                        op.finish('cancelled')
+                self.lifecycle('operation-cancelled', f'/1.0/operations/{op.id}', project=op.project,
+                               caller_fp=call.fingerprint, location=op.location)
+                return _sync({})
             raise _Reply(405, 'method not allowed')
         if rest[1:] == ['wait'] and call.method == 'GET':
             try:
@@ -1483,53 +2160,6 @@ class IncusFake:
                   '# TYPE incus_warnings_total counter', 'incus_warnings_total 0']
         return '\n'.join(lines) + '\n'
 
-    def _resources(self, call, caller, rest):
-        if rest or call.method != 'GET':
-            raise _Reply(404, 'not found')
-        target = call.query.get('target') or (self.server_name if self.clustered else None)
-        m = self.members.get(target) if target else None
-        if self.clustered and m is None:
-            raise _Reply(404, 'Cluster member not found')
-        cpus = m['_cpus'] if m else 8
-        mem = m['_memory'] if m else 32 * GIB
-        return _sync({'cpu': {'architecture': 'x86_64', 'total': cpus, 'sockets': [{
-            'socket': 0, 'name': 'Fake CPU', 'vendor': 'GenuineIntel',
-            'cores': [{'core': c, 'threads': [{'id': c, 'thread': 0, 'online': True}]} for c in range(cpus)]}]},
-            'memory': {'total': mem, 'used': mem // 4, 'free': mem - mem // 4}})
-
-    def _pools(self, call, caller, rest):
-        if call.method != 'GET':
-            raise _Reply(405, 'method not allowed')
-        with self.lock:
-            if not rest:
-                if _recursion(call) == 0:
-                    return _sync([f'/1.0/storage-pools/{quote(p, safe="")}' for p in self.pools])
-                return _sync([dict(p, locations=list(self.members) or ['none']) for p in self.pools.values()])
-            pool = self.pools.get(rest[0])
-            if pool is None:
-                raise _Reply(404, 'Storage pool not found')
-            if len(rest) == 1:
-                return _sync(dict(pool, locations=list(self.members) or ['none']))
-            if rest[1:] == ['resources']:
-                target = call.query.get('target') or self.server_name
-                m = self.members.get(target)
-                used, total = (m['_pools'].get(rest[0], (0, 0)) if m else (20 * GIB, 100 * GIB))
-                return _sync({'space': {'used': used, 'total': total}, 'inodes': {'used': 1000, 'total': 0}})
-        raise _Reply(404, 'not found')
-
-    def _networks(self, call, caller, rest):
-        if call.method != 'GET':
-            raise _Reply(405, 'method not allowed')
-        with self.lock:
-            if not rest:
-                if _recursion(call) == 0:
-                    return _sync([f'/1.0/networks/{quote(n, safe="")}' for n in self.networks])
-                return _sync([dict(n, locations=list(self.members) or ['none']) for n in self.networks.values()])
-            net = self.networks.get(rest[0])
-            if net is None or len(rest) > 1:
-                raise _Reply(404, 'Network not found')
-            return _sync(dict(net, locations=list(self.members) or ['none']))
-
     def _profiles(self, call, caller, rest):
         if call.method != 'GET':
             raise _Reply(405, 'method not allowed')
@@ -1550,48 +2180,10 @@ class IncusFake:
 # helpers
 # ---------------------------------------------------------------------------
 
-def _envelope(doc, status, headers=None):
-    h = {'Content-Type': 'application/json'}
-    h.update(headers or {})
-    return status, h, json.dumps(doc).encode()
-
-
-def _sync(metadata, status=200, headers=None):
-    return _envelope({'type': 'sync', 'status': 'Success', 'status_code': 200, 'operation': '',
-                      'error_code': 0, 'error': '', 'metadata': metadata}, status, headers)
-
-
-def _async(op):
-    return _envelope({'type': 'async', 'status': 'Operation created', 'status_code': 100,
-                      'operation': f'/1.0/operations/{op.id}', 'error_code': 0, 'error': '',
-                      'metadata': op.render()}, 202, {'Location': f'/1.0/operations/{op.id}'})
-
-
-def _error(status, message):
-    return _envelope({'type': 'error', 'status': '', 'status_code': 0, 'operation': '',
-                      'error_code': status, 'error': message, 'metadata': None}, status)
-
-
-def _recursion(call):
-    try:
-        return int(call.query.get('recursion') or 0)
-    except ValueError:
-        return 0
-
-
-def _public(d):
-    return {k: v for k, v in d.items() if not k.startswith('_')}
-
-
 def _unavailable(inst):
     # how Incus lists an instance whose member does not answer: no config, status Error
     return {'name': inst['name'], 'status': 'Error', 'status_code': 112, 'location': inst['location'],
             'project': inst['project'], 'type': inst['type']}
-
-
-def _inst_url(inst):
-    url = f'/1.0/instances/{quote(inst["name"], safe="")}'
-    return url + (f'?project={quote(inst["project"], safe="")}' if inst['project'] != 'default' else '')
 
 
 def _resources(inst):
@@ -1599,66 +2191,83 @@ def _resources(inst):
 
 
 def _etag(inst):
-    doc = [inst['architecture'], inst['config'], inst['devices'], inst['ephemeral'], inst['profiles'],
-           inst['description']]
-    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
+    # driver_common.go ETag: architecture, ephemeral, profiles, the sorted local devices and
+    # 'k=v' of the local config, volatile keys included (the description is not part of it)
+    doc = [inst['architecture'], inst['ephemeral'], list(inst['profiles']),
+           [[k, sorted(v.items())] for k, v in sorted(inst['devices'].items())]]
+    doc += [f'{k}={v}' for k, v in sorted(inst['config'].items())]
+    return hashlib.sha256(json.dumps(doc).encode()).hexdigest()
 
 
 def _set_status(inst, status, now):
     if status == 'Running' and inst['status'] == 'Stopped':
         inst['_t0'] = now
+        # a size that waited for the start is applied now
+        for k in [k for k in inst['config'] if k.startswith('volatile.') and k.endswith('.apply_quota')]:
+            del inst['config'][k]
     inst['status'] = status
     inst['status_code'] = STATUS_CODES.get(status, 0)
     inst['config']['volatile.last_state.power'] = 'STOPPED' if status == 'Stopped' else 'RUNNING'
 
 
-def _patch(inst, body):
-    for k, v in (body.get('config') or {}).items():
-        if v in ('', None):
-            inst['config'].pop(k, None)
-        else:
-            inst['config'][k] = str(v)
-    for k, v in (body.get('devices') or {}).items():
-        if v is None:
-            inst['devices'].pop(k, None)
-        else:
-            inst['devices'][k] = dict(v)
-    for k in ('description', 'profiles', 'ephemeral'):
-        if k in body:
-            inst[k] = body[k]
+def _patched(inst, body):
+    """instance_patch.go: what the body leaves out stays; a key set to "" is not stored."""
+    cfg = dict(inst['config'])
+    cfg.update({str(k): '' if v is None else str(v) for k, v in (body.get('config') or {}).items()})
+    devs = {k: dict(v) for k, v in inst['devices'].items()}
+    devs.update({str(k): {str(a): str(b) for a, b in v.items()} for k, v in (body.get('devices') or {}).items()})
+    new = {'config': {k: v for k, v in cfg.items() if v != ''}, 'devices': devs,
+           'profiles': list(inst['profiles'] if body.get('profiles') is None else body['profiles'])}
+    for k in ('description', 'ephemeral', 'architecture'):
+        new[k] = body[k] if k in body else inst[k]
+    return new
 
 
-def _put(inst, body):
-    volatile = {k: v for k, v in inst['config'].items() if k.startswith('volatile.')}
-    cfg = {k: str(v) for k, v in (body.get('config') or {}).items() if not k.startswith('volatile.')}
-    cfg.update(volatile)
-    inst['config'] = cfg
-    inst['devices'] = {k: dict(v) for k, v in (body.get('devices') or {}).items()}
-    for k in ('description', 'profiles', 'ephemeral', 'architecture'):
-        if k in body:
-            inst[k] = body[k]
+def _replaced(inst, body):
+    """instance_put.go: the body is the whole instance, volatile keys included."""
+    return {'config': {str(k): str(v) for k, v in (body.get('config') or {}).items() if v not in ('', None)},
+            'devices': {str(k): {str(a): str(b) for a, b in v.items()} for k, v in (body.get('devices') or {}).items()},
+            'profiles': list(body.get('profiles') or []), 'description': str(body.get('description') or ''),
+            'ephemeral': bool(body.get('ephemeral')), 'architecture': body.get('architecture') or inst['architecture']}
+
+
+def _defer_root_quota(inst, new):
+    """device disk Update: the root disk of a running VM is in use, so its new size waits for
+    the next start in volatile.<device>.apply_quota (lab, Incus 7.0.2)."""
+    if inst['type'] != 'virtual-machine' or inst['status'] not in ('Running', 'Frozen'):
+        return
+    for k, d in new['devices'].items():
+        old = inst['devices'].get(k) or {}
+        if d.get('type') == 'disk' and d.get('path') == '/' and d.get('size') and d.get('size') != old.get('size'):
+            new['config'][f'volatile.{k}.apply_quota'] = 'true'
+
+
+def _apply(inst, new):
+    inst['config'] = new['config']
+    inst['devices'] = new['devices']
+    for k in ('profiles', 'description', 'ephemeral', 'architecture'):
+        inst[k] = new[k]
+
+
+_EXPIRY_UNITS = {'M': 60, 'H': 3600, 'd': 86400, 'w': 7 * 86400, 'm': 30 * 86400, 'y': 365 * 86400}
+
+
+def _expiry(text):
+    """internalInstance.GetExpiry for '1d', '2w 3H' and so on; None without one."""
+    text = str(text or '').strip()
+    if not text:
+        return None
+    total = 0
+    for part in text.split():
+        mt = re.match(r'^(\d+)([MHdwmy])$', part)
+        if not mt:
+            raise _Reply(400, f'Invalid expiry: {text}')
+        total += int(mt.group(1)) * _EXPIRY_UNITS[mt.group(2)]
+    return _rfc3339(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total))
 
 
 def _norm_pem(pem):
     return x509.load_pem_x509_certificate(str(pem).encode()).public_bytes(serialization.Encoding.PEM).decode()
-
-
-def _bytes(text):
-    m = re.match(r'^\s*(\d+(?:\.\d+)?)\s*([KMGT]i?B|B)?\s*$', str(text or ''))
-    if not m:
-        return 0
-    n = float(m.group(1))
-    unit = (m.group(2) or 'B').upper()
-    mult = {'B': 1, 'KB': 1000, 'MB': 1000 ** 2, 'GB': 1000 ** 3, 'TB': 1000 ** 4,
-            'KIB': 1 << 10, 'MIB': 1 << 20, 'GIB': 1 << 30, 'TIB': 1 << 40}[unit]
-    return int(n * mult)
-
-
-def _int(text, default=0):
-    try:
-        return int(str(text))
-    except (TypeError, ValueError):
-        return default
 
 
 def _esc(v):

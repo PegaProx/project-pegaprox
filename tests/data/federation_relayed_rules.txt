@@ -166,6 +166,15 @@ GET /ha/status
 GET /hardware-options
 GET /hardware/health
 GET /health
+GET /incus/catalog
+POST /incus/catalog/pull
+GET /incus/catalog/pulls
+GET /incus/catalog/remotes
+POST /incus/networks
+DELETE /incus/networks/<network>
+POST /incus/storage-pools
+DELETE /incus/storage-pools/<pool>
+GET /incus/storage-pools/options
 GET /insights/forecast
 GET /insights/history
 GET /insights/right-sizing

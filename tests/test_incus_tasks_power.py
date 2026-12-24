@@ -240,11 +240,16 @@ def test_what_is_kept_is_bounded(mgr, monkeypatch):
 
 def test_no_power_method_the_scheduler_would_take_for_a_working_one():
     """The scheduler asks hasattr() whether a cluster runs a power or backup task; on
-    Incus it refuses them until they are wired (phase 2), honestly, not as a failure."""
+    Incus it refuses them until they are wired, honestly, not as a failure. MK Dec 2026 -
+    phase 2 wired the power ones (incus_schedule, tests/test_incus_scheduled_actions.py);
+    a backup stays refused."""
     from pegaprox.background.scheduler import _ACTION_METHODS
     from pegaprox.core.incus import IncusManager
-    for name in _ACTION_METHODS.values():
-        assert not hasattr(IncusManager, name), name
+    for action, name in _ACTION_METHODS.items():
+        if action in ('start', 'stop', 'restart', 'shutdown'):
+            assert callable(getattr(IncusManager, name, None)), name
+        elif action == 'backup':
+            assert not hasattr(IncusManager, name), name
 
 
 def test_the_operations_nobody_follows_are_asked_about_in_turn(mgr, monkeypatch):
@@ -269,3 +274,46 @@ def test_the_operations_nobody_follows_are_asked_about_in_turn(mgr, monkeypatch)
         passes.append(list(asked))
     assert all(len(p) == 2 for p in passes), passes
     assert set(passes[0] + passes[1] + passes[2]) == set(ids), passes
+
+
+# -- Lab (Incus 7.0.2, 24.12.2026) ------------------------------------------------------
+
+def test_an_operation_ends_when_it_was_seen_to_end(mgr, fake):
+    """Incus 7.0.2 leaves updated_at at the start of an operation whose metadata never changed:
+    every snapshot and restart task of the lab showed endtime = starttime. Ours ends when the
+    follower saw it end, one from the CLI when a listing first showed it ended."""
+    vmid = _row(mgr, 'tenant-a', 'vm1')['vmid']
+    fake.plan_operation(hold=True)
+    got = mgr.vm_action('incus2', vmid, 'qemu', 'start')
+    start = next(t for t in mgr.get_tasks() if t['upid'] == got['data'])['starttime']
+    mgr._wall = lambda: start + 7.4
+    fake.operations[got['data']].finish('success')
+    assert _ended(mgr, 'incus2', got['data'])
+    assert next(t for t in mgr.get_tasks() if t['upid'] == got['data'])['endtime'] == start + 7
+
+    fake.plan_operation(hold=True)
+    cli = fake._new_op('default', 'Restarting instance', {'instances': ['/1.0/instances/web1']}, 'incus1', None)
+    assert mgr.refresh_cache(force=True)
+    mgr._wall = lambda: start + 30.2
+    cli.finish('success')
+    assert mgr.refresh_cache(force=True)
+    assert next(t for t in mgr.get_tasks() if t['upid'] == cli.id)['endtime'] == start + 30
+    # a later listing keeps the time it was first seen ended
+    mgr._wall = lambda: start + 90
+    assert mgr.refresh_cache(force=True)
+    rows = [t for t in mgr.get_tasks() if t['upid'] == cli.id]
+    assert not rows or rows[0]['endtime'] == start + 30
+
+
+def test_the_progress_names_a_stage_once():
+    """A create of Incus 7.0.2 sends create_instance_from_image_unpack_progress next to the stage
+    of that name; the task said 'Unpacking image; create_instance_from_image_unpack'."""
+    md = {'create_instance_from_image_unpack_progress': 'Unpacking image: 100% (1.22kB/s)',
+          'progress': {'percent': '100', 'speed': '1224', 'stage': 'create_instance_from_image_unpack'}}
+    assert incus_tasks.progress_of(md) == 'Unpacking image: 100% (1.22kB/s)'
+    md = {'create_instance_from_image_unpack_progress': 'Unpacking image',
+          'progress': {'speed': '0', 'stage': 'create_instance_from_image_unpack'}}
+    assert incus_tasks.progress_of(md) == 'Unpacking image'
+    # a stage no text names is kept
+    md = {'download_progress': 'rootfs: 42% (3.10MB/s)', 'progress': {'stage': 'unpack', 'percent': '42'}}
+    assert incus_tasks.progress_of(md) == 'rootfs: 42% (3.10MB/s); unpack 42%'

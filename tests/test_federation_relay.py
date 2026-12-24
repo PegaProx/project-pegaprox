@@ -1141,6 +1141,25 @@ def test_only_the_ticket_of_its_kind_rides_along(linked, monkeypatch):
     assert set(parse_qs(opened[0]['query'])) == {'token'}
 
 
+def test_the_terminal_hands_on_what_the_incus_terminal_reads(linked, monkeypatch):
+    """The terminal of an Incus guest takes mode, cols, rows and force on its socket
+    (api/incus_console_api.py). Left out, a shell asked for through another site would open
+    as the console in an 80x24 window. The leading site checks each of them again."""
+    a, b = linked
+    ws, opened = _console(a, b, monkeypatch, query={
+        'kind': 'term', 'type': 'lxc', 'mode': 'shell', 'cols': '132', 'rows': '40', 'force': '1',
+        'command': 'id'})
+    assert len(opened) == 1, ws.sent
+    assert opened[0]['path'] == f'/api/clusters/{CID}/vms/n1/lxc/101/termwebsocket'
+    from urllib.parse import parse_qs
+    q = parse_qs(opened[0]['query'])
+    assert {k: v for k, v in q.items() if k != 'token'} == {
+        'mode': ['shell'], 'cols': ['132'], 'rows': ['40'], 'force': ['1']}
+    # the same line check as for the PVE ticket
+    ws, opened = _console(a, b, monkeypatch, query={'kind': 'term', 'mode': 'shell\nx'})
+    assert opened == [] and 'Not a console' in (_error_of(ws) or '')
+
+
 @pytest.mark.parametrize('query, why', [
     ({'kind': 'spice'}, 'Not a console'),
     ({'node': '../x'}, 'Not a console'),

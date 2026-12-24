@@ -64,6 +64,8 @@ def test_two_hundred_members_and_ten_thousand_instances(db, big):
         assert by_path.pop('/1.0/resources') == MEMBERS
         states = [p for p in by_path if p.endswith('/state')]
         assert len(states) == MEMBERS and all(by_path.pop(p) == 1 for p in states)
+        # MK Dec 2026 - phase 2: the local images of every project, one call, none per member
+        assert by_path.pop('/1.0/images') == 1
         assert set(by_path) <= {'/1.0/projects', '/1.0/storage-pools', '/1.0/networks'}, by_path
 
         rows = mgr.get_vm_resources(max_age=6)

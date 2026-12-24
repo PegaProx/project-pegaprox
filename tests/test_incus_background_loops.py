@@ -232,11 +232,13 @@ def test_the_alert_rules_and_the_node_watch(cluster, fake, monkeypatch):
 
 
 def test_the_scheduler_refuses_its_tasks_and_sends_nothing(cluster, fake):
+    """MK Dec 2026 - the power tasks run since phase 2 (tests/test_incus_scheduled_actions.py);
+    what has no method of the manager yet is refused and sends nothing."""
     from pegaprox.background import scheduler
     _api, _admin_client, mgr, _logs = cluster
     vmid = _vmid(mgr, 'default', 'web1')
     fake.clear_calls()
-    for action in scheduler._ACTION_METHODS:
+    for action in [a for a, name in scheduler._ACTION_METHODS.items() if not hasattr(mgr, name)]:
         assert scheduler.task_refusal(CID, action), action
         status, why = scheduler.execute_scheduled_task({
             'cluster_id': CID, 'action': action, 'target_type': 'lxc', 'target_id': str(vmid),
