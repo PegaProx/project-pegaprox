@@ -33,11 +33,12 @@ def _rss():
 
 class _Source:
     """A file of `size` bytes of 0x5a that is made as it is read, as a spooled upload is read
-    from disk: one piece at a time. peak: the highest RSS seen right after a read."""
+    from disk: one piece at a time, each a new object as a file read gives it (a slice of one
+    piece kept here would be that same object every time, and a reader that keeps them all would
+    hold no more memory than one). peak: the highest RSS seen right after a read."""
 
     def __init__(self, size, on_read=None):
         self.left = size
-        self.piece = b'\x5a' * MIB
         self.peak = 0
         self.reads = 0
         self.on_read = on_read
@@ -50,7 +51,7 @@ class _Source:
         k = self.left if n is None or n < 0 else min(n, self.left)
         self.left -= k
         self.reads += 1
-        out = self.piece[:k] if k <= MIB else b'\x5a' * k
+        out = b'\x5a' * k
         self.peak = max(self.peak, _rss())
         return out
 
@@ -94,12 +95,25 @@ def test_a_large_upload_is_never_held_in_memory(mgr, lab):
     size = 256 * MIB
     src = _Source(size)
     base = _rss()
-    r = mgr.upload_to_storage('incus-1', 'local', 'big.iso', src, 'iso', length=size, caller=ADMIN)
+    # the RSS the whole way through the upload, the end too, not only right after each read
+    seen = []
+
+    def watch():
+        while True:
+            seen.append(_rss())
+            gevent.sleep(0.01)
+    watcher = gevent.spawn(watch)
+    try:
+        r = mgr.upload_to_storage('incus-1', 'local', 'big.iso', src, 'iso', length=size, caller=ADMIN)
+    finally:
+        watcher.kill()
+    seen.append(_rss())
     assert r['success'], r
     assert lab.uploads[-1]['bytes'] == size and lab.uploads[-1]['complete']
     # read in pieces of 1 MiB; what is held at a time is a few of them, not the file
     assert src.reads >= size // MIB
-    assert src.peak - base < 96 * MIB, (src.peak - base) // MIB
+    peak = max([src.peak] + seen)
+    assert peak - base < 96 * MIB, (peak - base) // MIB
 
 
 def test_a_cut_upload_leaves_no_volume_and_is_not_sent_again(mgr, lab):

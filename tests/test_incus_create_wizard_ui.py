@@ -23,6 +23,7 @@ import time
 
 import pytest
 
+from _incus_ui2 import say
 from pegaprox.core import incus_routes
 from test_ha_ui import BASE, CLUSTER, VM, _App, _classes, browser  # noqa: F401
 from test_incus_cluster_views_ui import DASHBOARD_READS, GIB, INCUS, NOW, STATUS_MAP, _IncusServer, _member
@@ -467,6 +468,213 @@ def test_runtime_a_failed_pull_says_why_and_creates_nothing(open_app):
     _clean(app)
 
 
+# -- what the run takes from the answers of the server ----------------------------------------------
+
+def _catalog_vm(app, layout, name):
+    page = _open_wizard(app, layout, 'VM')
+    _q(page, '[data-incus-cw-src="catalog"]').click()
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').click()
+    _next(page)
+    _fill_resources(page, name)
+    _next(page)
+    _next(page)
+    return page
+
+
+AT_ONCE = {'success': True, 'task': None, 'node': 'incus-1',
+           'data': {'upid': None, 'node': 'incus-1', 'remote': 'images', 'alias': 'debian/13/cloud', 'type': 'virtual-machine',
+                    'project': 'default'}}
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_a_pull_answered_at_once_goes_on_with_the_image_it_names(open_app, layout):
+    answer = json.loads(json.dumps(AT_ONCE))
+    answer['data']['fingerprint'] = FP_PULLED
+    app = open_app(layout=layout, pull=(200, answer))
+    page = _catalog_vm(app, layout, 'vm-6')
+    _run(page, app)
+    assert page.locator('[data-incus-cw-run="done"]').count() == 1, (app.server.created, app.server.calls[-6:])
+    assert app.server.created[-1][2]['image'] == FP_PULLED
+    assert PULL_UPID not in app.server.status_reads and app.server.pull_list_reads == 0
+    assert _all(page, '[data-incus-cw-task="pull"][data-state="ok"]').count() == 1
+    _clean(app)
+
+
+def test_runtime_a_pull_answered_at_once_without_its_image_sends_to_the_local_list(open_app):
+    app = open_app(layout='modern', pull=(200, AT_ONCE))
+    page = _catalog_vm(app, 'modern', 'vm-7')
+    reads = app.server.calls.count(('GET', '/api/clusters/i1/nodes/incus-1/templates'))
+    _run(page, app)
+    assert app.server.created == []
+    assert _q(page, '[data-incus-cw-failed]').inner_text().strip() in say('incusCwPullNoImage')
+    # the pull itself went: not said as failed, and the local images are read again to pick it there
+    assert _all(page, '[data-incus-cw-task="pull"][data-state="ok"]').count() == 1
+    assert _wait(page, lambda: app.server.calls.count(('GET', '/api/clusters/i1/nodes/incus-1/templates')) > reads, 5)
+    _clean(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_what_the_server_warns_of_stays_beside_the_end_of_the_run(open_app, layout):
+    warning = 'debian/13 is no cloud image: it may not run cloud-init, and the user data may do nothing'
+    app = open_app(layout=layout, create=(200, {'success': True, 'task': CREATE_UPID, 'data': CREATE_UPID, 'vmid': None,
+                                                'name': 'web-3', 'project': 'default', 'node': 'incus-2',
+                                                'message': 'Create started', 'warnings': [warning]}))
+    page = _open_wizard(app, layout)
+    _all(page, f'[data-incus-cw-image="{FP_CT}"]').click()
+    _next(page)
+    _fill_resources(page, 'web-3')
+    _next(page)
+    _q(page, '[data-incus-cw-field="cloudinit_user_data"]').fill('#cloud-config\n')
+    _next(page)
+    _run(page, app)
+    assert page.locator('[data-incus-cw-run="done"]').count() == 1
+    assert warning in _q(page, '[data-incus-cw-warnings]').inner_text()
+    _clean(app)
+
+
+def test_runtime_the_rows_of_a_remote_are_pulled_from_that_remote(open_app):
+    """A row picked is the one of the remote whose answer it came in: while the next remote is read,
+    the rows of the last one are not offered, and the pull names the remote of the row."""
+    remotes = {'remotes': [dict(REMOTES['remotes'][0]), dict(REMOTES['remotes'][0], name='lan', url='https://mirror.lan/ss')]}
+    app = open_app(layout='modern', remotes=remotes)
+    page = _open_wizard(app, 'modern', 'VM')
+    _q(page, '[data-incus-cw-src="catalog"]').click()
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.wait_for(timeout=8000)
+    held = []
+    page.route(re.compile(r'.*/incus/catalog\?.*remote=lan.*'), lambda route: held.append(route))
+    _q(page, '[data-incus-cw-remote]').select_option('lan')
+    assert _wait(page, lambda: held, 5)
+    page.wait_for_timeout(300)
+    assert _all(page, '[data-incus-cw-cat]').count() == 0
+    held[0].fallback()
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.wait_for(timeout=8000)
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.click()
+    _next(page)
+    _fill_resources(page, 'vm-8')
+    _next(page)
+    _next(page)
+    assert _q(page, '[data-incus-cw-sum="image"]').get_attribute('data-value') == 'lan:debian/13/cloud'
+    _run(page, app)
+    assert app.server.pulled[-1]['remote'] == 'lan'
+    _clean(app)
+
+
+def test_runtime_while_the_image_comes_down_closing_is_said_to_make_no_guest(open_app):
+    app = open_app(layout='modern')
+    page = _open_wizard(app, 'modern', 'VM')
+    held = []
+    page.route(re.compile(rf'.*/tasks/{PULL_UPID}/status$'), lambda route: held.append(route))
+    _q(page, '[data-incus-cw-src="catalog"]').click()
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').click()
+    _next(page)
+    _fill_resources(page, 'vm-9')
+    _next(page)
+    _next(page)
+    _q(page, '[data-incus-cw-create]').click()
+    assert _wait(page, lambda: held, 5)
+    hint = page.locator('[data-incus-cw-run-hint]').first
+    hint.wait_for(timeout=3000)
+    assert hint.get_attribute('data-incus-cw-run-hint') == 'incusCwRunHintPull'
+    assert hint.inner_text().strip() in say('incusCwRunHintPull')
+    page.unroute(re.compile(rf'.*/tasks/{PULL_UPID}/status$'))
+    for route in held:
+        route.fallback()
+    assert _wait(page, lambda: page.locator('[data-incus-cw-run="done"]').count() == 1, 25)
+    _clean(app)
+
+
+def test_runtime_a_task_read_that_hangs_ends_the_follow_as_lost(browser, url_adapter):  # noqa: F811
+    """A status read that never answers counts as a failed one once it is given up: after five of
+    them the run says the task is no longer followed here, it does not wait for ever."""
+    app = _App(browser, _S7Server(adapter=url_adapter, resources=[VM]), clock=True)
+    try:
+        page = app.page
+        page.route(re.compile(rf'.*/tasks/{CREATE_UPID}/(status|log)$'), lambda route: None)
+        page = _open_wizard(app, 'modern')
+        _all(page, f'[data-incus-cw-image="{FP_CT}"]').click()
+        _next(page)
+        _fill_resources(page, 'web-4')
+        _next(page)
+        _next(page)
+        _q(page, '[data-incus-cw-create]').click()
+        _all(page, '[data-incus-cw-task="create"][data-state="running"]').first.wait_for(timeout=8000)
+        for _ in range(24):
+            if _all(page, '[data-incus-cw-task="create"][data-state="unknown"]').count():
+                break
+            page.clock.run_for(21000)
+            page.wait_for_timeout(250)
+        assert _all(page, '[data-incus-cw-task="create"][data-state="unknown"]').count() == 1
+        assert _q(page, '[data-incus-cw-failed]').inner_text().strip() in say('incusCwTaskLost')
+    finally:
+        app.ctx.close()
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_each_field_of_the_wizard_is_named_by_its_label(open_app, layout):
+    app = open_app(layout=layout)
+    page = _open_wizard(app, layout)
+    _all(page, f'[data-incus-cw-image="{FP_CT}"]').click()
+    _next(page)
+    dlg = _all(page, '[data-incus-cw-body]').first
+    for key, field in (('name', 'name'), ('incusCwPlacement', 'placement'), ('cores', 'cores'), ('incusCwMemoryMib', 'memory'),
+                       ('incusCwPool', 'storage'), ('network', 'network')):
+        [label] = say(key)
+        assert dlg.get_by_label(label, exact=True).first.get_attribute('data-incus-cw-field') == field, key
+    _fill_resources(page, 'web-5')
+    _next(page)
+    [user_data] = say('incusCwUserData')
+    assert _all(page, '[data-incus-cw-body]').first.get_by_label(user_data, exact=True).get_attribute('data-incus-cw-field') \
+        == 'cloudinit_user_data'
+    _clean(app)
+
+
+INCUS2 = dict(INCUS, id='i2', name='Lab2', display_name='Lab2', host='10.0.0.62')
+
+
+class _TwoLabs(_S7Server):
+    """A second Incus cluster, i2 (Lab2), with the members and answers of i1; its requests in calls2."""
+
+    def __init__(self, **kw):
+        kw.setdefault('clusters', [CLUSTER, INCUS, INCUS2])
+        super().__init__(**kw)
+        self.calls2 = []
+
+    def handle(self, route):
+        req = route.request
+        path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
+        m = re.fullmatch(r'/api/clusters/i2(/.+)', path)
+        if not req.url.startswith(BASE) or not m:
+            return super().handle(route)
+        self.calls2.append((req.method, path))
+        self.urls.append(req.url)
+        got = self._incus(req.method, m.group(1), json.loads(req.post_data) if req.post_data else {})
+        got = got or (400, {'error': 'Not available on an Incus cluster', 'code': 'NOT_ON_INCUS'})
+        return route.fulfill(status=got[0], body=json.dumps(got[1]), headers={'Content-Type': 'application/json'})
+
+
+def test_runtime_a_wizard_open_while_the_cluster_changes_starts_anew(browser, url_adapter):  # noqa: F811
+    """The draft of the wizard is the cluster's it was opened on (its image, pool, network, remote): the
+    cluster switched with the wizard open (Ctrl+K) starts it again on the new one, which it reads."""
+    app = _App(browser, _TwoLabs(adapter=url_adapter, resources=[VM]))
+    try:
+        page = _open_wizard(app, 'modern')
+        _all(page, f'[data-incus-cw-image="{FP_CT}"]').click()
+        page.keyboard.press('Control+k')
+        box = page.locator('.z-\\[100\\] input').first
+        box.wait_for(timeout=3000)
+        box.fill('Lab2')
+        page.wait_for_timeout(400)
+        box.press('Enter')
+        assert _wait(page, lambda: ('GET', '/api/clusters/i2/nodes/incus-1/templates') in app.server.calls2, 8), app.server.calls2[-8:]
+        _all(page, '[data-incus-cw-body]').first.wait_for(timeout=5000)
+        # nothing of Lab's draft came along: no image is picked on Lab2
+        _next(page)
+        assert _q(page, '[data-incus-cw-error="image"]').count() == 1
+        assert not app.errors, app.errors
+    finally:
+        app.ctx.close()
+
+
 # -- lists that were not read, and the catalogue kept from before --------------------------------
 
 @pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
@@ -611,6 +819,13 @@ def test_the_local_images_are_those_of_the_type_and_the_progress_is_the_last_lin
     assert out[2] == []
     assert out[3] == 'x: 2%' and out[4] is None
     assert out[5] == 'debian-13-cloud' and out[6] == 'x'
+
+
+def test_a_local_image_of_another_project_is_not_offered():
+    """The create names no project yet and makes the guest in default, where it looks the image up."""
+    rows = [_img(FP_CT, 'debian/13', 'lxc'), _img('e5' * 32, 'tenant/1', 'lxc', project='tenant-a'),
+            _img('f6' * 32, 'noproj/1', 'lxc', project=None)]
+    assert _pure(f'incusLocalImages({json.dumps(rows)}, "lxc").map(i => i.fingerprint)') == [FP_CT, 'f6' * 32]
 
 
 def test_an_unread_answer_is_kept_apart_from_an_empty_one():

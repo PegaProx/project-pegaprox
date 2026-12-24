@@ -239,7 +239,90 @@ def test_runtime_a_vm_mounts_an_iso_volume_and_ejects_it(open_app):
     table.locator('[data-incus-dev-eject]').click()
     assert _wait(page, lambda: len(_writes(app, 'PUT', '/cdrom')) == 2)
     assert [(w[1], w[3]) for w in _writes(app, 'PUT', '/cdrom')] == [
-        ('/vms/incus-2/qemu/102/cdrom', {'iso': 'local/debian-13-netinst'}), ('/vms/incus-2/qemu/102/cdrom', {'iso': None})]
+        ('/vms/incus-2/qemu/102/cdrom', {'iso': 'local/debian-13-netinst'}), ('/vms/incus-2/qemu/102/cdrom', {'iso': None, 'drive': 'cdrom'})]
+
+
+def test_runtime_a_device_written_keeps_the_settings_typed_before_it(open_app):
+    """A disk added sends no config key: the CPU limit and the description typed before it stay as
+    typed once the guest is read again, and Save still sends them."""
+    app = open_app(layout='modern')
+    page, modal = _open(app, 'web1')
+    modal.locator('[data-incus-desc]').wait_for(timeout=5000)
+    modal.locator('[data-incus-desc]').fill('the web front')
+    _tab(modal, 'resources')
+    _key(modal, 'limits.cpu').locator('input').fill('4')
+    _tab(modal, 'devices')
+    modal.locator('[data-incus-dev-add="disk"]').click()
+    dlg = page.locator('[data-incus-dev-dialog="disk"]')
+    dlg.locator('select[data-incus-disk-pool]').wait_for(timeout=5000)
+    dlg.locator('[data-incus-disk-size]').fill('8')
+    dlg.locator('[data-incus-disk-path]').fill('/srv')
+    before = _config_reads(app, 'web1')
+    dlg.locator('[data-incus-dev-go="disk"]').click()
+    assert _wait(page, lambda: _writes(app, 'POST', '/disks'))
+    assert _wait(page, lambda: _config_reads(app, 'web1') > before)
+    page.wait_for_timeout(300)
+    _tab(modal, 'resources')
+    assert _key(modal, 'limits.cpu').locator('input').input_value() == '4'
+    _tab(modal, 'general')
+    assert modal.locator('[data-incus-desc]').input_value() == 'the web front'
+    modal.locator('[data-incus-cfg-save]').click()
+    assert _wait(page, lambda: _writes(app, 'PUT', '/config'))
+    assert _writes(app, 'PUT', '/config')[0][3] == {'limits.cpu': '4', 'description': 'the web front'}
+    # saved and read again: those drafts are done
+    assert _wait(page, lambda: modal.locator('[data-incus-cfg-save]').is_disabled())
+    assert not app.errors, app.errors
+
+
+def _vm1_with(cfg_patch):
+    from _incus_ui2 import config2
+    from test_incus_cluster_views_ui import GUESTS
+    vm1 = next(g for g in GUESTS if g['vmid'] == 102)
+
+    def read():
+        cfg = config2(vm1)
+        cfg_patch(cfg)
+        return 200, cfg
+    return read
+
+
+def test_runtime_the_eject_of_a_cd_rom_names_that_one(open_app):
+    def two(cfg):
+        cfg['disks'].insert(0, {'id': 'installer', 'storage': 'local', 'path': '', 'size': '', 'size_bytes': None, 'volume': 'debian-13-netinst',
+                                'host_path': False, 'boot_priority': '', 'root': False, 'media': 'cdrom', 'local': True})
+    app = open_app(layout='modern', reads={'config': _vm1_with(two)})
+    page, modal = _open(app, 'vm1')
+    _tab(modal, 'devices')
+    table = modal.locator('[data-incus-devices]')
+    table.locator('[data-incus-dev="installer"]').wait_for(timeout=5000)
+    table.locator('[data-incus-dev="installer"] [data-incus-dev-eject]').click()
+    assert _wait(page, lambda: _writes(app, 'PUT', '/cdrom'))
+    table.locator('[data-incus-dev="cdrom"] [data-incus-dev-eject]').click()
+    assert _wait(page, lambda: len(_writes(app, 'PUT', '/cdrom')) == 2)
+    assert [w[3] for w in _writes(app, 'PUT', '/cdrom')] == [{'iso': None, 'drive': 'installer'}, {'iso': None, 'drive': 'cdrom'}]
+
+
+def test_runtime_a_nic_on_no_managed_network_is_edited_where_it_is(open_app):
+    def bridged(cfg):
+        cfg['networks'].append({'id': 'eth1', 'network': '', 'nictype': 'bridged', 'parent': 'br0', 'name': 'eth1', 'hwaddr': '',
+                                'mtu': '', 'ipv4': '', 'ipv6': '', 'limits_max': '', 'local': True})
+    app = open_app(layout='modern', reads={'config': _vm1_with(bridged)})
+    page, modal = _open(app, 'vm1')
+    _tab(modal, 'devices')
+    table = modal.locator('[data-incus-devices]')
+    table.locator('[data-incus-dev-edit="eth1"]').click()
+    dlg = page.locator('[data-incus-dev-dialog="nic"]')
+    dlg.locator('[data-incus-nic-field="mtu"]').fill('9000')
+    go = dlg.locator('[data-incus-dev-go="nic"]')
+    assert go.is_enabled()
+    go.click()
+    assert _wait(page, lambda: _writes(app, 'PUT', '/networks/eth1'))
+    assert _writes(app, 'PUT', '/networks/eth1')[0][3] == {'mtu': '9000'}
+    # a new one goes on a managed network
+    table.locator('[data-incus-dev-add="nic"]').click()
+    dlg = page.locator('[data-incus-dev-dialog="nic"]')
+    dlg.locator('select[data-incus-nic-field="network"]').wait_for(timeout=5000)
+    assert dlg.locator('[data-incus-dev-go="nic"]').is_disabled()
 
 
 def test_runtime_a_picker_list_that_was_not_read_takes_a_typed_name(open_app):

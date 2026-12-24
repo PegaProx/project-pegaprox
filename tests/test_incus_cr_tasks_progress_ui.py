@@ -78,3 +78,24 @@ def test_runtime_the_dialog_of_an_incus_task_shows_its_percentage(open_app):
     assert page.locator('[data-cr-tc-dialog-progress] [data-cr-tc-pct]').get_attribute('data-cr-tc-pct') == '45'
     assert any(r[2] == PULL['upid'] for r in app.server.log_reads), app.server.log_reads
     _no_errors(app)
+
+
+def test_runtime_a_figure_out_of_range_is_no_percentage(open_app):
+    """The whole number before the % is the figure, with its sign: of 1000% no 000 is taken, of -5% no 5,
+    and neither puts a meter at a percentage; the text stays as it came."""
+    over = dict(PULL, upid='0f6c0b5e-1d2a-4c55-8f0e-2b7c1a9d4e03', progress='rootfs: 1000% (1.00MB/s)')
+    under = dict(PULL, upid='0f6c0b5e-1d2a-4c55-8f0e-2b7c1a9d4e04', progress='rootfs: -5% (1.00MB/s)')
+    lists = {'c1': shaped(C1, 'real') + [dict(PULL), over, under], 'c2': shaped(C2, 'real')}
+    app = open_app(lists=lists, logs={RUN['upid']: list(LOG_RUN), ERR['upid']: list(LOG_ERR), PULL['upid']: list(PULL_LOG)})
+    page = app.page
+    _pick_testi(page)
+    _open(page)
+    page.wait_for_function('(k) => Array.from(document.querySelectorAll("[data-cr-tc-key]")).some(x => x.dataset.crTcKey.endsWith("|" + k))',
+                           arg=under['upid'], timeout=8000)
+    rows = _rows(page)
+    assert _of(rows, PULL)['_pct'] == '45'
+    for task in (over, under):
+        row = _of(rows, task)
+        assert row['_pct'] is None and row['_busy'], (task['progress'], row)
+        assert page.evaluate(SAID, task['upid']) == {'title': task['progress'], 'said': task['progress']}
+    _no_errors(app)

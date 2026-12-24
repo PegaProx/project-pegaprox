@@ -47,7 +47,7 @@ def test_runtime_the_pool_dialog_says_what_free_means_where_it_formats(open_app,
     page.locator('[data-incus-pool-driver="btrfs"]').first.click()
     page.locator('[data-incus-pool-disk="incus-1"]').first.wait_for(timeout=5000)
     assert page.locator('[data-incus-pool-wipe-unseen]').count() == 0
-    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option('sdb')
+    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option('/dev/sdb')
     page.locator('[data-incus-pool-wipe-unseen]').first.wait_for(timeout=3000)
     # a loop file only: nothing is formatted, nothing to say
     page.locator('[data-incus-pool-disk="incus-1"]').first.select_option('-loop-')

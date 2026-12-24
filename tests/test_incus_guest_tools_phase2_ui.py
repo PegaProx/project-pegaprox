@@ -9,8 +9,9 @@ the progress Incus reports for it in the task bar. With the Proxmox VE guest as 
 The built bundle in headless Chromium against the fake of tests/_incus_ui2.py. LW Dec 2026
 """
 import json
+import re
 
-from _incus_ui2 import open_app  # noqa: F401
+from _incus_ui2 import open_app, say  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
 from test_incus_cluster_views_ui import NOW, _modern_cluster, _refused, _wait
 
@@ -95,8 +96,84 @@ def test_runtime_a_proxmox_guest_keeps_its_clone_and_delete_dialogs(open_app):
     assert page.locator('.max-w-md input[type="checkbox"]').count() >= 1
     page.get_by_role('button', name='Cancel').first.click()
     _row(page, 'web01').locator('button[title="Clone"]').first.click()
-    page.wait_for_timeout(800)
+    # the classic dialog opens, with the VM ID the copy gets, and draws without an error
+    [vmid_label] = say('newVmId')
+    classic = page.locator('div', has=page.get_by_text(vmid_label, exact=True)).locator('input[type="number"]').first
+    classic.wait_for(timeout=5000)
+    assert classic.is_visible()
     assert page.locator('[data-incus-clone]').count() == 0
+    assert not app.errors, app.errors
+
+
+
+def test_runtime_a_bulk_snapshot_of_incus_guests_takes_an_incus_name(open_app):
+    """The bulk bar weighs a snapshot name by the rule of the cluster: Incus takes a dot and a leading
+    digit (core/incus_client.py NAME_RE), Proxmox VE neither."""
+    app = open_app(layout='modern')
+    page = _list(app)
+    for vmid in ('100', '103'):
+        page.locator('table tbody tr', has=page.locator('td', has_text=re.compile(rf'^{vmid}$'))).locator('input[type="checkbox"]').first.check()
+    page.locator('button[data-bulk="snapshot"]').first.click()
+    modal = page.locator('[data-testid="guest-bulk-modal"]')
+    modal.wait_for(timeout=3000)
+    name = modal.locator('[data-testid="guest-bulk-snapname"]')
+    run = modal.locator('[data-testid="guest-bulk-run"]')
+    for good in ('release.1', '2026-12-24'):
+        name.fill(good)
+        assert run.is_enabled(), good
+    name.fill('bad name')
+    assert run.is_disabled()
+    name.fill('release.1')
+    run.click()
+    snaps = lambda: [w for w in app.server.writes if w[0] == 'POST' and w[1].endswith('/snapshots')]  # noqa: E731
+    assert _wait(page, lambda: len(snaps()) == 2), app.server.writes
+    assert {w[3]['snapname'] for w in snaps()} == {'release.1'}
+    assert not app.errors, app.errors
+
+
+def _cr_list(app, cluster='Lab'):
+    page = app.page
+    page.locator('.corp-tree-item', has_text=cluster).first.click()
+    page.locator('button', has_text='Resources').first.click()
+    page.get_by_text('web1' if cluster == 'Lab' else 'web01', exact=True).first.wait_for(timeout=8000)
+    return page
+
+
+def test_runtime_the_corporate_rows_offer_clone_and_delete_of_an_incus_guest(open_app):
+    """The row tools of the Corporate table: clone and delete where the cluster offers them, an Incus
+    one too; migrate stays a tool of Proxmox VE."""
+    app = open_app(layout='corporate-redesigned')
+    page = _cr_list(app)
+    row = _row(page, 'web1')
+    assert row.locator('button[title="Migrate"]').count() == 0
+    row.locator('button[title="Clone"]').first.click()
+    page.locator('[data-incus-clone="100"]').wait_for(timeout=5000)
+    page.get_by_role('button', name='Cancel').first.click()
+    _row(page, 'alp1').locator('button[title="Delete"]').first.click()
+    page.locator('[data-incus-delete-note]').first.wait_for(timeout=5000)
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_clone_of_a_guest_of_another_cluster_goes_to_its_members(open_app):
+    """A guest of a cluster other than the one selected (its sidebar menu): the members its copy may go
+    to are that cluster's, read from there, not the nodes of the selected one."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('.corp-tree-child', has_text='web1').first.wait_for(timeout=8000)
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('pve1').first.wait_for(timeout=8000)
+    page.locator('.corp-tree-child', has_text='web1').first.click(button='right')
+    menu = page.locator('.corp-context-menu').first
+    menu.wait_for(timeout=3000)
+    menu.locator('.corp-ctx-item', has_text='Clone').first.click()
+    dlg = page.locator('[data-incus-clone="100"]')
+    dlg.wait_for(timeout=5000)
+    assert _wait(page, lambda: dlg.locator('[data-incus-clone-target] option').all_inner_texts()[1:] == ['incus-2', 'incus-3']), \
+        dlg.locator('[data-incus-clone-target] option').all_inner_texts()
+    assert ('GET', '/api/clusters/i1/nodes-status') in app.server.calls
+    assert not app.errors, app.errors
 
 
 RUNNING = [{'upid': '1f0c7a52-2b8e-4c41-9b7d-3c1f5d2e9a10', 'type': 'vzcreate', 'status': 'running', 'exitstatus': None,

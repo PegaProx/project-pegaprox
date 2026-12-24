@@ -51,12 +51,15 @@ def _manager(db, fake, cid=CID, **row):
 def running(db, fake):
     """A started manager whose steps wait an hour, its stream open."""
     mgr = _manager(db, fake)
-    assert mgr.connect(), mgr.connection_error
-    assert mgr.refresh_cache(force=True)
-    mgr.start()
-    assert wait_for(lambda: mgr.events_state()['connected'], 5), mgr.events_state()
-    yield mgr
-    mgr.stop()
+    try:
+        assert mgr.connect(), mgr.connection_error
+        assert mgr.refresh_cache(force=True)
+        mgr.start()
+        # a stream that does not come up fails the setup and still stops the workers start() began
+        assert wait_for(lambda: mgr.events_state()['connected'], 5), mgr.events_state()
+        yield mgr
+    finally:
+        mgr.stop()
 
 
 def _cli(fake):

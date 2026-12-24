@@ -29,8 +29,9 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026), and with the Incus tab of the
 # add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026), and with the wizard of an Incus
 # cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
-# the dashboard once it made its guest (onCreated)
-CLASSIC_SHA256 = '63a130f587a5f7acc9007975284bb994c32a4581bab0ebab1ea3107e13d5eba5'
+# the dashboard once it made its guest (onCreated), and that wizard again: the labels of its fields, the warnings of a
+# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs
+CLASSIC_SHA256 = '62938ea197e7b9a59b82b283134cfd11289edc1bf56557961a11fdf389bf50e9'
 
 
 def _read(*parts):
@@ -73,7 +74,9 @@ def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_prox
             "['proxmox', 'incus'].includes(clusterKind(selectedCluster)) ? (") in mount
     assert 'clusterType={clusterKind(selectedCluster)}' in dash[dash.index('<CrCreateGuest'):dash.index('<CreateVmModal', dash.index('<CrCreateGuest'))]
     # the Cloud shell keeps its own mount of the classic wizard
-    cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal vmType=\{showCreateVm\}', dash)
+    # keyed by the cluster: a wizard open while the cluster changes starts anew there
+    cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal key=\{`\$\{selectedCluster\.id\}\|\$\{showCreateVm\}`\} '
+                      r'vmType=\{showCreateVm\}', dash)
     assert cloud, 'the Cloud mount of CreateVmModal'
     # a refusal tells the wizard which body field it is about
     handler = dash[dash.index('const handleCreateVm = async'):dash.index('const handleDeleteVm = async')]

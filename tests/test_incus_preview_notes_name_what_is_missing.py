@@ -49,3 +49,18 @@ def test_the_notes_do_not_say_that_what_phase_2_brought_is_missing():
             assert notes[key].startswith(FIRST[lang][key]), (lang, key, notes[key])
             assert not [w for w in words if w in missing_part], (lang, key, notes[key])
             assert all(w in missing_part for w in STILL_MISSING[lang][key]), (lang, key, notes[key])
+
+
+def test_the_note_of_the_add_dialog_names_what_phase_2_brought():
+    """incusTechPreviewNote (the Incus tab of the add dialog) said the members, the instances and their
+    power actions were all, and every other feature was missing."""
+    for lang, said, gone in (('en', ('console', 'snapshots', 'clone', 'storage pools', 'networks'), 'Other features are not available'),
+                             ('de', ('Konsole', 'Snapshots', 'Klonen', 'Speicherpools', 'Netzwerke'), 'Weitere Funktionen')):
+        with open(os.path.join(ROOT, 'web', 'src', 'translations.js'), encoding='utf-8') as fh:
+            src = fh.read()
+        starts = {m.group(1): m.start() for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M)}
+        start = starts[lang]
+        block = src[start:min([p for p in starts.values() if p > start] or [len(src)])]
+        note = re.search(r"^ {16}incusTechPreviewNote: '(.*)',$", block, re.M).group(1)
+        assert gone not in note and all(w in note for w in said), (lang, note)
+        assert 'Migration' in note and 'HA' in note, (lang, note)

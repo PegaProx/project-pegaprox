@@ -78,3 +78,34 @@ def test_a_socket_of_its_own_asks_both_guards(monkeypatch):
     # a read asks neither
     ha_transport.guard_request('GET', url, cluster_id='c1')
     assert len(fed) == 2 and len(local) == 2
+
+
+class _Refused(Exception):
+    pass
+
+
+def test_a_refusal_of_either_guard_reaches_the_caller(monkeypatch):
+    """The upload sends nothing on a refusal: guard_request lets it through to the caller, and a
+    federation refusal comes before the HA guard is asked at all."""
+    local = []
+    url = f'{BASE}/1.0/storage-pools/local/volumes/custom?target=incus1'
+
+    def fed_no(cid, action, kind):
+        raise _Refused('no federation lease')
+
+    monkeypatch.setattr(ha_transport, '_fed_on', lambda cid: True)
+    monkeypatch.setattr(ha_transport, '_fed_guard', fed_no)
+    monkeypatch.setattr(ha_transport, 'guard_http', lambda m, u, again=False: local.append(m))
+    with pytest.raises(_Refused, match='no federation lease'):
+        ha_transport.guard_request('POST', url, cluster_id='c1')
+    assert local == []
+
+    def ha_no(m, u, again=False):
+        local.append(m)
+        raise ha.GuardRefused('POST /1.0/storage-pools', 'a standby writes nothing')
+
+    monkeypatch.setattr(ha_transport, '_fed_guard', lambda cid, action, kind: None)
+    monkeypatch.setattr(ha_transport, 'guard_http', ha_no)
+    with pytest.raises(ha.GuardRefused):
+        ha_transport.guard_request('POST', url, cluster_id='c1', again=True)
+    assert local == ['POST']

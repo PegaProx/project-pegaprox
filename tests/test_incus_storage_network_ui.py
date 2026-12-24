@@ -18,6 +18,7 @@ import re
 
 import pytest
 
+from _incus_ui2 import say
 from test_ha_ui import BASE, CLUSTER, VM, _App, _classes, browser  # noqa: F401
 from test_incus_cluster_views_ui import GIB, INCUS, STATUS_MAP, _member
 from test_incus_create_wizard_ui import DASHES, ROOT, VENDORS, _S7Server, _wait, url_adapter  # noqa: F401
@@ -228,15 +229,15 @@ def test_runtime_a_btrfs_pool_takes_a_free_disk_or_a_loop_file_of_each_member_an
     page.locator('[data-incus-pool-driver="btrfs"]').first.click()
     page.locator('[data-incus-pool-field="name"]').first.fill('fast2')
     page.locator('[data-incus-pool-disk="incus-3"]').first.wait_for(timeout=5000)
-    # the partitioned disk is not offered
+    # the partitioned disk is not offered; a disk goes by its source (here it has no by-id name)
     opts = page.locator('[data-incus-pool-disk="incus-1"] option').evaluate_all('els => els.map(e => e.value)')
-    assert opts == ['', 'sdb', '-loop-'], opts
+    assert opts == ['', '/dev/sdb', '-loop-'], opts
     page.locator('[data-incus-pool-create]').first.click()
     page.wait_for_timeout(300)
     assert app.server.writes == []
     assert page.locator('[data-incus-error="disk:incus-1"]').count() == 1
-    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option('sdb')
-    page.locator('[data-incus-pool-disk="incus-2"]').first.select_option('sdb')
+    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option('/dev/sdb')
+    page.locator('[data-incus-pool-disk="incus-2"]').first.select_option('/dev/sdb')
     page.locator('[data-incus-pool-disk="incus-3"]').first.select_option('-loop-')
     page.locator('[data-incus-pool-field="size"]').first.fill('20')
     page.locator('[data-incus-pool-create]').first.click()
@@ -247,7 +248,7 @@ def test_runtime_a_btrfs_pool_takes_a_free_disk_or_a_loop_file_of_each_member_an
     page.locator('[data-incus-pool-create]').first.click()
     assert _wait(page, lambda: app.server.writes, 5)
     assert app.server.writes[-1] == ('POST', '/incus/storage-pools', {
-        'name': 'fast2', 'driver': 'btrfs', 'members': {'incus-1': {'disk': 'sdb'}, 'incus-2': {'disk': 'sdb'}, 'incus-3': {}},
+        'name': 'fast2', 'driver': 'btrfs', 'members': {'incus-1': {'disk': '/dev/sdb'}, 'incus-2': {'disk': '/dev/sdb'}, 'incus-3': {}},
         'size': 20, 'wipe': True})
     _clean(app)
 
@@ -441,6 +442,229 @@ def test_runtime_the_sections_of_an_incus_datacenter(open_app):
     page.locator('[data-dc-section="incus-pools"]').first.wait_for(timeout=8000)
     sections = page.locator('[data-dc-section]').evaluate_all('els => els.map(e => e.dataset.dcSection)')
     assert sections == ['summary', 'incus-pools', 'incus-networks'], sections
+    _clean(app)
+
+
+# -- the disks a pool takes, and the word that formats them ------------------------------------
+
+BY_ID = '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1'
+
+
+def _by_id_disks(node):
+    """sda partitioned, sdb with the by-id name Incus gives it, sdc with none (its kernel name is its source)"""
+    return [_disk(node, 'sda', 24 * GIB, 'partitions'), dict(_disk(node, 'sdb'), by_id_link=BY_ID, source=BY_ID),
+            _disk(node, 'sdc', 12 * GIB)]
+
+
+def _btrfs(app, layout, name):
+    page = _open_pools(app, layout)
+    page.locator('[data-incus-pool-new]').first.click()
+    page.locator('[data-incus-pool-driver="btrfs"]').first.click()
+    page.locator('[data-incus-pool-field="name"]').first.fill(name)
+    page.locator('[data-incus-pool-disk="incus-3"]').first.wait_for(timeout=5000)
+    return page
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_a_disk_is_sent_by_its_stable_name_not_its_kernel_name(open_app, layout):
+    """A kernel name (sdb) can be another disk after a reboot; /dev/disk/by-id is the disk itself, and the
+    server finds no disk for one that is gone rather than the next one that took its name."""
+    app = open_app(layout=layout, status_map=ALL_ONLINE, disks={n: _by_id_disks(n) for n in ALL_ONLINE})
+    page = _btrfs(app, layout, 'fast3')
+    opts = page.locator('[data-incus-pool-disk="incus-1"] option').evaluate_all('els => els.map(e => e.value)')
+    assert opts == ['', BY_ID, '/dev/sdc', '-loop-'], opts
+    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option(BY_ID)
+    page.locator('[data-incus-pool-disk="incus-2"]').first.select_option('/dev/sdc')
+    page.locator('[data-incus-pool-disk="incus-3"]').first.select_option(BY_ID)
+    page.locator('[data-incus-pool-field="wipe"]').first.check()
+    page.locator('[data-incus-pool-create]').first.click()
+    assert _wait(page, lambda: app.server.writes, 5)
+    assert app.server.writes[-1][2]['members'] == {'incus-1': {'disk': BY_ID}, 'incus-2': {'disk': '/dev/sdc'},
+                                                   'incus-3': {'disk': BY_ID}}
+    _clean(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_another_disk_or_driver_asks_the_word_to_format_again(open_app, layout):
+    app = open_app(layout=layout, status_map=ALL_ONLINE, disks={n: _by_id_disks(n) for n in ALL_ONLINE})
+    page = _btrfs(app, layout, 'fast5')
+    for m in ('incus-1', 'incus-2', 'incus-3'):
+        page.locator(f'[data-incus-pool-disk="{m}"]').first.select_option(index=1)
+    wipe = page.locator('[data-incus-pool-field="wipe"]').first
+    wipe.check()
+    # the word was given for these disks: another one for a member is a new question
+    page.locator('[data-incus-pool-disk="incus-2"]').first.select_option(index=2)
+    assert not wipe.is_checked()
+    page.locator('[data-incus-pool-create]').first.click()
+    page.wait_for_timeout(300)
+    assert app.server.writes == [] and page.locator('[data-incus-error="wipe"]').count() == 1
+    wipe.check()
+    # and so is another driver, the disks kept
+    page.locator('[data-incus-pool-driver="lvm"]').first.click()
+    assert not page.locator('[data-incus-pool-field="wipe"]').first.is_checked()
+    page.locator('[data-incus-pool-field="wipe"]').first.check()
+    page.locator('[data-incus-pool-create]').first.click()
+    assert _wait(page, lambda: app.server.writes, 5)
+    body = app.server.writes[-1][2]
+    assert body['driver'] == 'lvm' and body['wipe'] is True and set(body['members']) == {'incus-1', 'incus-2', 'incus-3'}
+    _clean(app)
+
+
+def test_runtime_a_size_typed_for_a_loop_file_holds_no_pool_of_disks(open_app):
+    """The size goes with a loop file only, and its field is gone once no member takes one: a value
+    left in it does not keep the pool from going out."""
+    app = open_app(layout='modern', status_map=ALL_ONLINE)
+    page = _btrfs(app, 'modern', 'fast4')
+    page.locator('[data-incus-pool-disk="incus-1"]').first.select_option(index=1)
+    page.locator('[data-incus-pool-disk="incus-2"]').first.select_option(index=1)
+    page.locator('[data-incus-pool-disk="incus-3"]').first.select_option('-loop-')
+    page.locator('[data-incus-pool-field="size"]').first.fill('lots')
+    page.locator('[data-incus-pool-disk="incus-3"]').first.select_option(index=1)
+    assert page.locator('[data-incus-pool-field="size"]').count() == 0
+    page.locator('[data-incus-pool-field="wipe"]').first.check()
+    page.locator('[data-incus-pool-create]').first.click()
+    assert _wait(page, lambda: app.server.writes, 5), page.locator('[data-incus-error]').all_inner_texts()
+    assert 'size' not in app.server.writes[-1][2]
+    _clean(app)
+
+
+def test_runtime_a_pool_named_like_a_property_of_an_object_is_listed(open_app):
+    pools = POOLS + _pool_rows('constructor', 'dir', 'Created', ['incus-1', 'incus-2']) + _pool_rows('toString', 'zfs', 'Created', ['incus-1'])
+    app = open_app(layout='modern', pools=pools)
+    page = _open_pools(app, 'modern')
+    names = page.locator('[data-incus-pool]').evaluate_all('els => els.map(e => e.dataset.incusPool)')
+    assert sorted(set(names)) == ['constructor', 'fast', 'local', 'toString'], names
+    _clean(app)
+
+
+@pytest.mark.parametrize('what', ['pool', 'net'])
+def test_runtime_a_member_back_online_is_read_again_from_its_note(open_app, what):
+    app = open_app(layout='modern')      # incus-3 is offline
+    page = _open_pools(app, 'modern') if what == 'pool' else _open_nets(app, 'modern')
+    page.locator(f'[data-incus-{what}-new]').first.click()
+    note = page.locator(f'[data-incus-{what}-offline]').first
+    note.wait_for(timeout=5000)
+    page.locator(f'[data-incus-{what}-field="name"]').first.fill('bulk2')
+    create = page.locator(f'[data-incus-{what}-create]').first
+    assert create.is_disabled()
+    app.server.status_map = ALL_ONLINE
+    note.locator('[data-incus-retry]').click()
+    assert _wait(page, lambda: page.locator(f'[data-incus-{what}-offline]').count() == 0, 5)
+    assert create.is_enabled()
+    _clean(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
+def test_runtime_the_dialog_takes_the_focus_keeps_it_and_gives_it_back(open_app, layout):
+    app = open_app(layout=layout, status_map=ALL_ONLINE)
+    page = _open_pools(app, layout)
+    page.locator('[data-incus-pool-new]').first.focus()
+    page.keyboard.press('Enter')
+    dlg = page.locator('[data-incus-dialog="pool-create"]').first
+    dlg.wait_for(timeout=5000)
+    inside = '() => !!(document.activeElement && document.activeElement.closest("[data-incus-dialog=\\"pool-create\\"]"))'
+    assert _wait(page, lambda: page.evaluate(inside), 3)
+    # named by its heading
+    assert page.evaluate('''() => { const d = document.querySelector('[data-incus-dialog="pool-create"]');
+        const h = document.getElementById(d.getAttribute('aria-labelledby')); return h ? h.innerText.trim() : null; }''') \
+        in say('incusPoolCreateTitle')
+    for key in ['Tab'] * 14 + ['Shift+Tab'] * 14:
+        page.keyboard.press(key)
+        assert page.evaluate(inside), key
+    page.locator('[data-incus-pool-cancel]').first.click()
+    assert _wait(page, lambda: page.evaluate('() => !!(document.activeElement && document.activeElement.hasAttribute("data-incus-pool-new"))'), 3)
+    _clean(app)
+
+
+def test_runtime_each_field_of_the_dialogs_is_named_by_its_label(open_app):
+    app = open_app(layout='modern', status_map=ALL_ONLINE)
+    page = _btrfs(app, 'modern', '')
+    dlg = page.locator('[data-incus-dialog="pool-create"]').first
+    [name] = say('name')
+    assert dlg.get_by_label(name, exact=True).get_attribute('data-incus-pool-field') == 'name'
+    [desc] = say('description')
+    assert dlg.get_by_label(desc, exact=True).get_attribute('data-incus-pool-field') == 'description'
+    [disk_of] = say('incusPoolDiskOf')
+    assert dlg.get_by_label(disk_of.replace('{member}', 'incus-2'), exact=True).get_attribute('data-incus-pool-disk') == 'incus-2'
+    # what is wrong with a field describes it
+    page.locator('[data-incus-pool-create]').first.click()
+    err = dlg.locator('[data-incus-error="name"]').first
+    err.wait_for(timeout=3000)
+    said = dlg.get_by_label(name, exact=True).get_attribute('aria-describedby') or ''
+    assert err.get_attribute('id') in said.split(), said
+    page.locator('[data-incus-pool-cancel]').first.click()
+    page.locator('[data-dc-section="incus-networks"]').first.click()
+    page.locator('[data-incus-networks="ok"]').first.wait_for(timeout=8000)
+    page.locator('[data-incus-net-new]').first.click()
+    net = page.locator('[data-incus-dialog="net-create"]').first
+    net.wait_for(timeout=5000)
+    [v4] = say('incusNetV4')
+    assert net.get_by_label(v4, exact=True).first.get_attribute('data-incus-net-field') == 'v4'
+    _clean(app)
+
+
+# -- what is listed of a pool, and of which member -----------------------------------------------
+
+def _hold(page, pattern, method):
+    """Requests of `method` to a URL matching `pattern` are kept, not answered; the rest goes on to the fake."""
+    held = []
+
+    def on(route):
+        if route.request.method == method:
+            held.append(route)
+        else:
+            route.fallback()
+    page.route(re.compile(pattern), on)
+    return held
+
+
+def test_runtime_the_rows_of_one_member_are_not_shown_under_another(open_app):
+    app = open_app(layout='modern')
+    page = _open_store(app, 'modern')
+    page.locator('[data-incus-vol-delete="local/alpine-virt.iso"]').first.wait_for(timeout=5000)
+    held = _hold(page, r'.*/datastores/local/content\?node=incus-2$', 'GET')
+    page.locator('[data-incus-store="local@incus-2"]').first.click()
+    assert _wait(page, lambda: held, 5)
+    # read but not answered yet: what incus-1 has is not offered to delete as incus-2's
+    page.wait_for_timeout(300)
+    assert page.locator('[data-incus-vol]').count() == 0 and page.locator('[data-incus-vol-delete]').count() == 0
+    held[0].fallback()
+    page.locator('[data-incus-content="ok"]').first.wait_for(timeout=5000)
+    _clean(app)
+
+
+def test_runtime_an_upload_that_ends_after_the_member_changed_reads_nothing_of_the_old_one(open_app):
+    app = open_app(layout='modern')
+    page = _open_store(app, 'modern')
+    held = _hold(page, r'.*/datastores/local/upload$', 'POST')
+    page.locator('[data-incus-iso-file]').first.set_input_files(files=[{'name': 'late.iso', 'mimeType': 'application/octet-stream',
+                                                                       'buffer': b'\x00' * 2048}])
+    assert _wait(page, lambda: held, 5)
+    page.locator('[data-incus-store="local@incus-2"]').first.click()
+    assert _wait(page, lambda: any(u.endswith('/content?node=incus-2') for u in app.server.urls), 5)
+    page.locator('[data-incus-content="ok"]').first.wait_for(timeout=5000)
+    before = [u for u in app.server.urls if u.endswith('/content?node=incus-1')]
+    held[0].fallback()
+    page.locator('[data-incus-upload="ok"]').first.wait_for(timeout=8000)
+    page.wait_for_timeout(800)
+    assert [u for u in app.server.urls if u.endswith('/content?node=incus-1')] == before
+    assert page.locator('[data-incus-store="local@incus-2"]').first.get_attribute('aria-selected') == 'true'
+    _clean(app)
+
+
+def test_runtime_a_pool_picked_in_the_sidebar_opens_on_its_member(open_app):
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.evaluate("() => localStorage.setItem('pegaprox-sidebar-view', 'datastores')")
+    page.reload(wait_until='load')
+    app.wait_for_app()
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    for member in ('incus-2', 'incus-1', 'incus-2'):
+        page.locator(f'[data-cr-ds-tree="i1"] [data-cr-ds-node="local@{member}"]').first.click()
+        tab = page.locator(f'[data-incus-store="local@{member}"]').first
+        tab.wait_for(timeout=8000)
+        assert _wait(page, lambda: tab.get_attribute('aria-selected') == 'true', 5), member
+    assert any(u.endswith('/content?node=incus-2') for u in app.server.urls)
     _clean(app)
 
 

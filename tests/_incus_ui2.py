@@ -69,13 +69,15 @@ def config2(g):
 SNAPS = [{'name': 'snap0', 'description': 'before the update', 'snaptime': NOW - 7200, 'vmstate': 0, 'expires_at': None},
          {'name': 'snap1', 'description': '', 'snaptime': NOW - 600, 'vmstate': 1, 'expires_at': NOW + 86400 * 14}]
 # the rows of the member reads as incus_nodes.get_storages, incus_storage.get_node_disks and get_iso_list
-# and incus_network.get_network_list give them
+# and incus_network.get_member_networks give them (.../network: managed or not; .../networks, the NIC
+# dialogs' get_network_list, has the managed ones only)
 POOLS = [{'storage': 'local', 'node': 'incus-1', 'type': 'dir', 'status': 'available', 'pool_status': 'Created',
           'used': 6 * GIB, 'total': 24 * GIB, 'avail': 18 * GIB, 'active': 1, 'enabled': 1, 'shared': False},
          {'storage': 'fast', 'node': 'incus-1', 'type': 'btrfs', 'status': 'available', 'pool_status': 'Created',
           'used': GIB, 'total': 10 * GIB, 'avail': 9 * GIB, 'active': 1, 'enabled': 1, 'shared': False}]
-DISKS = [{'devpath': '/dev/sda', 'name': 'sda', 'size': 24 * GIB, 'model': 'QEMU HARDDISK', 'type': 'hdd', 'used': 'partitions'},
-         {'devpath': '/dev/sdb', 'name': 'sdb', 'size': 10 * GIB, 'model': 'QEMU HARDDISK', 'type': 'hdd', 'used': None}]
+DISKS = [{'devpath': '/dev/sda', 'name': 'sda', 'size': 24 * GIB, 'model': 'QEMU HARDDISK', 'type': 'hdd', 'used': 'partitions',
+          'free': False},
+         {'devpath': '/dev/sdb', 'name': 'sdb', 'size': 10 * GIB, 'model': 'QEMU HARDDISK', 'type': 'hdd', 'used': None, 'free': True}]
 NETS = [{'iface': 'incusbr0', 'name': 'incusbr0', 'type': 'bridge', 'managed': True, 'active': True, 'status': 'Created',
          'cidr': '10.61.0.1/24'},
         {'iface': 'incusbr1', 'name': 'incusbr1', 'type': 'bridge', 'managed': True, 'active': True, 'status': 'Created',
@@ -92,7 +94,7 @@ class Phase2Server(_IncusServer):
     """_IncusServer with the routes of the views let through.
 
     exec_ok: the guest-permissions answer names vm.exec. reads: {what: (status, body)} for GET
-    .../config, .../snapshots and the member reads (storage, disks, networks, isos) instead of the
+    .../config, .../snapshots and the member reads (storage, disks, network, networks, isos) instead of the
     good answer. answers: {(method, regex on the path below the cluster): (status, body)} for a write."""
 
     def __init__(self, exec_ok=False, reads=None, answers=None, **kw):
@@ -122,6 +124,8 @@ class Phase2Server(_IncusServer):
             return 200, {'all': perms, 'guests': {}}
         if method == 'GET' and sub == '/tasks' and 'tasks' in self.reads:
             return self._read_of('tasks', None)
+        if method == 'GET' and sub == '/nodes-status':
+            return 200, [{'node': n, 'status': m['status']} for n, m in self.status_map.items()]
         m = re.fullmatch(rf'/vms/{_SEG}/(qemu|lxc)/(\d+)/(config|snapshots)', sub)
         if method == 'GET' and m:
             g = self._guest(m.group(2))
@@ -130,9 +134,10 @@ class Phase2Server(_IncusServer):
             if m.group(3) == 'config':
                 return self._read_of('config', config2(g))
             return self._read_of('snapshots', self.snaps.get(g['vmid'], []))
-        m = re.fullmatch(rf'/nodes/({_SEG})/(storage|disks|networks|isos)', sub)
+        m = re.fullmatch(rf'/nodes/({_SEG})/(storage|disks|network|networks|isos)', sub)
         if method == 'GET' and m and m.group(1) in self.status_map:
-            good = {'storage': POOLS, 'disks': DISKS, 'networks': NETS, 'isos': ISOS}[m.group(2)]
+            good = {'storage': POOLS, 'disks': DISKS, 'network': NETS, 'networks': [n for n in NETS if n['managed']],
+                    'isos': ISOS}[m.group(2)]
             return self._read_of(m.group(2), good)
         if method in ('PUT', 'POST', 'DELETE') and re.match(rf'/vms/{_SEG}/(qemu|lxc)/\d+(/|$)', sub) \
                 and not re.fullmatch(rf'/vms/{_SEG}/(qemu|lxc)/\d+/(start|stop|shutdown|reboot|reset|suspend|resume)', sub):

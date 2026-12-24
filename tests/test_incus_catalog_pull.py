@@ -16,7 +16,7 @@ import gevent
 import pytest
 
 from _incus_env import manager_from_db, store, trusted_identity, wait_for
-from _incus_fake import IncusFake, _Reply, _async
+from _incus_fake import IncusFake, _Reply, _async, _sync
 from pegaprox.core import incus_catalog as cat
 from pegaprox.core.incus_policy import Caller
 
@@ -376,3 +376,38 @@ def test_the_pulls_kept_are_bounded(mgr):
         assert 'old' not in book.recent and 'old' not in book.by_upid and 0 not in book.recent
         # one in flight stays whatever its age
         assert 'flight' in book.recent
+
+
+class _AtOnceFake(_ImagesFake):
+    """POST /1.0/images answered at once, a sync answer with `said` as its metadata (imagesPost
+    answers a pull with an operation; a server or a proxy may not)."""
+
+    said = None
+
+    def _image_post(self, call, caller):
+        with self.lock:
+            self.pulls.append({'body': call.json, 'project': self._project(call, caller)})
+        return _sync(self.said)
+
+
+@pytest.mark.parametrize('said, fp', [({'fingerprint': 'e5' * 32, 'size': 7}, 'e5' * 32), ({}, None), (None, None),
+                                      ({'fingerprint': 'not-one'}, None)])
+def test_a_pull_answered_at_once_names_the_image_it_left(db, said, fp):
+    """No task leads the caller to the image of a pull that came back at once: the answer names
+    it where Incus said it, None where it did not, and the alias is free again."""
+    f = _AtOnceFake().start()
+    f.said = said
+    try:
+        m = _manager(db, f)
+        try:
+            out = m.pull_image('images', 'debian/13', 'container', caller=ADMIN)
+            assert out['success'] is True and out['task'] is None, out
+            assert out['data']['fingerprint'] == fp, out
+            [row] = m.catalog_pulls()
+            assert row['state'] == 'OK' and row['fingerprint'] == fp and row['upid'] is None, row
+            assert m.pull_image('images', 'debian/13', 'container', caller=ADMIN)['success'] is True
+            assert len(f.pulls) == 2
+        finally:
+            m.stop()
+    finally:
+        f.stop()

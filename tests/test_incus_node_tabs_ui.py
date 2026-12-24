@@ -2,8 +2,10 @@
 
 A member opens with Storage and Network besides Summary, Performance, Tasks and Timeline (Corporate
 Redesigned: Summary, Monitor, Storage, Network, VMs). Storage reads GET .../nodes/<member>/storage
-(its pools) and .../disks (its block devices), Network reads .../networks; the rows say what the
-manager gives (driver, state, usage; device, size, model, whether in use; managed or not, address).
+(its pools) and .../disks (its block devices), Network reads .../network (what Incus lists on the member,
+the host interfaces it does not manage too; .../networks is the NIC dialogs' list of managed ones); the
+rows say what the manager gives (driver, state, usage; device, size, model, whether in use or free;
+managed or not, address).
 A read that does not come is said with its reason and a retry, and shows no rows: it is no "this
 member has no pool". The Proxmox VE node keeps its own tabs (counterproof).
 
@@ -66,7 +68,7 @@ def test_runtime_modern_the_network_tab_reads_the_networks_of_the_member(open_ap
     assert _wait(page, lambda: _rows(nets, 'networks') == ['incusbr0', 'incusbr1', 'enp1s0'])
     row = nets.locator('[data-incus-row="incusbr0"]').inner_text()
     assert '10.61.0.1/24' in row and 'bridge' in row, row
-    assert ('GET', '/api/clusters/i1/nodes/incus-2/networks') in app.server.calls
+    assert ('GET', '/api/clusters/i1/nodes/incus-2/network') in app.server.calls
     assert not app.errors, app.errors
 
 
@@ -88,7 +90,7 @@ def test_runtime_a_read_that_did_not_come_is_said_and_read_again(open_app):
 
 
 def test_runtime_an_answer_that_is_no_list_is_no_empty_list(open_app):
-    app = open_app(layout='modern', reads={'networks': (200, {'unexpected': True})})
+    app = open_app(layout='modern', reads={'network': (200, {'unexpected': True})})
     page = _node_modal(app)
     modal = _modal_tab(page, 'Network')
     box = modal.locator('[data-incus-member-read="networks"]')
@@ -137,6 +139,32 @@ def test_runtime_corporate_redesigned_a_failed_read_shows_no_rows(open_app):
     assert 'Incus refused the resources read' in box.inner_text()
     assert box.locator('[data-incus-row]').count() == 0
     assert box.get_attribute('data-incus-read-state') == 'error'
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_a_disk_in_use_by_nothing_seen_is_free_only_on_the_word_of_the_server(open_app, layout):
+    """used None is all PegaProx saw of a disk; free is what the server says of it (false where the pool
+    sources were not read, a restricted certificate): such a disk is '-', not free."""
+    from _incus_ui2 import DISKS
+    rows = [dict(DISKS[1]), dict(DISKS[1], devpath='/dev/sdc', name='sdc', free=False)]
+    app = open_app(layout=layout, reads={'disks': (200, rows)})
+    if layout == 'modern':
+        page = _node_modal(app)
+        store = _modal_tab(page, 'Storage').locator('[data-incus-member-storage="incus-1"]')
+    else:
+        page = app.page
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('.corp-tree-child', has_text='incus-1').first.click()
+        page.locator('[data-cr-tab="incus-storage"]').first.click()
+        store = page.locator('[data-incus-member-storage="incus-1"]')
+    store.wait_for(timeout=8000)
+    assert _wait(page, lambda: sorted(_rows(store, 'disks')) == ['/dev/sdb', '/dev/sdc'])
+    disks = store.locator('[data-incus-member-read="disks"]')
+    free = say('incusDiskFree')
+    assert any(x in disks.locator('[data-incus-row="/dev/sdb"]').inner_text() for x in free)
+    sdc = disks.locator('[data-incus-row="/dev/sdc"]').inner_text()
+    assert not any(x in sdc for x in free) and '-' in sdc, sdc
+    assert not app.errors, app.errors
 
 
 @pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])

@@ -149,6 +149,33 @@ def test_runtime_the_tree_menu_takes_a_snapshot_of_an_incus_guest(open_app):
     assert body['snapname'].startswith('snap_') and 'snap_size_gb' not in body, body
 
 
+def test_runtime_a_snapshot_that_ends_after_the_guest_changed_reads_nothing_of_the_old_one(open_app):
+    """The guest view keeps its Snapshots tab when another guest is picked: a write of the first one
+    that ends then reads nothing again, so its rows never come under the second one."""
+    import json
+    import re
+    app = open_app(layout='corporate-redesigned')
+    app.server.snaps[103] = [{'name': 'alp-only', 'description': '', 'snaptime': 1766500000, 'vmstate': 0, 'expires_at': None}]
+    page, panel = _cr_snapshots(app)
+    assert _wait(page, lambda: panel.get_attribute('data-incus-read-state') == 'ok')
+    held = []
+    page.route(re.compile(r'.*/vms/incus-1/lxc/100/snapshots$'), lambda route: held.append(route) if route.request.method == 'POST'
+               else route.fallback())
+    panel.locator('[data-incus-snap-new]').click()
+    panel.locator('[data-incus-snap-take]').click()
+    assert _wait(page, lambda: held)
+    page.locator('.corp-tree-child', has_text='alp1').first.click()
+    other = page.locator('[data-incus-snapshots="103"]')
+    other.wait_for(timeout=8000)
+    assert _wait(page, lambda: [r.get_attribute('data-incus-snap') for r in other.locator('[data-incus-snap]').all()] == ['alp-only'])
+    reads = app.server.calls.count(('GET', '/api/clusters/i1' + BASE))
+    held[0].fulfill(status=200, body=json.dumps({'message': 'Snapshot started', 'task': None}), headers={'Content-Type': 'application/json'})
+    page.wait_for_timeout(3200)        # past the second read a write asks for
+    assert app.server.calls.count(('GET', '/api/clusters/i1' + BASE)) == reads
+    assert [r.get_attribute('data-incus-snap') for r in other.locator('[data-incus-snap]').all()] == ['alp-only']
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_proxmox_guest_keeps_its_snapshot_tab(open_app):
     """Counterproof: the Proxmox VE guest asks its two snapshot lists and draws no Incus panel."""
     app = open_app(layout='corporate-redesigned')

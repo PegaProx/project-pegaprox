@@ -244,6 +244,25 @@ def test_reads_before_the_first_pass_are_unread(db, lab):
         m.stop()
 
 
+def test_the_network_tab_of_a_member_lists_what_incus_has_there_managed_or_not(mgr, lab):
+    """GET .../nodes/<member>/network of an Incus member: the networks Incus lists on that member
+    (?target), the host interfaces it does not manage too; their config stays here. The NIC
+    dialogs keep the managed ones (get_network_list)."""
+    lab.add_network('br7', config={'ipv4.address': '10.77.0.1/24', 'bgp.peers.up.password': 'sekret'})
+    lab.clear_calls()
+    rows = {r['iface']: r for r in mgr.get_member_networks('incus-2')}
+    assert {'incusbr0', 'incusbr1', 'br7', 'eth0'} <= set(rows), rows
+    assert (rows['eth0']['managed'], rows['eth0']['active'], rows['eth0']['cidr']) == (False, True, '')
+    assert (rows['incusbr0']['managed'], rows['incusbr0']['cidr'], rows['incusbr0']['nat']) == (True, '10.61.0.1/24', True)
+    assert 'sekret' not in repr(rows)
+    assert [c.query.get('target') for c in lab.calls if c.method == 'GET' and c.path == '/1.0/networks'] == ['incus-2']
+    assert 'eth0' not in {r['iface'] for r in mgr.get_network_list('incus-2')}
+    assert mgr.get_member_networks('incus-9')['http_status'] == 404
+    lab.fail('/1.0/networks', status=500, message='networks broke', exact=True)
+    got = mgr.get_member_networks('incus-2')
+    assert isinstance(got, UnreadList) and 'networks broke' in got.text
+
+
 # -- the routes ---------------------------------------------------------------------------
 
 def test_the_routes_create_and_delete_a_bridge_and_audit_it(app_lab, seed, db):
@@ -300,3 +319,15 @@ def test_the_gate_refuses_the_routes_until_they_are_listed(app_lab, seed, monkey
     r = _admin(api, seed).post(BASE, json={'name': 'br9'})
     assert (r.status_code, r.get_json()['code']) == (400, 'NOT_ON_INCUS')
     assert 'br9' not in lab.networks
+
+
+def test_the_member_network_route_answers_for_an_incus_cluster(app_lab, seed):
+    from test_ha_api import _admin
+    api, m, lab = app_lab
+    admin = _admin(api, seed)
+    r = admin.get(f'/api/clusters/{CID}/nodes/incus-1/network')
+    assert r.status_code == 200, r.get_json()
+    assert {'eth0', 'incusbr0'} <= {n['iface'] for n in r.get_json()}
+    lab.fail('/1.0/networks', status=500, message='networks broke', exact=True)
+    r = admin.get(f'/api/clusters/{CID}/nodes/incus-1/network')
+    assert r.status_code >= 500 and 'networks broke' in r.get_json()['error'], r.get_json()

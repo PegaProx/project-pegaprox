@@ -282,6 +282,72 @@ def test_runtime_a_refusal_of_the_server_is_shown_and_the_list_read_again(browse
         app.ctx.close()
 
 
+LAN = {'name': 'lan', 'url': 'https://mirror.lan/ss', 'allow_private': True}
+
+
+def _until(page, cond, seconds=5.0):
+    for _ in range(int(seconds * 10)):
+        if cond():
+            return True
+        page.wait_for_timeout(100)
+    return cond()
+
+
+def test_runtime_a_save_without_an_answer_reads_the_list_before_the_next_change(browser):  # noqa: F811
+    """The server may have stored a save whose answer was lost: the next change is made on the list
+    read again, so it does not put back what the lost one took out."""
+    app, page = _server_tab(browser, remotes=DEFAULT + [LAN])
+    try:
+        srv = app.server
+
+        def lost(route):
+            if route.request.method != 'PUT':
+                return route.fallback()
+            body = json.loads(route.request.post_data or '{}')
+            srv.puts.append(body)
+            srv.remotes = [dict(STATE, **r) for r in body['remotes']]
+            return route.abort()
+        block = page.locator('[data-incus-remotes]')
+        block.locator('[data-incus-remote="lan"]').wait_for(timeout=5000)
+        page.route('**/api/incus/image-remotes', lost)
+        block.locator('[data-incus-remote-remove="lan"]').click()
+        assert _until(page, lambda: len(srv.puts) == 1)
+        assert _until(page, lambda: block.locator('[data-incus-remote="lan"]').count() == 0
+                      and block.locator('[data-incus-remote="images"]').count() == 1)
+        page.unroute('**/api/incus/image-remotes')
+        block.locator('[data-incus-remote-remove="images"]').click()
+        assert _until(page, lambda: len(srv.puts) == 2)
+        assert srv.puts[-1] == {'remotes': []}
+    finally:
+        app.ctx.close()
+
+
+def test_runtime_a_list_that_was_not_read_again_offers_no_change(browser):  # noqa: F811
+    app, page = _server_tab(browser, remotes=DEFAULT + [LAN])
+    try:
+        srv = app.server
+
+        def down(route):
+            if route.request.method == 'PUT':
+                srv.puts.append(json.loads(route.request.post_data or '{}'))
+                return route.abort()
+            return route.fulfill(status=503, body=json.dumps({'error': 'PegaProx is restarting'}),
+                                 headers={'Content-Type': 'application/json'})
+        block = page.locator('[data-incus-remotes]')
+        block.locator('[data-incus-remote="lan"]').wait_for(timeout=5000)
+        page.route('**/api/incus/image-remotes', down)
+        block.locator('[data-incus-remote-remove="lan"]').click()
+        assert _until(page, lambda: len(srv.puts) == 1)
+        block.locator('[data-incus-remotes-error]').wait_for(timeout=5000)
+        # no list to change, until one is read
+        assert block.locator('[data-incus-remote]').count() == 0 and block.locator('[data-incus-remote-remove]').count() == 0
+        page.unroute('**/api/incus/image-remotes')
+        block.locator('[data-incus-remotes-error] button').click()
+        block.locator('[data-incus-remote="lan"]').wait_for(timeout=5000)
+    finally:
+        app.ctx.close()
+
+
 def test_runtime_an_admin_who_does_not_see_every_cluster_gets_no_block(browser):  # noqa: F811
     app, page = _server_tab(browser, fed={'manage': False})
     try:
