@@ -302,7 +302,8 @@ def test_a_lost_202_of_a_create_that_ended_is_done_and_not_sent_again(mgr, fake)
     got = mgr.create_container('incus-1', {'name': 'ct9', 'image': 'debian/13'}, caller=ADMIN)
     assert got['success'] is True, got
     assert len(_posts(fake)) == 1 and ('default', 'ct9') in fake.instances
-    assert mgr._lc_claims() == {}
+    # the operation found ended is followed like any other: its hook frees the name
+    assert wait_for(lambda: mgr._lc_claims() == {})
 
 
 def test_a_create_that_never_arrived_is_said_and_not_sent_again(mgr, fake):
