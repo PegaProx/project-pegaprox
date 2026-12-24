@@ -59,7 +59,8 @@
             const skew = {};
             ['cpu', 'memory'].forEach(k => {
                 const a = d[k] && Array.isArray(d[k].samples) ? d[k].samples : [];
-                if (!src[k] && n > 0) skew[k] = { have: a.length, of: n };
+                // a confined account gets no history of the whole cluster: no figure is missing there
+                if (!src[k] && n > 0 && !d.scoped) skew[k] = { have: a.length, of: n };
             });
             const deltas = [];
             for (let i = 1; i < n; i++) if (ts[i] != null && ts[i - 1] != null && ts[i] > ts[i - 1]) deltas.push(ts[i] - ts[i - 1]);
@@ -304,7 +305,8 @@
             const perfState = current.state === 'loading' ? 'loading' : current.state !== 'ok' ? 'error'
                 : !series || series.points === 0 ? 'empty' : 'ready';
             const colors = crSeriesColors();
-            const charts = [
+            // a confined account gets no history of the whole cluster, the scoped note says why
+            const charts = scoped ? [] : [
                 { id: 'cpu', label: t('crRpCpuChart'), series: zoom.series('cpu'), color: colors.cpu, unit: '%', yMin: 0, yMax: 100,
                   formatValue: v => v.toFixed(1), none: series && series.skew.cpu ? t('crRpSkewChart') : undefined },
                 { id: 'memory', label: t('crRpMemChart'), series: zoom.series('memory'), color: colors.ram, unit: '%', yMin: 0, yMax: 100,
