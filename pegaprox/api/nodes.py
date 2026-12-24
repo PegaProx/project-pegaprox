@@ -144,6 +144,10 @@ def get_node_network_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - an Incus member: the networks Incus lists there, managed or not
+        got, bad = incus_read(manager, 'get_member_networks', (node,), f'the networks of {node}')
+        return bad or jsonify(got)
     # MK Nov 2026 - a failed read says so, it is not a node without interfaces
     got = manager.get_node_network_config(node)
     return unread_failure(got, f'the network configuration of node {node}') or jsonify(got)

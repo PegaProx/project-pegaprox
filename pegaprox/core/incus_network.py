@@ -182,6 +182,46 @@ class IncusNetworkMixin:
                         'confined_may_join': created and n['type'] in pol.CONFINED_NETWORK_TYPES})
         return out
 
+    def get_member_networks(self, node):
+        """What the member `node` has, as Incus lists it there (?target): the managed networks
+        and the host interfaces Incus does not manage, for the Network tab of the member:
+        iface, name, type, managed, active, status, cidr, cidr6, nat, description. Live, read
+        only; an UnreadList when it was not read. MK Dec 2026"""
+        from pegaprox.core.manager import UnreadList
+        bad = self._st_unread(UnreadList, 'members')
+        if bad is not None:
+            return bad
+        m = self._st_member(node)
+        if m is None:
+            return _failure(f'{_text(node, 64)} is no member of this cluster', 404)
+        if m['status'] == 'Offline':
+            return UnreadList(f'{node} is offline', offline=True)
+        # networks are a project's: a restricted certificate asks in one of its own
+        project = ((self._cache.get('projects') or [None])[0]) if self.restricted else None
+        if self.restricted and not project:
+            return UnreadList('this certificate sees no project to read the networks in')
+        try:
+            rows = self._client.get(api_path('networks'), recursion=1, target=self._target(m['api']), project=project,
+                                    max_bytes=LIST_CAP)
+        except IncusError as e:
+            return unread_of(UnreadList, e, f'the networks of {node}')
+        if not isinstance(rows, list):
+            return UnreadList(f'Incus answered the networks of {node} without a list')
+        out = []
+        for n in rows:
+            if not isinstance(n, dict) or not isinstance(n.get('name'), str):
+                continue
+            managed = n.get('managed') is True
+            cfg = n.get('config') if isinstance(n.get('config'), dict) else {}
+            status = _text(n.get('status'), 32)
+            # the config stays here, as in the cache: it can hold a BGP password or a tunnel secret
+            out.append({'iface': _text(n['name'], 64), 'name': _text(n['name'], 64), 'type': _text(n.get('type'), 32),
+                        'managed': managed, 'active': status == 'Created' or not managed, 'status': status,
+                        'cidr': _text(cfg.get('ipv4.address'), 64) if managed else '',
+                        'cidr6': _text(cfg.get('ipv6.address'), 64) if managed else '',
+                        'nat': managed and cfg.get('ipv4.nat') == 'true', 'description': _text(n.get('description'))})
+        return out
+
     def get_cluster_networks(self):
         """{'networks': [...], 'storage_assignments': [...]} in the shape of PegaProxManager:
         each network with its members (nodes) and the guests on it (vms: vmid, name, node,
