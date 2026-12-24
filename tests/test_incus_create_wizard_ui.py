@@ -96,7 +96,7 @@ class _S7Server(_IncusServer):
     kept in ungated, whatever the fake answers."""
 
     def __init__(self, adapter=None, images=None, templates=None, catalog=None, remotes=None, pull=None, create=None,
-                 task_end=None, polls=2, storage=None, networks=None, isos=None, pulls_lag=0, **kw):
+                 task_end=None, polls=2, storage=None, networks=None, isos=None, pulls_lag=0, task_refused=False, **kw):
         super().__init__(**kw)
         self.adapter = adapter
         self.images = IMAGES if images is None else images
@@ -113,6 +113,8 @@ class _S7Server(_IncusServer):
         self.status_reads = {}
         # reads of the pull list after the end of a pull that still show it running, without a fingerprint
         self.pulls_lag = pulls_lag
+        # the task reads refused as node.view refuses them to an account without it
+        self.task_refused = task_refused
         self.pull_list_reads = 0
         self.ungated = []
         self.pulled = []
@@ -144,6 +146,8 @@ class _S7Server(_IncusServer):
             m = re.fullmatch(r'/nodes/([^/]+)/tasks/([0-9a-f-]+)/(status|log)', sub)
             if m:
                 upid = m.group(2)
+                if self.task_refused:
+                    return 403, {'error': 'Permission denied: node.view'}
                 if m.group(3) == 'status':
                     return 200, self._status(upid)
                 what = 'Downloading image' if upid in (PULL_UPID, OTHER_PULL) else 'Creating instance'
@@ -158,8 +162,8 @@ class _S7Server(_IncusServer):
                 return 200, self._catalog_answer()
             if sub == '/incus/catalog/pulls':
                 self.pull_list_reads += 1
-                done = (self.status_reads.get(PULL_UPID, 0) >= self.polls or self.status_reads.get(OTHER_PULL, 0) >= self.polls) \
-                    and self.pull_list_reads > self.pulls_lag
+                done = (self.status_reads.get(PULL_UPID, 0) >= self.polls or self.status_reads.get(OTHER_PULL, 0) >= self.polls
+                        or self.task_refused) and self.pull_list_reads > self.pulls_lag
                 return 200, {'pulls': [{'upid': u, 'remote': 'images', 'alias': 'debian/13/cloud', 'type': 'virtual-machine',
                                         'state': 'OK' if done else 'running', 'fingerprint': FP_PULLED if done else None}
                                        for u in (OTHER_PULL, PULL_UPID)]}
@@ -607,6 +611,32 @@ def test_runtime_a_task_read_that_hangs_ends_the_follow_as_lost(browser, url_ada
         assert _q(page, '[data-incus-cw-failed]').inner_text().strip() in say('incusCwTaskLost')
     finally:
         app.ctx.close()
+
+
+def test_runtime_a_pull_whose_task_is_refused_is_followed_by_its_row_and_the_create_said(open_app):
+    """An account that may create but holds no node.view is refused the task reads: the pull is then
+    followed by its row of the pull list to its end, past the reads a followed task leaves it, and
+    the guest made from the image it left; the create's task, refused as well, is said as taken
+    and not seen, not as lost."""
+    app = open_app(layout='modern', task_refused=True, pulls_lag=5)
+    page = _open_wizard(app, 'modern', 'VM')
+    _q(page, '[data-incus-cw-src="catalog"]').click()
+    _all(page, '[data-incus-cw-cat]').first.wait_for(timeout=8000)
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.click()
+    _next(page)
+    _fill_resources(page, 'vm-7')
+    _next(page)
+    _next(page)
+    _q(page, '[data-incus-cw-create]').click()
+    assert _wait(page, lambda: page.locator('[data-incus-cw-run="done"], [data-incus-cw-run="failed"]').count() > 0, 30)
+    assert app.server.pull_list_reads > 5
+    assert len(app.server.created) == 1, app.server.calls[-10:]
+    assert app.server.created[-1][2]['image'] == FP_PULLED
+    assert _all(page, '[data-incus-cw-task="pull"][data-state="ok"]').count() == 1
+    assert _all(page, '[data-incus-cw-task="create"][data-state="unknown"]').count() == 1
+    [seen] = say('incusCwTaskNotSeen')
+    assert _q(page, '[data-incus-cw-failed]').inner_text().strip() == seen
+    _clean(app)
 
 
 @pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])

@@ -146,6 +146,38 @@ def test_runtime_a_refusal_is_said_with_its_reason_and_a_crossed_write_reads_aga
     assert not app.errors, app.errors
 
 
+def test_runtime_a_crossed_write_and_the_retry_of_its_read_keep_the_drafts(open_app):
+    """A write crossed by another (409 INCUS_CHANGED) reads the guest again and keeps every draft, to
+    be sent again on top of what the guest is now; a read again that fails keeps them for its retry."""
+    fails = []
+    app = open_app(layout='modern', reads={'config': lambda: fails[0] if fails else None})
+    page, modal = _open(app, 'web1')
+    modal.locator('[data-incus-desc]').wait_for(timeout=5000)
+    modal.locator('[data-incus-desc]').fill('the web front')
+    _tab(modal, 'resources')
+    _key(modal, 'limits.cpu').locator('input').fill('6')
+    app.server.answers = {('PUT', r'/config$'): (409, {'error': 'The guest changed meanwhile', 'code': 'INCUS_CHANGED'})}
+    before = _config_reads(app, 'web1')
+    modal.locator('[data-incus-cfg-save]').click()
+    modal.locator('[data-incus-refusal="INCUS_CHANGED"]').wait_for(timeout=5000)
+    assert _wait(page, lambda: _config_reads(app, 'web1') > before)
+    page.wait_for_timeout(300)
+    assert _key(modal, 'limits.cpu').locator('input').input_value() == '6'
+    _tab(modal, 'general')
+    assert modal.locator('[data-incus-desc]').input_value() == 'the web front'
+    # crossed again, and the read after it fails: its retry still keeps them
+    fails.append((503, {'error': 'Incus did not answer in time'}))
+    modal.locator('[data-incus-cfg-save]').click()
+    modal.locator('[data-incus-read-error]').wait_for(timeout=5000)
+    fails.clear()
+    modal.locator('[data-incus-read-retry]').click()
+    modal.locator('[data-incus-desc]').wait_for(timeout=5000)
+    assert modal.locator('[data-incus-desc]').input_value() == 'the web front'
+    _tab(modal, 'resources')
+    assert _key(modal, 'limits.cpu').locator('input').input_value() == '6'
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_configuration_that_was_not_read_is_said_not_drawn_empty(open_app):
     answers = [(503, {'error': 'Incus did not answer in time'})]
     app = open_app(layout='modern', reads={'config': lambda: answers[0] if answers else None})

@@ -30,8 +30,8 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026), and with the wizard of an Incus
 # cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
 # the dashboard once it made its guest (onCreated), and that wizard again: the labels of its fields, the warnings of a
-# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs
-CLASSIC_SHA256 = '62938ea197e7b9a59b82b283134cfd11289edc1bf56557961a11fdf389bf50e9'
+# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs, a task read refused
+CLASSIC_SHA256 = '99f5bff70c237e5a3d08d467ff735591a341916df4e6e1db2e1a205791566d1a'
 
 
 def _read(*parts):

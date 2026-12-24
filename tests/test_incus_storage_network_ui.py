@@ -603,6 +603,42 @@ def test_runtime_each_field_of_the_dialogs_is_named_by_its_label(open_app):
     _clean(app)
 
 
+def _said_by(page, el):
+    """The texts the ids of an element's aria-describedby name"""
+    ids = (el.get_attribute('aria-describedby') or '').split()
+    return [page.locator(f'[id="{i}"]').first.inner_text().strip() for i in ids]
+
+
+def test_runtime_the_driver_choice_and_the_address_controls_are_described_too(open_app):
+    """Not one input of its own: the radiogroup of the drivers, and the select of an address with the
+    input beside it, are described by the hint and the error of their field as well."""
+    app = open_app(layout='modern', status_map=ALL_ONLINE)
+    page = _btrfs(app, 'modern', '')
+    dlg = page.locator('[data-incus-dialog="pool-create"]').first
+    [disk_hint] = say('incusPoolDriverDiskHint')
+    assert _said_by(page, dlg.locator('[role="radiogroup"]').first) == [disk_hint]
+    page.locator('[data-incus-pool-cancel]').first.click()
+    page.locator('[data-dc-section="incus-networks"]').first.click()
+    page.locator('[data-incus-networks="ok"]').first.wait_for(timeout=8000)
+    page.locator('[data-incus-net-new]').first.click()
+    net = page.locator('[data-incus-dialog="net-create"]').first
+    net.wait_for(timeout=5000)
+    v4 = net.locator('[data-incus-net-field="v4"]').first
+    [auto] = say('incusNetAutoHint')
+    assert _said_by(page, v4) == [auto]
+    net.locator('[data-incus-net-field="name"]').first.fill('incusbr2')
+    v4.select_option('custom')
+    addr = net.locator('[data-incus-net-field="v4Addr"]').first
+    addr.fill('10.70.0.0')
+    net.locator('[data-incus-net-create]').first.click()
+    err = net.locator('[data-incus-error="v4"]').first
+    err.wait_for(timeout=3000)
+    said = err.inner_text().strip()
+    assert said and _said_by(page, addr) == [said] and _said_by(page, v4) == [said]
+    assert addr.get_attribute('aria-invalid') == 'true' and v4.get_attribute('aria-invalid') == 'true'
+    _clean(app)
+
+
 # -- what is listed of a pool, and of which member -----------------------------------------------
 
 def _hold(page, pattern, method):
