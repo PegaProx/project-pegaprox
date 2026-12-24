@@ -177,6 +177,19 @@
             const [description, setDescription] = useState('');
             const [pools, setPools] = useState(null);   // null: not read (yet), the select offers the default only
             const [busy, setBusy] = useState(false);
+            // LW Dec 2026 - nodes null: the guest is of another cluster than the one selected, its members are read
+            // from its own (GET .../nodes-status)
+            const [members, setMembers] = useState(Array.isArray(nodes) ? nodes : []);
+            useEffect(() => {
+                if (Array.isArray(nodes)) { setMembers(nodes); return undefined; }
+                let stale = false;
+                setMembers([]);
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes-status`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => { if (!stale && Array.isArray(rows)) setMembers(rows.map(r => (r && typeof r.node === 'string' ? r.node : '')).filter(Boolean)); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, Array.isArray(nodes) ? nodes.join('|') : null]);
             const member = target || vm.node;
             useEffect(() => {
                 let stale = false;
@@ -220,7 +233,7 @@
                                 <label className={label}>{t('targetNode')}</label>
                                 <select className={field} value={target} onChange={e => { setTarget(e.target.value); setPool(''); }} data-incus-clone-target="">
                                     <option value="">{t('incusCloneSameMember')} ({vm.node})</option>
-                                    {(nodes || []).filter(n => n !== vm.node).map(n => <option key={n} value={n}>{n}</option>)}
+                                    {members.filter(n => n !== vm.node).map(n => <option key={n} value={n}>{n}</option>)}
                                 </select>
                             </div>
                             <div>
@@ -273,6 +286,9 @@
             const [busy, setBusy] = useState('');
             const seq = useRef(0);
             const later = useRef(null);
+            // LW Dec 2026 - the guest shown: a write that ends after the panel moved on to another one reads nothing
+            // again (its load would ask the old guest and put its rows under the new one)
+            const gen = useRef(0);
             const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/snapshots`;
             const running = vm.status === 'running';
             const ask = (url, opts = {}) => fetch(url, { ...opts, credentials: 'include', headers: { ...(opts.headers || {}), ...getAuthHeaders() } });
@@ -295,18 +311,21 @@
                 setRead({ state: 'loading', rows: null, error: '' });
                 setShowNew(false);
                 load();
-                return () => { seq.current++; clearTimeout(later.current); };
+                return () => { gen.current++; seq.current++; clearTimeout(later.current); };
             }, [clusterId, vm.vmid, vm.node, vm.type]);
             const write = async (what, url, opts, okText) => {
+                const mine = gen.current;
                 setBusy(what);
                 try {
                     const r = await ask(url, opts);
                     const body = await r.json().catch(() => null);
                     if (r.ok) {
                         if (addToast) addToast(okText);
-                        load();
-                        clearTimeout(later.current);
-                        later.current = setTimeout(load, 2500);
+                        if (mine === gen.current) {
+                            load();
+                            clearTimeout(later.current);
+                            later.current = setTimeout(() => { if (mine === gen.current) load(); }, 2500);
+                        }
                         return true;
                     }
                     if (addToast) addToast((body && body.error) || `HTTP ${r.status}`, 'error');
@@ -332,7 +351,7 @@
                 if (!window.confirm(t('incusSnapDeleteAsk').replace('{name}', s.name))) return;
                 write(`delete:${s.name}`, `${base}/${encodeURIComponent(s.name)}`, { method: 'DELETE' }, t('incusSnapDeleted'));
             };
-            const nameBad = name.trim() !== '' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(name.trim());
+            const nameBad = name.trim() !== '' && !INCUS_SNAPNAME_RE.test(name.trim());
             const btn = corporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
             const field = corporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
             const rows = read.rows ? [...read.rows].sort((a, b) => (Number(b.snaptime) || 0) - (Number(a.snaptime) || 0)) : null;
@@ -4496,6 +4515,8 @@
         const GUEST_BULK_POWER = ['start', 'shutdown', 'stop', 'reboot'];
         const PVE_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9_+.\-]*$/;
         const PVE_SNAPNAME_RE = /^[A-Za-z][A-Za-z0-9_\-]{0,39}$/;
+        // LW Dec 2026 - a snapshot name as Incus takes it (core/incus_client.py NAME_RE): a dot, a leading digit, 63 long
+        const INCUS_SNAPNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
         const guestBulkFill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? vars[k] : m));
 
@@ -4605,7 +4626,8 @@
         };
 
         // start, shutdown, stop, reboot, snapshot or tags on the guests picked in the table
-        function GuestBulkActionModal({ action, guests, authFetch, onClose, onFinished }) {
+        // incus: the guests are an Incus cluster's, whose snapshot names follow its rule
+        function GuestBulkActionModal({ action, guests, authFetch, onClose, onFinished, incus = false }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
             const [phase, setPhase] = useState('form');
@@ -4623,7 +4645,7 @@
             const skipped = left.filter(x => x.why);
             const tagList = tagText.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
             const tagsBad = tagList.some(x => !PVE_TAG_RE.test(x));
-            const snapBad = !PVE_SNAPNAME_RE.test(snapname.trim());
+            const snapBad = !(incus ? INCUS_SNAPNAME_RE : PVE_SNAPNAME_RE).test(snapname.trim());
             const formBad = !targets.length || (action === 'snapshot' && snapBad) || (action === 'tags' && (!tagList.length || tagsBad));
 
             const runOne = async (g) => {

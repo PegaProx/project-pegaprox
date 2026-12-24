@@ -23542,6 +23542,9 @@
             // LW Dec 2026 - whether a guest of the dialogs below is an Incus one (#542, phase 2): its
             // configuration, clone and delete have dialogs of their own
             const incusGuest = (vm) => !!vm && clusterKind(allClusters.find(c => c.id === (vm._clusterId || selectedCluster?.id))) === 'incus';
+            // the members a clone may go to: those of the selected cluster are at hand, a guest of another one
+            // (its sidebar, a favorite) gets null and the dialog reads its own cluster's
+            const incusCloneNodes = (vm) => (!vm._clusterId || vm._clusterId === selectedCluster?.id ? Object.keys(clusterMetrics) : null);
 
             const handleCloseConfig = () => {
                 // NS: Feb 2026 - Refresh correct cluster's resources after config changes
@@ -24108,7 +24111,7 @@
                             <MigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         )}
                         {dashCloneVm && (incusGuest(dashCloneVm) ? (
-                            <IncusCloneModal vm={dashCloneVm} nodes={Object.keys(clusterMetrics)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
+                            <IncusCloneModal vm={dashCloneVm} nodes={incusCloneNodes(dashCloneVm)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
                         ) : (
                             <CloneVmModal vm={dashCloneVm} nodes={Object.keys(clusterMetrics)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} storages={clusterDatastores} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
                         ))}
@@ -24122,7 +24125,7 @@
                             <CreateSnapshotModal isQemu={dashSnapshotVm.type === 'qemu'} loading={dashSnapshotLoading} onSubmit={handleDashSnapshotSubmit} onClose={() => setDashSnapshotVm(null)} />
                         )}
                         {showCreateVm && selectedCluster && (
-                            <CreateVmModal vmType={showCreateVm} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} nodes={Object.keys(clusterMetrics)} onCreate={handleCreateVm} onCreated={(made) => incusGuestMade((made && made.clusterId) || selectedCluster.id)} onClose={() => setShowCreateVm(null)} />
+                            <CreateVmModal key={`${selectedCluster.id}|${showCreateVm}`} vmType={showCreateVm} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} nodes={Object.keys(clusterMetrics)} onCreate={handleCreateVm} onCreated={(made) => incusGuestMade((made && made.clusterId) || selectedCluster.id)} onClose={() => setShowCreateVm(null)} />
                         )}
                         {consoleStack.map(c => (
                             !c.info ? null : c.info.incus ? (
@@ -34840,7 +34843,7 @@
                     {dashCloneVm && (incusGuest(dashCloneVm) ? (
                         <IncusCloneModal
                             vm={dashCloneVm}
-                            nodes={Object.keys(clusterMetrics)}
+                            nodes={incusCloneNodes(dashCloneVm)}
                             clusterId={dashCloneVm._clusterId || selectedCluster?.id}
                             onClone={handleCloneVm}
                             onClose={() => setDashCloneVm(null)}
@@ -34904,6 +34907,7 @@
                         />
                     ) : (
                         <CreateVmModal
+                            key={`${selectedCluster.id}|${showCreateVm}`}
                             vmType={showCreateVm}
                             clusterId={selectedCluster.id}
                             clusterType={selectedCluster.cluster_type || 'proxmox'}

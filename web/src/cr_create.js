@@ -3214,8 +3214,9 @@
                 const st = w.srvErr && INCUS_CW_FIELD_STEP[w.srvErr.field];
                 if (st) setAt(INCUS_CW_STEPS.indexOf(st));
             };
+            // LW Dec 2026 - each control has the id its field's label names (htmlFor)
             const ctl = (field, base) => ({ 'data-incus-cw-field': field, className: `${base}${errOf(field) ? ' cr-vc-invalid' : ''}`,
-                                            'aria-invalid': errOf(field) ? 'true' : undefined });
+                                            'aria-invalid': errOf(field) ? 'true' : undefined, id: `incus-cw-${field}` });
             const Err = ({ field }) => (errOf(field) ? <p className="cr-vc-error" role="alert" data-incus-cw-error={field}>{errOf(field)}</p> : null);
             const loading = (id) => <p className="cr-vc-hint" data-incus-cw-loading={id}><span className="cr-spinner" aria-hidden="true" /> {t('loading')}</p>;
             const size = (n) => (n != null ? `${incusGib(n)} GiB` : '-');
@@ -3259,14 +3260,15 @@
                                 : w.remotes.state === 'ok' && !w.remotes.rows.length ? <p className="cr-vc-hint" data-incus-cw-empty="remotes">{t('incusCwNoRemotes')}</p>
                                 : (
                                     <div className="cr-cw-cols">
-                                        <CrVcField label={t('incusCwRemote')}>
-                                            <select className="cr-select cr-vc-input" value={w.remote} onChange={e => w.set('remote', e.target.value)} data-incus-cw-remote="">
+                                        <CrVcField label={t('incusCwRemote')} htmlFor="incus-cw-remote">
+                                            <select className="cr-select cr-vc-input" value={w.remote} onChange={e => w.set('remote', e.target.value)} data-incus-cw-remote=""
+                                                id="incus-cw-remote">
                                                 {w.remotes.rows.map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
                                             </select>
                                         </CrVcField>
-                                        <CrVcField label={t('search')}>
+                                        <CrVcField label={t('search')} htmlFor="incus-cw-q">
                                             <input className="cr-input cr-vc-input cr-cw-search" value={f.q} onChange={e => w.set('q', e.target.value)}
-                                                placeholder={t('incusCwSearch')} spellCheck={false} autoComplete="off" data-incus-cw-q="" />
+                                                placeholder={t('incusCwSearch')} spellCheck={false} autoComplete="off" data-incus-cw-q="" id="incus-cw-q" />
                                         </CrVcField>
                                     </div>
                                 )}
@@ -3298,8 +3300,9 @@
                             if (rd.state === 'unread' || rd.state === 'error') return <CrIncusUnread id="isos" read={rd} onRetry={w.readNodeLists} />;
                             if (rd.state === 'ok' && !w.isos.length) return <p className="cr-vc-hint" data-incus-cw-empty="isos">{t('incusCwNoIsos')}</p>;
                             return (
-                                <CrVcField label={t('incusCwSrcIso')} hint={t('incusCwIsoHint')}>
-                                    <select className="cr-select cr-vc-input" value={(f.pick && f.pick.volid) || ''} onChange={e => w.pickIso(e.target.value)} data-incus-cw-iso="">
+                                <CrVcField label={t('incusCwSrcIso')} hint={t('incusCwIsoHint')} htmlFor="incus-cw-iso">
+                                    <select className="cr-select cr-vc-input" value={(f.pick && f.pick.volid) || ''} onChange={e => w.pickIso(e.target.value)} data-incus-cw-iso=""
+                                        id="incus-cw-iso">
                                         <option value="">{t('incusCwPickIso')}</option>
                                         {w.isos.map(s => <option key={s.volid} value={s.iso || s.volid}>{s.size ? `${s.iso || s.volid} (${size(s.size)})` : (s.iso || s.volid)}</option>)}
                                     </select>
@@ -3314,9 +3317,10 @@
 
             const listSelect = (field, key, rd, rows, label) => {
                 const st = rd || { state: 'loading', rows: [] };
+                const unread = st.state === 'unread' || st.state === 'error';
                 return (
-                    <CrVcField label={label}>
-                        {st.state === 'unread' || st.state === 'error' ? <CrIncusUnread id={key} read={st} onRetry={w.readNodeLists} /> : (
+                    <CrVcField label={label} htmlFor={unread ? undefined : `incus-cw-${field}`}>
+                        {unread ? <CrIncusUnread id={key} read={st} onRetry={w.readNodeLists} /> : (
                             <select {...ctl(field, 'cr-select cr-vc-input')} value={f[field]} onChange={e => w.set(field, e.target.value)}>
                                 <option value="">{t('incusCwFromProfile')}</option>
                                 {rows}
@@ -3331,12 +3335,12 @@
                 <>
                     <CrVcSection id="incus-guest" title={t('incusCwStepResources')}>
                         <div className="cr-vc-grid">
-                            <CrVcField label={t('name')} wide>
+                            <CrVcField label={t('name')} wide htmlFor="incus-cw-name">
                                 <input {...ctl('name', 'cr-input cr-vc-input')} value={f.name} onChange={e => w.set('name', e.target.value)}
                                     spellCheck={false} autoComplete="off" placeholder="web-1" />
                                 <Err field="name" />
                             </CrVcField>
-                            <CrVcField label={t('incusCwPlacement')} wide>
+                            <CrVcField label={t('incusCwPlacement')} wide htmlFor="incus-cw-placement">
                                 <select {...ctl('placement', 'cr-select cr-vc-input')} value={f.placement} onChange={e => w.set('placement', e.target.value)}>
                                     <option value="auto">{t('incusCwPlacementAuto')}</option>
                                     {w.members.rows.map(m => (
@@ -3352,7 +3356,7 @@
                     <CrVcSection id="incus-size" title={t('incusCwSize')}>
                         <div className="cr-cw-grid-3">
                             {[['cores', 'cores', t('cores')], ['memory', 'memory', t('incusCwMemoryMib')], ['disk', 'disk_size', t('incusCwRootSizeGib')]].map(([k, field, label]) => (
-                                <CrVcField key={k} label={label}>
+                                <CrVcField key={k} label={label} htmlFor={`incus-cw-${field}`}>
                                     <input {...ctl(field, 'cr-input cr-vc-input cr-cw-num')} value={f[k]} onChange={e => w.set(k, e.target.value)} inputMode="numeric" />
                                     <Err field={field} />
                                 </CrVcField>
@@ -3376,12 +3380,12 @@
             const optionsStep = () => (
                 <CrVcSection id="incus-cloudinit" title={t('incusCwCloudInit')}>
                     <p className="cr-vc-hint">{t('incusCwCloudInitHint')}</p>
-                    <CrVcField label={t('incusCwUserData')} wide>
+                    <CrVcField label={t('incusCwUserData')} wide htmlFor="incus-cw-cloudinit_user_data">
                         <textarea {...ctl('cloudinit_user_data', 'cr-vc-textarea cr-mono')} rows={7} spellCheck={false} value={f.userData}
                             placeholder="#cloud-config" onChange={e => w.set('userData', e.target.value)} />
                         <Err field="cloudinit_user_data" />
                     </CrVcField>
-                    <CrVcField label={t('incusCwNetConfig')} wide>
+                    <CrVcField label={t('incusCwNetConfig')} wide htmlFor="incus-cw-cloudinit_network_config">
                         <textarea {...ctl('cloudinit_network_config', 'cr-vc-textarea cr-mono')} rows={4} spellCheck={false} value={f.netConfig}
                             onChange={e => w.set('netConfig', e.target.value)} />
                         <Err field="cloudinit_network_config" />
@@ -3430,6 +3434,11 @@
                             </div>
                         ))}
                     </div>
+                    {run.warnings && run.warnings.length > 0 && (
+                        <div className="cr-callout cr-callout-warning" role="status" data-incus-cw-warnings="">
+                            <Icons.AlertTriangle className="w-4 h-4" /><div>{run.warnings.map((x, i) => <p key={i}>{x}</p>)}</div>
+                        </div>
+                    )}
                     {run.state === 'failed' && (
                         <div className="cr-callout cr-callout-error" role="alert" data-incus-cw-failed=""><Icons.AlertCircle className="w-4 h-4" /><div>{run.error}</div></div>
                     )}
@@ -3438,7 +3447,7 @@
                             <Icons.CheckCircle className="w-4 h-4" /><div>{incusT(t, f.start ? 'incusCwDoneStarted' : 'incusCwDone', { name: String(f.name || '').trim() })}</div>
                         </div>
                     )}
-                    {run.state === 'running' && <p className="cr-vc-hint">{t('incusCwRunHint')}</p>}
+                    {run.state === 'running' && <p className="cr-vc-hint" data-incus-cw-run-hint={incusCwRunHint(run)}>{t(incusCwRunHint(run))}</p>}
                 </CrVcSection>
             );
 

@@ -3076,12 +3076,15 @@
                                                                     <Icons.Star className={`w-3.5 h-3.5 ${isFav(resource) ? 'fill-yellow-400 text-yellow-400' : ''}`} />
                                                                 </button>
                                                             )}
-                                                            {toolActs && (<>
+                                                            {toolActs && (
                                                             <button onClick={() => setShowMigrateModal(resource)} className="corp-action-btn" title={t('migrate')}><Icons.ArrowRight className="w-3.5 h-3.5" /></button>
+                                                            )}
+                                                            {/* LW Dec 2026 - clone and delete where the cluster offers them, an Incus one too; migrate stays a tool */}
+                                                            {acts && offers('clone') && (
                                                             <button onClick={() => setShowCloneModal(resource)} className="corp-action-btn" title={t('clone')}><Icons.Copy className="w-3.5 h-3.5" /></button>
-                                                            </>)}
+                                                            )}
                                                         </div>
-                                                        {toolActs && (<>
+                                                        {acts && offers('delete') && (<>
                                                         <span className="corp-toolbar-divider" style={{margin: '0 3px'}} />
                                                         <button onClick={() => setShowDeleteConfirm(resource)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash className="w-3.5 h-3.5" /></button>
                                                         </>)}
@@ -3509,6 +3512,7 @@
                             action={bulkGuests.action}
                             guests={bulkGuests.guests}
                             authFetch={authFetch}
+                            incus={incusHere}
                             onFinished={onBulkDone}
                             onClose={() => setBulkGuests(null)}
                         />

@@ -2274,7 +2274,7 @@
                 { key: 'name', label: t('incusDiskDevice'), width: 160, mono: true, render: r => r.name },
                 { key: 'size', label: t('size'), width: 100, align: 'right', sortValue: r => r.size, render: r => bytes(r.size) || '-' },
                 { key: 'model', label: t('model'), flex: true, min: 120, render: r => r.model || '-' },
-                { key: 'used', label: t('incusDiskInUse'), width: 140, render: r => r.used || t('incusDiskFree') },
+                { key: 'used', label: t('incusDiskInUse'), width: 140, render: r => r.used || (r.free ? t('incusDiskFree') : '-') },
             ], [t]);
             return (
                 <div className="cr-nc-page" data-incus-member-storage={node}>
@@ -2290,7 +2290,7 @@
 
         function CrNodeIncusNetworks({ clusterId, node }) {
             const { t } = useTranslation();
-            const nets = useIncusMemberRead(clusterId, node, 'networks');
+            const nets = useIncusMemberRead(clusterId, node, 'network');
             const make = useIncusMemberCreate('network');
             const cols = useMemo(() => [
                 { key: 'name', label: t('name'), width: 150, mono: true, render: r => r.name },

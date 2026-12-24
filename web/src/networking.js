@@ -417,16 +417,17 @@
                 const field = `${ver}Addr`;
                 return (
                     <IncusField label={t(ver === 'v4' ? 'incusNetV4' : 'incusNetV6')} error={show(ver)} field={ver}
-                        hint={mode === 'auto' ? t('incusNetAutoHint') : undefined}>
+                        hint={mode === 'auto' ? t('incusNetAutoHint') : undefined} htmlFor={`incus-net-${ver}`}>
                         <div className={sk.cr ? 'cr-cw-cols' : 'flex gap-2'}>
-                            <select className={sk.select} value={mode} onChange={e => set(ver, e.target.value)} data-incus-net-field={ver}>
+                            <select className={sk.select} value={mode} onChange={e => set(ver, e.target.value)} data-incus-net-field={ver} id={`incus-net-${ver}`}>
                                 <option value="auto">{t('incusNetAuto')}</option>
                                 <option value="none">{t('incusNetNone')}</option>
                                 <option value="custom">{t('incusNetCustom')}</option>
                             </select>
                             {mode === 'custom' && (
                                 <input className={sk.input} value={f[field]} onChange={e => set(field, e.target.value)} spellCheck={false} autoComplete="off"
-                                    placeholder={ver === 'v4' ? '10.70.0.1/24' : 'fd42:70::1/64'} data-incus-net-field={field} />
+                                    placeholder={ver === 'v4' ? '10.70.0.1/24' : 'fd42:70::1/64'} data-incus-net-field={field}
+                                    aria-label={t(ver === 'v4' ? 'incusNetV4' : 'incusNetV6')} />
                             )}
                         </div>
                     </IncusField>
@@ -444,7 +445,7 @@
                 <IncusDialog id="net-create" title={t('incusNetCreateTitle')} sub={t('incusNetCreateSub')} busy={busy} onClose={onClose} footer={footer}>
                     {members.state === 'unread' || members.state === 'error' ? <IncusUnread id="net-members" read={members} onRetry={readMembers} /> : null}
                     {offline.length > 0 && (
-                        <IncusNote tone="warning" hook={{ 'data-incus-net-offline': offline.join(',') }}>{incusT(t, 'incusNetMemberOffline', { members: offline.join(', ') })}</IncusNote>
+                        <IncusNote tone="warning" hook={{ 'data-incus-net-offline': offline.join(',') }} onRetry={readMembers}>{incusT(t, 'incusNetMemberOffline', { members: offline.join(', ') })}</IncusNote>
                     )}
                     <IncusField label={t('name')} error={show('name')} field="name" hint={t('incusNetNameHint')}>
                         <input className={sk.input} value={f.name} onChange={e => set('name', e.target.value)} spellCheck={false} autoComplete="off"

@@ -44,8 +44,8 @@
                       'vms.upload_to_datastore'],
             // a pool made on every member from the disks they have free, and taken down again
             pools: ['incus_infra.pool_options', 'incus_infra.create_pool', 'incus_infra.delete_pool', 'datacenter.get_node_disks_api'],
-            // the networks of the cluster, a bridge made on every member and taken down again
-            networks: ['nodes.get_cluster_networks_api', 'incus_infra.create_network', 'incus_infra.delete_network'],
+            // the networks of the cluster, a bridge made on every member and taken down again, and what a member has
+            networks: ['nodes.get_cluster_networks_api', 'incus_infra.create_network', 'incus_infra.delete_network', 'nodes.get_node_network_api'],
             // whether every member answers
             check: ['incus_infra.connection_check'],
             // of one guest: settings, disks, NICs and the CD-ROM (core/incus_policy.py decides per caller)

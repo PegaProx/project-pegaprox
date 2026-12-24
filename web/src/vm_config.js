@@ -8801,7 +8801,10 @@
             const [dialog, setDialog] = useState(null);     // { kind, row } of the device dialog open
             const seq = useRef(0);
 
-            const load = async () => {
+            // sent: what a write that ended had sent ({keys: {key: value}, desc}); its drafts go once the guest is read
+            // again, unless they were typed on since, and every other draft stays (a disk added keeps a CPU limit
+            // typed before). Without it (the first read, a refresh) the form starts from the guest again
+            const load = async (sent) => {
                 const my = ++seq.current;
                 setRead(r => ({ ...r, state: 'loading' }));
                 let next;
@@ -8817,8 +8820,13 @@
                 if (my !== seq.current) return;
                 setRead(next);
                 if (next.state === 'ok') {
-                    setEdits({});
-                    setDesc(null);
+                    if (!sent || typeof sent !== 'object' || !sent.keys) {
+                        setEdits({});
+                        setDesc(null);
+                    } else {
+                        setEdits(o => Object.fromEntries(Object.entries(o).filter(([k, v]) => !(k in sent.keys && String(v).trim() === sent.keys[k]))));
+                        if (sent.desc !== undefined) setDesc(d => (d === sent.desc ? null : d));
+                    }
                     setNewName(next.cfg.name || vm.name || '');
                 }
             };
@@ -8840,12 +8848,13 @@
                 return spec ? incusCfgProblem(spec[2], edited(k)) : '';
             }).filter(Boolean);
 
-            // a write's answer, said: the task it left, the refusal with its reason, a crossed write read again
-            const landed = (got, okText) => {
+            // a write's answer, said: the task it left, the refusal with its reason, a crossed write read again.
+            // sent: the config keys (and description) it sent, a device write sends none
+            const landed = (got, okText, sent = { keys: {} }) => {
                 if (got.ok) {
                     setRefusal(null);
                     addToast && addToast(got.body.task ? `${okText} - ${t('incusCfgStillRunning')}` : (got.body.message || okText));
-                    load();
+                    load(sent);
                     return true;
                 }
                 const err = { error: got.body.error || (got.status ? `HTTP ${got.status}` : t('connectionError')), code: got.body.code || '' };
@@ -8865,9 +8874,11 @@
                     else body[k] = edited(k);
                 });
                 if (descChanged) body.description = desc;
+                // every changed field was weighed: one emptied over a profile's value sent nothing and is done too
+                const sent = { keys: Object.fromEntries(changed.map(k => [k, edited(k)])), desc: descChanged ? desc : undefined };
                 const got = Object.keys(body).length ? await incusCfgSend(getAuthHeaders, `${base}/config`, 'PUT', body) : { ok: true, body: {} };
                 setSaving(false);
-                landed(got, t('incusCfgSaved'));
+                landed(got, t('incusCfgSaved'), sent);
             };
             const rename = async () => {
                 const name = newName.trim();
@@ -9057,9 +9068,10 @@
                 if (!window.confirm(t('incusDevNicRemoveAsk').replace('{name}', n.id))) return;
                 landed(await incusCfgSend(getAuthHeaders, `${base}/networks/${encodeURIComponent(n.id)}`, 'DELETE'), t('incusDevNicRemoved'));
             };
-            const eject = async () => {
-                landed(await incusCfgSend(getAuthHeaders, `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/cdrom`, 'PUT', { iso: null }),
-                       t('incusDevEjected'));
+            // the CD-ROM of the row by its device name: a VM may have more than one, and one need not be called cdrom
+            const eject = async (d) => {
+                landed(await incusCfgSend(getAuthHeaders, `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/cdrom`, 'PUT',
+                                          { iso: null, drive: d.id }), t('incusDevEjected'));
             };
             const row = (key, kind, detail, local, actions) => (
                 <tr key={key} className="border-t border-proxmox-border" data-incus-dev={key} data-incus-dev-kind={kind}>
@@ -9097,7 +9109,7 @@
                                 const grows = media !== 'cdrom' && !d.host_path && (d.root || (d.storage && d.volume));
                                 return row(d.id, media === 'cdrom' ? t('incusDevCdrom') : media === 'root' ? t('incusDevRoot') : t('disk'), what, d.local, (<>
                                     {grows && <button onClick={() => setDialog({ kind: 'resize', row: d })} className={btn} data-incus-dev-resize={d.id}>{t('resizeDisk')}</button>}
-                                    {media === 'cdrom' && <button onClick={eject} className={`${btn} ml-1`} data-incus-dev-eject="">{t('eject')}</button>}
+                                    {media === 'cdrom' && <button onClick={() => eject(d)} className={`${btn} ml-1`} data-incus-dev-eject={d.id}>{t('eject')}</button>}
                                     {media === 'disk' && <button onClick={() => detach(d)} className={`${btn} ml-1`} data-incus-dev-detach={d.id}>{t('remove')}</button>}
                                 </>));
                             })}
@@ -9264,7 +9276,10 @@
             const [busy, setBusy] = useState(false);
             const managed = (nets || []).filter(n => n.managed !== false).map(n => String(n.iface || n.name || '')).filter(Boolean);
             const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value.trim() }));
-            const ok = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(form.network) && (devName === '' || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(devName))
+            // LW Dec 2026 - a NIC that is on no managed network (nictype and parent, an admin's) keeps that while one
+            // edits its other fields; a new NIC goes on a managed one
+            const kept = !!nic && !nic.network && !!(nic.nictype || nic.parent) && form.network === '';
+            const ok = (kept || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(form.network)) && (devName === '' || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(devName))
                 && (form.mtu === '' || /^\d{2,5}$/.test(form.mtu)) && (form.hwaddr === '' || /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(form.hwaddr));
             const go = async () => {
                 setBusy(true);
@@ -9368,7 +9383,7 @@
                 setBusy(true);
                 const got = await incusCfgSend(getAuthHeaders, `${base}/config`, 'PUT', body);
                 setBusy(false);
-                return landed(got, okText);
+                return landed(got, okText, { keys: Object.fromEntries(Object.entries(body).map(([k, v]) => [k, String(v)])) });
             };
             const add = async () => { if (await send({ [key]: value }, t('incusCfgSaved'))) { setKey(''); setValue(''); } };
             const drop = (k) => { if (window.confirm(t('incusCfgKeyRemoveAsk').replace('{key}', k))) send({ [k]: '' }, t('incusCfgSaved')); };

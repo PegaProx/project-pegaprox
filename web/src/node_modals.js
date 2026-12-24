@@ -1274,6 +1274,8 @@
             name: String(r.devpath || r.device || (r.id ? `/dev/${r.id}` : '') || r.name || ''),
             size: typeof r.size === 'number' ? r.size : null, model: String(r.model || ''), kind: String(r.type || ''),
             used: r.used === false || r.used === '' || r.used == null ? '' : r.used === true ? 'yes' : String(r.used),
+            // LW Dec 2026 - in use by nothing PegaProx sees is not free yet: free is the server's word
+            free: r.free === true,
         });
         const incusNetRow = (r) => ({
             name: String(r.iface || r.name || ''), kind: String(r.type || ''),
@@ -1366,7 +1368,7 @@
                             { k: 'name', label: t('incusDiskDevice'), mono: true, cell: r => r.name },
                             { k: 'size', label: t('size'), cell: r => bytes(r.size) },
                             { k: 'model', label: t('model'), cell: r => r.model },
-                            { k: 'used', label: t('incusDiskInUse'), cell: r => r.used || t('incusDiskFree') },
+                            { k: 'used', label: t('incusDiskInUse'), cell: r => r.used || (r.free ? t('incusDiskFree') : '') },
                         ]} />
                     <p className="text-xs text-gray-500">{t('incusMemberStorageNote')}</p>
                 </div>
@@ -1376,7 +1378,9 @@
         // LW Dec 2026 - the Network tab of an Incus member: the networks it has, managed by Incus or not
         function IncusMemberNetworks({ clusterId, node }) {
             const { t } = useTranslation();
-            const nets = useIncusMemberRead(clusterId, node, 'networks');
+            // the networks Incus lists on the member, the host interfaces it does not manage too (.../networks
+            // is the NIC dialogs' list, managed ones only)
+            const nets = useIncusMemberRead(clusterId, node, 'network');
             const make = useIncusMemberCreate('network');
             return (
                 <div className="space-y-4" data-incus-member-networks={node}>

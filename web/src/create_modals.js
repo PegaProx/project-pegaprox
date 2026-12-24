@@ -4986,6 +4986,9 @@
         const INCUS_CW_PULL_READS = 4;
         // a task is followed this long; it goes on after that and stays in Tasks
         const INCUS_CW_FOLLOW_MS = 30 * 60 * 1000;
+        // LW Dec 2026 - one read of a task's state or log that does not answer in this long counts as failed, so
+        // a request that hangs cannot hold the follow past its end or its five failures
+        const INCUS_CW_READ_MS = 20000;
         const INCUS_CW_CI_MAX = 65536;
         const INCUS_CW_GIB = 1073741824;
         // a typed catalogue search waits this long before it goes out
@@ -5001,20 +5004,27 @@
 
         // one request below /api: {ok, status, data, code, error}; error is the server's sentence. The CSRF
         // check of the server takes the header where a proxy drops the Origin
-        async function incusApi(getAuthHeaders, method, path, body) {
+        // timeout (ms): a request still without its whole answer then is given up, as one that got none
+        async function incusApi(getAuthHeaders, method, path, body, timeout) {
+            const ctl = timeout && typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null;
+            const none = { ok: false, status: 0, data: null, code: '', error: '' };
             try {
                 const res = await fetch(`${API_URL}${path}`, {
-                    method, credentials: 'include',
+                    method, credentials: 'include', signal: ctl ? ctl.signal : undefined,
                     headers: { ...getAuthHeaders(), 'X-Requested-With': 'XMLHttpRequest',
                                ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
                     body: body !== undefined ? JSON.stringify(body) : undefined,
                 });
                 const data = await res.json().catch(() => null);
+                if (ctl && ctl.signal.aborted) return none;
                 const said = !!data && typeof data === 'object' && !Array.isArray(data);
                 return { ok: res.ok, status: res.status, data, code: said && typeof data.code === 'string' ? data.code : '',
                          error: said ? PegaProxApiErrors.said(data, '') : '' };
             } catch (e) {
-                return { ok: false, status: 0, data: null, code: '', error: '' };
+                return none;
+            } finally {
+                if (timer) clearTimeout(timer);
             }
         }
 
@@ -5039,6 +5049,9 @@
                 // image_type in Incus' words, type in those of the template lists (lxc, qemu)
                 const type = INCUS_CW_TYPE[r.type] || (Object.values(INCUS_CW_TYPE).includes(r.image_type) ? r.image_type : '');
                 if (type !== want) return;
+                // LW Dec 2026 - the create names no project yet and makes the guest in default, where it looks the
+                // image up (core/incus_lifecycle.py): an image of another project is not one it can take
+                if ((typeof r.project === 'string' && r.project ? r.project : 'default') !== 'default') return;
                 const aliases = (Array.isArray(r.aliases) ? r.aliases : [r.alias]).filter(a => typeof a === 'string' && a);
                 const what = [r.os, r.release, r.variant].filter(x => typeof x === 'string' && x).join(' ');
                 out.push({ key: fp, fingerprint: fp, aliases, type, label: aliases[0] || fp.slice(0, 12),
@@ -5050,10 +5063,11 @@
             return out.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
         }
 
-        // the images of a catalogue answer (incus_catalog.catalog_images)
-        function incusCatalogRows(images) {
+        // the images of a catalogue answer (incus_catalog.catalog_images); remote: the one the answer is of, a pick
+        // of the row pulls from there
+        function incusCatalogRows(images, remote) {
             return (Array.isArray(images) ? images : []).filter(r => r && typeof r.alias === 'string' && r.alias)
-                .map(r => ({ key: `${r.alias}|${r.type}|${r.architecture || r.arch || ''}`, alias: r.alias, type: r.type,
+                .map(r => ({ key: `${r.alias}|${r.type}|${r.architecture || r.arch || ''}`, alias: r.alias, type: r.type, remote,
                              aliases: Array.isArray(r.aliases) ? r.aliases : [r.alias],
                              desc: [r.os, r.release, r.variant].filter(x => typeof x === 'string' && x).join(' '),
                              arch: r.architecture || r.arch || '', size: r.size == null ? null : Number(r.size),
@@ -5133,7 +5147,7 @@
             let fails = 0;
             let n = 0;
             while (alive()) {
-                const r = await incusApi(getAuthHeaders, 'GET', `${base}/status`);
+                const r = await incusApi(getAuthHeaders, 'GET', `${base}/status`, undefined, INCUS_CW_READ_MS);
                 if (!alive()) return { state: 'gone' };
                 if (r.ok && r.data && r.data.status === 'stopped') {
                     return r.data.exitstatus === 'OK' ? { state: 'ok' } : { state: 'failed', error: String(r.data.exitstatus || '') };
@@ -5142,7 +5156,7 @@
                 // a task the server cannot read five times in a row is left to the Tasks view
                 if (fails >= 5) return { state: 'lost', error: r.error };
                 if (r.ok && n++ % 2 === 0) {
-                    const lg = await incusApi(getAuthHeaders, 'GET', `${base}/log`);
+                    const lg = await incusApi(getAuthHeaders, 'GET', `${base}/log`, undefined, INCUS_CW_READ_MS);
                     const p = lg.ok ? incusProgressLine(lg.data) : null;
                     if (p !== null && alive()) onProgress(p);
                 }
@@ -5232,8 +5246,8 @@
                 if (f.q.trim()) qs.set('q', f.q.trim());
                 incusApi(getAuthHeaders, 'GET', `${cbase}/incus/catalog?${qs.toString()}`).then(r => {
                     if (!alive.current || catTok.current !== my) return;
-                    const st = incusReadState(r, t, r.ok && r.data ? incusCatalogRows(r.data.images) : undefined);
-                    setCatalog({ ...st, answer: r.ok ? r.data : null });
+                    const st = incusReadState(r, t, r.ok && r.data ? incusCatalogRows(r.data.images, remote) : undefined);
+                    setCatalog({ ...st, answer: r.ok ? r.data : null, remote });
                 });
             };
             useEffect(() => {
@@ -5242,6 +5256,9 @@
                 return () => clearTimeout(timer);
             }, [f.src, remote, f.q, f.kind]);
 
+            // LW Dec 2026 - what another remote answered is not offered while the one picked now is read
+            const catalogShown = catalog.state === 'idle' || catalog.remote === remote ? catalog
+                : { state: 'loading', rows: [], why: '', answer: null, remote };
             const images = incusLocalImages(rd.images && rd.images.rows, f.kind);
             const storages = ((rd.storages && rd.storages.rows) || []).filter(s => s && typeof s.storage === 'string');
             // a guest of anyone but an administrator joins a managed network only (core/incus_policy.py)
@@ -5257,7 +5274,7 @@
             const setSrc = (src) => setF(o => (o.src === src ? o : { ...o, src, pick: null }));
             const pickLocal = (img) => setMany({ pick: { src: 'local', fingerprint: img.fingerprint, type: img.type, label: img.label },
                                                  name: f.name || incusCwSuggest(img.label) });
-            const pickCatalog = (img) => setMany({ pick: { src: 'catalog', remote, alias: img.alias, type: img.type, label: img.alias, size: img.size },
+            const pickCatalog = (img) => setMany({ pick: { src: 'catalog', remote: img.remote, alias: img.alias, type: img.type, label: img.alias, size: img.size },
                                                    name: f.name || incusCwSuggest(img.alias) });
             const pickIso = (volid) => setMany({ pick: volid ? { src: 'iso', volid, type: 'virtual-machine', label: volid } : null });
 
@@ -5286,35 +5303,48 @@
                     // one pull of an alias at a time: the one on its way is followed instead
                     const running = !r.ok && r.code === 'INCUS_PULL_RUNNING' && r.data && typeof r.data.task === 'string';
                     const task = r.ok && r.data && typeof r.data.task === 'string' ? r.data.task : running ? r.data.task : '';
-                    if (!task) {
+                    // LW Dec 2026 - a pull Incus answered at once has no task to follow: its answer names the image it
+                    // left, or names none, and then that image is in the local list (read again) to be picked there
+                    const atOnce = !task && r.ok && !!r.data && r.data.success === true && r.data.task == null;
+                    const said = atOnce && r.data.data && typeof r.data.data.fingerprint === 'string' ? r.data.data.fingerprint : '';
+                    if (atOnce) {
+                        if (!/^[0-9a-f]{64}$/.test(said)) {
+                            patchRun('pull', { state: 'ok' });
+                            fail(t('incusCwPullNoImage'));
+                            readNodeLists();
+                            return;
+                        }
+                        image = said;
+                    } else if (!task) {
                         patchRun('pull', { state: 'failed' });
                         fail(PegaProxApiErrors.coded(r.data, t, r.status ? t('incusCwPullFailed') : t('connectionError')));
                         return;
-                    }
-                    const node = (r.ok && r.data && typeof r.data.node === 'string' && r.data.node) || urlNode;
-                    patchRun('pull', { task, joined: running });
-                    const end = await incusFollow(getAuthHeaders, clusterId, node, task, (p) => patchRun('pull', { progress: p }), () => alive.current);
-                    if (!alive.current) return;
-                    if (end.state !== 'ok') {
-                        patchRun('pull', { state: end.state === 'failed' ? 'failed' : 'unknown' });
-                        fail(end.state === 'failed' ? (end.error || t('incusCwPullFailed')) : t('incusCwTaskLost'));
-                        return;
-                    }
-                    // the row of the pull gets its fingerprint when the end of the task is handled: read it
-                    // again a few times while it is not final yet
-                    let row = null;
-                    for (let tries = 0; tries < INCUS_CW_PULL_READS; tries++) {
-                        if (tries) await new Promise(res => setTimeout(res, INCUS_CW_POLL_MS));
-                        const pl = await incusApi(getAuthHeaders, 'GET', `${cbase}/incus/catalog/pulls`);
+                    } else {
+                        const node = (r.ok && r.data && typeof r.data.node === 'string' && r.data.node) || urlNode;
+                        patchRun('pull', { task, joined: running });
+                        const end = await incusFollow(getAuthHeaders, clusterId, node, task, (p) => patchRun('pull', { progress: p }), () => alive.current);
                         if (!alive.current) return;
-                        row = pl.ok && pl.data && Array.isArray(pl.data.pulls) ? pl.data.pulls.find(p => p && p.upid === task) : null;
-                        if (row && (typeof row.fingerprint === 'string' && row.fingerprint || row.state === 'failed')) break;
-                    }
-                    image = row && typeof row.fingerprint === 'string' ? row.fingerprint : '';
-                    if (!image) {
-                        patchRun('pull', { state: 'failed' });
-                        fail(row && row.state === 'failed' && row.error ? String(row.error) : t('incusCwPullNoImage'));
-                        return;
+                        if (end.state !== 'ok') {
+                            patchRun('pull', { state: end.state === 'failed' ? 'failed' : 'unknown' });
+                            fail(end.state === 'failed' ? (end.error || t('incusCwPullFailed')) : t('incusCwTaskLost'));
+                            return;
+                        }
+                        // the row of the pull gets its fingerprint when the end of the task is handled: read it
+                        // again a few times while it is not final yet
+                        let row = null;
+                        for (let tries = 0; tries < INCUS_CW_PULL_READS; tries++) {
+                            if (tries) await new Promise(res => setTimeout(res, INCUS_CW_POLL_MS));
+                            const pl = await incusApi(getAuthHeaders, 'GET', `${cbase}/incus/catalog/pulls`);
+                            if (!alive.current) return;
+                            row = pl.ok && pl.data && Array.isArray(pl.data.pulls) ? pl.data.pulls.find(p => p && p.upid === task) : null;
+                            if (row && (typeof row.fingerprint === 'string' && row.fingerprint || row.state === 'failed')) break;
+                        }
+                        image = row && typeof row.fingerprint === 'string' ? row.fingerprint : '';
+                        if (!image) {
+                            patchRun('pull', { state: 'failed' });
+                            fail(row && row.state === 'failed' && row.error ? String(row.error) : t('incusCwPullNoImage'));
+                            return;
+                        }
                     }
                     patchRun('pull', { state: 'ok' });
                     // pulled once: a create that is refused and sent again takes the local image
@@ -5331,6 +5361,10 @@
                     return;
                 }
                 const ctask = c.data && typeof c.data.task === 'string' ? c.data.task : '';
+                // LW Dec 2026 - what the server warns of (user data for an image that may not run cloud-init) stays
+                // in the run, beside its end
+                const warned = c.data && Array.isArray(c.data.warnings) ? c.data.warnings.filter(w => typeof w === 'string' && w) : [];
+                if (warned.length) setRun(r => (r ? { ...r, warnings: warned } : r));
                 const made = () => {
                     setRun(r => ({ ...r, state: 'done' }));
                     if (!onCreated) return;
@@ -5361,7 +5395,7 @@
             const edit = () => { if (!run || run.state !== 'running') setRun(null); };
 
             return { t, f, set, setMany, setKind, setSrc, pickLocal, pickCatalog, pickIso, members, online, readNode, readMembers,
-                     rd, readNodeLists, images, storages, networks, isos, srcs, catalogOn, remotes, readRemotes, remote, catalog,
+                     rd, readNodeLists, images, storages, networks, isos, srcs, catalogOn, remotes, readRemotes, remote, catalog: catalogShown,
                      readCatalog, errsOf, run, go, edit, srvErr, setSrvErr, canStart: holds('vm.start'), isAdmin: !!isAdmin };
         }
 
@@ -5393,6 +5427,10 @@
                      name: String(f.name || '').trim(), placement: f.placement, cores: f.cores, memory: f.memory, disk: f.disk,
                      storage: f.storage, network: f.network, cloudinit: f.userData.trim() || f.netConfig.trim() ? '1' : '0', start: f.start ? '1' : '0' };
         }
+
+        // LW Dec 2026 - what closing the wizard does to a run: while the image comes down the guest is still to be
+        // asked for from here, so closing then leaves the pull to Tasks and makes no guest
+        const incusCwRunHint = (run) => (run && run.pull && run.pull.state === 'running' ? 'incusCwRunHintPull' : 'incusCwRunHint');
 
         // the run as a list of its tasks, in every layout: [{id, label, state, progress, task}]
         function incusCwRunRows(w) {
@@ -5505,7 +5543,7 @@
                                         <div className="relative flex-1">
                                             <Icons.Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
                                             <input value={f.q} onChange={e => w.set('q', e.target.value)} placeholder={t('incusCwSearch')} className={`${input} pl-10`}
-                                                data-incus-cw-q="" spellCheck={false} autoComplete="off" />
+                                                data-incus-cw-q="" spellCheck={false} autoComplete="off" aria-label={t('incusCwSearch')} />
                                         </div>
                                     </div>
                                 )}
@@ -5545,7 +5583,8 @@
                             if (rd.state === 'ok' && !w.isos.length) return <p className="text-sm text-gray-400" data-incus-cw-empty="isos">{t('incusCwNoIsos')}</p>;
                             return (
                                 <div>
-                                    <select value={(f.pick && f.pick.volid) || ''} onChange={e => w.pickIso(e.target.value)} className={`${input}${bad('iso')}`} data-incus-cw-iso="">
+                                    <select value={(f.pick && f.pick.volid) || ''} onChange={e => w.pickIso(e.target.value)} className={`${input}${bad('iso')}`} data-incus-cw-iso=""
+                                        aria-label={t('incusCwSrcIso')}>
                                         <option value="">{t('incusCwPickIso')}</option>
                                         {w.isos.map(s => <option key={s.volid} value={s.iso || s.volid}>{s.iso || s.volid}{s.size ? ` (${incusGib(s.size)} GiB)` : ''}</option>)}
                                     </select>
@@ -5563,9 +5602,9 @@
                 const st = rd || { state: 'loading', rows: [] };
                 return (
                     <div>
-                        <label className="block text-sm text-gray-300 mb-1">{label}</label>
+                        <label className="block text-sm text-gray-300 mb-1" htmlFor={`incus-cw-${field}`}>{label}</label>
                         {st.state === 'unread' || st.state === 'error' ? <Unread id={key} read={st} onRetry={w.readNodeLists} /> : (
-                            <select value={value} onChange={e => w.set(field, e.target.value)}
+                            <select value={value} onChange={e => w.set(field, e.target.value)} id={`incus-cw-${field}`}
                                 className={`${input}${bad(field)}`} data-incus-cw-field={field}>
                                 <option value="">{t('incusCwFromProfile')}</option>
                                 {rows}
@@ -5579,14 +5618,15 @@
             const resourcesStep = () => (
                 <div className="grid grid-cols-2 gap-4">
                     <div className="col-span-2">
-                        <label className="block text-sm text-gray-300 mb-1">{t('name')}</label>
+                        <label className="block text-sm text-gray-300 mb-1" htmlFor="incus-cw-name">{t('name')}</label>
                         <input value={f.name} onChange={e => w.set('name', e.target.value)} className={`${input}${bad('name')}`} data-incus-cw-field="name"
-                            spellCheck={false} autoComplete="off" placeholder="web-1" />
+                            id="incus-cw-name" spellCheck={false} autoComplete="off" placeholder="web-1" />
                         <Err field="name" />
                     </div>
                     <div className="col-span-2">
-                        <label className="block text-sm text-gray-300 mb-1">{t('incusCwPlacement')}</label>
-                        <select value={f.placement} onChange={e => w.set('placement', e.target.value)} className={`${input}${bad('placement')}`} data-incus-cw-field="placement">
+                        <label className="block text-sm text-gray-300 mb-1" htmlFor="incus-cw-placement">{t('incusCwPlacement')}</label>
+                        <select value={f.placement} onChange={e => w.set('placement', e.target.value)} className={`${input}${bad('placement')}`} data-incus-cw-field="placement"
+                            id="incus-cw-placement">
                             <option value="auto">{t('incusCwPlacementAuto')}</option>
                             {w.members.rows.map(m => (
                                 <option key={m.node} value={m.node} disabled={m.status !== 'online'}>
@@ -5598,8 +5638,9 @@
                     </div>
                     {[['cores', 'cores', t('cores')], ['memory', 'memory', t('incusCwMemoryMib')], ['disk', 'disk_size', t('incusCwRootSizeGib')]].map(([k, field, label]) => (
                         <div key={k}>
-                            <label className="block text-sm text-gray-300 mb-1">{label}</label>
-                            <input value={f[k]} onChange={e => w.set(k, e.target.value)} inputMode="numeric" className={`${input}${bad(field)}`} data-incus-cw-field={field} />
+                            <label className="block text-sm text-gray-300 mb-1" htmlFor={`incus-cw-${field}`}>{label}</label>
+                            <input value={f[k]} onChange={e => w.set(k, e.target.value)} inputMode="numeric" className={`${input}${bad(field)}`} data-incus-cw-field={field}
+                                id={`incus-cw-${field}`} />
                             <Err field={field} />
                         </div>
                     ))}
@@ -5619,14 +5660,14 @@
                 <div className="space-y-4">
                     <p className="text-xs text-gray-400">{t('incusCwCloudInitHint')}</p>
                     <div>
-                        <label className="block text-sm text-gray-300 mb-1">{t('incusCwUserData')}</label>
-                        <textarea value={f.userData} onChange={e => w.set('userData', e.target.value)} rows={7} spellCheck={false}
+                        <label className="block text-sm text-gray-300 mb-1" htmlFor="incus-cw-user-data">{t('incusCwUserData')}</label>
+                        <textarea value={f.userData} onChange={e => w.set('userData', e.target.value)} rows={7} spellCheck={false} id="incus-cw-user-data"
                             className={`${input} font-mono text-xs${bad('cloudinit_user_data')}`} data-incus-cw-field="cloudinit_user_data" placeholder="#cloud-config" />
                         <Err field="cloudinit_user_data" />
                     </div>
                     <div>
-                        <label className="block text-sm text-gray-300 mb-1">{t('incusCwNetConfig')}</label>
-                        <textarea value={f.netConfig} onChange={e => w.set('netConfig', e.target.value)} rows={4} spellCheck={false}
+                        <label className="block text-sm text-gray-300 mb-1" htmlFor="incus-cw-net-config">{t('incusCwNetConfig')}</label>
+                        <textarea value={f.netConfig} onChange={e => w.set('netConfig', e.target.value)} rows={4} spellCheck={false} id="incus-cw-net-config"
                             className={`${input} font-mono text-xs${bad('cloudinit_network_config')}`} data-incus-cw-field="cloudinit_network_config" />
                         <Err field="cloudinit_network_config" />
                     </div>
@@ -5669,6 +5710,11 @@
                             {r.progress && <p className="mt-1 text-xs text-gray-400 font-mono" data-incus-cw-progress={r.id}>{r.progress}</p>}
                         </div>
                     ))}
+                    {run.warnings && run.warnings.length > 0 && (
+                        <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-sm text-yellow-400 space-y-1" data-incus-cw-warnings="">
+                            {run.warnings.map((x, i) => <p key={i}>{x}</p>)}
+                        </div>
+                    )}
                     {run.state === 'failed' && (
                         <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-400" data-incus-cw-failed="">{run.error}</div>
                     )}
@@ -5677,7 +5723,7 @@
                             {incusT(t, f.start ? 'incusCwDoneStarted' : 'incusCwDone', { name: String(f.name || '').trim() })}
                         </div>
                     )}
-                    {run.state === 'running' && <p className="text-xs text-gray-500">{t('incusCwRunHint')}</p>}
+                    {run.state === 'running' && <p className="text-xs text-gray-500" data-incus-cw-run-hint={incusCwRunHint(run)}>{t(incusCwRunHint(run))}</p>}
                 </div>
             );
 

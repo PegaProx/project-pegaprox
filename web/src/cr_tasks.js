@@ -95,9 +95,10 @@
         }
 
         // LW Dec 2026 - an Incus task row carries what Incus says of its own progress as text
-        // ('rootfs: 45% (12.30MB/s)'); the first percentage in it, null for a text without one
+        // ('rootfs: 45% (12.30MB/s)'); the first percentage in it, null for a text without one. The whole number
+        // with its sign: of 1000% or -5% no part is taken for a percentage between 0 and 100
         function crTcOwnPct(text) {
-            const m = typeof text === 'string' ? /(\d{1,3}(?:\.\d+)?)%/.exec(text) : null;
+            const m = typeof text === 'string' ? /(?:^|[^\d.])(-?\d+(?:\.\d+)?)%/.exec(text) : null;
             const v = m ? parseFloat(m[1]) : NaN;
             return v >= 0 && v <= 100 ? v : null;
         }

@@ -3043,16 +3043,19 @@
             const [saving, setSaving] = useState(false);
             const [draft, setDraft] = useState({ name: '', url: '', allow_private: false });
 
+            // LW Dec 2026 - a save sends the whole list: one that was not read is no list to change. A read that
+            // fails takes the list away until one comes (a save sent from the old one would put back what was taken out)
             const load = useCallback(async () => {
+                const lost = (why) => { setData(null); setLoadError(why); };
                 try {
                     const r = await fetch(`${API_URL}/incus/image-remotes`, { credentials: 'include', headers: getAuthHeaders() });
-                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvIncusRemotesLoadFailed'))); return; }
+                    if (!r.ok) { lost(await PegaProxApiErrors.message(r, t('srvIncusRemotesLoadFailed'))); return; }
                     const d = await r.json().catch(() => null);
-                    if (!d || !Array.isArray(d.remotes)) { setLoadError(t('srvIncusRemotesLoadFailed')); return; }
+                    if (!d || !Array.isArray(d.remotes)) { lost(t('srvIncusRemotesLoadFailed')); return; }
                     setData(d);
                     setLoadError('');
                 } catch (_) {
-                    setLoadError(t('srvIncusRemotesLoadFailed'));
+                    lost(t('srvIncusRemotesLoadFailed'));
                 }
             }, [getAuthHeaders, t]);
             useEffect(() => { load(); }, [load]);
@@ -3080,7 +3083,10 @@
                         await load();
                     }
                 } catch (_) {
+                    // no answer: the server may have stored it, so the list is read again before the next change
                     setRefused(t('srvIncusRemotesSaveFailed'));
+                    setData(null);
+                    await load();
                 }
                 setSaving(false);
             };
