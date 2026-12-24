@@ -22,7 +22,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
 from pegaprox.api.helpers import (check_cluster_access, safe_error, load_metrics_window, scope_vm_rows,
                                   history_report, history_version, run_off_hub, caller_is_scoped,
-                                  _request_caller)
+                                  _request_caller, caller_guest_nodes)
 from pegaprox.background.metrics_store import need, guest_columns, FT, HERE, RUN, CPU_SET, MEM_SET
 from pegaprox.core.db import get_db
 
@@ -323,9 +323,10 @@ def capacity_forecast(cluster_id):
         threshold = max(50, min(99.9, threshold))
     except (TypeError, ValueError):
         threshold = 90.0
-    # the storages come by name for the whole cluster, not per node: a caller confined to some
-    # guests gets the cluster series, as the storage reads refuse them the others
-    confined = caller_is_scoped(_request_caller(), cluster_id)
+    # MK Dec 2026 - every series here is the whole cluster's: the CPU and memory totals, and
+    # the storages by name across all nodes. A caller confined to some guests gets the answer
+    # without a forecast in it, as /metrics no longer gives it the other nodes either
+    scoped = {'scoped': True} if caller_is_scoped(_request_caller(), cluster_id) else {}
 
     history = _load_history(cluster_id, days=days)
     if len(history) < 6:  # need at least 30min of data
@@ -336,9 +337,19 @@ def capacity_forecast(cluster_id):
             'enough_data': False,
             'message': 'not enough history yet — collector needs ~30 min',
             'forecasts': [],
+            **scoped,
         })
-    if not confined:
-        need(history, 'storage')
+    if scoped:
+        return jsonify({
+            'cluster_id': cluster_id,
+            'window_days': days,
+            'threshold_pct': threshold,
+            'snapshots_in_window': len(history),
+            'enough_data': True,
+            'forecasts': [],
+            **scoped,
+        })
+    need(history, 'storage')
 
     now_ts = int(datetime.now().timestamp())
 
@@ -357,7 +368,7 @@ def capacity_forecast(cluster_id):
         mem_used = totals.get('mem_used') or 0
         if mem_total > 0:
             series['memory'].append((ts, mem_used / mem_total * 100))
-        for sid, sd in ({} if confined else cd.get('storage') or {}).items():
+        for sid, sd in (cd.get('storage') or {}).items():
             storage_series.setdefault(sid, []).append((ts, sd.get('pct') or 0))
 
     forecasts = []
@@ -651,6 +662,17 @@ def long_term_history(cluster_id):
         step = 0
     step = max(0, min(step, 86400))  # 1d bucket cap
 
+    # cluster.view like right-sizing, forecast and rollups (it asked for an insights.view
+    # that no role holds). MK Dec 2026 - a caller confined to some guests gets the series of
+    # the nodes those run on, as /metrics gives it those, and none of the whole cluster: no
+    # CPU and memory of it, no guest counts. Nothing while its guests cannot be read
+    try:
+        mine = caller_guest_nodes(cluster_id)
+    except Exception as e:
+        logging.error(f"[insights] cannot read the caller's guests on {cluster_id}: {e}")
+        return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
+    scoped = {'scoped': True} if mine is not None else {}
+
     raw = _load_history(cluster_id, days=days)
     if not raw:
         return jsonify({
@@ -659,33 +681,26 @@ def long_term_history(cluster_id):
             'step_seconds': step,
             'samples': [],
             'note': 'No snapshots in window yet — collector runs every 5 min',
+            **scoped,
         })
     # MK Oct 2026 - a year at 200 nodes is half a second and more of the loops below, which
     # held the hub: they run in the thread pool now (the node parts are read there too)
-    samples = run_off_hub(_history_samples, raw, step)
+    samples = run_off_hub(_history_samples, raw, step, mine)
 
-    out = {
+    return jsonify({
         'cluster_id': cluster_id,
         'days_requested': days,
         'step_seconds': step,
         'sample_count': len(samples),
         'samples': samples,
-    }
-    # cluster.view like right-sizing, forecast and rollups (it asked for an insights.view
-    # that no role holds). The guest counts are the whole cluster's: a caller confined
-    # to some guests gets none, as the report summaries give it none. CPU, memory and nodes stay.
-    from pegaprox.utils.auth import build_authz_user
-    if caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id):
-        for s in samples:
-            s.pop('vms_running', None)
-            s.pop('cts_running', None)
-        out['scoped'] = True
-    return jsonify(out)
+        **scoped,
+    })
 
 
-def _history_samples(raw, step):
+def _history_samples(raw, step, mine=None):
     """long_term_history's samples of a window, averaged into step-second buckets where
-    step > 0: plain arithmetic, off the hub."""
+    step > 0: plain arithmetic, off the hub. mine: the nodes a confined caller sees, whose
+    samples carry those nodes only and no figure of the whole cluster."""
     raw = need(raw, 'nodes')
     # Build a flat list of (ts, cluster_pct_cpu, cluster_pct_mem, nodes_map)
     samples = []
@@ -699,6 +714,8 @@ def _history_samples(raw, step):
         mem_pct = round((mem_used / mem_total * 100), 2) if mem_total else 0
         nodes = {}
         for nname, ndata in (cd.get('nodes') or {}).items():
+            if mine is not None and nname not in mine:
+                continue
             nodes[nname] = {
                 'cpu': ndata.get('cpu', 0),
                 'mem_percent': ndata.get('mem_percent', 0),
@@ -736,6 +753,10 @@ def _history_samples(raw, step):
         if cur:
             bucketed.append(_avg_samples(cur, cur_bucket_start))
         samples = bucketed
+    if mine is not None:
+        for s in samples:
+            for k in ('cpu_pct', 'mem_pct', 'vms_running', 'cts_running'):
+                s.pop(k, None)
     return samples
 
 

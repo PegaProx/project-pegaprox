@@ -313,6 +313,10 @@ def get_reports_summary():
                     'vm_samples': []
                 }
             
+            # the history has the cluster's totals only, not a confined caller's share: no
+            # samples of them for one. MK Dec 2026 - CPU and memory left out too, not only the count
+            if scoped[cluster_id]:
+                continue
             totals = cluster_data.get('totals', {})
             if totals.get('cpu_total', 0) > 0:
                 cpu_percent = totals['cpu_used'] / totals['cpu_total'] * 100
@@ -322,9 +326,8 @@ def get_reports_summary():
                 mem_percent = totals['mem_used'] / totals['mem_total'] * 100
                 report['clusters'][cluster_id]['mem_samples'].append(mem_percent)
             
-            # the history has the cluster's totals only, not a confined caller's share; a
-            # snapshot whose guest list was not read has no count at all (_guests_running)
-            vm_count = None if scoped[cluster_id] else _guests_running(totals)
+            # a snapshot whose guest list was not read has no count at all (_guests_running)
+            vm_count = _guests_running(totals)
             if vm_count is not None:
                 report['clusters'][cluster_id]['vm_samples'].append(vm_count)
     
@@ -333,23 +336,26 @@ def get_reports_summary():
         cpu = data.pop('cpu_samples', [])
         mem = data.pop('mem_samples', [])
         vms = data.pop('vm_samples', [])
+        # no CPU or memory figure for a confined caller: null, not an idle 0
+        blank = 0
         if scoped.get(cluster_id):
             # MK Oct 2026 - as the cluster summary does: the running guests it may see, now
             vms = [_running_in_scope(cluster_id)]
             data['scoped'] = True
+            blank = None
         
         data['cpu'] = {
-            'avg': round(sum(cpu) / len(cpu), 1) if cpu else 0,
-            'min': round(min(cpu), 1) if cpu else 0,
-            'max': round(max(cpu), 1) if cpu else 0,
-            'current': round(cpu[-1], 1) if cpu else 0
+            'avg': round(sum(cpu) / len(cpu), 1) if cpu else blank,
+            'min': round(min(cpu), 1) if cpu else blank,
+            'max': round(max(cpu), 1) if cpu else blank,
+            'current': round(cpu[-1], 1) if cpu else blank
         }
         
         data['memory'] = {
-            'avg': round(sum(mem) / len(mem), 1) if mem else 0,
-            'min': round(min(mem), 1) if mem else 0,
-            'max': round(max(mem), 1) if mem else 0,
-            'current': round(mem[-1], 1) if mem else 0
+            'avg': round(sum(mem) / len(mem), 1) if mem else blank,
+            'min': round(min(mem), 1) if mem else blank,
+            'max': round(max(mem), 1) if mem else blank,
+            'current': round(mem[-1], 1) if mem else blank
         }
         
         # no snapshot of the window has a guest count (every guest list there went unread):
@@ -622,6 +628,10 @@ def get_reports_timeline():
                 if scoped[cluster_id]:
                     timeline['data'][cluster_id]['scoped'] = True
             
+            # MK Dec 2026 - the history has the whole cluster's figures only: no series of
+            # them for a confined caller, as in the summaries
+            if scoped[cluster_id]:
+                continue
             totals = cluster_data.get('totals', {})
             
             # CPU and memory: null where the snapshot has no totals, a 0 drew a dip to idle
@@ -638,9 +648,8 @@ def get_reports_timeline():
                     mem = round(totals['mem_used'] / totals['mem_total'] * 100, 1)
                 timeline['data'][cluster_id]['memory'].append(mem)
             
-            # VMs - MK Oct 2026: the history has the cluster's totals only, so a confined
-            # caller gets no guest count series, as in the summaries
-            if metric in ['all', 'vms'] and not scoped[cluster_id]:
+            # VMs
+            if metric in ['all', 'vms']:
                 timeline['data'][cluster_id]['vms'].append(_guests_running(totals))
     
     return jsonify(timeline)
@@ -1928,10 +1937,13 @@ def get_cluster_report_summary(cluster_id):
         return err
     # MK Oct 2026 - a caller confined to some guests counts the running ones it may see,
     # as power and costs give it its own share. The history keeps the cluster's totals
-    # only, so it gets no samples of those. CPU and memory stay, /metrics has them too.
+    # only, so it gets no samples of those.
+    # MK Dec 2026 - nor of the cluster's CPU and memory: its live figures are those of the
+    # nodes its guests run on, what /metrics gives it, and none while those cannot be read
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.api.helpers import caller_is_scoped
-    scoped = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+    from pegaprox.api.helpers import caller_is_scoped, caller_guest_nodes
+    _u = build_authz_user(request.session.get('user', ''), request.session)
+    scoped = caller_is_scoped(_u, cluster_id)
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -1957,12 +1969,19 @@ def get_cluster_report_summary(cluster_id):
     unread = ['nodes', 'guests']
 
     if mgr.is_connected:
+        mine = None
+        if scoped:
+            try:
+                mine = caller_guest_nodes(cluster_id, user=_u)
+            except Exception as e:
+                logging.warning(f"[reports] guests on {cluster_id} unread, no node figures for this caller: {e}")
+                mine = set()
         try:
             # Use get_node_status which actually fetches live data from Proxmox
             node_status = mgr.get_node_status()
 
             for node_name, node_data in node_status.items():
-                if not node_data:
+                if not node_data or (mine is not None and node_name not in mine):
                     continue
                 # Check status
                 status = node_data.get('status', '')
@@ -2074,6 +2093,9 @@ def get_cluster_report_summary(cluster_id):
         if cluster_data.get('filled'):
             report['filled'] = report.get('filled', 0) + 1
 
+        if scoped:
+            # the whole cluster's figures, see above
+            continue
         totals = cluster_data.get('totals', {})
 
         # CPU
@@ -2087,7 +2109,7 @@ def get_cluster_report_summary(cluster_id):
             report['memory']['samples'].append(mem)
 
         # VMs
-        vms = None if scoped else _guests_running(totals)
+        vms = _guests_running(totals)
         if vms is not None:
             report['vms_running']['samples'].append(vms)
 

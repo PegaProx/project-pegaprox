@@ -612,13 +612,26 @@ def get_cluster_group_lb_history(group_id):
 
     # M-3: don't leak another tenant's xclb audit trail. Admins/default unscoped.
     # sec (audit): raw record + the NULL-tenant short-circuit, same as the status route above.
-    if _group_denied_as_missing(group, _authz_caller()):
+    user = _authz_caller()
+    if _group_denied_as_missing(group, user):
         return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
 
-    # MK: grab anything tagged with xclb.* that mentions this group
+    # MK Dec 2026 - the tenant check passes every account of the default tenant. The rows
+    # name guests and clusters of every member, so a caller confined to some guests on one
+    # of them (or who does not reach one) is refused
+    members = db.query('SELECT id FROM clusters WHERE group_id = ?', (group_id,)) or []
+    for c in members:
+        _cerr = require_unconfined(c['id'], user=user)
+        if _cerr:
+            return _cerr
+
+    # a migration of this group says "(group:<id>)", which no other id and no guest name
+    # matches (a bare substring of the id did). Not who ran it nor from where
+    tag = group_id.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     events = db.query(
-        "SELECT * FROM audit_log WHERE action LIKE 'xclb.%' AND details LIKE ? ORDER BY timestamp DESC LIMIT 50",
-        (f'%{group_id}%',)
+        "SELECT timestamp, action, details FROM audit_log WHERE action LIKE 'xclb.%' "
+        "AND details LIKE ? ESCAPE '\\' ORDER BY timestamp DESC LIMIT 50",
+        (f'%(group:{tag})%',)
     )
 
     return jsonify([dict(e) for e in events] if events else [])

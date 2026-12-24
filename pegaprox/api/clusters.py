@@ -47,7 +47,7 @@ from pegaprox.api.helpers import (load_server_settings, get_connected_manager, c
 from pegaprox.api.helpers import caller_guest_nodes, unread_failure
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable
 from pegaprox.api.helpers import cluster_paused, paused_refusal
-from pegaprox.api.helpers import caller_acts_as_admin
+from pegaprox.api.helpers import caller_acts_as_admin, _request_caller
 
 # MK: this used to be 200 lines down in the monolith, good luck finding anything there
 bp = Blueprint('clusters', __name__)
@@ -3171,6 +3171,12 @@ def get_cluster_api_latency(cluster_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
+    # MK Dec 2026 - every call PegaProx made to the cluster, the paths of task logs, HA
+    # resources and volumes of other guests in them: not for a caller confined to some guests.
+    # The panel polls it, so the record require_auth fetched is asked
+    _cerr = require_unconfined(cluster_id, user=_request_caller())
+    if _cerr:
+        return _cerr
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
 

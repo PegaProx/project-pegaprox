@@ -13,11 +13,15 @@ and subnets of a cross-cluster vnet.
 Now a confined caller
 - is refused what no confined view needs, before the cluster is asked;
 - gets the HA status, the what-if picker and the mappings of its guest with the nodes its
-  guests run on only, the forecast with the cluster series only and the datacenter options
-  with the MAC prefix only, which the NIC dialog of its guest makes addresses with;
+  guests run on only, the forecast without a series and the datacenter options with the
+  MAC prefix only, which the NIC dialog of its guest makes addresses with;
 - does not see a cross-cluster vnet on a cluster it is confined on.
 
 An operator of the owning tenant and the admin get all of it, in the same test.
+
+Changed Dec 2026: the forecast kept the cluster's CPU and memory series for a confined
+caller, as /metrics gave it every node's figures. /metrics gives it the nodes of its own
+guests since Nov 2026, so the forecast has no series for it now, only scoped: true.
 """
 import json
 import time
@@ -288,17 +292,21 @@ def _history():
     return out
 
 
-def test_the_forecast_of_a_confined_caller_has_the_cluster_series_only(who, mgr, monkeypatch):
+def test_the_forecast_of_a_confined_caller_has_no_series_of_the_whole_cluster(who, mgr, monkeypatch):
     import pegaprox.api.insights as insights
     monkeypatch.setattr(insights, '_load_history', lambda cid, days=30: _history())
     for kind in CONFINED:
         r = who[kind].get(f'{BASE}/insights/forecast')
         assert r.status_code == 200, (kind, r.data)
-        assert [f['metric'] for f in r.get_json()['forecasts']] == ['cluster_cpu', 'cluster_memory'], kind
+        got = r.get_json()
+        assert got['forecasts'] == [] and got.get('scoped') is True, (kind, got)
+        # an answer the cards read as one: the window has its snapshots, just no series
+        assert got['enough_data'] is True and got['snapshots_in_window'] == 12, (kind, got)
         assert MARK not in r.get_data(as_text=True)
     for kind in WHOLE:
         got = who[kind].get(f'{BASE}/insights/forecast').get_json()
         assert [f['metric'] for f in got['forecasts']] == ['cluster_cpu', 'cluster_memory', 'tank-' + MARK], kind
+        assert 'scoped' not in got, kind
 
 
 # --- the datacenter options: the MAC prefix the NIC dialog makes addresses with ---------------
