@@ -577,7 +577,11 @@ says it.
    disk: it goes where Incus puts it. No path is asked for.
    Incus formats the disks picked (`mkfs.btrfs -f`, `zpool create -f`, `pvcreate`), so a
    create with a disk needs `"wipe": true` in its body (`400 INCUS_POOL_WIPE_UNCONFIRMED`
-   without it). The dialog sends it from its checkbox and says what free means.
+   without it). The dialog sends it from its checkbox and says what free means; another disk
+   or another driver clears the checkbox, so it is ticked for the disks that go out. A disk
+   goes out by its `/dev/disk/by-id` name where Incus has one: a kernel name such as `sdb`
+   can be another disk after a reboot, and a by-id name that is gone matches no disk
+   (`400`, nothing formatted).
 3. PegaProx defines the pool on every member, then creates it; Incus formats the disks at
    that step. If a member fails, PegaProx deletes the pool again on all members and shows
    what Incus said.
@@ -597,7 +601,8 @@ or Pending. A finalize that Incus refused is still taken back.
 
 The NIC dialog of an Incus guest lists the managed networks of its member, the networks view
 the managed networks and the host bridges Incus shows, with their IPv4 address, NAT and the
-guests and pools on each.
+guests and pools on each. The Network tab of a member lists what Incus has on that member,
+the host interfaces it does not manage too (`GET .../nodes/<member>/network`, read only).
 
 *Create network* (Datacenter > Networks, or the Network tab of a member) makes a bridge on
 every member, the same way as a pool: defined on each member, then created, and deleted

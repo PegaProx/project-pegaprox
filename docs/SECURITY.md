@@ -859,8 +859,10 @@ there.
 - Admins have it. It is not in the user or viewer role, nor in any role template; a VM
   permission row that inherits the role never carries it (it is not in
   `ACL_INHERITED_VM_PERMISSIONS`), and a pool grant cannot carry it.
-- It reaches anyone else only through the VM permission row of the guest that names the
-  account and lists `vm.exec` itself. A custom role may carry the right, but the shell is
+- It reaches anyone else only through the VM permission row of the guest that grants the
+  account the guest (by its name, by one of its directory groups, or `*`), does not inherit
+  the role and lists `vm.exec` itself. A row naming a group or `*` hands the shell to every
+  account it grants the guest. A custom role may carry the right, but the shell is
   not handed out by a role: a role made with every box ticked would give a root shell in
   every guest it reaches. Only someone who holds it hands it out on a row, a denial and the
   role of an API token cap it, and the permission editor shows a warning next to it.
