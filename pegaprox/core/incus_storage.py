@@ -778,6 +778,8 @@ class IncusStorageMixin:
                     task = self._track_new_op(IncusResponse('async', 202, code, op, operation=op['id']), 'upload',
                                               project or 'default', name, None, data['node'], user, ip)
                     if task:
+                        # as after a wait that ran out: the one upload lasts until the volume is written
+                        hold_while(self.id, 'iso', lambda: self.task_running(task))
                         return {'success': True, 'task': task, 'data': data,
                                 'message': f'{name} is being written to {storage} (the answer of Incus was lost)'}
         try:

@@ -163,6 +163,15 @@ def masked_devices(devs):
         if d.get('type') == 'disk' and d.get('source') and not d.get('pool'):
             d['source'] = MASK
             d['source_kind'] = 'host'
+        # MK Dec 2026 - and the host end of a passed-through device or a proxy: a device node
+        # or socket of the member, an address and port it listens on
+        elif d.get('type') in ('unix-char', 'unix-block', 'unix-hotplug') and d.get('source'):
+            d['source'] = MASK
+            d['source_kind'] = 'host'
+        elif d.get('type') == 'proxy':
+            for k in ('listen', 'connect'):
+                if d.get(k):
+                    d[k] = MASK
         for k in list(d):
             if any(w in k.lower() for w in _MASKED_WORDS):
                 d[k] = MASK

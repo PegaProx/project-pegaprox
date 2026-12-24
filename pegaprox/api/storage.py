@@ -2980,7 +2980,8 @@ def _incus_download_template(cluster_id, manager):
             # refused at the exit: the app answers it (503 HA_NO_LEASE, 409 FED_NO_LEASE)
             raise
         from pegaprox.core.incus_client import scrub
-        logging.error(f"[INCUS] image pull on {cluster_id} failed: {scrub(f'{type(e).__name__}: {e}')[:300]}")
+        logging.error(f"[INCUS] image pull on {_sl(cluster_id)} failed: "
+                      f"{_sl(scrub(f'{type(e).__name__}: {e}'))[:300]}")
         return jsonify({'error': 'The image pull failed, see the server log'}), 500
     if not isinstance(result, dict) or not result.get('success'):
         return incus_failed(result)
