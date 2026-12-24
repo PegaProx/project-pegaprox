@@ -156,7 +156,7 @@ def _kind(call, aliases=None):
         return 'http-client'
     if last == 'urlopen' or d.endswith('opener.open'):
         return 'http-urllib'
-    if d in ('websocket.create_connection', 'websockets.connect'):
+    if d in ('websocket.create_connection', 'websocket.WebSocket', 'websockets.connect'):
         return 'ws'
     if d in ('paramiko.SSHClient', 'paramiko.Transport'):
         return 'ssh-paramiko'
