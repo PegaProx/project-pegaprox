@@ -638,7 +638,9 @@ def redact_request_line(line):
 
     redact_url() wants a scheme and so never matches `POST /x?token=... HTTP/1.1`.
     Some callers can only send a credential in the query string (an auto-installer
-    ISO too old for a header token), and the request line is logged at INFO."""
+    ISO too old for a header token), and the request line is logged at INFO.
+    MK Dec 2026 - a session id is one too: the SSE route still takes ?session= from old
+    clients and the console socket carries enc_session=, and both were readable here."""
     if not isinstance(line, str) or '?' not in line:
         return line
 
@@ -646,7 +648,7 @@ def redact_request_line(line):
         parts = []
         for pair in m.group(1).split('&'):
             name, eq, _val = pair.partition('=')
-            if eq and any(h in name.lower() for h in _SECRET_PARAM_HINTS):
+            if eq and any(h in name.lower() for h in _SECRET_PARAM_HINTS + ('session',)):
                 parts.append(f'{name}=[REDACTED]')
             else:
                 parts.append(pair)
