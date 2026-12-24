@@ -411,6 +411,9 @@
             // LW Dec 2026 - OCFS2 has its own entry in Corporate Redesigned, for whoever may see storage
             const ocView = isCorpRedesigned && crOcGate(user, haReadOnly, null).view;
             useEffect(() => { if (activeSection === 'ocfs2' && !ocView) setActiveSection('storage'); }, [ocView, activeSection]);
+            // Dec 2026 - CetraFS has its own entry in Corporate Redesigned, for cluster.admin
+            const cfView = isCorpRedesigned && !!(user && (user.role === 'admin' || (Array.isArray(user.permissions) && user.permissions.includes('cluster.admin'))));
+            useEffect(() => { if (activeSection === 'cetrafs' && !cfView) setActiveSection('storage'); }, [cfView, activeSection]);
             // LW Oct 2026 - opened from an overview on one section (the Ceph one): that once,
             // the next visit starts where the user left it
             useEffect(() => {
@@ -753,6 +756,7 @@
                 { id: 'options', labelKey: 'options', icon: Icons.Settings, descKey: 'options' },
                 { id: 'storage', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' },
                 ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav', icon: Icons.Layers, descKey: 'ocfs2' },
+                cfView && { id: 'cetrafs', labelKey: 'cetrafNav', icon: Icons.Database, descKey: 'cetrafs' },
                 { id: 'mappings', labelKey: 'rmTitle', icon: Icons.Link, descKey: 'mappings' },
                 { id: 'sdn', labelKey: 'sdn', icon: Icons.Network, descKey: 'sdn' },
                 { id: 'backup', labelKey: 'backup', icon: Icons.Clock, descKey: 'backup' },
@@ -4031,6 +4035,13 @@
                         {activeSection === 'ocfs2' && isCorpRedesigned && (
                             <CrBoundary key={clusterId} id="dc-ocfs2">
                                 <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />
+                            </CrBoundary>
+                        )}
+
+                        {/* Dec 2026 - CetraFS cluster filesystem install wizard */}
+                        {activeSection === 'cetrafs' && isCorpRedesigned && (
+                            <CrBoundary key={clusterId} id="dc-cetrafs">
+                                <CrCetrafs key={clusterId} clusterId={clusterId} clusterNodes={clusterNodes} onJobEnd={refreshStorage} />
                             </CrBoundary>
                         )}
 
