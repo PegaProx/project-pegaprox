@@ -55,8 +55,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # hint under the Cloud storage config tabs now names Datacenter > OCFS2. MK Dec 2026 - b7092969
 # is the bump to 1.6.0, whose version shows in the footer and under the Settings title, and
 # e0a36cd8 holds the edit button next to the delete of an image template (#1220) and the
-# compensating controls of the Compliance dashboard (#1442)
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'e0a36cd8')
+# compensating controls of the Compliance dashboard (#1442). cd56b2e4 brought the node endpoints,
+# after which the Modern cluster page scrolls the Update Manager card a fraction of a pixel
+# further: 21 anti-aliased pixels along the bottom of its icon and its count badge, nothing else
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'cd56b2e4')
 # the last bundle with classic Corporate in it (488988a8, before the layout went): what an account
 # on it saw there is what the counterproof below holds against the redesign it opens now
 CLASSIC_REV = '488988a8'
