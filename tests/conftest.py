@@ -64,6 +64,18 @@ _constants.KEY_FILE = _dbmod.KEY_FILE
 # (_federation_forgotten); this is only the default nobody should land on
 import pegaprox.core.federation as _federation  # noqa: E402
 _federation.reset_for_tests(os.path.join(_BOOT_CONFIG_DIR, 'federation_leases.json'))
+# The HA files are bound to the checkout's config/ at import too. Every test gets its own
+# set (_ha_state_out_of_the_checkout), but monkeypatch puts back what it found when the test
+# ends, and a timer or thread a test left behind kept writing after that: a fake standby
+# ha_state.json, .ha-member and ha_orphans/ landed in a worktree's config/, and that
+# checkout's test_ha_orphans was red from then on. What teardown puts back is this dir.
+import pegaprox.core.ha as _ha  # noqa: E402
+_ha.STATE_FILE = os.path.join(_BOOT_CONFIG_DIR, 'ha_state.json')
+_ha.AES_KEY_FILE = os.path.join(_BOOT_CONFIG_DIR, '.pegaprox_aes256.key')
+_ha.KNOWN_HOSTS_FILE = os.path.join(_BOOT_CONFIG_DIR, '.ssh_known_hosts')
+_ha.BRANDING_DIR = os.path.join(_BOOT_CONFIG_DIR, 'branding')
+_ha.PLUGINS_DIR = os.path.join(_BOOT_CONFIG_DIR, 'plugins')
+_ha.ORPHANS_DIR = os.path.join(_BOOT_CONFIG_DIR, 'ha_orphans')
 _atexit.register(shutil.rmtree, _BOOT_CONFIG_DIR, True)
 _CHECKOUT_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 'config')
