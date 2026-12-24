@@ -447,6 +447,587 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/incus/storage-pools/options": {
+      "get": {
+        "operationId": "incus_infra.pool_options_get",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "What the guided pool dialog of an Incus cluster offers",
+        "description": "drivers (name, remote, guided: PegaProx leads its create and every member has it,\nmembers, missing), members (name, status, online), clustered, loop_gb_max, restricted.\nThe disks of each member come from GET .../nodes/<node>/disks.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/storage-pools": {
+      "post": {
+        "operationId": "incus_infra.create_pool_post",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Create a storage pool on every member of an Incus cluster",
+        "description": "Body: name, driver (dir, btrfs, zfs or lvm), members ({member: {disk} or {size} or {}}\nfor every member; left out: every member without a disk), size (GiB of the loop file\nof a member without a disk, btrfs, zfs and lvm; Incus picks one without it),\ndescription, wipe (true: the disks picked may be formatted, required with a disk). No\npath: a dir pool goes where Incus puts it, a disk is one of the member's disk list that\nhas no partitions and is no pool's, all Incus tells of it: a disk used whole (LVM, ZFS,\nRAID, a file system) is listed as free as well. A pending row per member, then the\nfinalize; when one fails the pending rows are taken back (taken_back in the answer),\nnot when the finalize got no answer (504 INCUS_POOL_UNKNOWN). Refused while a member\nis offline.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/storage-pools/{pool}": {
+      "delete": {
+        "operationId": "incus_infra.delete_pool_delete",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Delete a storage pool of an Incus cluster: refused while a guest, a profile or a custom volume uses it (409 INCUS_POOL_IN_USE); a pending one a create left goes too",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pool",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.delete"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/networks": {
+      "post": {
+        "operationId": "incus_infra.create_network_post",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Create a bridge network on every member of an Incus cluster",
+        "description": "Body: name (at most 15 characters), config (ipv4.address and ipv6.address: auto, none or\nthe bridge's address with its prefix; ipv4.nat, ipv4.dhcp, ipv6.nat, ipv6.dhcp: true or\nfalse; dns.domain; bridge.mtu), description. What is not given Incus picks. A pending row\nper member, then the finalize; when one fails the pending rows are taken back, not when\nthe finalize got no answer (504 INCUS_NETWORK_UNKNOWN). Refused while a member is\noffline, for a name in use and for a subnet another network has.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.network"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/networks/{network}": {
+      "delete": {
+        "operationId": "incus_infra.delete_network_delete",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Delete a managed network of an Incus cluster: refused while a guest or a profile uses it (409 INCUS_NETWORK_IN_USE), and for a host interface",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.network"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/check": {
+      "get": {
+        "operationId": "incus_infra.connection_check_get",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The connection check of an Incus cluster, on demand",
+        "description": "Reads only: the certificate PegaProx uses and the pinned one with their expiry, every\naddress PegaProx dials (GET /1.0 with its timing), every member (GET /1.0?target=), the\nversions and the API extensions. Items {id, kind, status (ok, warn, fail, skip), hint,\n...} as the check of Proxmox VE has them, and the summary. 409 while another check of\nthe cluster runs, and on a paused cluster.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/catalog": {
+      "get": {
+        "operationId": "incus_catalog.get_catalog_get",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The image catalogue of one image remote, as the cluster can run it",
+        "description": "Query: remote (required, a configured remote name), q (words that must all be found in\nthe aliases, os, release, variant or arch), type (container or virtual-machine), arch\n(amd64 or x86_64 and the like; without it, what the members run). Answers remote, url,\nfetched_at, age, stale (the last refresh failed, this is the last good list),\nstale_reason, arches, total, truncated and images. 503 with the reason when the remote\nwas never read.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/catalog/remotes": {
+      "get": {
+        "operationId": "incus_catalog.get_catalog_remotes_get",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The configured image remotes and what is kept of each (fetched_at, age, stale, error); reads no remote",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/catalog/pull": {
+      "post": {
+        "operationId": "incus_catalog.pull_catalog_image_post",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Pull an image of a configured remote into the cluster",
+        "description": "Body: remote (a configured remote name), alias (as the catalogue lists it), type\n(container or virtual-machine), target (optional, the member that pulls it, one that\nreaches the internet). The Incus server pulls it; the answer carries the operation as\ntask and the member as node. One pull per alias at a time: 409 INCUS_PULL_RUNNING names\nthe task in flight. Not for a caller confined to part of the cluster.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/catalog/pulls": {
+      "get": {
+        "operationId": "incus_catalog.get_catalog_pulls_get",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The image pulls of the cluster in flight and of the last hour: state, and the fingerprint of the local image once one succeeded",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/incus/image-remotes": {
+      "get": {
+        "operationId": "incus_catalog.get_image_remotes_get",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The image remotes of the Incus clusters: name, url, allow_private, and what is kept of each catalogue",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "admin.settings"
+        ]
+      },
+      "put": {
+        "operationId": "incus_catalog.set_image_remotes_put",
+        "tags": [
+          "incus_catalog"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Set the image remotes of the Incus clusters",
+        "description": "Body: remotes, a list of at most 16 {name, url, allow_private}: a unique name, an https\nURL without user, query or fragment, and allow_private true for a mirror on a private\naddress (link-local and metadata addresses stay refused). An empty list leaves no remote.\nOnly an administrator whom no tenant or cluster list limits.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "admin.settings"
+        ]
+      }
+    },
     "/api/auth/check": {
       "get": {
         "operationId": "auth.auth_check_get",
