@@ -89,31 +89,67 @@ def iso_max_bytes():
 
 # -- claims: one create of a pool or network by name, one ISO upload per cluster ----------
 
-_claims = {}
+_claims = {}                     # (cluster, kind, name) -> (since, alive() or None)
 _claims_lock = threading.Lock()
+HOLD_MAX = 3600.0                # a claim handed to hold_while() lasts this long at most
+
+
+def _held(key):
+    """Whether the claim of key holds. One handed to hold_while() holds while its alive()
+    says so (asked outside the lock), and at most HOLD_MAX; an alive() that raises lets go."""
+    with _claims_lock:
+        ent = _claims.get(key)
+    if ent is None:
+        return False
+    since, alive = ent
+    if alive is None:
+        return True
+    try:
+        held = time.monotonic() - since < HOLD_MAX and bool(alive())
+    except Exception:
+        held = False
+    if not held:
+        with _claims_lock:
+            if _claims.get(key) is ent:
+                del _claims[key]
+    return held
 
 
 def claim(cluster_id, kind, name=''):
     """Claim (cluster, kind, name) in one locked step; False when it is held already."""
     key = (cluster_id, kind, name)
+    _held(key)
     with _claims_lock:
         if key in _claims:
             return False
-        _claims[key] = time.monotonic()
+        _claims[key] = (time.monotonic(), None)
         return True
 
 
 def release(cluster_id, kind, name=''):
+    """Let go of a claim, unless it was handed to hold_while(): that one goes when its
+    write has ended."""
     with _claims_lock:
-        _claims.pop((cluster_id, kind, name), None)
+        ent = _claims.get((cluster_id, kind, name))
+        if ent is not None and ent[1] is None:
+            del _claims[(cluster_id, kind, name)]
+
+
+def hold_while(cluster_id, kind, alive, name=''):
+    """Keep a held claim on after its request: Incus still writes what the request
+    started (an ISO import answered as a task). alive() is asked by the next claim; once it
+    says False, or after HOLD_MAX, the claim is free. MK Dec 2026"""
+    key = (cluster_id, kind, name)
+    with _claims_lock:
+        if key in _claims:
+            _claims[key] = (time.monotonic(), alive)
 
 
 def iso_upload_busy(cluster_id):
-    """True while an ISO upload to this cluster runs. The upload route claims it before it
-    reads the body and hands the manager claimed=True; a caller without it claims in the
-    manager."""
-    with _claims_lock:
-        return (cluster_id, 'iso', '') in _claims
+    """True while an ISO upload to this cluster runs, or Incus still writes the volume of
+    one. The upload route claims it before it reads the body and hands the manager
+    claimed=True; a caller without it claims in the manager."""
+    return _held((cluster_id, 'iso', ''))
 
 
 def infra_refusal(mgr, caller, restricted_too=True):
@@ -162,6 +198,12 @@ class VolumeRows(list):
 def _lost(e):
     """True for a request that got no answer: it may have reached Incus and still run there."""
     return e.status is None and e.code in ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
+
+
+def _refused(e):
+    """True for a write Incus refused: it made nothing of it (one of that name that is there,
+    409, is not this request's)."""
+    return e.status in (400, 403, 404, 409)
 
 
 def instance_of(url):
@@ -694,10 +736,14 @@ class IncusStorageMixin:
         try:
             client.wait(resp, timeout=ISO_WAIT)
         except IncusError as e:
-            if e.code != 'INCUS_OP_TIMEOUT':
+            # only an end Incus said is one: a wait that broke off leaves the import running
+            if e.code in ('INCUS_OP_FAILED', 'INCUS_OP_CANCELLED'):
                 return failure_of(e, f'Incus took the upload of {name} but did not make the volume: ')
             user, ip = _requester()
             task = self._track_new_op(resp, 'upload', project or 'default', name, None, where, user, ip)
+            if task:
+                # the one upload per cluster lasts until Incus has written the volume
+                hold_while(self.id, 'iso', lambda: self.task_running(task))
             return {'success': True, 'message': f'{name} is being written to {storage}', 'task': task, 'data': data}
         self.logger.info(f'ISO {name} ({length} bytes) uploaded to {storage}' + (f' on {where}' if where else ''))
         return {'success': True, 'message': f'{name} uploaded to {storage}', 'data': data}
@@ -719,6 +765,9 @@ class IncusStorageMixin:
             for op in ops if isinstance(ops, list) else ():
                 res = (op.get('resources') or {}).get('storage_volumes') if isinstance(op, dict) else None
                 if not isinstance(res, list) or not any(isinstance(u, str) and urlsplit(u).path == mine for u in res):
+                    continue
+                if target and op.get('location') != target:
+                    # a pool of its own per member: the import of that name on another member
                     continue
                 code = op.get('status_code')
                 if code == 200:
@@ -953,6 +1002,12 @@ class IncusStorageMixin:
             return False, e.message
         return True, ''
 
+    def _st_pool_not_made(self, name, e, what):
+        out = failure_of(e, f'{what}: ')
+        out['taken_back'] = False
+        self.refresh_now('storage')
+        return out
+
     def _st_pool_failed(self, client, name, e, what):
         gone, why = self._st_take_back_pool(client, name)
         out = failure_of(e, f'{what}: ')
@@ -1025,16 +1080,23 @@ class IncusStorageMixin:
             except IncusError as e:
                 if _lost(e):
                     return self._st_pool_unknown(name, e)
+                if _refused(e):
+                    return self._st_pool_not_made(name, e, f'Creating pool {name} failed')
                 return self._st_pool_failed(client, name, e, f'Creating pool {name} failed')
             return self._st_pool_done(name, driver, plan)
-        for member, cfg in plan.items():
+        for i, (member, cfg) in enumerate(plan.items()):
             # a row counts as made before its request goes out: a lost answer may have made it,
             # and the take-back deletes the pool with every row it has
             try:
                 client.post(api_path('storage-pools'), {'name': name, 'driver': driver, 'config': cfg},
                             target=member)
             except IncusError as e:
-                return self._st_pool_failed(client, name, e, f'Defining pool {name} on {self.node_of(member)} failed')
+                what = f'Defining pool {name} on {self.node_of(member)} failed'
+                if i == 0 and _refused(e):
+                    # the first row refused: nothing of this create is there, a pool of that
+                    # name made meanwhile is someone else's
+                    return self._st_pool_not_made(name, e, what)
+                return self._st_pool_failed(client, name, e, what)
         try:
             client.post(api_path('storage-pools'), {'name': name, 'driver': driver, 'config': {},
                                                     'description': description}, **long)
@@ -1077,6 +1139,16 @@ class IncusStorageMixin:
         client = self._client
         if client is None or not self.is_connected:
             return _failure('The Incus cluster is not connected', 503)
+        # MK Dec 2026 - the claim of the create: a delete of a pool being made (Pending until
+        # every member has it) would pull it from under that create
+        if not claim(self.id, 'pool', name):
+            return _failure(f'A create or delete of pool {name} runs, try again when it is done', 409)
+        try:
+            return self._st_delete_pool(client, name)
+        finally:
+            release(self.id, 'pool', name)
+
+    def _st_delete_pool(self, client, name):
         try:
             pool = client.get(pool_path(name))
         except IncusError as e:

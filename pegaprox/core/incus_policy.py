@@ -389,10 +389,13 @@ def _memo(fn):
     return get
 
 
-def check_devices(caller, old, new, *, itype=None, base=None, guest=None, volume=None, network=None):
+def check_devices(caller, old, new, *, itype=None, base=None, guest=None, volume=None, network=None,
+                  profile=None):
     """Refusal or None for a write that turns the local devices `old` into `new` (name ->
     {field: str}). base: the devices the guest has now, its profiles' included (the
     expanded ones), so a local device that overrides one of a profile is a change of it.
+    profile: the devices of the guest's profiles alone, read where a local device goes:
+    the one of a profile under its name comes back, and is checked as one the write adds.
     guest: {name, project, uuid} of the guest, None at a create. volume(pool, name) and
     network(name) look up a custom volume and a network as Incus has them (None when
     missing); they may raise, which the caller answers as a failed read."""
@@ -402,6 +405,10 @@ def check_devices(caller, old, new, *, itype=None, base=None, guest=None, volume
     old = old if isinstance(old, dict) else {}
     new = new if isinstance(new, dict) else {}
     base = old if base is None else base
+    # MK Dec 2026 - what a removed local device uncovered was not checked: a volume that
+    # shadowed a host disk of a profile handed out that host disk once it went
+    shown = {n: d for n, d in (profile if isinstance(profile, dict) else {}).items()
+             if n in old and n not in new and isinstance(d, dict) and d.get('type') != 'none'}
     volume, network = _memo(volume), _memo(network)
     changed = []
     for name in sorted(set(old) | set(new), key=str):
@@ -424,6 +431,8 @@ def check_devices(caller, old, new, *, itype=None, base=None, guest=None, volume
             if after is not None:
                 return Refusal(f'{name}: hiding a device of a profile needs an admin', ADMIN_ONLY)
             why = _device_refusal(caller, name, before, itype, guest, volume, network) if before else None
+            if not why and after is None and name in shown and shown[name] != before:
+                why = _device_refusal(caller, name, shown[name], itype, guest, volume, network)
         elif before is None:
             why = _device_refusal(caller, name, after, itype, guest, volume, network)
         elif before.get('type') != after.get('type'):
@@ -438,20 +447,23 @@ def check_devices(caller, old, new, *, itype=None, base=None, guest=None, volume
                 or _device_refusal(caller, name, after, itype, guest, volume, network)
         if why:
             return why
-    return _nic_twice(old, new, base, changed)
+    return _nic_twice(old, new, base, changed, shown)
 
 
-def _nic_twice(old, new, base, changed):
+def _nic_twice(old, new, base, changed, shown=None):
     """Two NICs of one guest on one managed network: Incus registers the guest's name for
-    each of them and refuses to start it (lab, Incus 7.0.2)."""
+    each of them and refuses to start it (lab, Incus 7.0.2). shown: the devices of a
+    profile that removed local ones uncover."""
+    shown = shown or {}
     after = {n: d for n, d in base.items() if n not in old}
+    after.update(shown)
     after.update(new)
     on = {}
     for n, d in sorted(after.items()):
         if isinstance(d, dict) and d.get('type') == 'nic' and d.get('network'):
             on.setdefault(d['network'], []).append(n)
     for name in changed:
-        d = new.get(name)
+        d = new.get(name) if name in new else shown.get(name)
         if not isinstance(d, dict) or d.get('type') != 'nic' or not d.get('network'):
             continue
         other = [n for n in on.get(d['network'], ()) if n != name]

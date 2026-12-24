@@ -34,7 +34,9 @@ from pegaprox.core.incus_client import (
     LIST_CAP, IncusClient, IncusError, IncusNameError, api_path, network_path, valid_network_name,
 )
 from pegaprox.core.incus_guests import STATUS, _failure, _text
-from pegaprox.core.incus_storage import _lost, claim, failure_of, infra_refusal, instance_of, release, unread_of
+from pegaprox.core.incus_storage import (
+    _lost, _refused, claim, failure_of, infra_refusal, instance_of, release, unread_of,
+)
 
 OVERVIEW_TTL = 30.0
 CHECK_TIMEOUT = (4.0, 6.0)      # connect, read of one probe
@@ -265,6 +267,12 @@ class IncusNetworkMixin:
             return False, e.message
         return True, ''
 
+    def _net_not_made(self, e, what):
+        out = failure_of(e, f'{what}: ')
+        out['taken_back'] = False
+        self.invalidate('storage')
+        return out
+
     def _net_failed(self, client, name, e, what):
         gone, why = self._net_take_back(client, name)
         out = failure_of(e, f'{what}: ')
@@ -335,17 +343,23 @@ class IncusNetworkMixin:
             if e.status != 404:
                 return failure_of(e, 'The network could not be checked: ')
         body = {'name': name, 'type': 'bridge', 'config': cfg, 'description': description}
-        if self._clustered() and len(members) > 1:
-            for member in members:
+        rows = self._clustered() and len(members) > 1
+        if rows:
+            for i, member in enumerate(members):
                 # counts as made before it goes out, the take-back deletes every row
                 try:
                     client.post(api_path('networks'), {'name': name, 'type': 'bridge', 'config': {}}, target=member)
                 except IncusError as e:
-                    return self._net_failed(client, name, e,
-                                            f'Defining network {name} on {self.node_of(member)} failed')
+                    what = f'Defining network {name} on {self.node_of(member)} failed'
+                    if i == 0 and _refused(e):
+                        # the first row refused: nothing of this create is there to take back
+                        return self._net_not_made(e, what)
+                    return self._net_failed(client, name, e, what)
         try:
             client.post(api_path('networks'), body, total=120.0, timeout=(5.0, 110.0))
         except IncusError as e:
+            if not rows and _refused(e):
+                return self._net_not_made(e, f'Creating network {name} failed')
             if _lost(e):
                 # no answer: Incus goes on creating the bridges without the client, a take-back
                 # now would delete the network under that work
@@ -357,7 +371,8 @@ class IncusNetworkMixin:
                                  f'up on the members. Look at the network list before you retry, or delete the '
                                  f'network there if it stays Errored or Pending'}
             return self._net_failed(client, name, e, f'Creating network {name} failed')
-        self.invalidate('storage')
+        # read before the answer: the overlap check of the next create counts this one
+        self.refresh_now('storage')
         self.__dict__.pop('_net_overview', None)
         nodes = [self.node_of(m) for m in members]
         self.logger.info(f'Network {name} (bridge) created on {", ".join(nodes)}')
@@ -375,6 +390,15 @@ class IncusNetworkMixin:
         client = self._client
         if client is None or not self.is_connected:
             return _failure('The Incus cluster is not connected', 503)
+        # MK Dec 2026 - the claim of the create, which holds it until every member has it
+        if not claim(self.id, 'network', name):
+            return _failure(f'A create or delete of network {name} runs, try again when it is done', 409)
+        try:
+            return self._net_delete(client, name)
+        finally:
+            release(self.id, 'network', name)
+
+    def _net_delete(self, client, name):
         try:
             net = client.get(network_path(name))
         except IncusError as e:

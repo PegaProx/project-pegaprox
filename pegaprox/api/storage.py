@@ -2944,17 +2944,23 @@ def get_available_templates(cluster_id):
 def _incus_download_template(cluster_id, manager):
     """The Incus arm of the template download: a pull of an image by its alias through the
     Incus server (POST /1.0/images, source image, mode pull), from a remote the manager
-    names, never one of the body. The answer carries the task. MK Dec 2026 (#542)"""
+    names, never one of the body. image_type: the one of the row of the template list
+    (container or virtual-machine), for an alias the remote has of both; without it the
+    type the catalogue lists the alias as, a container where it lists both. The answer
+    carries the task. MK Dec 2026 (#542)"""
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
     template, target_node = data.get('template'), data.get('node') or None
+    itype = data.get('image_type') or None
     from pegaprox.core.incus_client import valid_alias
     from pegaprox.utils.sanitization import validate_hostname
     if target_node and not (isinstance(target_node, str) and validate_hostname(target_node)):
         return jsonify({'error': 'Invalid node name'}), 400
     if not valid_alias(template):
         return jsonify({'error': 'Template is the alias of an image'}), 400
+    if itype not in (None, 'container', 'virtual-machine'):
+        return jsonify({'error': 'image_type is container or virtual-machine', 'code': 'INCUS_BAD_TYPE'}), 400
     for key in ('server', 'protocol', 'secret', 'certificate', 'source'):
         if key in data:
             return jsonify({'error': f'{key} is not taken here: the remote is the one PegaProx is set up with',
@@ -2966,7 +2972,7 @@ def _incus_download_template(cluster_id, manager):
     from pegaprox.utils.auth import build_authz_user
     caller = incus_caller(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
     try:
-        result = pull(target_node, data.get('storage'), template, caller=caller)
+        result = pull(target_node, data.get('storage'), template, caller=caller, itype=itype)
     except Exception as e:
         from pegaprox.core.federation import LeaseRefused
         from pegaprox.core.ha import NoLease

@@ -40,10 +40,10 @@ import time
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core.incus_client import (
-    IncusError, IncusResponse, api_path, instance_path, profile_path, valid_instance_name, valid_member,
+    LIST_CAP, IncusError, IncusResponse, api_path, instance_path, profile_path, valid_instance_name, valid_member,
     valid_name, valid_network_name, valid_operation_id, valid_project, volume_path,
 )
-from pegaprox.core.incus_config import CDROM_DEVICE, policy_lookups
+from pegaprox.core.incus_config import CDROM_DEVICE, FOOTPRINT_CORES, FOOTPRINT_MEM, GIB, policy_lookups
 from pegaprox.core.incus_guests import _failure, _requester, _text
 from pegaprox.core.incus_images import cloud_image
 
@@ -187,8 +187,9 @@ def create_spec(cfg, itype):
         raise _Bad('Invalid project', 'project')
     profiles = cfg.get('profiles')
     if profiles is not None:
-        if not isinstance(profiles, list) or len(profiles) > PROFILES_MAX or len(set(profiles)) != len(profiles) \
-                or not all(valid_name(p) for p in profiles):
+        # the names first: set() of a list with a {} in it raises
+        if not isinstance(profiles, list) or len(profiles) > PROFILES_MAX \
+                or not all(valid_name(p) for p in profiles) or len(set(profiles)) != len(profiles):
             raise _Bad('profiles is a list of profile names, each once', 'profiles')
     cloud = {}
     for key, target in (('cloudinit_user_data', 'cloud-init.user-data'),
@@ -365,6 +366,41 @@ class IncusLifecycleMixin:
     def create_container(self, node, ct_config, session=None, dry_run=False, *, caller=None):
         """A new container, as create_vm."""
         return self._lc_create(node, ct_config, 'container', dry_run, caller)
+
+    def create_footprint(self, node, cfg, itype):
+        """(cores, memory GiB, disk GiB) the tenant quota counts for a create of `cfg` on
+        `node`: the body's limits and root size, else those of its profiles, else what Incus
+        gives the guest, as guest_footprint counts it once it exists (a container without a
+        limit has its member's, the largest member's with placement auto). None for a body
+        the create refuses, or profiles that were not read. MK Dec 2026"""
+        try:
+            spec = create_spec(cfg, itype)
+        except _Bad:
+            return None
+        client = self._client
+        if client is None:
+            return None
+        got = self._lc_profiles(client, spec['project'] or 'default',
+                                spec['profiles'] if spec['profiles'] is not None else ['default'])
+        if isinstance(got, dict):
+            return None
+        eff, devs = got
+        if spec['cores']:
+            eff['limits.cpu'] = str(spec['cores'])
+        if spec['memory']:
+            eff['limits.memory'] = f"{spec['memory']}MiB"
+        res = self._cache.get('resources') or {}
+        place = spec['placement'] or node
+        hosts = [res[place]] if place in res else list(res.values())
+        host = {'cpus': max((h.get('cpus') or 0 for h in hosts), default=0),
+                'mem_total': max((h.get('mem_total') or 0 for h in hosts), default=0)}
+        cores, mem = self._cfg_counts(eff, itype, host, FOOTPRINT_CORES, FOOTPRINT_MEM)
+        if spec['disk_size'] is not None:
+            disk = spec['disk_size']
+        else:
+            root = next((d for _n, d in sorted(devs.items()) if pol.is_root(d)), None)
+            disk = (pol.size_bytes((root or {}).get('size')) or 0) / GIB
+        return int(cores), mem / GIB, disk
 
     def _lc_create(self, node, cfg, itype, dry_run, caller):
         why = pol.caller_refusal(caller, self.id)
@@ -806,6 +842,40 @@ class IncusLifecycleMixin:
         cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
         return str(cfg.get('volatile.uuid') or '').lower() == ref['uuid']
 
+    def _lc_uuid_listed(self, ref):
+        """True when an instance of the cluster carries the uuid of ref (under any name, in
+        any project), False when none does, None when that cannot be told: a project that
+        did not answer, or an instance listed without its config (its member is down)."""
+        client = self._client
+        if client is None:
+            return None
+        rows = []
+        try:
+            if self.restricted:
+                for p in self._cache.get('projects') or self._list_projects(client):
+                    try:
+                        got = client.get(api_path('instances'), project=p, recursion=1, max_bytes=LIST_CAP)
+                    except IncusError as e:
+                        if e.status == 403:
+                            continue
+                        return None
+                    if not isinstance(got, list):
+                        return None
+                    rows.extend(got)
+            else:
+                rows = client.get(api_path('instances'), all_projects=True, recursion=1, max_bytes=LIST_CAP)
+        except IncusError:
+            return None
+        if not isinstance(rows, list):
+            return None
+        for inst in rows:
+            cfg = inst.get('config') if isinstance(inst, dict) else None
+            if not isinstance(cfg, dict):
+                return None
+            if str(cfg.get('volatile.uuid') or '').lower() == ref['uuid']:
+                return True
+        return False
+
     # -- delete --------------------------------------------------------------------------
 
     def delete_vm(self, node, vmid, vm_type, purge=False, destroy_unreferenced=False, *, caller=None):
@@ -855,8 +925,12 @@ class IncusLifecycleMixin:
             return
         gone = task.get('status') == 'OK'
         if not gone and op is None:
-            # nobody saw it end: the name holding the guest no more says it went
-            gone = self._lc_holds(ref, ref['name']) is False
+            # nobody saw it end: it went when its name holds it no more and no instance of the
+            # cluster carries its uuid (one renamed or moved meanwhile keeps its vmid)
+            gone = self._lc_holds(ref, ref['name']) is False and self._lc_uuid_listed(ref) is False
+            if not gone:
+                self.logger.warning(f"The delete of vmid {ref['vmid']} ({ref['project']}/{ref['name']}) was not "
+                                    f"seen to end and the guest is not known gone: its vmid and grants stay")
         if gone:
             self._lc_retire(ref, task.get('pegaprox_user'))
             task['_ref'] = None

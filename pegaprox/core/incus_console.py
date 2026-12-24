@@ -41,7 +41,7 @@ import threading
 import time
 
 from pegaprox.core import ha
-from pegaprox.core.incus_client import IncusError, instance_path
+from pegaprox.core.incus_client import IncusError, instance_path, operation_path
 from pegaprox.core.incus_guests import _failure, _text
 from pegaprox.core.incus_policy import ADMIN_ONLY, Refusal, caller_refusal
 
@@ -261,9 +261,12 @@ class TerminalSession:
     def outcome(self, timeout=OUTCOME_WAIT):
         """How the operation ended, once the session did: {'ok', 'error', 'return'}, None
         when Incus did not say within `timeout`. Of the operation's metadata only the exit
-        status is read."""
+        status is read. MK Dec 2026 - one /wait, its socket and its total within the timeout:
+        client.wait gave the request 10 s and 30 s more than that, and the page waited on it"""
         try:
-            op = self._client.wait(self._op_id, timeout=timeout, check=False)
+            step = max(1, int(float(timeout) + 0.999))
+            op = self._client.get(operation_path(self._op_id, 'wait'), params={'timeout': step},
+                                  timeout=(min(5.0, step + 1.0), step + 1.0), total=step + 1.0)
         except Exception:
             return None
         code = op.get('status_code') if isinstance(op, dict) else None

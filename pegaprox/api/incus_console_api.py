@@ -86,7 +86,10 @@ def may_exec(user, cluster_id, vmid, vm_type=None):
                 or 'vm.exec' not in (row.get('permissions') or []):
             return False
         name = user.get('username', '')
-        if not rbac.acl_grants_user(row, name, rbac.acl_group_keys_for([row], name, user.get('groups'))):
+        # the account named in the row first: that answer needs no group, and a failed read
+        # of the groups took it away (vm_grant_carries asks it the same way)
+        if not rbac.acl_grants_user(row, name, frozenset()) and \
+                not rbac.acl_grants_user(row, name, rbac.acl_group_keys_for([row], name, user.get('groups'))):
             return False
         return rbac.vm_grant_carries(user, cluster_id, vmid, 'vm.exec', vm_type)
     except Exception as e:

@@ -52,7 +52,7 @@ import urllib3
 from requests.adapters import HTTPAdapter
 
 from pegaprox.core.incus_client import (
-    IncusError, _sockets_yield, api_path, bare_host, parse_address, scrub, url_host, valid_member,
+    IncusError, _as_it_comes, _sockets_yield, api_path, bare_host, parse_address, scrub, url_host, valid_member,
 )
 from pegaprox.core.incus_policy import Refusal, caller_refusal
 
@@ -256,10 +256,11 @@ def _remote_named(remotes, name):
 # addresses
 # ---------------------------------------------------------------------------
 
-def address_refusal(address, allow_private=False):
+def address_refusal(address, allow_private=False, lan_only=False):
     """Why the catalogue is not read from `address` (an IP as text), '' when it may be.
     Link-local and metadata addresses are always refused, anything not public unless the
-    remote is allow_private."""
+    remote is allow_private. lan_only (air-gap mode): a public address is refused as well,
+    the mark allow_private says a mirror on the LAN, and in air-gap mode it has to be one."""
     from pegaprox.utils import url_security as us
     try:
         ip = ipaddress.ip_address(str(address).split('%', 1)[0])
@@ -275,6 +276,8 @@ def address_refusal(address, allow_private=False):
             return f'{ip} is a link-local, metadata or multicast address'
     if not allow_private and us._is_private_or_special(ip):
         return f'{ip} is a loopback, private or reserved address (the remote is not marked allow_private)'
+    if lan_only and not us._is_private_or_special(ip):
+        return f'{ip} is a public address: in air-gap mode a remote is read on the LAN only'
     return ''
 
 
@@ -288,7 +291,7 @@ def _resolve(host, port):
     return out
 
 
-def host_refusal(host, port, allow_private=False):
+def host_refusal(host, port, allow_private=False, lan_only=False):
     """Why `host` is not dialled, '' when every address it resolves to may be."""
     host = bare_host(host)
     try:
@@ -298,7 +301,7 @@ def host_refusal(host, port, allow_private=False):
     if not addrs:
         return f'{host} resolves to no address'
     for a in addrs:
-        why = address_refusal(a, allow_private)
+        why = address_refusal(a, allow_private, lan_only)
         if why:
             return f'{host}: {why}'
     return ''
@@ -319,6 +322,7 @@ def _is_ip(text):
 class _CheckedConnection(urllib3.connection.HTTPSConnection):
     """A connection that refuses the address it reached before a byte of TLS goes out."""
     _pp_allow_private = False
+    _pp_lan_only = False
     _pp_refused = None
 
     def _new_conn(self):
@@ -328,7 +332,7 @@ class _CheckedConnection(urllib3.connection.HTTPSConnection):
         except OSError:
             sock.close()
             raise
-        why = address_refusal(peer, self._pp_allow_private)
+        why = address_refusal(peer, self._pp_allow_private, self._pp_lan_only)
         if why:
             sock.close()
             self._pp_refused.append(why)
@@ -375,16 +379,18 @@ def _tls_context():
     return ctx
 
 
-def _session(allow_private):
+def _session(allow_private, lan_only=False):
     refused = []
     conn_cls = type('_CatalogConnection', (_CheckedConnection,),
-                    {'_pp_allow_private': bool(allow_private), '_pp_refused': refused})
+                    {'_pp_allow_private': bool(allow_private), '_pp_lan_only': bool(lan_only),
+                     '_pp_refused': refused})
     pool_cls = type('_CatalogPool', (urllib3.HTTPSConnectionPool,), {'ConnectionCls': conn_cls})
     s = requests.Session()
     s.trust_env = False
     s.mount('https://', _CatalogAdapter(_tls_context(), pool_cls, max_retries=0))
     s.mount('http://', _RefusePlain())
     s.headers['User-Agent'] = 'PegaProx'
+    s._pp_lan_only = bool(lan_only)
     return s, refused
 
 
@@ -397,6 +403,9 @@ def _get(session, refused, url, cap, total, allow_private):
     """The body of a GET of `url`, at most `cap` bytes, the whole exchange (redirects to the
     same origin included) within `total` seconds."""
     if not _sockets_yield():
+        # PEGAPROX_NO_GEVENT: no timer stops a blocked read. Each hop gets the socket timeouts
+        # of what is left, and the body is read as it comes (_read_capped): a drip ends with
+        # the piece past the deadline
         return _get_in_time(session, refused, url, cap, _clock() + total, allow_private)
     import gevent
     timer = gevent.Timeout(max(0.001, float(total)))
@@ -415,11 +424,15 @@ def _get_in_time(session, refused, url, cap, deadline, allow_private):
     origin = _origin(url)
     for _hop in range(REDIRECTS_MAX + 1):
         _, host, port = _origin(url)
-        why = host_refusal(host, port, allow_private)
+        why = host_refusal(host, port, allow_private, getattr(session, '_pp_lan_only', False))
         if why:
             raise _FetchFailed(f'Not read from {why}')
+        left = deadline - _clock()
+        if left <= 0:
+            raise _FetchFailed(f'{_where(url)} took too long')
         try:
-            resp = session.get(url, stream=True, allow_redirects=False, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+            resp = session.get(url, stream=True, allow_redirects=False,
+                               timeout=(min(CONNECT_TIMEOUT, left), min(READ_TIMEOUT, left)),
                                headers={'Accept': 'application/json'})
         except _FetchFailed:
             raise
@@ -454,7 +467,7 @@ def _read_capped(resp, cap, deadline, url):
         raise _FetchFailed(f'{_where(url)} is larger than {cap} bytes')
     chunks, got = [], 0
     try:
-        for chunk in resp.iter_content(65536):
+        for chunk in (resp.iter_content(65536) if _sockets_yield() else _as_it_comes(resp)):
             got += len(chunk)
             if got > cap:
                 raise _FetchFailed(f'{_where(url)} is larger than {cap} bytes')
@@ -495,11 +508,12 @@ def _json(raw, what):
     return doc
 
 
-def fetch_catalogue(remote):
-    """The rows of a remote's catalogue, read now. Raises _FetchFailed."""
+def fetch_catalogue(remote, lan_only=False):
+    """The rows of a remote's catalogue, read now; lan_only (air-gap mode) from a LAN address
+    only. Raises _FetchFailed."""
     base = remote['url'].rstrip('/')
     private = remote.get('allow_private') is True
-    session, refused = _session(private)
+    session, refused = _session(private, lan_only)
     deadline = _clock() + FETCH_TOTAL
 
     def within(total):
@@ -714,7 +728,8 @@ def read_catalogue(remote, remotes=None, air_gap=False):
                 ent.error, ent.failed_mono = 'Air-gap mode is on: PegaProx reads no image remote on the internet', now
             else:
                 try:
-                    rows = fetch_catalogue(remote)
+                    # air gap: a mirror on the LAN is read while it resolves to the LAN only
+                    rows = fetch_catalogue(remote, lan_only=True) if air_gap else fetch_catalogue(remote)
                 except _FetchFailed as e:
                     ent.error, ent.failed_mono = scrub(str(e))[:300], _clock()
                     logger.warning(f"[INCUS] The image catalogue of {remote['name']} was not read: {ent.error}")
@@ -723,8 +738,10 @@ def read_catalogue(remote, remotes=None, air_gap=False):
                     logger.warning(f"[INCUS] The image catalogue of {remote['name']} was not read: "
                                    f"{scrub(f'{type(e).__name__}: {e}')[:300]}")
                 else:
-                    ent.rows, ent.error, ent.failed_mono = rows, None, None
+                    # the times before the rows: a reader that sees rows takes their age
                     ent.fetched_at, ent.fetched_mono = _wall(), _clock()
+                    ent.error, ent.failed_mono = None, None
+                    ent.rows = rows
         if ent.rows is None:
             raise CatalogUnread(ent.error or 'The catalogue of this remote was not read yet')
         return _snapshot(ent, _clock())
@@ -995,10 +1012,14 @@ class IncusCatalogMixin:
         rem = _remote_named(image_remotes(settings), remote)
         if rem is None:
             return _refused('No image remote of that name is configured', 'INCUS_CATALOG_NO_REMOTE', 404)
-        if settings.get('air_gap_mode') is True and rem.get('allow_private') is not True:
-            # as the catalogue read: in air-gap mode no Incus member is sent to the internet either
-            return _refused(f'Air-gap mode is on: no image is pulled from {rem["name"]}, only from a remote '
-                            f'marked as a mirror on the LAN', 'INCUS_AIR_GAP', 409)
+        if settings.get('air_gap_mode') is True:
+            # as the catalogue read: in air-gap mode no Incus member is sent to the internet either,
+            # and a remote marked as a mirror on the LAN has to resolve to the LAN (as seen from here)
+            why = 'not marked as a mirror on the LAN' if rem.get('allow_private') is not True else \
+                host_refusal(_origin(rem['url'])[1], _origin(rem['url'])[2], True, lan_only=True)
+            if why:
+                return _refused(f'Air-gap mode is on: no image is pulled from {rem["name"]} ({why})',
+                                'INCUS_AIR_GAP', 409)
         rows = peek_catalogue(rem)
         if rows is not None and not _listed(rows, alias, itype):
             return _refused(f'{rem["name"]} lists no {itype} image {alias}', 'INCUS_CATALOG_NO_ALIAS', 404)

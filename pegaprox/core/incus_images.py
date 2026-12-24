@@ -107,7 +107,11 @@ class IncusImagesMixin:
                     if e.status == 403 and not isinstance(e, IncusCertChanged):
                         continue
                     raise
-                raw.extend(got if isinstance(got, list) else ())
+                if not isinstance(got, list):
+                    # not an empty list: the images kept stay until a list comes
+                    raise IncusError(f'Incus answered the image list of project {p} with something else',
+                                     code='INCUS_BAD_RESPONSE')
+                raw.extend(got)
         if not isinstance(raw, list):
             raise IncusError('Incus answered the image list with something else', code='INCUS_BAD_RESPONSE')
         rows, seen = [], set()

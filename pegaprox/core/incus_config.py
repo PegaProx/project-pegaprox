@@ -40,6 +40,7 @@ a task and says so. A device of a profile is changed by a local one of its name,
 """
 
 import re
+import uuid
 from typing import NamedTuple
 
 from pegaprox.core import incus_policy as pol
@@ -59,6 +60,9 @@ CHANGED = 'INCUS_CHANGED'
 MIB = 1 << 20
 GIB = 1 << 30
 FOOTPRINT_CORES, FOOTPRINT_MEM = 1, 512 * MIB   # a container's when its member is not known
+# the add_disk that made a volume, by a token of its own: the guest's uuid as owner is no
+# proof, an unused volume of the guest from before has it too
+ATTEMPT_KEY = 'user.pegaprox.attempt'
 _RUNNING = ('Running', 'Frozen')
 
 _PVE_KEYS = {'cores': 'limits.cpu', 'memory': 'limits.memory', 'onboot': 'boot.autostart',
@@ -402,13 +406,38 @@ class IncusConfigMixin:
 
     def _cfg_devices_refusal(self, caller, ref, inst, new_local, planned=None):
         volume, network = self._cfg_lookups(ref, inst, planned)
-        return pol.check_devices(caller, _local(inst)[1], new_local, itype=ref['itype'], base=_expanded(inst)[1],
-                                 guest=_guest_of(ref), volume=volume, network=network)
+        old = _local(inst)[1]
+        # a local device that goes uncovers the one of a profile under its name, if any
+        profile = self._cfg_profile_devices(ref, inst) if any(n not in new_local for n in old) else None
+        return pol.check_devices(caller, old, new_local, itype=ref['itype'], base=_expanded(inst)[1],
+                                 guest=_guest_of(ref), volume=volume, network=network, profile=profile)
 
-    def _cfg_write(self, vmid, vm_type, caller, build, action='config'):
+    def _cfg_profile_devices(self, ref, inst):
+        """The devices the guest's profiles give it, a later profile over an earlier one, as
+        Incus expands them. A project without profiles of its own takes those of default.
+        Raises IncusError when one does not answer."""
+        client, devs = self._cfg_client(), {}
+        for name in _profiles(inst):
+            prof = None
+            for p in (ref['project'], 'default') if ref['project'] != 'default' else ('default',):
+                try:
+                    prof = client.get(profile_path(name), project=p)
+                    break
+                except IncusError as e:
+                    if e.status != 404:
+                        raise
+            if not isinstance(prof, dict):
+                raise IncusError(f'Profile {name} of the guest was not found', status=404)
+            for dname, dev in (prof.get('devices') if isinstance(prof.get('devices'), dict) else {}).items():
+                if isinstance(dev, dict):
+                    devs[dname] = dict(dev)
+        return devs
+
+    def _cfg_write(self, vmid, vm_type, caller, build, action='config', extra=None):
         """The write path of every method here. build(inst, ref) answers (InstancePut, or
         None when nothing changes, and the message) or a result dict that ends it (a
-        refusal, a failure). After a 412 it runs once more on what was read anew."""
+        refusal, a failure). After a 412 it runs once more on what was read anew. extra:
+        what a done-hook needs of a write that goes on as a task (_track_op)."""
         why = pol.caller_refusal(caller, self.id)
         if why:
             return why.result()
@@ -438,10 +467,10 @@ class IncusConfigMixin:
                     continue
                 return {'success': False, 'code': CHANGED, 'http_status': 409,
                         'error': f"VM {ref['vmid']} changed twice while it was written: read it again and retry"}
-            return self._cfg_landed(client, resp, ref, inst, etag, message, action)
+            return self._cfg_landed(client, resp, ref, inst, etag, message, action, extra)
         return _failure('The write did not go through', 502)
 
-    def _cfg_landed(self, client, resp, ref, inst, etag, message, action):
+    def _cfg_landed(self, client, resp, ref, inst, etag, message, action, extra=None):
         """The PUT went out: its operation waited for, CONFIG_WAIT at most."""
         upid = resp.operation if resp.kind == 'async' else None
         if upid:
@@ -453,7 +482,8 @@ class IncusConfigMixin:
                     return _failure(e.message, 400)
                 # still running, or the wait broke off: Incus has it, the task list follows it
                 user, ip = _requester()
-                task = self._track_op(resp, action, ref, self.node_of(inst.get('location')), user=user, ip=ip)
+                task = self._track_op(resp, action, ref, self.node_of(inst.get('location')), user=user, ip=ip,
+                                      extra=extra)
                 return {'success': True, 'message': f'{message}, Incus is still applying it', 'task': task}
         self.invalidate('instances')
         if not etag:
@@ -706,7 +736,9 @@ class IncusConfigMixin:
                     return failed
             self.logger.info(f"Disk {name} ({pool}/{volname}) goes to {vm_type}/{ref['vmid']}")
             return instance_put(inst, devices=local), f'Disk {name} added'
-        got = self._cfg_write(vmid, vm_type, caller, build)
+        # an attach that goes on as a task takes the volume back once it failed
+        self.on_op_done('config', self._cfg_attach_done)
+        got = self._cfg_write(vmid, vm_type, caller, build, extra={'made': made})
         if made and not got.get('success'):
             got = dict(got)
             if not self._cfg_take_back(made):
@@ -715,13 +747,15 @@ class IncusConfigMixin:
         return got
 
     def _cfg_make_volume(self, ref, inst, pool, name, content, size_gb, made):
-        """Create the custom volume of a new disk, for this guest. It counts as made before
-        the call goes out: an answer that does not come leaves one to take back."""
+        """Create the custom volume of a new disk, for this guest, with a token of this
+        attach (ATTEMPT_KEY). It counts as made before the call goes out: an answer that does
+        not come leaves one to take back."""
         client, target = self._cfg_client(), self._cfg_target(inst)
+        mark = uuid.uuid4().hex
         body = {'name': name, 'type': 'custom', 'content_type': content,
-                'config': {'size': _mib(size_gb * GIB), pol.OWNER_KEY: ref['uuid']}}
+                'config': {'size': _mib(size_gb * GIB), pol.OWNER_KEY: ref['uuid'], ATTEMPT_KEY: mark}}
         made.update(pool=pool, name=name, content=content, project=ref['project'], target=target,
-                    owner=ref['uuid'])
+                    owner=ref['uuid'], mark=mark)
         try:
             resp = client.post(pool_path(pool, 'volumes', 'custom'), body, project=ref['project'], target=target)
             if resp.kind == 'async':
@@ -736,7 +770,8 @@ class IncusConfigMixin:
 
     def _cfg_take_back(self, made):
         """Delete the volume add_disk made when the attach did not go through, while it is
-        still ours (the guest's uuid as its owner) and unused. True when it is gone."""
+        still ours (the guest's uuid as its owner, the token of this attach) and unused. True
+        when it is gone."""
         client = self._client
         if client is None:
             return False
@@ -746,7 +781,8 @@ class IncusConfigMixin:
         except IncusError as e:
             return e.status == 404
         cfg = vol.get('config') if isinstance(vol, dict) else None
-        if not isinstance(cfg, dict) or cfg.get(pol.OWNER_KEY) != made['owner'] or vol.get('used_by'):
+        if not isinstance(cfg, dict) or cfg.get(pol.OWNER_KEY) != made['owner'] \
+                or cfg.get(ATTEMPT_KEY) != made.get('mark') or vol.get('used_by'):
             return False
         try:
             resp = client.delete(path, project=made['project'], target=made['target'])
@@ -756,6 +792,18 @@ class IncusConfigMixin:
             self.logger.warning(f"The volume {made['pool']}/{made['name']} of a failed attach stays: {e.message}")
             return e.status == 404
         return True
+
+    def _cfg_attach_done(self, task, op):
+        """Done-hook of a config write that went on as a task (incus_tasks.on_op_done): the
+        volume add_disk made is taken back once the attach failed or was not seen to end,
+        while it is that attach's and unused (_cfg_take_back)."""
+        extra = task.get('_extra')
+        made = extra.get('made') if isinstance(extra, dict) else None
+        if not made or task.get('status') == 'OK':
+            return
+        if not self._cfg_take_back(made):
+            self.logger.warning(f"The volume {made['pool']}/{made['name']} of an attach that did not go through "
+                                f"stays, delete it on its storage pool")
 
     def remove_disk(self, node, vmid, vm_type, disk_id, delete_data=False, *, caller=None):
         """Detach a disk of a guest, with delete_data its custom volume deleted after it, as

@@ -1180,6 +1180,27 @@ def _bad_node_or_storage(node, storage):
     return None
 
 
+def _incus_caller_projects(cluster_id, manager):
+    """None for a caller who sees every guest of an Incus cluster, else the projects whose
+    ISOs and images they are shown: those of the guests they may see, and default. Confined
+    when the scope cannot be told. Raises when the guest list was not read.
+    MK Dec 2026 - an ISO or image volume is a project's, which a guest of another project
+    neither uses nor should see the name of. default stays in: a project without
+    features.storage.volumes (the usual tenant project) takes its custom volumes from there"""
+    try:
+        scoped = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+    except Exception as e:
+        logging.warning(f"[datastore] scope on {_sl(cluster_id)} unknown, listed as confined: {e}")
+        scoped = True
+    if not scoped:
+        return None
+    rows = manager.get_vm_resources()
+    if getattr(rows, 'unavailable', False):
+        raise RuntimeError(f'the guest list of {cluster_id} did not answer')
+    return {'default'} | {r.get('project') or 'default'
+                          for r in scope_vm_rows(cluster_id, [r for r in rows or () if isinstance(r, dict)])}
+
+
 @bp.route('/api/clusters/<cluster_id>/datastores/<storage_name>/content', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_datastore_content(cluster_id, storage_name):
@@ -1220,16 +1241,17 @@ def get_datastore_content(cluster_id, storage_name):
         rows = [r for r in got if isinstance(r, dict)]
         _ok = {r.get('vmid') for r in scope_vm_rows(cluster_id, [r for r in rows if r.get('vmid') is not None])}
         # MK Dec 2026 - a row of no guest is another tenant's custom volume as well (no owner
-        # tag, a guest this cache lacks), of any project: a confined caller gets the ISOs and
-        # images of those, which every guest may use, and nothing else of nobody's
+        # tag, a guest this cache lacks): a confined caller gets the ISOs and images of the
+        # projects its guests are in, which those guests may use, and nothing else of nobody's
         try:
-            _scoped = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
-                                       cluster_id)
+            _projects = _incus_caller_projects(cluster_id, manager)
         except Exception as e:
-            logging.warning(f"[datastore] scope on {_sl(cluster_id)} unknown, listed as confined: {e}")
-            _scoped = True
+            logging.error(f"[datastore] cannot read the caller's guests on {_sl(cluster_id)}: {e}")
+            return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
         resp = jsonify([r for r in rows if (r.get('vmid') in _ok if r.get('vmid') is not None
-                                            else not _scoped or r.get('content') in ('iso', 'vztmpl'))])
+                                            else _projects is None or (r.get('content') in ('iso', 'vztmpl')
+                                                                       and (r.get('project') or 'default')
+                                                                       in _projects))])
         if getattr(got, 'cut', None):
             # the pool has more volumes than one answer lists (incus_storage.MAX_VOLUMES)
             resp.headers['X-PegaProx-Cut'] = str(got.cut)
@@ -6631,7 +6653,7 @@ def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=Non
            themselves; hold: the quota hold as tenant_quota_gate takes it
     ok:    result -> body on success; {'message', 'task'} by default
     held_while_running: the quota hold of a new guest, which has no vmid yet, lasts as long
-           as its task runs (incus_tasks.task_running)"""
+           as its task runs and then until the guest is counted (_incus_new_guest_alive)"""
     try:
         call = incus_method(manager, method)
         adds = grow
@@ -6665,8 +6687,10 @@ def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=Non
     task = result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)
     if task:
         register_task_user(task, usr, cluster_id)
-        if held_while_running and callable(getattr(manager, 'task_running', None)):
-            quota_hold_alive(alive=lambda: manager.task_running(task))
+        if held_while_running and callable(getattr(manager, 'new_task_outcome', None)):
+            from pegaprox.utils.rbac import quota_hold_update
+            for tok in getattr(g, 'quota_holds', []):
+                quota_hold_update(tok, alive=_incus_new_guest_alive(manager, task, tok))
     push_immediate_update(cluster_id, delay=0.5)
     body = ok(result) if ok else {'message': result.get('message') or f'{what[:1].upper()}{what[1:]} started',
                                   'task': task}
@@ -6675,11 +6699,37 @@ def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=Non
     return jsonify(body)
 
 
+def _incus_new_guest_alive(manager, task, tok):
+    """alive() of the quota hold `tok` of a new Incus guest: while its task runs, and after
+    it made the guest until the list the quota counts shows it (the hold takes its vmid
+    then, as a create of Proxmox VE has it from the start). A task that failed, or one no
+    longer kept, ends it. MK Dec 2026 - the hold went with the task, and a create in the
+    seconds before the next instance pass counted neither"""
+    from pegaprox.utils.rbac import quota_hold_update
 
-def _config_changes_text(updates, shown=5):
+    def alive():
+        status, vmid = manager.new_task_outcome(task)
+        if status == 'OK' and vmid is not None:
+            quota_hold_update(tok, vmids=[vmid])
+        return status in ('running', 'OK')
+    return alive
+
+
+# what of an Incus config may hold a secret: cloud-init data (a chpasswd, a key), its older
+# user.* spelling and the environment of a container's processes
+_INCUS_SECRET_PREFIXES = ('cloud-init.', 'environment.', 'user.user-data', 'user.vendor-data',
+                          'user.network-config', 'user.meta-data')
+
+
+def _incus_secret_key(key):
+    return str(key).lower().startswith(_INCUS_SECRET_PREFIXES)
+
+
+def _config_changes_text(updates, shown=5, secret=None):
     """The first keys of a config change as key=value for its audit line. The trail is
-    read with cluster.view, so a secret key is named with *** for its value."""
-    return ', '.join(f"{k}={'***' if str(k).lower() in _SECRET_CONFIG_KEYS else v}"
+    read with cluster.view, so a secret key is named with *** for its value; secret(key)
+    says which are, on top of _SECRET_CONFIG_KEYS."""
+    return ', '.join(f"{k}={'***' if str(k).lower() in _SECRET_CONFIG_KEYS or (secret and secret(k)) else v}"
                      for k, v in list(updates.items())[:shown])
 
 
@@ -7258,8 +7308,8 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
                             what=f'config change of {vm_type} {vmid}',
                             grow=('config_growth', (node, vmid, vm_type, config_updates)),
                             hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True},
-                            audit=('vm.config_changed', f"{vm_type.upper()} {vmid} config updated: "
-                                                        f"{_config_changes_text(config_updates)}"))
+                            audit=('vm.config_changed', f"{vm_type.upper()} {vmid} config updated: " +
+                                   _config_changes_text(config_updates, secret=_incus_secret_key)))
 
     # MK Dec 2026 (#806) - the copy a failover left at the source keeps onboot off and its NICs
     # down; anything else about it may be edited
@@ -8864,7 +8914,17 @@ def get_iso_list_api(cluster_id, node):
     storage = request.args.get('storage')
     if is_incus(manager):
         got, bad = _incus_read(manager, 'get_iso_list', (node, storage), f'the ISO images of {node}')
-        return bad or jsonify(got)
+        if bad:
+            return bad
+        # the ISOs of the projects the caller's guests are in, as for the storage content
+        try:
+            _projects = _incus_caller_projects(cluster_id, manager)
+        except Exception as e:
+            logging.error(f"[iso] cannot read the caller's guests on {_sl(cluster_id)}: {e}")
+            return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
+        if _projects is not None:
+            got = [r for r in got if isinstance(r, dict) and (r.get('project') or 'default') in _projects]
+        return jsonify(got)
     isos = manager.get_iso_list(node, storage)
     return jsonify(isos)
 
@@ -16145,7 +16205,7 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     if refused:
         return refused, None
     if ctype == 'incus':
-        return _incus_create_preflight(manager, config, kind)
+        return _incus_create_preflight(manager, config, kind, node)
 
     from pegaprox.core.manager import CreateRefused
     if kind == 'lxc':
@@ -16243,10 +16303,11 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     return None, flight
 
 
-def _incus_create_preflight(manager, config, kind):
+def _incus_create_preflight(manager, config, kind, node=None):
     """The create checks of an Incus cluster: no root credentials (an image brings its own
     login, cloud-init sets one), no VM ID and no tenant range (_incus_new_guest_refusal),
-    and the quota counts cores, memory (MiB) and disk_size (GiB) of the body; the manager
+    and the quota counts cores, memory (MiB) and disk_size (GiB) of the body, what the body
+    leaves out as the guest gets it from its profiles (create_footprint); the manager
     checks the rest of it against incus_policy. MK Dec 2026 (#542)"""
     from pegaprox.core.manager import CreateRefused
     refused = _incus_new_guest_refusal(config, 'vmid')
@@ -16263,15 +16324,27 @@ def _incus_create_preflight(manager, config, kind):
             number = float(value)
             if not (0 <= number < 1e9):
                 raise ValueError(field)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: a JSON integer past what a float holds (10**400)
             return (jsonify(CreateRefused(f'{field} is a number', field).body()), 400), None
         size.append(number / scale)
     from pegaprox.api.helpers import acting_user
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import DEFAULT_TENANT_ID, tenant_has_quota
     me = acting_user() or {}
-    return None, types.SimpleNamespace(manager=manager, config=config, params=None,
-                                       size=(int(size[0]) or 1, size[1], size[2]),
-                                       tenant=me.get('tenant_id') or DEFAULT_TENANT_ID, root=None, access=None)
+    tenant = me.get('tenant_id') or DEFAULT_TENANT_ID
+    size = (int(size[0]) or 1, size[1], size[2])
+    try:
+        # read for a tenant with a quota only: it asks Incus for the profiles. The body's
+        # size where they cannot be read, as the quota is open on a failed check
+        if tenant_has_quota(tenant):
+            got = incus_method(manager, 'create_footprint')(
+                node, config, 'virtual-machine' if kind == 'qemu' else 'container')
+            if got:
+                size = got
+    except Exception as e:
+        logging.debug(f"[quota] the profiles of an Incus create were not counted: {e}")
+    return None, types.SimpleNamespace(manager=manager, config=config, params=None, size=size,
+                                       tenant=tenant, root=None, access=None)
 
 
 def _create_quota(flight, cluster_id, hold):
@@ -16365,10 +16438,11 @@ def _create_guest(cluster_id, node, kind):
     user = getattr(request, 'session', {}).get('user', 'unknown')
     if is_incus(manager):
         # MK Dec 2026 (#542) - the task makes the guest, its vmid comes once it exists: the
-        # quota hold lasts as long as the task runs, the audit names what was asked for
+        # quota hold lasts while the task runs and until the guest is counted, the audit names
+        # what was asked for
         task = result.get('task')
-        if task and callable(getattr(manager, 'task_running', None)):
-            quota_hold_update(held, alive=lambda: manager.task_running(task))
+        if task and callable(getattr(manager, 'new_task_outcome', None)):
+            quota_hold_update(held, alive=_incus_new_guest_alive(manager, task, held))
             register_task_user(task, user, cluster_id)
         else:
             quota_release(held)

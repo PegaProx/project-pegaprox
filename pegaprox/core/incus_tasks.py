@@ -50,6 +50,7 @@ FOLLOW_ROUND = 30               # seconds one /wait may take (the request limits
 FOLLOW_MAX_S = 6 * 3600
 FOLLOW_MISSES = 5
 CHECKS_PER_PASS = 32            # own operations the step asks about one by one, per pass
+LANDING_TRIES = 30              # passes that look up the vmid of a new guest whose read failed
 LOG_LINES_MAX = 200
 TEXT_MAX = 500
 
@@ -453,6 +454,16 @@ class IncusTasksMixin:
                         self._op_vanished(upid)
                     continue
             self._op_ended(upid, op, patch=False)
+        # MK Dec 2026 - a create or clone of ours that succeeded while its guest or the map
+        # could not be read has no vmid yet: looked up again, the operation is not sent again
+        with self._task_lock:
+            landing = [(u, e['_new']) for u, e in self._ops.items()
+                       if e['status'] == 'OK' and e['vmid'] is None and (e.get('_new') or {}).get('itype')
+                       and e.get('_landing', 0) < LANDING_TRIES][:CHECKS_PER_PASS]
+            for u, _new in landing:
+                self._ops[u]['_landing'] = self._ops[u].get('_landing', 0) + 1
+        for upid, new in landing:
+            self._new_landed(upid, new)
 
     def _op_row(self, op, project=None, names=None):
         """The task row of an operation object of Incus, None for one that is no task: a
@@ -548,6 +559,16 @@ class IncusTasksMixin:
         with self._task_lock:
             ent = self._ops.get(upid) if isinstance(upid, str) else None
             return ent is not None and ent['status'] == 'running'
+
+    def new_task_outcome(self, upid):
+        """(status, vmid) of an operation of ours that makes a new guest: running, OK or
+        failed, and its vmid once it is known; (None, None) for one not kept (any more). The
+        quota hold of a create or a clone lasts by it until the guest is counted."""
+        with self._task_lock:
+            ent = self._ops.get(upid) if isinstance(upid, str) else None
+            if ent is None:
+                return None, None
+            return ent['status'], ent.get('vmid')
 
     def new_task_owner(self, upid):
         """(True, user) for an operation of ours that makes what has no vmid yet (a create, a

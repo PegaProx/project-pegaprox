@@ -471,6 +471,9 @@ class IncusCore:
         if not self._refresh_lock.acquire(timeout=wait):
             return False
         try:
+            # once more under the lock: a pass that held it read these before the write and
+            # marked them fresh as it ended
+            self.invalidate(*steps)
             return self._refresh(client, False, only=steps)
         finally:
             self._refresh_lock.release()
