@@ -27,8 +27,10 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # storage list of a node left meanwhile dropped, and with the connection check naming the Windows
 # preparation of an ESXi migration among its features, and with the ESXi tab of the add dialog handing
 # over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026), and with the Incus tab of the
-# add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026)
-CLASSIC_SHA256 = '1d3a531c2cce54d499d3bacecf5ec8ffecc8ae269f7d28bf445d583393ef0763'
+# add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026), and with the wizard of an Incus
+# cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
+# the dashboard once it made its guest (onCreated)
+CLASSIC_SHA256 = '63a130f587a5f7acc9007975284bb994c32a4581bab0ebab1ea3107e13d5eba5'
 
 
 def _read(*parts):
@@ -66,8 +68,10 @@ def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_prox
     dash = _read('web', 'src', 'dashboard.js')
     assert dash.count('<CrCreateGuest') == 1
     mount = dash[dash.index('<CrCreateGuest') - 400:dash.index('<CrCreateGuest')]
+    # LW Dec 2026 - and for an Incus cluster, which CrCreateGuest hands to its own wizard by clusterType (#542 phase 2)
     assert ("{showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && "
-            "(selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (") in mount
+            "['proxmox', 'incus'].includes(clusterKind(selectedCluster)) ? (") in mount
+    assert 'clusterType={clusterKind(selectedCluster)}' in dash[dash.index('<CrCreateGuest'):dash.index('<CreateVmModal', dash.index('<CrCreateGuest'))]
     # the Cloud shell keeps its own mount of the classic wizard
     cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal vmType=\{showCreateVm\}', dash)
     assert cloud, 'the Cloud mount of CreateVmModal'

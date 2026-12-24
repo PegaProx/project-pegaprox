@@ -984,7 +984,8 @@ _FRONTENDS = ['web/src/node_modals.js', 'plugins/client_portal/portal.html']
 _CONSOLE_URL = re.compile(r'`[^`]*/(?:vncwebsocket|termwebsocket|shellws)\b[^`]*`')
 
 
-@pytest.mark.parametrize('path, count', [('web/src/node_modals.js', 3),
+# LW Dec 2026 (#542, phase 2, S8) - node_modals.js: and the terminal of an Incus guest (IncusTerminal)
+@pytest.mark.parametrize('path, count', [('web/src/node_modals.js', 4),
                                          ('plugins/client_portal/portal.html', 1)])
 def test_every_console_socket_url_is_the_pages_own_address(path, count):
     urls = _CONSOLE_URL.findall(_code(path))

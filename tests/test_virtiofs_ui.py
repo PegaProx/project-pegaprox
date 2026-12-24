@@ -432,7 +432,9 @@ def test_runtime_an_incus_cluster_has_no_virtiofs_card(open_app):
     page.locator('button', has_text='Resources').first.click()
     page.get_by_text('web01').first.wait_for(timeout=5000)
     page.wait_for_timeout(300)
-    assert page.locator('[data-resource-table] button[title="Configuration"]').count() == 0
+    # LW Dec 2026 (#542, phase 2, S8) - its Configuration opens the Incus dialog, which has no such card
+    page.locator('[data-resource-table] button[title="Configuration"]').first.click()
+    page.locator('[data-incus-config]').first.wait_for(timeout=5000)
     assert page.locator('[data-vfs-card]').count() == 0
     assert not [c for c in app.server.calls if 'mapping' in c[1]]
     assert not app.errors, app.errors

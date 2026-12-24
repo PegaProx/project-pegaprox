@@ -61,7 +61,7 @@ def test_every_key_exists_once_per_language_and_none_is_unused(dash):
 def test_placeholders_survive_translation():
     blocks = _lang_blocks()
     for key in ('connCheckPrivAll', 'connCheckQuorate', 'connCheckMaxSkew', 'connCheckCheckedAt',
-                'connCheckHintCredAuthBackoff'):
+                'connCheckHintCredAuthBackoff', 'connCheckIncusRestricted'):
         want = None
         for lang, block in blocks.items():
             line = re.search(r'^                %s: (.*)$' % key, block, re.M).group(1)
@@ -82,6 +82,26 @@ def test_every_hint_and_feature_the_server_sends_has_words(modal):
     for _privs, _path, features in conncheck.PRIVILEGE_NEEDS:
         for f in features:
             assert f'{f}: ' in modal, f
+
+
+def test_every_hint_the_incus_check_sends_has_words(modal):
+    from pegaprox.core import incus_network
+    src = open(incus_network.__file__, encoding='utf-8').read()
+    src = src[src.index('# -- the connection check'):]
+    hints = set(re.findall(r"hint='([a-z0-9_]+)'", src))
+    hints |= set(re.findall(r"'([a-z_]+)' if e\.code ==", src)) | set(re.findall(r"else\s+'([a-z_]+)'", src))
+    hints -= {'ok', 'warn', 'fail', 'skip'}  # the statuses of the same conditionals
+    hints |= set(re.findall(r"\{'ok': None, 'warn': '([a-z_]+)',\s+'fail': '([a-z_]+)'\}", src)[0])
+    hints |= set(re.findall(r"reason = '([a-z_]+)' if not connected else '([a-z_]+)'", src)[0])
+    assert {'api_cert_changed', 'api_timeout', 'api_unreachable', 'cert_expired', 'members_unread',
+            'member_evacuated', 'extensions_missing'} <= hints, hints
+    table = modal[modal.index('const CONN_CHECK_INCUS_HINTS = {'):modal.index('const CONN_CHECK_INCUS_SECTIONS')]
+    for h in hints:
+        assert f'{h}:' in table, h
+    kinds = set(re.findall(r"_item\('([a-z_]+)'", src))
+    sections = modal[modal.index('const CONN_CHECK_INCUS_SECTIONS'):modal.index('function ConnectionCheckModal(')]
+    for k in kinds:
+        assert f"['{k}']" in sections, k
 
 
 def test_no_em_dash_and_icons_exist(modal, dash):
@@ -106,7 +126,7 @@ def test_every_class_is_in_the_static_tailwind_build(modal, dash):
 
 
 def test_the_menu_and_the_button_respect_the_standby_and_the_type(dash):
-    menu = dash[dash.index("...(!isPveCluster(cluster) ? [] : ["):]
+    menu = dash[dash.index("...(!(isPveCluster(cluster) || incusCan(cluster, 'check')) ? [] : ["):]
     menu = menu[:menu.index(']),') + 3]
     # perm: can() keeps only what reads on a read-only standby (contexts.js)
     assert "perm: 'cluster.config'" in menu and 'setConnCheckCluster(cluster)' in menu
@@ -119,7 +139,7 @@ def test_the_menu_and_the_button_respect_the_standby_and_the_type(dash):
 def test_the_bundle_was_rebuilt(dash):
     bundle = _read('web', 'index.html')
     for needle in ('function ConnectionCheckModal(', '/connection-check', 'connCheckHintSshAuthRefused',
-                   'onCheckConnection'):
+                   'onCheckConnection', '/incus/check', 'connCheckIncusHintApiUntrusted'):
         assert needle in bundle, needle
 
 
@@ -158,8 +178,36 @@ REPORT = {
     ],
 }
 XCP = dict(CLUSTER, id='x1', name='Pool', display_name='Pool', cluster_type='xcpng')
-# LW Dec 2026 - an Incus cluster has no check of its own yet (#542): no button, no menu entry
+# LW Dec 2026 - an Incus cluster has a check of its own since phase 2 (#542), GET .../incus/check
 INCUS = dict(CLUSTER, id='i1', name='Lab', display_name='Lab', cluster_type='incus')
+INCUS_PATH = '/api/clusters/i1/incus/check'
+INCUS_REPORT = {
+    'cluster_id': 'i1', 'cluster_type': 'incus', 'connected': True,
+    'checked_at': '2026-12-24T10:00:00+00:00', 'duration_ms': 1300,
+    'summary': {'ok': 4, 'warn': 3, 'fail': 2, 'skip': 0},
+    'items': [
+        {'id': 'identity', 'kind': 'identity', 'status': 'warn', 'hint': 'cert_expires_soon',
+         'name': 'pegaprox-lab', 'fingerprint': '0123456789abcdef', 'restricted': True,
+         'projects': ['default', 'tenant-a'], 'expires': '2027-01-10T00:00:00+00:00'},
+        {'id': 'server_cert', 'kind': 'server_cert', 'status': 'ok', 'hint': None,
+         'fingerprint': 'fedcba9876543210', 'expires': '2036-01-01T00:00:00+00:00'},
+        {'id': 'api:10.0.0.11:8443', 'kind': 'api_host', 'status': 'ok', 'hint': None, 'host': '10.0.0.11:8443',
+         'ms': 38, 'member': 'incus1', 'version': '7.0.2'},
+        {'id': 'api:10.0.0.12:8443', 'kind': 'api_host', 'status': 'fail', 'hint': 'api_cert_changed',
+         'host': '10.0.0.12:8443', 'detail': 'the certificate changed'},
+        {'id': 'member:incus1', 'kind': 'member', 'status': 'ok', 'hint': None, 'member': 'incus1',
+         'incus_status': 'Online', 'message': 'Fully operational', 'address': '10.0.0.11', 'ms': 12,
+         'version': '7.0.2', 'kernel': '6.12.0', 'os': 'Debian GNU/Linux 13', 'storage_drivers': ['dir', 'zfs']},
+        {'id': 'member:incus2', 'kind': 'member', 'status': 'warn', 'hint': 'member_evacuated', 'member': 'incus2',
+         'incus_status': 'Evacuated', 'message': 'Unavailable due to maintenance', 'address': '10.0.0.12',
+         'ms': 15, 'version': '6.0.4'},
+        {'id': 'member:incus3', 'kind': 'member', 'status': 'fail', 'hint': 'member_offline', 'member': 'incus3',
+         'incus_status': 'Offline', 'message': 'No heartbeat for 30s', 'address': '10.0.0.13'},
+        {'id': 'versions', 'kind': 'versions', 'status': 'warn', 'hint': 'versions_mixed',
+         'versions': ['6.0.4', '7.0.2']},
+        {'id': 'extensions', 'kind': 'extensions', 'status': 'ok', 'hint': None, 'missing': [], 'affects': []},
+    ],
+}
 
 
 def _shot(app, name):
@@ -255,7 +303,7 @@ def test_runtime_a_refusal_shows_the_servers_words(open_app):
 @pytest.mark.parametrize('layout', ['corporate', 'modern'])
 def test_runtime_nothing_to_click_on_a_standby_for_a_viewer_or_for_xcpng(open_app, layout):
     for kw in ({'role': 'standby', 'clusters': [CLUSTER]}, {'role': 'standalone', 'admin': False, 'clusters': [CLUSTER]},
-               {'role': 'standalone', 'clusters': [XCP]}, {'role': 'standalone', 'clusters': [INCUS]}):
+               {'role': 'standalone', 'clusters': [XCP]}):
         app = open_app(layout=layout, **kw)
         page = app.page
         name = kw['clusters'][0]['name']
@@ -279,3 +327,77 @@ def test_runtime_a_forwarding_standby_hands_it_to_the_active(open_app):
     app.page.locator('[data-conn-check] button', has_text='Run check').click()
     app.page.wait_for_timeout(800)
     assert ('POST', PATH) in app.server.forwarded
+
+
+def test_runtime_an_incus_cluster_runs_its_own_check(open_app):
+    """The menu entry and the card button open it, it asks GET .../incus/check and shows the Incus
+    kinds with their fixes; no SSH box, no PVE capabilities or role underneath."""
+    app = open_app(role='standalone', layout='corporate', clusters=[INCUS],
+                   extra={('GET', INCUS_PATH): (200, INCUS_REPORT)})
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click(button='right')
+    menu = page.locator('.corp-context-menu').first
+    menu.wait_for(timeout=3000)
+    menu.get_by_text('Check connection').click()
+    dialog = page.locator('[data-conn-check="i1"]')
+    dialog.wait_for(timeout=3000)
+    intro = dialog.inner_text()
+    assert 'the cluster certificate it pins' in intro and 'Proxmox Backup Server' not in intro
+    assert dialog.locator('input[type="checkbox"]').count() == 0
+    assert dialog.locator('[data-check-toggle]').count() == 0
+    assert ('GET', INCUS_PATH) not in app.server.calls
+    dialog.locator('button', has_text='Run check').click()
+    page.locator('[data-check-item="member:incus3"]').wait_for(timeout=5000)
+    assert ('GET', INCUS_PATH) in app.server.calls
+    assert not any(c[1].endswith('/connection-check') for c in app.server.calls)
+    assert not any('/capabilities' in c[1] for c in app.server.calls)
+    text = dialog.inner_text()
+    # the section titles, as written (the CSS sets them in capitals)
+    titles = [t.strip() for t in dialog.locator('[data-check-section] > div:first-child').all_text_contents()]
+    assert titles == ['PegaProx certificate', 'Pinned cluster certificate', 'Address', 'Member', 'Incus versions',
+                      'API extensions'], titles
+    for needle in ('4 passed', '3 warnings', '2 failed', 'pegaprox-lab', '0123456789abcdef',
+                   'Restricted to the projects: default, tenant-a', 'expires within 30 days',
+                   '10.0.0.11:8443', 'Incus 7.0.2', '38 ms',
+                   'another certificate than the one PegaProx pinned', 'the certificate changed',
+                   'Debian GNU/Linux 13 - 6.12.0', 'Evacuated', 'it runs no guests', 'Offline',
+                   'No heartbeat for 30s', 'Incus reports this member offline', 'different Incus versions',
+                   'took 1.3 s'):
+        assert needle in text, needle
+    # an ok member says nothing of its Incus message
+    assert 'Fully operational' not in text
+    for item, status in (('identity', 'warn'), ('api:10.0.0.12:8443', 'fail'), ('member:incus2', 'warn'),
+                         ('extensions', 'ok')):
+        assert page.locator(f'[data-check-item="{item}"]').get_attribute('data-check-status') == status
+    _shot(app, 'incus-corporate.png')
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_incus_check_from_the_card_and_its_missing_extensions(open_app):
+    report = dict(INCUS_REPORT, summary={'ok': 0, 'warn': 1, 'fail': 0, 'skip': 0}, items=[
+        {'id': 'extensions', 'kind': 'extensions', 'status': 'warn', 'hint': 'extensions_missing',
+         'missing': ['custom_volume_iso', 'operation_wait'], 'affects': ['ISO uploads', 'waiting for operations']},
+    ])
+    app = open_app(role='standalone', layout='modern', clusters=[INCUS], extra={('GET', INCUS_PATH): (200, report)})
+    page = app.page
+    page.locator('button[title="Check connection"]').first.click()
+    page.locator('[data-conn-check="i1"] button', has_text='Run check').click()
+    item = page.locator('[data-check-item="extensions"]')
+    item.wait_for(timeout=5000)
+    assert 'lacks API extensions' in item.inner_text() and 'custom_volume_iso' in item.inner_text()
+    assert item.locator('span[title="ISO uploads"]').count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_incus_check_speaks_german_and_shows_a_refusal(open_app):
+    app = open_app(role='standalone', layout='corporate', language='de', clusters=[INCUS],
+                   extra={('GET', INCUS_PATH): (409, {'error': 'A connection check of this cluster runs already',
+                                                      'code': 'INCUS_CHECK_RUNNING'})})
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click(button='right')
+    page.locator('.corp-context-menu').first.get_by_text('Verbindung prüfen').click()
+    dialog = page.locator('[data-conn-check="i1"]')
+    assert 'gepinnten Cluster-Zertifikats' in dialog.inner_text()
+    dialog.locator('button', has_text='Prüfung starten').click()
+    app.see('A connection check of this cluster runs already')
+    assert not app.errors, app.errors

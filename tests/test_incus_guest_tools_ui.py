@@ -16,6 +16,9 @@ from test_incus_cluster_views_ui import _IncusServer, _modern_cluster, _refused,
 # what the guest rows offer beyond power, by the title of their buttons
 TOOL_TITLES = {'Console', 'Open Console', 'SPICE Console', 'Configuration', 'Migrate', 'Cross-Cluster Migrate', 'Tags',
                'Clone', 'Delete', 'Open in Proxmox'}
+# LW Dec 2026 (phase 2, S8) - of those an Incus guest has its console, configuration, clone and delete now
+# (incusCan, web/src/constants.js); the rest stays Proxmox VE's
+INCUS_TITLES = {'Console', 'Open Console', 'Configuration', 'Clone', 'Delete'}
 
 
 @pytest.fixture
@@ -59,8 +62,9 @@ def test_runtime_modern_the_guest_list_offers_the_power_actions_only(open_app, k
         titles = _titles(page)
         assert 'Shutdown' in titles and 'Reboot' in titles, (view, titles)
         if kind == 'incus':
-            assert not titles & TOOL_TITLES, (view, titles & TOOL_TITLES)
-            assert 'Start' in titles, (view, titles)
+            assert not titles & (TOOL_TITLES - INCUS_TITLES), (view, titles & TOOL_TITLES)
+            want = {'Configuration'} | ({'Clone', 'Delete'} if view == 'List View' else set())
+            assert 'Start' in titles and want <= titles and titles & {'Console', 'Open Console'}, (view, titles)
         else:
             want = {'Configuration', 'Migrate'} | ({'Clone', 'Delete'} if view == 'List View' else set())
             assert want <= titles and titles & {'Console', 'Open Console'}, (view, titles)
@@ -75,8 +79,9 @@ def test_runtime_modern_the_guest_list_offers_the_power_actions_only(open_app, k
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('button').all_inner_texts()]
     assert 'Performance' in items and 'Force Stop' in items, items
-    gone = {'Migrate', 'Cross-Cluster Migrate', 'Clone', 'Delete'}
+    gone = {'Migrate', 'Cross-Cluster Migrate'}
     assert (not gone & set(items)) if kind == 'incus' else ({'Migrate', 'Clone', 'Delete'} <= set(items)), items
+    assert {'Clone', 'Delete'} <= set(items), items
     page.keyboard.press('Escape')
     if kind == 'incus':
         assert not _refused(app), _refused(app)
@@ -94,7 +99,8 @@ def test_runtime_modern_the_bulk_bar_of_an_incus_cluster_powers_only(open_app, k
     got = {b.get_attribute('data-bulk') for b in bar.all() if b.is_visible()}
     assert {'start', 'shutdown', 'reboot', 'stop'} <= got, got
     if kind == 'incus':
-        assert not got & {'snapshot', 'tags', 'migrate'}, got
+        # LW Dec 2026 (phase 2, S8) - a snapshot of each, no tags or migration
+        assert 'snapshot' in got and not got & {'tags', 'migrate'}, got
     else:
         assert {'snapshot', 'tags', 'migrate'} <= got, got
     assert not app.errors, app.errors
@@ -140,7 +146,8 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
     page = app.page
     _open_tree(page, 'Lab')
     menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='vm1').first)
-    assert items == ['Power', 'Add to favorites'], items
+    # LW Dec 2026 (phase 2, S8) - and its console, settings, clone, snapshot and delete; no migration or pools
+    assert items == ['Power', 'Console', 'Settings', 'Clone', 'Snapshot', 'Add to favorites', 'Delete'], items
     menu.locator('.corp-ctx-item', has_text='Power').first.hover()
     sub = page.locator('.corp-context-menu').nth(1)
     sub.wait_for(timeout=3000)
@@ -150,14 +157,16 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
     page.mouse.click(5, 5)
 
     _menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='incus-1').first)
-    assert items == ['Add to favorites', 'Refresh'], items
+    # LW Dec 2026 - phase 2: a member offers New VM and New Container (the Incus wizard)
+    assert items == ['New VM', 'New Container', 'Add to favorites', 'Refresh'], items
     page.keyboard.press('Escape')
     page.mouse.click(5, 5)
 
     _menu, items = _ctx(page, page.locator('.corp-tree-item', has_text='Lab').first)
-    for gone in ('Re-pin SSH host keys', 'Bulk Migration', 'Check connection'):
+    for gone in ('Re-pin SSH host keys', 'Bulk Migration'):
         assert gone not in items, (gone, items)
-    assert 'Re-configure Cluster' in items and 'Delete Cluster' in items, items
+    # the connection check is the Incus one since phase 2 (GET .../incus/check)
+    assert 'Check connection' in items and 'Re-configure Cluster' in items and 'Delete Cluster' in items, items
     page.keyboard.press('Escape')
     assert not _refused(app), _refused(app)
     assert not app.errors, app.errors
@@ -212,9 +221,10 @@ def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
     page.locator('.corp-tree-item', has_text='Lab').first.click()
     page.locator('[data-cr-tab="settings"]').first.wait_for(timeout=8000)
     tabs = _cr_cluster_tabs(page)
-    for gone in ('datastore', 'site-recovery', 'compliance'):
+    # LW Dec 2026 - phase 2: the datastores tab is back with the pools of the cluster (incusCan storage)
+    for gone in ('site-recovery', 'compliance'):
         assert gone not in tabs, (gone, tabs)
-    for kept in ('overview', 'resources', 'datacenter', 'settings', 'updates'):
+    for kept in ('overview', 'resources', 'datacenter', 'datastore', 'settings', 'updates'):
         assert kept in tabs, (kept, tabs)
 
     page.locator('[data-cr-tab="settings"]').first.click()
@@ -225,11 +235,11 @@ def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
     body = page.locator('body').inner_text()
     assert 'Balancing Configuration' not in body and 'Auto Migrate' not in body
 
-    # the datacenter: its summary and none of the Proxmox VE sections
+    # the datacenter: its summary and none of the Proxmox VE sections; since phase 2 its pools and networks
     page.locator('[data-cr-tab="datacenter"]').first.click()
     page.wait_for_timeout(800)
-    sections = [x.strip() for x in page.locator('.corp-subnav-item').all_inner_texts() if x.strip()]
-    assert sections in ([], ['Summary']), sections
+    sections = page.locator('.corp-subnav-item').evaluate_all('els => els.map(e => e.dataset.dcSection)')
+    assert sections in ([], ['summary', 'incus-pools', 'incus-networks']), sections
     assert not [p for m, p in app.server.refused if m != 'GET'], app.server.refused
     assert not app.errors, app.errors
 
@@ -255,9 +265,10 @@ def test_runtime_corporate_the_tabs_of_a_proxmox_cluster(open_app):
 def test_runtime_a_tab_an_incus_cluster_has_none_of_falls_back_to_the_overview(open_app):
     app = open_app(layout='corporate-redesigned')
     page = app.page
+    # LW Dec 2026 - compliance: the datastores tab an Incus cluster has since phase 2
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('[data-cr-tab="datastore"]').first.wait_for(timeout=8000)
-    page.locator('[data-cr-tab="datastore"]').first.click()
+    page.locator('[data-cr-tab="compliance"]').first.wait_for(timeout=8000)
+    page.locator('[data-cr-tab="compliance"]').first.click()
     page.wait_for_timeout(300)
     page.locator('.corp-tree-item', has_text='Lab').first.click()
     assert _wait(page, lambda: page.locator('[data-cr-tab="overview"][aria-selected="true"]').count() == 1
@@ -292,7 +303,9 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     tools = {'Console', 'Edit', 'SPICE Console', 'Shell', 'Migrate', 'Clone', 'Delete', 'Snapshot'}
     assert {'Shutdown', 'Reboot', 'Metrics'} <= items, items
     if kind == 'incus':
-        assert not items & tools, items & tools
+        # LW Dec 2026 (phase 2, S8) - its console, settings, clone, snapshot and delete; no SPICE, PVE shell or migration
+        assert not items & {'SPICE Console', 'Shell', 'Migrate'}, items & tools
+        assert {'Console', 'Edit', 'Clone', 'Delete'} <= items, items
     else:
         assert {'Console', 'Edit', 'Migrate', 'Clone', 'Delete'} <= items, items
     page.keyboard.press('Escape')
