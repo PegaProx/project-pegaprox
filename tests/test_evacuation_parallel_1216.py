@@ -641,3 +641,10 @@ def test_the_api_description_names_the_number_on_both_routes(api):
     written = build(api.app)
     assert written[maintenance]['put'] == paths[maintenance]['put'], 'docs/openapi.json was not regenerated'
     assert written[rolling]['post'] == paths[rolling]['post'], 'docs/openapi.json was not regenerated'
+
+
+@pytest.fixture(autouse=True)
+def _listed_nodes(monkeypatch):
+    """The maintenance route takes a node the cluster's node list holds, and asks for it first."""
+    import pegaprox.api.vms as vms_api
+    monkeypatch.setattr(vms_api, '_cluster_node_names', lambda mgr: ['pve5', 'h1'])

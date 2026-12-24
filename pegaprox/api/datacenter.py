@@ -39,7 +39,15 @@ bp = Blueprint('datacenter', __name__)
 # Deliberately here rather than at each of the eighteen handlers: the nineteenth is the one
 # that would have been forgotten. subnet_id is excluded because it legitimately contains a
 # slash (it is a CIDR) and its handler already percent-encodes it.
-_SDN_ID_PARAMS = ('zone_id', 'vnet_id', 'fabric_id', 'controller_id', 'ipam_id', 'dns_id')
+_SDN_ID_PARAMS = ('zone_id', 'vnet_id', 'fabric_id', 'controller_id', 'ipam_id', 'dns_id',
+                  'routemap_id', 'prefixlist_id')
+
+# MK Dec 2026 - the route map and prefix list routes were left out of the list above, and
+# routemaps/.. went out as a PUT or DELETE on /cluster/sdn itself. Proxmox lets those two
+# ids start with a digit (pve-sdn-route-map-id, pve-sdn-prefix-list-id), so they get that
+# grammar here; a dot or a separator still never passes.
+_SDN_DIGIT_FIRST_IDS = ('routemap_id', 'prefixlist_id')
+_SDN_DIGIT_FIRST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_\-]{0,62}\Z')
 
 
 @bp.before_request
@@ -47,7 +55,13 @@ def _reject_unusable_sdn_ids():
     from pegaprox.utils.sanitization import validate_sdn_id
     for key in _SDN_ID_PARAMS:
         val = (request.view_args or {}).get(key)
-        if val is not None and not validate_sdn_id(val):
+        if val is None:
+            continue
+        if key in _SDN_DIGIT_FIRST_IDS:
+            usable = isinstance(val, str) and bool(_SDN_DIGIT_FIRST_RE.match(val))
+        else:
+            usable = validate_sdn_id(val)
+        if not usable:
             logging.warning("[SDN] refused %s=%r on %s - not a usable SDN id",
                             key, val, request.path)
             return jsonify({'error': f'invalid {key}'}), 400
@@ -1888,12 +1902,14 @@ def _sdn_crud_resource(cluster_id, family, item_id=None):
                 return (jsonify(resp.json().get('data', [] if not item_id else {})), 200)
             return upstream_failure(resp.status_code, parse_pve_error(resp.text))
 
-        body = request.json or {}
         if method == 'POST':
-            resp = manager._api_post(base_url, data=body)
+            resp = manager._api_post(base_url, data=request.json or {})
         elif method == 'PUT':
-            resp = manager._api_put(f"{base_url}/{item_id}", data=body)
+            resp = manager._api_put(f"{base_url}/{item_id}", data=request.json or {})
         elif method == 'DELETE':
+            # MK Dec 2026 - no body is read here: the UI sends its DELETE without one and
+            # without a JSON content type, request.json raised a 415 for it and every
+            # delete came back as a 500
             resp = manager._api_delete(f"{base_url}/{item_id}")
         else:
             return (jsonify({'error': 'Method not allowed'}), 405)
@@ -1942,7 +1958,13 @@ def update_sdn_routemap(cluster_id, routemap_id):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
-    return _sdn_crud_resource(cluster_id, 'route-maps', routemap_id)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    result = _sdn_crud_resource(cluster_id, 'route-maps', routemap_id)
+    if result[1] == 200:
+        manager, _ = get_connected_manager(cluster_id)
+        log_audit(user, 'sdn.routemap_updated', f"Updated SDN routemap: {routemap_id}",
+                  cluster=manager.config.name if manager else cluster_id)
+    return result
 
 
 @bp.route('/api/clusters/<cluster_id>/datacenter/sdn/routemaps/<routemap_id>', methods=['DELETE'])
@@ -1953,7 +1975,13 @@ def delete_sdn_routemap(cluster_id, routemap_id):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
-    return _sdn_crud_resource(cluster_id, 'route-maps', routemap_id)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    result = _sdn_crud_resource(cluster_id, 'route-maps', routemap_id)
+    if result[1] == 200:
+        manager, _ = get_connected_manager(cluster_id)
+        log_audit(user, 'sdn.routemap_deleted', f"Deleted SDN routemap: {routemap_id}",
+                  cluster=manager.config.name if manager else cluster_id)
+    return result
 
 
 # --- prefixlists ---
@@ -1994,7 +2022,13 @@ def update_sdn_prefixlist(cluster_id, prefixlist_id):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
-    return _sdn_crud_resource(cluster_id, 'prefix-lists', prefixlist_id)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    result = _sdn_crud_resource(cluster_id, 'prefix-lists', prefixlist_id)
+    if result[1] == 200:
+        manager, _ = get_connected_manager(cluster_id)
+        log_audit(user, 'sdn.prefixlist_updated', f"Updated SDN prefixlist: {prefixlist_id}",
+                  cluster=manager.config.name if manager else cluster_id)
+    return result
 
 
 @bp.route('/api/clusters/<cluster_id>/datacenter/sdn/prefixlists/<prefixlist_id>', methods=['DELETE'])
@@ -2005,7 +2039,13 @@ def delete_sdn_prefixlist(cluster_id, prefixlist_id):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
-    return _sdn_crud_resource(cluster_id, 'prefix-lists', prefixlist_id)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    result = _sdn_crud_resource(cluster_id, 'prefix-lists', prefixlist_id)
+    if result[1] == 200:
+        manager, _ = get_connected_manager(cluster_id)
+        log_audit(user, 'sdn.prefixlist_deleted', f"Deleted SDN prefixlist: {prefixlist_id}",
+                  cluster=manager.config.name if manager else cluster_id)
+    return result
 
 
 # ============================================
@@ -2609,6 +2649,16 @@ def get_node_lvm_api(cluster_id, node):
     return unread_failure(got, f'the LVM volume groups of node {node}') or jsonify(got)
 
 
+def _audit_node_disk(manager, node, action, what, add_storage=None, severity=None):
+    """Audit line for a disk or storage write on one node. add_storage is the flag the
+    caller sent, None for a write that has no storage entry to add."""
+    user = getattr(request, 'session', {}).get('user', 'system')
+    details = f"{what} on node {node}"
+    if add_storage is not None:
+        details += ', added as cluster storage' if add_storage else ', not added as cluster storage'
+    log_audit(user, action, details, cluster=manager.config.name, severity=severity)
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/disks/lvm', methods=['POST'])
 @require_auth(perms=['storage.config'])
 def create_node_lvm_api(cluster_id, node):
@@ -2635,6 +2685,8 @@ def create_node_lvm_api(cluster_id, node):
     result = manager.create_node_lvm(node, device, name, add_storage)
     
     if result['success']:
+        _audit_node_disk(manager, node, 'disk.lvm_created',
+                         f"Created LVM volume group {name} on {device}", add_storage)
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2683,6 +2735,8 @@ def create_node_lvmthin_api(cluster_id, node):
     result = manager.create_node_lvmthin(node, device, name, add_storage)
     
     if result['success']:
+        _audit_node_disk(manager, node, 'disk.lvmthin_created',
+                         f"Created LVM-Thin pool {name} on {device}", add_storage)
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2768,6 +2822,9 @@ def create_node_zfs_api(cluster_id, node):
     result = manager.create_node_zfs(node, name, devices, raidlevel, compression, ashift, add_storage)
     
     if result['success']:
+        disks = ', '.join(map(str, devices)) if isinstance(devices, (list, tuple)) else str(devices)
+        _audit_node_disk(manager, node, 'disk.zfs_created',
+                         f"Created ZFS pool {name} ({raidlevel}) on {disks}", add_storage)
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2799,6 +2856,8 @@ def create_node_directory_api(cluster_id, node):
     result = manager.create_node_directory(node, device, name, filesystem, add_storage)
     
     if result['success']:
+        _audit_node_disk(manager, node, 'disk.directory_created',
+                         f"Created {filesystem} directory {name} on {device}", add_storage)
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2828,6 +2887,7 @@ def init_node_disk_gpt_api(cluster_id, node):
     result = manager.init_disk_gpt(node, disk, uuid)
     
     if result['success']:
+        _audit_node_disk(manager, node, 'disk.gpt_initialized', f"Initialized GPT on {disk}")
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2860,6 +2920,8 @@ def wipe_node_disk_api(cluster_id, node):
     result = manager.wipe_disk(node, disk)
 
     if result['success']:
+        # the action name says nothing of a delete, so the severity would come out as info
+        _audit_node_disk(manager, node, 'disk.wiped', f"Wiped disk {disk}", severity='warning')
         return jsonify(result)
     return jsonify({'error': result['error']}), 500
 
@@ -2894,6 +2956,7 @@ def create_sr_api(cluster_id, node):
         if not server or not path:
             return jsonify({'error': 'NFS server and path required'}), 400
         result = mgr.create_sr_nfs(node, name, server, path, data.get('nfsversion', '3'))
+        source = f"{server}:{path}"
     elif sr_type == 'iscsi':
         target = data.get('target', '')
         iqn = data.get('iqn', '')
@@ -2903,20 +2966,25 @@ def create_sr_api(cluster_id, node):
         result = mgr.create_sr_iscsi(node, name, target, iqn, scsi_id,
                                      data.get('port', 3260),
                                      data.get('chap_user', ''), data.get('chap_pass', ''))
+        # the CHAP login stays out of the audit line
+        source = f"{iqn} on {target}"
     elif sr_type == 'lvm':
         device = data.get('device', '')
         if not device:
             return jsonify({'error': 'Device path required'}), 400
         result = mgr.create_sr_lvm(node, name, device)
+        source = device
     elif sr_type == 'ext':
         device = data.get('device', '')
         if not device:
             return jsonify({'error': 'Device path required'}), 400
         result = mgr.create_sr_ext(node, name, device)
+        source = device
     else:
         return jsonify({'error': f'Unknown SR type: {sr_type}'}), 400
 
     if result.get('success'):
+        _audit_node_disk(mgr, node, 'storage.sr_created', f"Created {sr_type} SR '{name}' from {source}")
         return jsonify(result)
     return jsonify({'error': result.get('error', 'SR creation failed')}), 500
 

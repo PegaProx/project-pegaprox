@@ -84,13 +84,14 @@ WHOLE_CLUSTER = [
     '/datacenter/sdn/fabrics', '/datacenter/sdn/routemaps', '/datacenter/sdn/prefixlists',
     '/datacenter/sdn/controllers', '/datacenter/sdn/ipams', '/datacenter/sdn/dns',
     '/datacenter/subscriptions', '/datacenter/metric-servers', '/datacenter/multipath/status',
-    '/datacenter/cluster-info', '/datacenter/join-info',
+    '/datacenter/cluster-info', '/datacenter/join-info', '/datacenter/status',
     '/datacenter/mapping/pci', '/datacenter/mapping/usb', '/fingerprint',
     '/smbios-autoconfig/status-all', '/hardware/health',
 ]
 # the stub hands these MARK, so the mirror can say the operator got the data itself
 OPERATOR_SEES_MARK = {p for p in WHOLE_CLUSTER if 'multipath' not in p and 'smbios' not in p
-                      and p not in ('/datacenter/cluster-info', '/datacenter/subscriptions')}
+                      and p not in ('/datacenter/cluster-info', '/datacenter/subscriptions',
+                                    '/datacenter/status')}
 
 
 @pytest.mark.parametrize('path', WHOLE_CLUSTER)
@@ -312,8 +313,6 @@ SCOPE_GATES = ('require_unconfined', 'require_guest_node', 'caller_guest_nodes',
                '_node_shell_authz')
 # reads that answer every caller with cluster access alike, and why
 OPEN_ON_PURPOSE = {
-    # counts and totals of the whole cluster, no node and no guest named
-    'vms.get_datacenter_status',
     # the next free VMID of the cluster (the node is not asked), which a create dialog reads
     'vms.get_next_vmid_for_node_api',
     # the SMBIOS strings PegaProx writes into new guests, no data of a host

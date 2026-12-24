@@ -110,3 +110,34 @@ def test_a_toggle_pve_takes_is_a_plain_success(admin, pve, url):
     pve.put.return_value = _Resp(200, {'data': None})
     r = admin.put(url, json={'enable': 1})
     assert r.status_code == 200 and r.get_json()['success'] is True
+
+
+# MK Dec 2026 - a rule change PVE takes is audited with the rule's position. The update and
+# delete of a datacenter rule and the update of a guest's rule wrote nothing; a refused one still does not
+def _audit(db, action):
+    return [dict(r) for r in db.conn.execute(
+        "SELECT user, details, severity FROM audit_log WHERE action = ? ORDER BY id", (action,))]
+
+
+RULE_WRITES = [
+    ('put', f'{DC_RULES}/3', 'firewall.rule_updated', 'Firewall rule 3 updated [lab]', 'info'),
+    ('delete', f'{DC_RULES}/3', 'firewall.rule_deleted', 'Firewall rule 3 deleted [lab]', 'warning'),
+    ('put', f'{VM_RULES}/2', 'vm.firewall.rule_updated', 'VM 100 firewall rule 2 updated [lab]', 'info'),
+    ('delete', f'{VM_RULES}/2', 'vm.firewall.rule_deleted', 'VM 100 firewall rule 2 deleted [lab]', 'warning'),
+]
+
+
+@pytest.mark.parametrize('verb, url, action, details, severity', RULE_WRITES)
+def test_a_rule_change_pve_takes_is_audited(admin, pve, db, verb, url, action, details, severity):
+    getattr(pve, verb).return_value = _Resp(200, {'data': None})
+    r = getattr(admin, verb)(url, json={'enable': 1}) if verb == 'put' else admin.delete(url)
+    assert r.status_code == 200, r.get_json()
+    assert _audit(db, action) == [{'user': 'root', 'details': details, 'severity': severity}]
+
+
+@pytest.mark.parametrize('verb, url, action, details, severity', RULE_WRITES)
+def test_a_rule_change_pve_refuses_is_not_audited(admin, pve, db, verb, url, action, details, severity):
+    getattr(pve, verb).return_value = _refused(ICMP)
+    r = getattr(admin, verb)(url, json={'enable': 1}) if verb == 'put' else admin.delete(url)
+    assert r.status_code == 400
+    assert _audit(db, action) == []

@@ -252,6 +252,12 @@ def _incus_datacenter_status(manager):
 def get_datacenter_status(cluster_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
+    # MK Dec 2026 - the counts and totals of the whole cluster (every node, every guest, all
+    # of its CPU, memory and storage, the hardware rollup): no read for a caller confined to
+    # some guests. The overview polls this, so the record require_auth fetched is asked.
+    _cerr = require_unconfined(cluster_id, user=_request_caller())
+    if _cerr:
+        return _cerr
 
     manager, error = get_connected_manager(cluster_id)
     if error:
@@ -768,7 +774,6 @@ def set_datacenter_options(cluster_id):
                     if not data['crs']:
                         data.pop('crs', None)
                     try:
-                        from pegaprox.utils.audit import log_audit
                         log_audit(request.session.get('user', 'system'),
                                   'datacenter.crs.stripped',
                                   f"PVE {pve_ver[0]}.{pve_ver[1]} — dropped {dropped}",
@@ -785,6 +790,11 @@ def set_datacenter_options(cluster_id):
         try:
             response = manager._create_session().put(url, data=data, timeout=30)
         except requests.exceptions.Timeout:
+            # PVE may still have written it (see the 504 below), so it goes into the log as sent
+            log_audit(request.session.get('user', 'system'), 'datacenter.options_changed',
+                      f"Datacenter options sent ({', '.join(sorted(data)) or 'none'}), "
+                      "Proxmox did not answer in time",
+                      cluster=manager.config.name)
             manager._mark_host_failure(host)
             try:
                 manager.is_connected = False
@@ -794,6 +804,10 @@ def set_datacenter_options(cluster_id):
             raise
 
         if response.status_code == 200:
+            # the keys only: an option value can be a mail address or a notification target
+            log_audit(request.session.get('user', 'system'), 'datacenter.options_changed',
+                      f"Datacenter options updated: {', '.join(sorted(data)) or 'none'}",
+                      cluster=manager.config.name)
             return jsonify({'success': True, 'message': 'Options updated'})
         return upstream_failure(response.status_code, parse_pve_error(response.text))
     except requests.exceptions.Timeout:
@@ -2771,6 +2785,8 @@ def update_firewall_rule(cluster_id, pos):
         r = manager._create_session().put(url, data=data, timeout=10)
         
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'firewall.rule_updated', f"Firewall rule {pos} updated", cluster=manager.config.name)
             return jsonify({'success': True, 'message': 'Firewall rule updated'})
         return _rule_refusal(r)
     except Exception as e:
@@ -2797,6 +2813,8 @@ def delete_firewall_rule(cluster_id, pos):
         response = manager._create_session().delete(url, timeout=10)
         
         if response.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'firewall.rule_deleted', f"Firewall rule {pos} deleted", cluster=manager.config.name)
             return jsonify({'success': True, 'message': 'Firewall rule deleted'})
         return upstream_failure(response.status_code, parse_pve_error(response.text))
     except Exception as e:
@@ -2888,6 +2906,12 @@ def get_firewall_ipsets(cluster_id):
 def _vm_fw_url(manager, node, vmtype, vmid, sub=''):
     host, port = manager.host, manager.api_port
     return f"https://{host}:{port}/api2/json/nodes/{node}/{vmtype}/{vmid}/firewall{sub}"
+
+
+def _fw_name(data, key):
+    # a name from the body for the audit text; the body went to PVE as it came, list or not
+    v = data.get(key) if isinstance(data, dict) else None
+    return v if isinstance(v, str) and v else None
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vmtype>/<vmid>/firewall/options', methods=['GET'])
@@ -2991,6 +3015,8 @@ def update_vm_firewall_rule(cluster_id, node, vmtype, vmid, pos):
         data = request.json or {}
         r = manager._create_session().put(_vm_fw_url(manager, node, vmtype, vmid, f'/rules/{pos}'), data=data, timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.rule_updated', f"VM {vmid} firewall rule {pos} updated", cluster=manager.config.name)
             return jsonify({'success': True})
         return _rule_refusal(r)
     except Exception as e:
@@ -3051,6 +3077,9 @@ def create_vm_firewall_alias(cluster_id, node, vmtype, vmid):
         data = request.json or {}
         r = manager._create_session().post(_vm_fw_url(manager, node, vmtype, vmid, '/aliases'), data=data, timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.alias_created',
+                      f"VM {vmid} firewall alias {_fw_name(data, 'name') or '?'} created", cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3071,6 +3100,12 @@ def update_vm_firewall_alias(cluster_id, node, vmtype, vmid, name):
         data = request.json or {}
         r = manager._create_session().put(_vm_fw_url(manager, node, vmtype, vmid, f'/aliases/{name}'), data=data, timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            # PVE takes 'rename' here as the new name of the alias
+            rename = _fw_name(data, 'rename')
+            log_audit(usr, 'vm.firewall.alias_updated',
+                      f"VM {vmid} firewall alias {name} updated" + (f", renamed to {rename}" if rename and rename != name else ''),
+                      cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3090,6 +3125,8 @@ def delete_vm_firewall_alias(cluster_id, node, vmtype, vmid, name):
     try:
         r = manager._create_session().delete(_vm_fw_url(manager, node, vmtype, vmid, f'/aliases/{name}'), timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.alias_deleted', f"VM {vmid} firewall alias {name} deleted", cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3129,6 +3166,15 @@ def create_vm_firewall_ipset(cluster_id, node, vmtype, vmid):
         data = request.json or {}
         r = manager._create_session().post(_vm_fw_url(manager, node, vmtype, vmid, '/ipset'), data=data, timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            new, old = _fw_name(data, 'name') or '?', _fw_name(data, 'rename')
+            # with 'rename' PVE changes the set of that name: to the new name, or only its comment
+            if old:
+                action = 'vm.firewall.ipset_updated'
+                what = f"IP set {old} renamed to {new}" if old != new else f"IP set {new} updated"
+            else:
+                action, what = 'vm.firewall.ipset_created', f"IP set {new} created"
+            log_audit(usr, action, f"VM {vmid} firewall {what}", cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3168,6 +3214,9 @@ def add_vm_firewall_ipset_entry(cluster_id, node, vmtype, vmid, name):
         data = request.json or {}
         r = manager._create_session().post(_vm_fw_url(manager, node, vmtype, vmid, f'/ipset/{name}'), data=data, timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.ipset_entry_added',
+                      f"VM {vmid} firewall IP set {name}: {_fw_name(data, 'cidr') or '?'} added", cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3190,6 +3239,9 @@ def delete_vm_firewall_ipset_entry(cluster_id, node, vmtype, vmid, name, cidr):
         r = manager._create_session().delete(
             _vm_fw_url(manager, node, vmtype, vmid, f"/ipset/{name}/{url_quote(cidr, safe='')}"), timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.ipset_entry_deleted', f"VM {vmid} firewall IP set {name}: {cidr} deleted",
+                      cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3209,6 +3261,8 @@ def delete_vm_firewall_ipset(cluster_id, node, vmtype, vmid, name):
     try:
         r = manager._create_session().delete(_vm_fw_url(manager, node, vmtype, vmid, f'/ipset/{name}'), timeout=10)
         if r.status_code == 200:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.firewall.ipset_deleted', f"VM {vmid} firewall IP set {name} deleted", cluster=manager.config.name)
             return jsonify({'success': True})
         return upstream_failure(r.status_code, r.text)
     except Exception as e:
@@ -3660,6 +3714,16 @@ def set_maintenance_mode(cluster_id, node_name):
     enable = data.get('enable', True)
     skip_evacuation = data.get('skip_evacuation', False)  # MK: for non-reboot updates
     usr = getattr(request, 'session', {}).get('user', 'system')
+
+    if enable and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+        # MK Dec 2026 - a node of this cluster only: the name is the URL's, and it is kept
+        # (and saved) in nodes_in_maintenance, where the reboot and shutdown route takes a
+        # name from as a node
+        names = _cluster_node_names(mgr)
+        if names is None:
+            return jsonify({'error': 'Could not read the node list of this cluster'}), 503
+        if node_name not in names:
+            return jsonify({'error': f'{node_name} is not a node of this cluster'}), 404
 
     if enable:
         # #763, #954 - the evacuation options of the rolling update, for this

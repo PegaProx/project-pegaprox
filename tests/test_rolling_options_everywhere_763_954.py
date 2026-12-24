@@ -663,3 +663,10 @@ def test_both_runs_use_the_one_helper():
     for name in ('enter_maintenance_mode', 'start_node_update', 'rolling_wind_down'):
         assert name not in whole, f'schedules.py runs a rolling update of its own: {name}'
     assert 'suspend_negative_ha_rules' not in run + start
+
+
+@pytest.fixture(autouse=True)
+def _listed_nodes(monkeypatch):
+    """The maintenance route takes a node the cluster's node list holds, and asks for it first."""
+    import pegaprox.api.vms as vms_api
+    monkeypatch.setattr(vms_api, '_cluster_node_names', lambda mgr: ['pve5', 'h1'])

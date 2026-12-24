@@ -352,3 +352,10 @@ def test_a_held_reboot_sends_no_shutdown_and_keeps_maintenance():
     assert 'if needrestart_validated and not task.reboot_held:' in src
     assert "and not getattr(task, 'reboot_held', None):" in \
         src.split('Auto-exit maintenance mode')[1].split('exit_maintenance_mode')[0]
+
+
+@pytest.fixture(autouse=True)
+def _listed_nodes(monkeypatch):
+    """The maintenance route takes a node the cluster's node list holds, and asks for it first."""
+    import pegaprox.api.vms as vms_api
+    monkeypatch.setattr(vms_api, '_cluster_node_names', lambda mgr: ['node1', 'node2', 'node3'])
