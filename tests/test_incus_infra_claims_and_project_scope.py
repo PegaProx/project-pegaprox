@@ -184,3 +184,68 @@ def test_a_create_waits_for_a_delete_of_the_same_name(mgr, lab, monkeypatch):
     monkeypatch.setattr(mgr, '_st_delete_pool', deleting)
     assert mgr.delete_storage_pool('spare', caller=ADMIN)['success']
     assert seen == {'create_may': False}
+
+
+def test_an_import_found_running_after_a_lost_answer_holds_the_upload_too(mgr, lab, monkeypatch):
+    """The answer to the upload is lost once Incus had the whole body, and its import still
+    runs: the task it is followed as holds the one upload of the cluster, as after a wait
+    that ran out."""
+    monkeypatch.setattr(incus_storage, 'ISO_WAIT', 0.3)
+    lab.plan_operation(hold=True)
+    lab.fail('/1.0/storage-pools/local/volumes/custom', kind='lost', method='POST', exact=True)
+    r = mgr.upload_to_storage('incus-1', 'local', 'lost.iso', io.BytesIO(b'l' * 4096), 'iso', length=4096,
+                              caller=ADMIN)
+    assert r['success'] and r.get('task') and 'was lost' in r['message'], r
+    assert incus_storage.iso_upload_busy(CID)
+    assert not incus_storage.claim(CID, 'iso')
+    lab.finish_operation(r['task'])
+    assert wait_for(lambda: not mgr.task_running(r['task']))
+    assert not incus_storage.iso_upload_busy(CID)
+
+
+# -- the Incus upload asks the HA and federation guards itself ------------------------------
+
+@pytest.mark.parametrize('refuse_at', [1, 2])
+def test_the_upload_asks_the_guards_before_and_once_connected(mgr, lab, monkeypatch, refuse_at):
+    """The TLS socket of an upload is in the exits inventory as a console one: what keeps it
+    from going out on a standby or without the lease is the upload's own guard_request, asked
+    before it connects and again once the connection is up. Each one stops it."""
+    from pegaprox.core import ha_transport
+    from pegaprox.core.incus_client import IncusError
+    asked, opened = [], []
+
+    def guard(method, url, cluster_id=None, again=False):
+        asked.append((method, again))
+        if len(asked) == refuse_at:
+            raise IncusError('refused at the exit', code='TEST_REFUSED')
+
+    client = mgr._client
+    real_open = client.open_tls_socket
+    monkeypatch.setattr(ha_transport, 'guard_request', guard)
+    monkeypatch.setattr(client, 'open_tls_socket', lambda *a, **kw: opened.append(1) or real_open(*a, **kw))
+    with pytest.raises(IncusError, match='refused at the exit'):
+        client.upload('/1.0/storage-pools/local/volumes/custom', io.BytesIO(b'g' * 4096), length=4096,
+                      headers={'X-Incus-type': 'iso', 'X-Incus-name': 'guarded.iso'})
+    assert asked == [('POST', False), ('POST', True)][:refuse_at]
+    assert len(opened) == refuse_at - 1
+    assert not any(u.get('complete') for u in lab.uploads)
+
+
+def test_a_pull_that_failed_logs_one_line(app_lab, seed, monkeypatch, caplog):
+    """The text of an exception goes into the log through the sanitiser: a line break in it
+    forges no log line of its own."""
+    import logging
+    from test_ha_api import _admin
+    from pegaprox.core import incus_routes
+    api, m, _lab = app_lab
+    monkeypatch.setattr(incus_routes, 'INCUS_ENDPOINTS', incus_routes.INCUS_ENDPOINTS | {'storage.download_template'})
+
+    def broke(*_a, **_kw):
+        raise RuntimeError('broke\n[INCUS] a forged line')
+
+    monkeypatch.setattr(m, 'download_template', broke)
+    with caplog.at_level(logging.ERROR):
+        r = _admin(api, seed).post(f'/api/clusters/{CID}/templates/download', json={'template': 'debian/13'})
+    assert r.status_code == 500, r.get_json()
+    lines = [rec.getMessage() for rec in caplog.records if 'image pull' in rec.getMessage()]
+    assert lines and all('\n' not in line for line in lines), lines
