@@ -63,6 +63,9 @@ def _summary(n=48, step=1800, end=FIXED, live=True, scoped=False, gap=None, cpu_
     cpu = [round(4 + 11 * ((i * 7) % 11) / 10, 1) for i in range(n)]
     mem = [round(28 + 11 * ((i * 5) % 11) / 10, 1) for i in range(n)]
     cpu = cpu[cpu_short:]
+    if scoped:
+        # a confined account gets no history of the whole cluster, CPU and memory included
+        cpu, mem = [], []
     stat = lambda a: ({'avg': round(sum(a) / len(a), 1), 'min': min(a), 'max': max(a), 'current': a[-1], 'samples': a}
                       if a else {'avg': 8.5, 'min': 8.5, 'max': 8.5, 'current': 8.5, 'samples': []})
     body = {'period': period, 'cluster_id': 'c1', 'cluster_name': 'Testi', 'data_points': n, 'timestamps': [_iso(x) for x in ts],
@@ -431,14 +434,18 @@ def test_runtime_a_ranked_guest_opens_its_view(open_app):
     _no_errors(app)
 
 
-def test_runtime_a_confined_account_sees_its_note_and_no_guest_history(open_app):
+def test_runtime_a_confined_account_sees_its_note_and_no_history_of_the_whole_cluster(open_app):
+    """The server sends a confined account no CPU, memory or guest history of the cluster: no
+    chart, and no note that the snapshots lack a figure, only the note that says why."""
     app = open_app(summary=(200, _summary(scoped=True)))
     page = app.page
     _reports(page)
     assert _settled(page) == 'ok'
-    assert 'part of this cluster' in _notes(page).get('scoped', '')
+    note = _notes(page).get('scoped', '')
+    assert 'part of this cluster' in note and 'no CPU, memory or guest history' in note, note
     charts = page.evaluate('() => Array.from(document.querySelectorAll("[data-cr-chart]")).map(c => c.dataset.crChart)')
-    assert charts == ['cpu', 'memory'], charts
+    assert charts == [], charts
+    assert page.locator('[data-cr-rp-skew]').count() == 0
     _no_errors(app)
 
 
