@@ -84,3 +84,22 @@ def test_the_caller_of_the_route_is_who_the_policy_asks(env, seed, fake):
     r = bob.put(f'{base}/config', json={'snapshots.schedule': '@daily'})
     assert r.status_code == 200, r.data
     assert fake.instance('web1')['config']['snapshots.schedule'] == '@daily'
+
+
+def test_the_audit_line_of_a_config_change_holds_no_secret(env, seed, db):
+    """The trail is read with cluster.view: cloud-init data (a chpasswd), its older user.*
+    spelling and a container's environment are named with *** for their value."""
+    api, _mgr, vmid = env
+    admin = _admin(api, seed)
+    data = '#cloud-config\nchpasswd:\n  list: |\n    root:Sup3rSecret\n'
+    r = admin.put(f'/api/clusters/{CID}/vms/incus1/lxc/{vmid}/config',
+                  json={'cloud-init.user-data': data, 'user.vendor-data': 'vendorS3cret',
+                        'environment.DB_PASS': 'hunter2', 'boot.autostart': 'true'})
+    assert r.status_code == 200, r.data
+    rows = [dict(x) for x in db.conn.execute("SELECT * FROM audit_log WHERE action = 'vm.config_changed'")]
+    assert len(rows) == 1, rows
+    text = ' '.join(str(v) for v in rows[0].values())
+    assert not any(s in text for s in ('Sup3rSecret', 'chpasswd', 'vendorS3cret', 'hunter2')), text
+    for shown in ('cloud-init.user-data=***', 'user.vendor-data=***', 'environment.DB_PASS=***',
+                  'boot.autostart=true'):
+        assert shown in text, (shown, text)

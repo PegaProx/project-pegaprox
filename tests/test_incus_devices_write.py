@@ -172,6 +172,9 @@ def test_a_new_volume_is_made_for_the_guest(mgr, fake):
     assert got['success'], got
     post, put = _writes(fake)
     assert post.method == 'POST' and post.path == '/1.0/storage-pools/local/volumes/custom'
+    # the token of this attach, which alone lets the take-back delete the volume
+    mark = post.json['config'].pop(incus_config.ATTEMPT_KEY)
+    assert len(mark) == 32
     assert post.json == {'name': 'web1-disk1', 'type': 'custom', 'content_type': 'filesystem',
                          'config': {'size': '4096MiB', pol.OWNER_KEY: uid}}
     assert post.query.get('target') == 'incus1' and put.method == 'PUT'
@@ -436,3 +439,107 @@ def test_the_root_disk_of_a_running_vm_grows_at_its_next_start_and_says_so(mgr, 
     # and a running container grows at once as well
     got = mgr.resize_vm_disk('incus1', _vmid(mgr, 'web1'), 'lxc', 'rootfs', '8G', caller=ADMIN)
     assert got['success'] and got['message'] == 'Disk root resized to 8G', got
+
+
+# -- what a removed local device uncovers, and the volume of an attach (review of #542) ---------
+
+PROFILE_ROOT = {'path': '/', 'pool': 'local', 'type': 'disk'}
+PROFILE_NIC = {'name': 'eth0', 'network': 'incusbr0', 'type': 'nic'}
+
+
+def test_a_removed_disk_that_uncovers_a_host_disk_of_a_profile_is_an_admins(mgr, fake):
+    """web1's own volume shadows a host disk the profile gives under the same name: removing
+    the volume hands out the host disk, which a non-admin does not add."""
+    fake.add_profile('default', devices={'root': PROFILE_ROOT, 'eth0': PROFILE_NIC,
+                                         'data': {'type': 'disk', 'source': '/srv/secret', 'path': '/data'}})
+    vmid = _vmid(mgr, 'web1')
+    fake.clear_calls()
+    for caller in (USER, CONFINED):
+        got = mgr.remove_disk('incus1', vmid, 'lxc', 'data', caller=caller)
+        assert (got['success'], got['code']) == (False, pol.DEVICE_REFUSED), got
+        assert 'disk of the host' in got['error']
+    assert _writes(fake) == [] and 'data' in _devices(fake, 'web1')
+    got = mgr.remove_disk('incus1', vmid, 'lxc', 'data', caller=ADMIN)
+    assert got['success'], got
+    assert 'data' not in _devices(fake, 'web1')
+
+
+def test_a_removed_disk_that_uncovers_nothing_needs_no_admin(mgr, fake):
+    vmid = _vmid(mgr, 'web1')
+    got = mgr.remove_disk('incus1', vmid, 'lxc', 'data', caller=USER)
+    assert got['success'], got
+
+
+def test_the_profiles_not_read_leave_a_removal_unchecked_and_unsent(mgr, fake):
+    vmid = _vmid(mgr, 'web1')
+    fake.fail('/1.0/profiles/default', status=500, times=None)
+    fake.clear_calls()
+    got = mgr.remove_disk('incus1', vmid, 'lxc', 'data', caller=USER)
+    assert got['success'] is False and 'Could not check the write' in got['error'], got
+    assert _writes(fake) == [] and 'data' in _devices(fake, 'web1')
+
+
+def test_a_removed_nic_that_uncovers_one_of_a_profile_on_the_same_network_is_refused(mgr, fake):
+    """The profile's eth0 is on incusbr0, web1 moved it to incusbr1 and has eth1 on incusbr0:
+    removing the local eth0 brings the profile's back, the second NIC on incusbr0."""
+    devs = _devices(fake, 'web1')
+    devs['eth0'] = {'type': 'nic', 'network': 'incusbr1', 'name': 'eth0'}
+    devs['eth1'] = {'type': 'nic', 'network': 'incusbr0', 'name': 'eth1'}
+    vmid = _vmid(mgr, 'web1')
+    fake.clear_calls()
+    got = mgr.remove_network('incus1', vmid, 'lxc', 'eth0', caller=ADMIN)
+    assert (got['success'], got['http_status'], got['code']) == (False, 400, pol.NIC_TWICE), got
+    assert 'eth0 and eth1' in got['error'] and _writes(fake) == []
+    # without eth1 on it the profile's NIC comes back alone
+    del devs['eth1']
+    assert mgr.remove_network('incus1', vmid, 'lxc', 'eth0', caller=USER)['success']
+
+
+def test_a_volume_of_the_guest_whose_refusal_was_lost_is_not_taken_back(mgr, fake, monkeypatch):
+    """An unused volume of the guest's own from before has the name: Incus refuses the create
+    with 409 and that answer is lost. The take-back finds a volume the guest owns and nobody
+    uses, but not one this attach made: it stays."""
+    from pegaprox.core.incus_client import IncusError
+    vmid = _vmid(mgr, 'web1')
+    uid = fake.instance('web1')['config']['volatile.uuid']
+    fake.add_volume('local', 'web1-disk1', config={'size': '1GiB', pol.OWNER_KEY: uid}, location='incus1')
+    client = mgr._client
+    real = client.post
+
+    def post(path, body=None, **kw):
+        if path.endswith('/volumes/custom'):
+            with pytest.raises(IncusError):
+                real(path, body, **kw)
+            raise IncusError('The connection to Incus broke', code='INCUS_UNREACHABLE')
+        return real(path, body, **kw)
+    monkeypatch.setattr(client, 'post', post)
+    got = mgr.add_disk('incus1', vmid, 'lxc', {'storage': 'local', 'size': 4}, caller=USER)
+    assert got['success'] is False and 'stays' in got['error'], got
+    assert _volume(fake, 'web1-disk1') is not None
+    assert [c for c in fake.calls if c.method == 'DELETE'] == []
+
+
+def test_a_new_volume_whose_attach_fails_as_a_task_is_taken_back_then(mgr, fake, monkeypatch):
+    """The attach outlived CONFIG_WAIT and went on as a task; it failed after the answer."""
+    monkeypatch.setattr(incus_config, 'CONFIG_WAIT', 0.3)
+    vmid = _vmid(mgr, 'web1')
+    fake.plan_operation(hold=True)
+    got = mgr.add_disk('incus1', vmid, 'lxc', {'storage': 'local', 'size': 4}, caller=USER)
+    assert got['success'] and got['task'] and 'still applying' in got['message'], got
+    assert _volume(fake, 'web1-disk1') is not None
+    fake.finish_operation(got['task'], outcome='failure', err='Failed to add device "disk1": told to fail')
+    from _incus_env import wait_for
+    assert wait_for(lambda: _volume(fake, 'web1-disk1') is None), 'the volume of the failed attach is gone'
+    assert 'disk1' not in _devices(fake, 'web1')
+
+
+def test_a_new_volume_whose_attach_lands_as_a_task_stays(mgr, fake, monkeypatch):
+    monkeypatch.setattr(incus_config, 'CONFIG_WAIT', 0.3)
+    vmid = _vmid(mgr, 'web1')
+    fake.plan_operation(hold=True)
+    got = mgr.add_disk('incus1', vmid, 'lxc', {'storage': 'local', 'size': 4}, caller=USER)
+    assert got['success'] and got['task'], got
+    fake.finish_operation(got['task'])
+    from _incus_env import wait_for
+    assert wait_for(lambda: not mgr.task_running(got['task']))
+    assert _volume(fake, 'web1-disk1') is not None and 'disk1' in _devices(fake, 'web1')

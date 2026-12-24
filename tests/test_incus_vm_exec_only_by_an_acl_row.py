@@ -64,3 +64,21 @@ def test_the_shell_toggle_is_offered_by_the_same_rule(api, accounts):
     assert 'vm.exec' not in rolly.get(_route(INCUS, VMID)).get_json()['permissions']
     listed = api.as_user(accounts['listed'])
     assert listed.get(_route(INCUS)).get_json()['guests'].get(str(VMID + 1), []).count('vm.exec') == 1
+
+
+def test_a_row_naming_the_account_opens_it_when_the_groups_are_not_read(seed, monkeypatch):
+    """A row that names the account and a directory group: the account's own name decides
+    without its groups, as user_can_access_vm and vm_grant_carries have it. A row that names
+    only the group stays closed while the groups cannot be read."""
+    named = seed.user('named', role='viewer')
+    grouped = seed.user('grouped', role='viewer', directory_groups=['Team-Ops'])
+    rights = ['vm.view', 'vm.console', 'vm.exec']
+    seed.vm_acl(INCUS, VMID + 3, ['named'], inherit_role=False, permissions=rights, groups=['Team-Ops'])
+    seed.vm_acl(INCUS, VMID + 4, [], inherit_role=False, permissions=rights, groups=['Team-Ops'])
+    rbac.invalidate_vm_acls_cache()
+
+    def unread(*a, **kw):
+        raise RuntimeError('the directory groups did not load')
+    monkeypatch.setattr(rbac, 'acl_group_keys', unread)
+    assert may_exec(named, INCUS, VMID + 3, 'lxc')
+    assert not may_exec(grouped, INCUS, VMID + 4, 'lxc')

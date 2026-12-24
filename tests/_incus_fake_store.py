@@ -544,8 +544,12 @@ class StoreMixin:
 
     def _volume_used_by(self, vol):
         out = []
+        local = vol.get('location') not in (None, '', 'none')
         for inst in self.instances.values():
             if self._volume_project(inst['project']) != vol['project']:
+                continue
+            if local and inst['location'] != vol['location']:
+                # a volume of a pool of its own per member is one of that member's guests
                 continue
             _, devs = self._expanded(inst)
             if any(d.get('type') == 'disk' and d.get('pool') == vol['_pool'] and d.get('source') == vol['name']
@@ -748,7 +752,8 @@ class StoreMixin:
             return self._apply_fault(handler, fault)
         if rec['bytes'] > self.iso_max:
             return handler._write(*_error(500, 'Quota exceeded'))
-        loc = self._volume_location(pool_name)
+        # the member of ?target, as _volume_post: Incus forwards the import there
+        loc = self._volume_location(pool_name, call.query.get('target'))
         size = rec['bytes']
 
         def created():

@@ -1447,7 +1447,7 @@ class IncusFake(StoreMixin, WsMixin):
                     problem = self._update_problem(inst, new)
                     if problem:
                         raise _Reply(*problem)
-                    _defer_root_quota(inst, new)
+                    _defer_root_quota(inst, new, self._root_total(inst))
                     _apply(inst, new)
                 self.lifecycle('instance-updated', _inst_url(inst), inst['project'], inst['name'],
                                caller_fp=call.fingerprint, location=inst['location'])
@@ -1461,7 +1461,7 @@ class IncusFake(StoreMixin, WsMixin):
                     problem = self._update_problem(inst, new)
                     if problem:
                         raise ValueError(problem[1])
-                    _defer_root_quota(inst, new)
+                    _defer_root_quota(inst, new, self._root_total(inst))
                     _apply(inst, new)
                 self.lifecycle('instance-updated', _inst_url(inst), inst['project'], inst['name'],
                                caller_fp=call.fingerprint, location=inst['location'])
@@ -2008,16 +2008,24 @@ class IncusFake(StoreMixin, WsMixin):
     def _elapsed(self, inst):
         return max(0.0, self.now() - inst['_t0'])
 
+    def _root_total(self, inst):
+        """The capacity of the root disk the guest has: the size of its root device, the one
+        it had before while a new one waits for the next start (lab: it kept 10 GiB)."""
+        if '_root_applied' in inst and any(k.startswith('volatile.') and k.endswith('.apply_quota')
+                                           for k in inst['config']):
+            return inst['_root_applied']
+        root = next((d for d in self._expanded(inst)[1].values() if d.get('type') == 'disk' and d.get('path') == '/'),
+                    {})
+        return _bytes(root.get('size')) or 10 * GIB
+
     def _state(self, inst):
         load = inst['_load']
         running = inst['status'] in ('Running', 'Frozen')
         t = self._elapsed(inst)
         cfg, _ = self._expanded(inst)
         mem_total = _bytes(cfg.get('limits.memory')) or GIB
-        root = next((d for d in self._expanded(inst)[1].values() if d.get('type') == 'disk' and d.get('path') == '/'),
-                    {})
         st = {'status': inst['status'], 'status_code': inst['status_code'],
-              'disk': {'root': {'usage': int(load['disk']), 'total': _bytes(root.get('size')) or 10 * GIB}},
+              'disk': {'root': {'usage': int(load['disk']), 'total': self._root_total(inst)}},
               'memory': {'usage': int(load['memory']) if running else 0,
                          'usage_peak': int(load['memory'] * 1.2) if running else 0,
                          'total': mem_total, 'swap_usage': 0, 'swap_usage_peak': 0},
@@ -2205,6 +2213,7 @@ def _set_status(inst, status, now):
         # a size that waited for the start is applied now
         for k in [k for k in inst['config'] if k.startswith('volatile.') and k.endswith('.apply_quota')]:
             del inst['config'][k]
+        inst.pop('_root_applied', None)
     inst['status'] = status
     inst['status_code'] = STATUS_CODES.get(status, 0)
     inst['config']['volatile.last_state.power'] = 'STOPPED' if status == 'Stopped' else 'RUNNING'
@@ -2231,15 +2240,17 @@ def _replaced(inst, body):
             'ephemeral': bool(body.get('ephemeral')), 'architecture': body.get('architecture') or inst['architecture']}
 
 
-def _defer_root_quota(inst, new):
+def _defer_root_quota(inst, new, applied):
     """device disk Update: the root disk of a running VM is in use, so its new size waits for
-    the next start in volatile.<device>.apply_quota (lab, Incus 7.0.2)."""
+    the next start in volatile.<device>.apply_quota (lab, Incus 7.0.2); until then the guest
+    has `applied`, the capacity it had."""
     if inst['type'] != 'virtual-machine' or inst['status'] not in ('Running', 'Frozen'):
         return
     for k, d in new['devices'].items():
         old = inst['devices'].get(k) or {}
         if d.get('type') == 'disk' and d.get('path') == '/' and d.get('size') and d.get('size') != old.get('size'):
             new['config'][f'volatile.{k}.apply_quota'] = 'true'
+            inst.setdefault('_root_applied', applied)
 
 
 def _apply(inst, new):

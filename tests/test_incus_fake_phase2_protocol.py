@@ -764,6 +764,32 @@ def test_an_iso_import_reads_the_whole_body_then_answers_202(lab, ident):
     assert rec['complete'] and rec['bytes'] == len(data) and rec['sha256'] == hashlib.sha256(data).hexdigest()
 
 
+def test_an_iso_import_lands_on_the_member_of_its_target(lab, ident):
+    """Incus forwards an import with ?target= to that member, which makes the volume of its
+    pool there (and runs the operation)."""
+    fake, c = lab
+    st, _, out = _raw(fake, ident, 'POST', VOLS + '?target=incus-2', b'i' * 4096,
+                      {'Content-Type': 'application/octet-stream', 'X-Incus-type': 'iso', 'X-Incus-name': 't.iso'})
+    assert st == 202 and json.loads(out)['metadata']['location'] == 'incus-2'
+    assert fake.settle()
+    assert c.get(VOLS + '/t.iso', target='incus-2')['location'] == 'incus-2'
+    assert _err(lambda: c.get(VOLS + '/t.iso', target='incus-1'))[0] == 404
+
+
+def test_a_volume_of_a_member_is_used_by_the_guests_of_that_member(lab):
+    """local is a pool of its own per member: data on incus-1 and data on incus-2 are two
+    volumes, and web1 (incus-1) uses the one of incus-1 only."""
+    fake, c = lab
+    for m in ('incus-1', 'incus-2'):
+        c.post(VOLS, {'name': 'data'}, target=m)
+    c.patch(instance_path('web1'), {'devices': {'d': {'type': 'disk', 'pool': 'local', 'source': 'data',
+                                                      'path': '/m'}}})
+    assert c.get(VOLS + '/data', target='incus-1')['used_by'] == ['/1.0/instances/web1']
+    assert c.get(VOLS + '/data', target='incus-2')['used_by'] == []
+    c.delete(VOLS + '/data', target='incus-2')
+    assert _err(lambda: c.delete(VOLS + '/data', target='incus-1')) == (400, 'The storage volume is still in use')
+
+
 def test_an_iso_without_name_is_refused_before_the_body_and_a_cut_one_leaves_nothing(lab, ident):
     fake, c = lab
     st, _, out = _raw(fake, ident, 'POST', VOLS, b'x' * 4096, {'Content-Type': 'application/octet-stream',
@@ -1148,15 +1174,29 @@ def test_a_new_root_size_of_a_running_vm_waits_for_its_start(lab):
     """The lab VM kept 10 GiB after its root grew to 12 GiB, with volatile.root.apply_quota,
     and had 12 GiB after the next start."""
     fake, c = lab
+    gib = 1 << 30
+
+    def capacity(name):
+        return c.get(instance_path(name, 'state'))['disk']['root']['total']
     root = {'type': 'disk', 'pool': 'local', 'path': '/'}
+    c.patch(instance_path('vm1'), {'devices': {'root': dict(root, size='10GiB')}})
+    _done(c, c.put(instance_path('vm1', 'state'), {'action': 'stop', 'force': True}))
+    _done(c, c.put(instance_path('vm1', 'state'), {'action': 'start'}))
+    assert capacity('vm1') == 10 * gib
     c.patch(instance_path('vm1'), {'devices': {'root': dict(root, size='12GiB')}})
     assert c.get(instance_path('vm1'))['config']['volatile.root.apply_quota'] == 'true'
+    # what the guest has until its next start; a second growth meanwhile does not change it
+    assert capacity('vm1') == 10 * gib
+    c.patch(instance_path('vm1'), {'devices': {'root': dict(root, size='14GiB')}})
+    assert capacity('vm1') == 10 * gib
     _done(c, c.put(instance_path('vm1', 'state'), {'action': 'stop', 'force': True}))
     _done(c, c.put(instance_path('vm1', 'state'), {'action': 'start'}))
     assert 'volatile.root.apply_quota' not in c.get(instance_path('vm1'))['config']
+    assert capacity('vm1') == 14 * gib
     # a container takes it at once
     c.patch(instance_path('web1'), {'devices': {'root': dict(root, size='12GiB')}})
     assert 'volatile.root.apply_quota' not in c.get(instance_path('web1'))['config']
+    assert capacity('web1') == 12 * gib
 
 
 def test_a_block_volume_of_a_running_vm_takes_no_new_size(lab):

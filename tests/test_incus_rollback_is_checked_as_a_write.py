@@ -78,3 +78,39 @@ def test_a_snapshot_of_what_the_caller_may_set_rolls_back(mgr, fake):
     got = mgr.rollback_snapshot('incus1', vmid, 'lxc', 'old', caller=USER)
     assert got['success'], got
     assert len(_puts(fake)) == 1
+
+
+def test_a_guest_changed_after_it_was_read_is_not_restored(mgr, fake, monkeypatch):
+    """The restore goes with If-Match of the guest as it was read and checked: one changed
+    before the PUT arrives is a 409 INCUS_CHANGED, and the snapshot is not put back."""
+    vmid = _vmid(mgr, 'web1')
+    fake.instance('web1')['config']['user.mark'] = 'then'
+    _snapshot(fake, 'old')
+    fake.instance('web1')['config']['user.mark'] = 'now'
+    client = mgr._client
+    real = client.put
+
+    def put(path, body=None, **kw):
+        if isinstance(body, dict) and body.get('restore'):
+            fake.instance('web1')['config']['user.mark'] = 'meanwhile'
+        return real(path, body, **kw)
+    monkeypatch.setattr(client, 'put', put)
+    got = mgr.rollback_snapshot('incus1', vmid, 'lxc', 'old', caller=USER)
+    assert (got['success'], got['http_status'], got['code']) == (False, 409, 'INCUS_CHANGED'), got
+    assert fake.instance('web1')['config']['user.mark'] == 'meanwhile'
+
+
+def test_a_snapshot_without_a_local_disk_that_hides_a_host_disk_of_a_profile_is_refused(mgr, fake):
+    """The snapshot was taken before web1's own volume shadowed a host disk of its profile: the
+    restore drops the volume, and the host disk of the profile is what the guest gets."""
+    fake.add_profile('default', devices={'root': {'path': '/', 'pool': 'local', 'type': 'disk'},
+                                         'eth0': {'name': 'eth0', 'network': 'incusbr0', 'type': 'nic'},
+                                         'data': {'type': 'disk', 'source': '/srv/secret', 'path': '/data'}})
+    vmid = _vmid(mgr, 'web1')
+    snap = _snapshot(fake, 'before')
+    snap['devices'].pop('data', None)
+    fake.clear_calls()
+    got = mgr.rollback_snapshot('incus1', vmid, 'lxc', 'before', caller=USER)
+    assert (got['success'], got['code']) == (False, pol.DEVICE_REFUSED), got
+    assert 'disk of the host' in got['error'] and _puts(fake) == []
+    assert mgr.rollback_snapshot('incus1', vmid, 'lxc', 'before', caller=ADMIN)['success']

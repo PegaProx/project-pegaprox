@@ -241,23 +241,42 @@ def test_what_the_manager_refuses_goes_out_with_its_status_and_code(env, seed, m
     assert r.status_code == 403 and r.get_json()['code'] == 'INCUS_NO_CALLER'
 
 
-def test_a_method_the_manager_has_not_is_not_on_incus(env, seed, fake):
-    """Nothing is stubbed: the manager of this phase has none of these yet. Each answers 400
-    NOT_ON_INCUS and nothing of the PVE code behind the arm runs (it would end in a 500)."""
+def test_a_method_the_manager_has_not_is_not_on_incus(env, seed, fake, monkeypatch):
+    """Each method taken from the manager (incus_method takes what is not callable for one it
+    has not; the manager of phase 2 has them all, and a skip of those it has left nothing
+    asked). Each route answers 400 NOT_ON_INCUS and nothing of the PVE code behind the arm
+    runs (it would end in a 500)."""
     api, mgr, ids = env
     admin = _admin(api, seed)
+    for name in {w[3] for w in WRITES} | {r[1] for r in READS}:
+        monkeypatch.setattr(mgr, name, None, raising=False)
     fake.clear_calls()
     for method, path, body, name, _perm in WRITES:
-        if hasattr(mgr, name):
-            continue
         r = _hit(admin, method, path.format(**ids), body)
         assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS', (name, r.status_code, r.data)
     for path, name in READS:
-        if hasattr(mgr, name):
-            continue
         r = admin.get(f'/api/clusters/{CID}{path.format(**ids)}')
         assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS', (name, r.status_code, r.data)
     assert [c for c in fake.calls if c.method != 'GET'] == []
+
+
+def test_the_template_download_hands_on_the_image_type_of_the_row(env, seed, monkeypatch):
+    """An alias the remote has as a container and a VM image (debian/13): the row of the
+    template list carries image_type, and the pull is of that one. Without it the manager
+    takes the type the catalogue lists the alias as."""
+    api, mgr, _ids = env
+    admin = _admin(api, seed)
+    for itype in ('virtual-machine', 'container', None):
+        rec = _stub(monkeypatch, mgr, 'download_template')
+        body = {'template': 'debian/13', 'node': 'incus1'}
+        if itype:
+            body['image_type'] = itype
+        r = _hit(admin, 'post', '/templates/download', body)
+        assert r.status_code == 200, (itype, r.data)
+        assert rec.calls[0][1].get('itype') == itype, (itype, rec.calls[0])
+    rec = _stub(monkeypatch, mgr, 'download_template')
+    r = _hit(admin, 'post', '/templates/download', {'template': 'debian/13', 'image_type': 'qemu'})
+    assert r.status_code == 400 and r.get_json()['code'] == 'INCUS_BAD_TYPE' and rec.calls == [], r.data
 
 
 @pytest.mark.parametrize('path,name', READS, ids=[r[1] for r in READS])
