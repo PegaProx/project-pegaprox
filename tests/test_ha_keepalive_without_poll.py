@@ -15,13 +15,29 @@ from test_ha_lease_link import _call, _Member, kept, member  # noqa: F401 - fixt
 
 @pytest.fixture
 def no_poll(monkeypatch):
-    """select as Windows has it: no poll, no POLL* flags, and gevent keeps no original of it."""
+    """select as Windows has it: no poll, no POLL* flags, and gevent keeps no original of it.
+    Windows' select() takes any descriptor. Linux's refuses one above 1023, and a worker that
+    has run a few hundred HA tests before this one hands out sockets numbered 1200: there the
+    answer comes from poll, as Windows' select would give it."""
     from gevent import monkey
     real = monkey.get_original
+    real_select, real_poll = real('select', 'select'), real('select', 'poll')
+    wanted = select.POLLIN | select.POLLPRI | select.POLLHUP | select.POLLERR
+
+    def select_without_a_ceiling(rlist, wlist, xlist, timeout=None):
+        if not wlist and not xlist and any(s.fileno() >= 1024 for s in rlist):
+            p = real_poll()
+            for s in rlist:
+                p.register(s, wanted)
+            ready = {fd for fd, _ev in p.poll(None if timeout is None else timeout * 1000)}
+            return [s for s in rlist if s.fileno() in ready], [], []
+        return real_select(rlist, wlist, xlist, timeout)
 
     def get_original(mod, name):
         if mod == 'select' and name == 'poll':
             raise AttributeError("module 'select' has no attribute 'poll'")
+        if mod == 'select' and name == 'select':
+            return select_without_a_ceiling
         return real(mod, name)
     monkeypatch.setattr(monkey, 'get_original', get_original)
     for name in ('poll', 'POLLIN', 'POLLPRI'):
