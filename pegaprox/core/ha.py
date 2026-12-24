@@ -12717,13 +12717,20 @@ def forced_onboot_pass():
         except Exception as e:
             logging.info(f"[HA] could not read the guests of cluster {cid}: {e}")
             found = {}
+        # MK Dec 2026 - an Incus manager writes for a caller only, none is a 403 every pass.
+        # The VMs were named by an admin and the lead forced by one, and onboot (boot.autostart)
+        # is all this writes: it goes as an admin, like the tasks of the scheduler
+        kw = {}
+        if getattr(mgr, 'cluster_type', None) == 'incus':
+            from pegaprox.core.incus_policy import ADMIN as INCUS_ADMIN, Caller as IncusCaller
+            kw['caller'] = IncusCaller(INCUS_ADMIN, 'ha', cid)
         for vmid in vmids:
             r = found.get(str(vmid))
             ok = False
             if r is not None and r.get('node'):
                 try:
                     ok = bool((mgr.update_vm_config(r['node'], int(vmid), r.get('type') or 'qemu',
-                                                    {'onboot': 0}) or {}).get('success'))
+                                                    {'onboot': 0}, **kw) or {}).get('success'))
                 except Exception as e:
                     logging.warning(f"[HA] could not switch autostart off for {cid}/{vmid}: {e}")
             if ok:

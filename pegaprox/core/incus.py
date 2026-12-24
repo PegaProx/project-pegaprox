@@ -9,7 +9,8 @@ file: IncusCore holds the connection, the loop and the cache. What reads and act
 members, instances, operations and metrics comes in as mixins (incus_nodes, incus_guests,
 incus_tasks, incus_metrics) put in front of IncusCore in the bases of IncusManager; they
 implement the refresh steps (_refresh_<step> for each of REFRESH_STEPS) and answer the
-read methods from the cache. Until they do, those answer empty.
+read methods from the cache. Until they do, those answer empty. Phase 2 adds the writes,
+images, snapshots, storage, networks, the console and the events the same way.
 
 Nothing that acts is defined here before it works. The scheduler and others ask hasattr()
 whether a manager can start or back up a guest, and a stub would turn their honest refusal
@@ -27,9 +28,19 @@ from pegaprox.core import ha
 from pegaprox.core import incus_identity
 from pegaprox.core import incus_metrics
 from pegaprox.core import incus_routes
+from pegaprox.core.incus_catalog import IncusCatalogMixin
+from pegaprox.core.incus_config import IncusConfigMixin
+from pegaprox.core.incus_console import IncusConsoleMixin
+from pegaprox.core.incus_events import IncusEventsMixin
 from pegaprox.core.incus_guests import IncusGuestsMixin
+from pegaprox.core.incus_images import IncusImagesMixin
+from pegaprox.core.incus_lifecycle import IncusLifecycleMixin
 from pegaprox.core.incus_metrics import IncusMetricsMixin
+from pegaprox.core.incus_network import IncusNetworkMixin
 from pegaprox.core.incus_nodes import IncusNodesMixin
+from pegaprox.core.incus_schedule import IncusScheduleMixin
+from pegaprox.core.incus_snapshots import IncusSnapshotsMixin
+from pegaprox.core.incus_storage import IncusStorageMixin
 from pegaprox.core.incus_tasks import IncusTasksMixin
 from pegaprox.core.incus_client import (
     DEFAULT_PORT, IncusCertChanged, IncusClient, IncusError, cert_fingerprint, parse_address, scrub,
@@ -50,6 +61,7 @@ FAN_OUT_DEADLINE = 90.0         # a step that asks every member gives up after t
 STEP_DUTY = 4                   # a paced step runs at most every STEP_DUTY times what it took last
 STALE_INTERVALS = 3             # a list not read for this many of its intervals is not shown as live
 STALE_MIN = 30.0
+REFRESH_NOW_WAIT = 10.0         # what refresh_now waits for a pass of the loop to end
 
 
 def _check_interval(config):
@@ -103,9 +115,9 @@ class IncusCore:
 
     # (step, seconds between two runs), in this order: _refresh_<step>(client) of a mixin,
     # members before instances, the metrics after them (plan 1.5), the operations after the
-    # instances they name
+    # instances they name. MK Dec 2026 - phase 2: the local images (incus_images)
     REFRESH_STEPS = (('members', 8), ('instances', 8), ('metrics', 15), ('member_state', 30),
-                     ('resources', 60), ('storage', 60), ('operations', 8))
+                     ('resources', 60), ('storage', 60), ('images', 60), ('operations', 8))
     # the steps whose answer grows with the cluster and is parsed in one piece on the hub
     PACED_STEPS = ('instances',)
 
@@ -203,6 +215,7 @@ class IncusCore:
             'projects': [],
             'pools': [],
             'networks': [],
+            'images': [],           # the local images, see incus_images
             'metrics': {},          # (project, name) -> incus_metrics.Sample
             'metrics_at': {},       # (project, name) -> time.monotonic() of that sample
         }
@@ -378,11 +391,15 @@ class IncusCore:
         self.stop_event.clear()
         self.thread = threading.Thread(target=self._run_loop, daemon=True, name=f'incus-{self.id}')
         self.thread.start()
+        # MK Dec 2026 - phase 2: the events listener, when a mixin has one (incus_events)
+        self._run_hook('_start_events')
         self.logger.info('Incus manager started')
 
     def stop(self):
         self.running = False
         self.stop_event.set()
+        # the listener goes before the connection it was opened with
+        self._run_hook('_stop_events')
         self.disconnect()
         t = self.thread
         if t is not None and t is not threading.current_thread() and t.is_alive():
@@ -393,6 +410,17 @@ class IncusCore:
         if left:
             left()
         self.logger.info('Incus manager stopped')
+
+    def _run_hook(self, name):
+        """Call the hook `name` of a mixin, if one defines it. One that raises is logged and
+        holds up neither the start nor the stop: polling stays the truth."""
+        fn = getattr(self, name, None)
+        if fn is None:
+            return
+        try:
+            fn()
+        except Exception as e:
+            self.logger.error(f'{name} failed: {scrub(f"{type(e).__name__}: {e}")[:300]}')
 
     def _run_loop(self):
         # the add and re-configure routes connect before they start us; that client stays
@@ -429,11 +457,32 @@ class IncusCore:
         finally:
             self._refresh_lock.release()
 
-    def _refresh(self, client, force):
+    def refresh_now(self, *steps, wait=REFRESH_NOW_WAIT):
+        """Read these steps again before the answer of a write that changed them goes out.
+        MK Dec 2026 - the page reads the pool list right after the 201 of a create, and the
+        lab showed it the list of before (or the pool Errored, as Incus has it while it
+        creates) until the next pass. Only these steps run, and a failure of theirs does
+        not count against the connection. False when no pass could run within `wait`
+        seconds: then the loop reads them at its next pass."""
+        self.invalidate(*steps)
+        client = self._client
+        if client is None or self.stop_event.is_set():
+            return False
+        if not self._refresh_lock.acquire(timeout=wait):
+            return False
+        try:
+            # once more under the lock: a pass that held it read these before the write and
+            # marked them fresh as it ended
+            self.invalidate(*steps)
+            return self._refresh(client, False, only=steps)
+        finally:
+            self._refresh_lock.release()
+
+    def _refresh(self, client, force, only=None):
         ran, last_error, done = 0, None, []
         for step, every in self.REFRESH_STEPS:
             fn = getattr(self, f'_refresh_{step}', None)
-            if fn is None:
+            if fn is None or (only is not None and step not in only):
                 continue
             seen = self._refreshed.get(step)
             if not force and seen is not None and time.monotonic() - seen < self.step_interval(step, every):
@@ -461,7 +510,7 @@ class IncusCore:
                 self._compose(done)
             except Exception as e:
                 self.logger.error(f'Building the rows failed: {scrub(f"{type(e).__name__}: {e}")[:300]}')
-        elif last_error is not None:
+        elif last_error is not None and only is None:
             self._consecutive_failures += 1
             if self._consecutive_failures > FAILURES_BEFORE_OFFLINE:
                 self._lost(last_error)
@@ -644,6 +693,11 @@ def _worse(problem, e):
     return problem
 
 
-class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetricsMixin, IncusCore):
+class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetricsMixin,
+                   IncusConfigMixin, IncusLifecycleMixin, IncusImagesMixin, IncusCatalogMixin,
+                   IncusSnapshotsMixin, IncusStorageMixin, IncusNetworkMixin, IncusConsoleMixin,
+                   IncusEventsMixin, IncusScheduleMixin, IncusCore):
     """The manager of an Incus cluster. The mixins of the read path and the operations go
-    in front of IncusCore here, as they come."""
+    in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2 come in
+    empty and get a method once it works; no two of them define the same name, so none
+    hides another (tests/test_incus_phase2_skeleton.py)."""

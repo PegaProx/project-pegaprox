@@ -4,14 +4,101 @@ the add route stores it, and a manager built from the stored row as a start buil
     ident = trusted_identity(fake)
     store(db, 'inc0a1b2', fake, ident)
     mgr = manager_from_db(db, 'inc0a1b2')     # build_manager, as app._start_managers does
+
+    with lab_fake() as fake:                  # the lab of 22.12.2026, see seed_lab
+        ...
 """
 import time
 
 import gevent
 
+from _incus_fake import GIB, IncusFake
 from pegaprox.core import incus_identity as idn
 from pegaprox.core.managers import build_manager
 from pegaprox.models.tasks import PegaProxConfig
+
+# the fingerprints the lab's local images have (incus image list, 23.12.2026)
+LAB_IMAGES = {
+    'debian/13': ('container', '7b10b4f2124a45e9e7095af5a0b7e39b04ac47bac30d337e1f413237005bb2dc', 105624224,
+                  {'architecture': 'amd64', 'description': 'Debian trixie amd64 (20261218_05:24)', 'os': 'Debian',
+                   'release': 'trixie', 'serial': '20261218_05:24', 'type': 'squashfs', 'variant': 'default'}),
+    'alpine/3.22': ('virtual-machine', '91d756cadf7b6cdc88913f8d8792496a901e2f69e01890546414a9c807eae260', 71697272,
+                    {'architecture': 'amd64', 'description': 'Alpine 3.22 amd64 (20261218_13:00)', 'os': 'Alpine',
+                     'release': '3.22', 'requirements.secureboot': 'false', 'serial': '20261218_13:00',
+                     'type': 'disk-kvm.img', 'variant': 'default'}),
+    'alpine-3.22': ('container', '6007fb953443545cc3fa4504b06ac0836a1c74e7a96590da6a061704ed859a48', 3507064,
+                    {'architecture': 'amd64', 'description': 'Alpine 3.22 amd64 (20261218_13:00)', 'os': 'Alpine',
+                     'release': '3.22', 'requirements.secureboot': 'false', 'serial': '20261218_13:00',
+                     'type': 'squashfs', 'variant': 'default'}),
+}
+LAB_REMOTE = 'https://images.linuxcontainers.org'
+
+
+def seed_lab(fake, incus3='Offline'):
+    """The Incus lab of the phase 2 probes in a fake made with server_name
+    'incus-1': members incus-1, incus-2 and incus-3 (no internet; status `incus3`, offline
+    by default), projects tenant-a and tenant-b (features.images, profiles and
+    storage.volumes off), the dir pool local, incusbr0 (NAT) and incusbr1, the profiles
+    default and extra-nic, the local images debian/13 (CT), alpine/3.22 (VM) and alpine-3.22
+    (CT), what images.linuxcontainers.org offers, one free 10 GiB disk per member, and the
+    instances web1 in default (incus-1) and in tenant-a (incus-2), vm1 (VM with its agent,
+    incus-2) and alp1 (incus-3, default + extra-nic). Returns the instances by (project, name)."""
+    if fake.server_name != 'incus-1':
+        raise ValueError("seed_lab wants IncusFake(server_name='incus-1')")
+    fake.version = '7.0.2'
+    fake.add_member('incus-2', roles=['database-leader', 'database'])
+    fake.set_member('incus-1', roles=['database'])
+    fake.add_member('incus-3', status=incus3, internet=False)
+    lean = {'features.images': 'false', 'features.profiles': 'false', 'features.storage.volumes': 'false',
+            'features.storage.buckets': 'true', 'features.networks': 'false', 'features.networks.zones': 'false'}
+    fake.add_project('tenant-a', config=dict(lean))
+    fake.add_project('tenant-b', config=dict(lean))
+    fake.pools.pop('local', None)
+    fake.add_pool('local', driver='dir', config={'source': '/var/lib/incus/storage-pools/local'})
+    for m in fake.members.values():
+        m['_pools'] = {'local': (3 * GIB, 22 * GIB)}
+    fake.networks.clear()
+    fake.add_network('eth0', type='physical', managed=False)
+    fake.add_network('incusbr0', config={'ipv4.address': '10.61.0.1/24', 'ipv4.nat': 'true', 'ipv6.address': 'none'})
+    fake.add_network('incusbr1', config={'ipv4.address': '10.62.0.1/24', 'ipv4.nat': 'false', 'ipv6.address': 'none'})
+    fake.add_network('lo', type='loopback', managed=False)
+    fake.add_profile('extra-nic', devices={'eth1': {'name': 'eth1', 'network': 'incusbr1', 'type': 'nic'}},
+                     description='A second NIC on incusbr1')
+    holders = ['incus-1', 'incus-2', 'incus-3']
+    for alias, (itype, fp, size, props) in LAB_IMAGES.items():
+        img = fake.add_image(alias, itype, fingerprint=fp, size=size, properties=props, members=holders,
+                             cached=alias != 'alpine-3.22', auto_update=alias != 'alpine-3.22',
+                             update_source={'alias': alias.replace('-', '/'), 'certificate': '',
+                                            'protocol': 'simplestreams', 'server': LAB_REMOTE, 'image_type': ''})
+        img['profiles'] = ['default']
+    for alias in ('debian/13', 'debian/13/cloud', 'alpine/3.22', 'alpine/3.22/cloud'):
+        for itype in ('container', 'virtual-machine'):
+            fake.add_remote_image(alias, itype, server=LAB_REMOTE, size=(110 if 'debian' in alias else 70) << 20)
+    for name in holders:
+        fake.add_disk(name, 'sdb', size=10 * GIB)
+    deb = {f'image.{k}': v for k, v in LAB_IMAGES['debian/13'][3].items()}
+    alp_vm = {f'image.{k}': v for k, v in LAB_IMAGES['alpine/3.22'][3].items()}
+    alp_ct = {f'image.{k}': v for k, v in LAB_IMAGES['alpine-3.22'][3].items()}
+    out = {}
+    out[('default', 'web1')] = fake.add_instance('web1', location='incus-1', config=dict(
+        deb, **{'limits.memory': '256MiB', 'volatile.base_image': LAB_IMAGES['debian/13'][1]}))
+    out[('tenant-a', 'web1')] = fake.add_instance('web1', project='tenant-a', location='incus-2', config=dict(
+        deb, **{'volatile.base_image': LAB_IMAGES['debian/13'][1]}))
+    out[('default', 'vm1')] = fake.add_instance('vm1', itype='virtual-machine', location='incus-2', agent=True,
+                                                config=dict(alp_vm, **{
+                                                    'limits.memory': '384MiB', 'security.secureboot': 'false',
+                                                    'volatile.base_image': LAB_IMAGES['alpine/3.22'][1]}))
+    out[('default', 'alp1')] = fake.add_instance('alp1', location='incus-3', profiles=('default', 'extra-nic'),
+                                                 config=dict(alp_ct, **{
+                                                     'volatile.base_image': LAB_IMAGES['alpine-3.22'][1]}))
+    return out
+
+
+def lab_fake(incus3='Offline', **kw):
+    """An IncusFake seeded with seed_lab (not started: use it as a context manager)."""
+    fake = IncusFake(server_name='incus-1', version='7.0.2', **kw)
+    seed_lab(fake, incus3=incus3)
+    return fake
 
 
 def trusted_identity(fake, name='pegaprox', restricted=False, projects=()):

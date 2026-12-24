@@ -59,11 +59,13 @@ CALLS = [
     ('stop', (), {}),
 ]
 
-# what acts on a guest or node, or reaches into the PVE REST API: absent until it works
-NOT_YET = ('start_vm', 'stop_vm', 'shutdown_vm', 'restart_vm', 'reboot_vm', 'suspend_vm', 'resume_vm', 'backup_vm',
-           'create_snapshot', 'delete_snapshot', 'rollback_snapshot', 'delete_vm', 'clone_vm', 'create_vm',
+# what acts on a guest or node, or reaches into the PVE REST API: absent until it works (the
+# scheduler's power methods are there since phase 2, tests/test_incus_scheduled_actions.py;
+# update_vm_config too, tests/test_incus_config_write.py; MK Dec 2026 - the create, clone,
+# delete and snapshot methods of phase 2, tests/test_incus_create_guest.py and the others)
+NOT_YET = ('reboot_vm', 'suspend_vm', 'resume_vm', 'backup_vm',
            'migrate_vm', 'migrate_vm_manual', 'enter_maintenance_mode', 'exit_maintenance_mode',
-           'start_node_update', 'get_vnc_ticket', 'update_vm_config', 'node_guests_action',
+           'start_node_update', 'get_vnc_ticket', 'node_guests_action',
            '_api_get', '_api_post', '_api_put', '_api_delete', '_create_session', 'api_port')
 
 
@@ -126,12 +128,18 @@ def test_nothing_acts_before_it_works(mgr):
 
 
 def test_the_scheduler_refuses_its_tasks_for_an_incus_cluster(mgr, monkeypatch):
+    """MK Dec 2026 - phase 2 runs the power tasks (tests/test_incus_scheduled_actions.py); a
+    backup, and a snapshot until the snapshots come, stay refused by name."""
     from pegaprox.background import scheduler
     monkeypatch.setitem(ppglobals.cluster_managers, CID, mgr)
-    for action in scheduler._ACTION_METHODS:
+    for action in ('start', 'stop', 'restart', 'shutdown'):
+        assert scheduler.task_refusal(CID, action) is None, action
+    for action in set(scheduler._ACTION_METHODS) - {'start', 'stop', 'restart', 'shutdown'}:
+        if hasattr(mgr, scheduler._ACTION_METHODS[action]):
+            continue
         why = scheduler.task_refusal(CID, action)
         assert why and 'not supported' in why, action
-    assert scheduler.execute_scheduled_task({'cluster_id': CID, 'action': 'start', 'target_type': 'lxc',
+    assert scheduler.execute_scheduled_task({'cluster_id': CID, 'action': 'backup', 'target_type': 'lxc',
                                              'target_id': '100', 'target_node': 'incus1', 'name': 't'})[0] == 400
 
 

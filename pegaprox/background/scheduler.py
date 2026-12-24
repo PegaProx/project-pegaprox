@@ -459,7 +459,14 @@ def execute_scheduled_task(task):
     try:
         if action == 'snapshot':
             snap_name = f"scheduled_{datetime.now().strftime('%Y%m%d_%H%M')}"
-            result = manager.create_snapshot(target_node, int(target_id), target_type, snap_name, 'Scheduled snapshot', False)
+            # MK Dec 2026 (#542) - an Incus manager writes for a caller only: a task is an admin's
+            # (api/history.py), so it runs as one
+            kw = {}
+            if getattr(manager, 'cluster_type', None) == 'incus':
+                from pegaprox.core.incus_policy import ADMIN, Caller
+                kw['caller'] = Caller(ADMIN, 'scheduler', cluster_id)
+            result = manager.create_snapshot(target_node, int(target_id), target_type, snap_name, 'Scheduled snapshot',
+                                             False, **kw)
         elif action == 'backup':
             # XcpngManager.backup_vm takes what follows the guest type by name
             storage = task.get('backup_storage', 'local')

@@ -53,8 +53,13 @@ from pegaprox.core import federation
 WRITE_METHODS = frozenset(('POST', 'PUT', 'DELETE', 'PATCH'))
 # the console proxies hand out a ticket for a console; they change nothing on the guest.
 # So does the WebMKS ticket of the ESXi REST API (POST .../vm/<id>/console/tickets)
-_CONSOLE_RE = re.compile(r'/(vncproxy|termproxy|spiceproxy|vncwebsocket|vncshell|spiceshell)/?$'
-                         r'|/console/tickets/?$')
+# MK Dec 2026 - and the console and exec of an Incus instance (POST only: a DELETE of the
+# console clears its log). The PVE words count only outside the Incus API: an instance named
+# 'vncproxy' is a name there, and a delete or a config write of it is a write
+_CONSOLE_RE = re.compile(r'^(?!/1\.0/).*/(vncproxy|termproxy|spiceproxy|vncwebsocket|vncshell|spiceshell)/?$'
+                         r'|^(?!/1\.0/).*/console/tickets/?$'
+                         r'|^/1\.0/instances/[^/]+/(?:console|exec)/?$')
+_INCUS_API = '/1.0/'
 _LOGIN_RE = re.compile(r'/access/ticket/?$|/api/session/?$|/rest/com/vmware/cis/session/?$')
 _TOKEN_RE = re.compile(r'/access/users/[^/]+/token/[^/]+/?$')
 # the guest agent's thaw only resumes the guest's I/O; it follows a freeze that needed the lease
@@ -90,7 +95,7 @@ def http_action(method, url):
     if m not in WRITE_METHODS:
         return None, None
     path = urlsplit(url).path if '://' in str(url) else str(url).split('?', 1)[0]
-    if _CONSOLE_RE.search(path):
+    if _CONSOLE_RE.search(path) and (m == 'POST' or not path.startswith(_INCUS_API)):
         kind = 'console'
     elif _LOGIN_RE.search(path):
         kind = 'login'
@@ -110,6 +115,20 @@ def guard_http(method, url, again=False):
         return
     action, kind = http_action(method, url)
     ha.guard(action, kind, again=again)
+
+
+def guard_request(method, url, cluster_id=None, again=False):
+    """What a guarded session asks for a request, for one that goes out on a socket of its
+    own (the Incus upload): the federation lease of `cluster_id` and the HA guard. Call it
+    before the connect and once more (again=True) when the connection is up. Raises
+    ha.GuardRefused or the federation's refusal. MK Dec 2026"""
+    if (method or 'GET').upper() not in WRITE_METHODS:
+        return
+    if _fed_on(cluster_id):
+        action, kind = http_action(method, url)
+        if action:
+            _fed_guard(cluster_id, action, kind)
+    guard_http(method, url, again=again)
 
 
 # the cluster a guarded session is sending to right now, for the check once the

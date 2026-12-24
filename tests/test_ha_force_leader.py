@@ -272,6 +272,42 @@ def test_autostart_goes_off_on_the_vms_of_the_cut_out_members(auto, seed):
     assert any('c1/105' in row['details'] for row in _audit('ha.forced_onboot'))
 
 
+class _IncusGuests(_Guests):
+    """An Incus cluster: its manager writes for a caller of core/incus_policy only and asks
+    the policy about the key, as IncusConfigMixin.update_vm_config does."""
+    cluster_type = 'incus'
+
+    def __init__(self, vms):
+        super().__init__(vms)
+        self.callers = []
+
+    def update_vm_config(self, node, vmid, vm_type, updates, *, caller=None):
+        from pegaprox.core import incus_policy as pol
+        self.callers.append(caller)
+        why = pol.caller_refusal(caller, 'c1') or pol.check_config(caller, {}, {'boot.autostart': 'false'})
+        if why:
+            return why.result()
+        return super().update_vm_config(node, vmid, vm_type, updates)
+
+
+def test_autostart_goes_off_on_an_incus_cluster_too(auto, seed):
+    """No caller would be a 403 at every pass and then 'do it by hand': the pass writes
+    the one key as an admin of that cluster."""
+    from pegaprox.core import incus_policy as pol
+    _lost_majority(auto, seed)
+    assert _force(auto, 'b', 'ac').status_code == 200
+    guests = auto.g.api.set_manager('c1', _IncusGuests([{'vmid': 105, 'node': 'incus1', 'type': 'lxc'}]))
+    with auto.at('b') as ha:
+        st = ha._load()
+        with ha._lock:
+            ha._commit_locked(dict(st, forced=dict(st['forced'], onboot={'c1': [105]})))
+        assert ha.forced_onboot_pass() == ['c1/105']
+    assert guests.changed == [('incus1', 105, 'lxc', {'onboot': 0})]
+    (caller,) = guests.callers
+    assert (caller.kind, caller.cluster_id) == (pol.ADMIN, 'c1') and caller.username == 'ha'
+    assert auto.state('b')['forced']['onboot'] == {}
+
+
 def test_a_cluster_that_does_not_answer_is_tried_again_and_then_said(auto, seed):
     _lost_majority(auto, seed)
     assert _force(auto, 'b', 'ac').status_code == 200

@@ -65,6 +65,10 @@ def register_blueprints(app):
     # MK Dec 2026 - the cetrafs storage plugin, highly experimental (docs/cetrafs.md)
     from pegaprox.api.cetrafs import bp as cetrafs_bp
     from pegaprox.api.host_status import bp as host_status_bp
+    # MK Dec 2026 - Incus phase 2 (#542): pools, networks and the connection check, and the
+    # image catalogue of the remotes; the guest routes stay in vms, storage and nodes
+    from pegaprox.api.incus_infra_api import bp as incus_infra_bp
+    from pegaprox.api.incus_catalog_api import bp as incus_catalog_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -118,6 +122,8 @@ def register_blueprints(app):
     app.register_blueprint(ocfs2_bp)
     app.register_blueprint(cetrafs_bp)
     app.register_blueprint(host_status_bp)
+    app.register_blueprint(incus_infra_bp)
+    app.register_blueprint(incus_catalog_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

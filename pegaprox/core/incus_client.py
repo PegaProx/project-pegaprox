@@ -80,8 +80,29 @@ OP_SUCCESS = 200
 OP_FAILURE = 400
 OP_CANCELLED = 401
 
+# MK Dec 2026 - phase 2: a body that goes out in pieces (the ISO import). Incus reads the
+# whole of it before it answers, so the exchange takes as long as the transfer: its total is
+# what the length takes at UPLOAD_RATE, never less than UPLOAD_TOTAL_MIN nor more than
+# UPLOAD_TOTAL_MAX. UPLOAD_IDLE bounds one piece on the wire
+UPLOAD_PIECE = 1 << 20
+UPLOAD_RATE = 2 << 20
+UPLOAD_TOTAL_MIN = 300.0
+UPLOAD_TOTAL_MAX = 6 * 3600.0
+UPLOAD_IDLE = 60.0
+# the upgrade of a websocket (console, exec, events): connect, TLS and the 101 in this long
+WS_OPEN_TIMEOUT = 5.0
+_EVENT_TYPES = frozenset(('lifecycle', 'operation', 'logging', 'network-acl'))
+
 # \Z, not $: $ also matches before a trailing newline (utils/sanitization.py)
 PROJECT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z')
+# MK Dec 2026 - pools, volumes, profiles and snapshots; a network names a host interface as
+# well, and Linux allows 15 characters there. Image aliases hold '/', they go in bodies only
+NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z')
+NETWORK_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z')
+ALIAS_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z')
+_FINGERPRINT_RE = re.compile(r'^[0-9a-f]{64}\Z')
+_HEADER_RE = re.compile(r'^[A-Za-z0-9-]{1,64}\Z')
+VOLUME_TYPES = ('custom', 'container', 'virtual-machine', 'image')
 # shared/validate.IsHostname: 1-63 of letters, digits and '-', no '-' at either end, not a number
 _HOSTNAME_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z')
 _MEMBER_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z')
@@ -247,6 +268,68 @@ def operation_path(op_id, *rest):
     if not valid_operation_id(op_id):
         raise IncusNameError('Invalid Incus operation id')
     return api_path('operations', op_id, *rest)
+
+
+def valid_name(name):
+    """A pool, volume, profile or snapshot name PegaProx sends: stricter than Incus, which
+    takes more, never a name that changes the path."""
+    return isinstance(name, str) and bool(NAME_RE.match(name))
+
+
+def valid_network_name(name):
+    return isinstance(name, str) and bool(NETWORK_RE.match(name))
+
+
+def valid_alias(alias):
+    """An image alias ('debian/13/cloud'). It holds '/', so it never goes into a path:
+    a body only (POST /1.0/images, the source of POST /1.0/instances)."""
+    return isinstance(alias, str) and bool(ALIAS_RE.match(alias)) and '..' not in alias \
+        and '//' not in alias and not alias.endswith('/')
+
+
+def valid_fingerprint(fp):
+    return isinstance(fp, str) and bool(_FINGERPRINT_RE.match(fp))
+
+
+def _named(check, what, value):
+    if not check(value):
+        raise IncusNameError(f'Invalid Incus {what} name')
+    return value
+
+
+def snapshot_path(instance, snap, *rest):
+    return instance_path(instance, 'snapshots', _named(valid_name, 'snapshot', snap), *rest)
+
+
+def pool_path(pool, *rest):
+    return api_path('storage-pools', _named(valid_name, 'storage pool', pool), *rest)
+
+
+def volume_path(pool, vtype, name, *rest):
+    """/1.0/storage-pools/<pool>/volumes/<type>/<name>."""
+    if vtype not in VOLUME_TYPES:
+        raise IncusNameError('Invalid Incus volume type')
+    return pool_path(pool, 'volumes', vtype, _named(valid_name, 'volume', name), *rest)
+
+
+def network_path(name, *rest):
+    return api_path('networks', _named(valid_network_name, 'network', name), *rest)
+
+
+def profile_path(name, *rest):
+    return api_path('profiles', _named(valid_name, 'profile', name), *rest)
+
+
+def image_path(fingerprint, *rest):
+    """By the full fingerprint only: a prefix matches whatever image starts so."""
+    if not valid_fingerprint(fingerprint):
+        raise IncusNameError('Invalid Incus image fingerprint')
+    return api_path('images', fingerprint, *rest)
+
+
+def upload_total(length):
+    """Seconds an upload of `length` bytes may take as a whole (see UPLOAD_RATE)."""
+    return min(UPLOAD_TOTAL_MAX, max(UPLOAD_TOTAL_MIN, float(length) / UPLOAD_RATE))
 
 
 def cert_der(cert):
@@ -705,6 +788,102 @@ class IncusClient:
             raise IncusCertChanged('The Incus server certificate changed', self.fingerprint, seen)
         return tls
 
+    def open_operation_socket(self, op_id, secret, timeout=WS_OPEN_TIMEOUT):
+        """The websocket of one fd of a console or exec operation (GET
+        /1.0/operations/<id>/websocket?secret=<secret>), a websocket-client WebSocket on a
+        socket of open_tls_socket(). The secret is the operation's: never log it, nor the
+        URL, nor the socket's repr."""
+        if not isinstance(secret, str) or not secret or len(secret) > OP_SECRET_LEN_MAX \
+                or not _HEX_ONLY_RE.match(secret):
+            raise IncusNameError('Invalid Incus operation secret')
+        # the scrub of this client knows it from now on, whoever started the operation
+        self._remember_op_secrets({'metadata': {'secret': secret}})
+        return self._open_ws(operation_path(op_id, 'websocket'), {'secret': secret}, timeout,
+                             f'the websocket of operation {op_id}')
+
+    def open_events_socket(self, params=None, timeout=WS_OPEN_TIMEOUT):
+        """The event stream (GET /1.0/events). params: type (a comma list of lifecycle,
+        operation, logging, network-acl), and project or all-projects, not both (Incus
+        refuses that with a 400)."""
+        params = dict(params or {})
+        unknown = set(params) - {'type', 'project', 'all-projects'}
+        if unknown:
+            raise IncusNameError('Invalid parameter of the Incus event stream')
+        kinds = str(params.get('type') or '').split(',') if params.get('type') else []
+        if any(k not in _EVENT_TYPES for k in kinds):
+            raise IncusNameError('Invalid Incus event type')
+        out = {}
+        if kinds:
+            out['type'] = ','.join(kinds)
+        everywhere = params.get('all-projects') in (True, 'true', '1')
+        if params.get('project') is not None:
+            if everywhere:
+                raise IncusNameError('project and all-projects together')
+            out['project'] = check_project(params['project'])
+        elif everywhere:
+            out['all-projects'] = 'true'
+        return self._open_ws(api_path('events'), out, timeout, 'the event stream')
+
+    def _open_ws(self, path, params, timeout, what):
+        """Upgrade a socket of open_tls_socket() to a websocket of `path`: no redirect is
+        followed (a 3xx would come back as a socket that looks connected), and connect, TLS
+        and the upgrade are one deadline."""
+        import websocket
+        url = self.websocket_url(path, **params)
+        try:
+            timeout = max(0.1, float(timeout))
+        except (TypeError, ValueError):
+            timeout = WS_OPEN_TIMEOUT
+        timer = None
+        if _sockets_yield():
+            import gevent
+            timer = gevent.Timeout(timeout)
+            timer.start()
+        tls = ws = None
+        try:
+            tls = self.open_tls_socket(timeout=timeout)
+            ws = websocket.create_connection(url, socket=tls, redirect_limit=0, timeout=timeout,
+                                             suppress_origin=True, enable_multithread=True)
+            if getattr(ws, 'status', 101) != 101:
+                status = ws.status
+                raise self._error(f'Incus answered the upgrade of {what} with HTTP {status}, '
+                                  f'which PegaProx does not follow', status=status, code='INCUS_REDIRECT')
+            tls = None
+            return ws
+        except IncusError:
+            raise
+        except BaseException as e:
+            if timer is not None and e is timer:
+                raise self._error(f'Incus did not open {what} in time', code='INCUS_TIMEOUT') from None
+            if not isinstance(e, Exception):
+                raise
+            status = getattr(e, 'status_code', None)
+            text = _plain_reason(e)
+            if status:
+                # the body of a refused upgrade is Incus' error envelope
+                body = getattr(e, 'resp_body', None)
+                doc = _json_or_none(body) if isinstance(body, (bytes, bytearray)) else None
+                if isinstance(doc, dict) and doc.get('error'):
+                    text = str(doc['error'])
+                raise self._error(f'Incus refused {what}: {text}', status=_int(status) or None) from None
+            if 'timed out' in str(e).lower():
+                raise self._error(f'Incus did not open {what} in time', code='INCUS_TIMEOUT') from None
+            raise self._error(f'Could not open {what}: {text}', code='INCUS_UNREACHABLE') from None
+        finally:
+            if timer is not None:
+                timer.close()
+            if ws is not None and tls is not None:
+                # opened, then refused above
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+            elif tls is not None:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+
     # -- requests ------------------------------------------------------------
 
     def _cert_problem(self):
@@ -763,15 +942,17 @@ class IncusClient:
 
     def request(self, method, path, *, body=None, data=None, params=None, project=None,
                 all_projects=False, target=None, recursion=None, etag=None, headers=None,
-                timeout=None, total=TOTAL_TIMEOUT, max_bytes=None, text=False):
+                timeout=None, total=None, max_bytes=None, text=False):
         """One call. Returns an IncusResponse, or the text for text=True (the metrics).
 
         path: built with api_path()/instance_path() - it is checked again here
         etag: sent as If-Match (a 412 comes back as IncusError status 412)
         max_bytes: the body cap, BODY_CAP by default
-        total: the whole exchange, the body read included, may take this long
+        total: the whole exchange, the body read included, may take this long (TOTAL_TIMEOUT
+               by default). Not for a body of a size of its own: upload() is
         """
         method = str(method).upper()
+        total = TOTAL_TIMEOUT if total is None else total
         if not isinstance(path, str) or not _PATH_RE.match(path):
             raise IncusNameError('Invalid Incus API path')
         cap = BODY_CAP if max_bytes is None else int(max_bytes)
@@ -961,6 +1142,147 @@ class IncusClient:
         """A text answer (GET /1.0/metrics)."""
         return self.request('GET', path, text=True, **kw)
 
+    def upload(self, path, stream, *, length, headers=None, project=None, target=None, idle=UPLOAD_IDLE,
+               total=None):
+        """POST `length` bytes of `stream` (anything with read(n)) to `path` as the body, in
+        pieces of UPLOAD_PIECE, and the answer as an IncusResponse (the 202 of an ISO
+        import). MK Dec 2026 - phase 2.
+
+        Not through request(): its total of TOTAL_TIMEOUT would end any upload of some
+        size, and the pool of its session sends a body with the connect timeout on the
+        socket. Here the socket is our own: Content-Length, never chunked; `idle` seconds
+        for one piece on the wire; `total` for the whole exchange, upload_total(length)
+        when not given. Sent once, never again: a body read from the page cannot be read
+        twice. A stream that ends before `length` is an error and the connection is cut,
+        so Incus never takes a short body for the whole one."""
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            raise IncusNameError('Invalid upload length')
+        if not isinstance(path, str) or not _PATH_RE.match(path):
+            raise IncusNameError('Invalid Incus API path')
+        if not callable(getattr(stream, 'read', None)):
+            raise IncusNameError('Invalid upload stream')
+        hdrs = {'Content-Type': 'application/octet-stream'}
+        for k, v in (headers or {}).items():
+            if not _HEADER_RE.match(str(k)) or str(k).lower() in ('content-length', 'transfer-encoding',
+                                                                    'host', 'connection', 'expect'):
+                raise IncusNameError('Invalid upload header')
+            v = str(v)
+            if any(c in v for c in '\r\n\x00') or len(v) > 1024:
+                raise IncusNameError('Invalid upload header')
+            hdrs[str(k)] = v
+        from urllib.parse import urlencode
+        qs = urlencode(self._params(None, project, False, target, None))
+        target_url = path + ('?' + qs if qs else '')
+        url = self.base_url + target_url
+        try:
+            idle = max(1.0, float(idle))
+        except (TypeError, ValueError):
+            idle = UPLOAD_IDLE
+        total = upload_total(length) if total is None else max(1.0, min(float(total), UPLOAD_TOTAL_MAX))
+        where = f'POST {path}'
+        # the HA and federation guards of the session ask before a write goes out, and again
+        # once its connection is up: the same for this socket
+        ha_transport.guard_request('POST', url, cluster_id=self.cluster_id)
+        deadline = time.monotonic() + total
+        timer = None
+        if _sockets_yield():
+            import gevent
+            timer = gevent.Timeout(total)
+            timer.start()
+        tls = None
+        try:
+            tls = self.open_tls_socket(timeout=CONNECT_TIMEOUT)
+            ha_transport.guard_request('POST', url, cluster_id=self.cluster_id, again=True)
+            tls.settimeout(idle)
+            head = [f'POST {target_url} HTTP/1.1', f'Host: {url_host(self._host)}:{self._port}',
+                    'User-Agent: PegaProx', 'Accept: application/json', f'Content-Length: {length}',
+                    'Connection: close']
+            head += [f'{k}: {v}' for k, v in hdrs.items()]
+            sent_error = None
+            try:
+                tls.sendall(('\r\n'.join(head) + '\r\n\r\n').encode('latin-1'))
+                sent = 0
+                while sent < length:
+                    piece = stream.read(min(UPLOAD_PIECE, length - sent))
+                    if not piece:
+                        raise self._error(f'The upload to {where} ended after {sent} of {length} bytes',
+                                          code='INCUS_UPLOAD_SHORT')
+                    if isinstance(piece, str):
+                        piece = piece.encode('utf-8')
+                    if sent + len(piece) > length:
+                        piece = piece[:length - sent]
+                    tls.sendall(piece)
+                    sent += len(piece)
+                    if time.monotonic() > deadline:
+                        raise self._error(f'The upload to {where} took too long', code='INCUS_TIMEOUT')
+            except (OSError, ssl.SSLError) as e:
+                # Incus may answer and close before it read the body (a name it refuses):
+                # what it said is worth more than the broken pipe
+                sent_error = e
+            if sent_error is not None and not isinstance(sent_error, socket.timeout):
+                tls.settimeout(min(idle, 5.0))
+            elif sent_error is not None:
+                raise self._error(f'Incus took no more of the upload to {where} for {idle:.0f} s',
+                                  code='INCUS_TIMEOUT')
+            try:
+                status, resp_headers, raw = self._read_upload_answer(tls, where, deadline)
+            except IncusError:
+                if sent_error is not None:
+                    raise self._error(f'The connection to Incus broke during the upload to {where}: '
+                                      f'{_plain_reason(sent_error)}', code='INCUS_UNREACHABLE') from None
+                raise
+            if 300 <= status < 400:
+                raise self._error(f'Incus answered {where} with a redirect (HTTP {status}), which '
+                                  f'PegaProx does not follow', status=status, code='INCUS_REDIRECT')
+            return self._envelope(_Answer(resp_headers), status, raw, where)
+        except IncusError:
+            raise
+        except BaseException as e:
+            if timer is not None and e is timer:
+                raise self._error(f'The upload to {where} took too long', code='INCUS_TIMEOUT') from None
+            raise
+        finally:
+            if timer is not None:
+                timer.close()
+            if tls is not None:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+
+    def _read_upload_answer(self, tls, where, deadline):
+        """(status, headers, body) of the answer on the socket of an upload, the body capped."""
+        import http.client
+        resp = http.client.HTTPResponse(tls, method='POST')
+        try:
+            resp.begin()
+            length = resp.getheader('Content-Length')
+            if length and length.isdigit() and int(length) > BODY_CAP:
+                raise self._error(f'Incus answer to {where} is too large', status=resp.status,
+                                  code='INCUS_TOO_LARGE')
+            chunks, got = [], 0
+            while True:
+                piece = resp.read1(65536) if hasattr(resp, 'read1') else resp.read(65536)
+                if not piece:
+                    break
+                got += len(piece)
+                if got > BODY_CAP:
+                    raise self._error(f'Incus answer to {where} is larger than {BODY_CAP} bytes',
+                                      status=resp.status, code='INCUS_TOO_LARGE')
+                chunks.append(piece)
+                if time.monotonic() > deadline:
+                    raise self._error(f'Incus answer to {where} took too long', code='INCUS_TIMEOUT')
+            return resp.status, resp.headers, b''.join(chunks)
+        except IncusError:
+            raise
+        except socket.timeout:
+            raise self._error(f'Incus did not answer {where} in time', code='INCUS_TIMEOUT') from None
+        except (http.client.HTTPException, OSError, ValueError) as e:
+            raise self._error(f'The connection to Incus broke while reading the answer to {where}: '
+                              f'{_plain_reason(e)}', code='INCUS_UNREACHABLE') from None
+        finally:
+            resp.close()
+
     def server(self, **kw):
         """GET /1.0: auth ('trusted' or 'untrusted'), api_extensions, environment."""
         info = self.get(API, **kw)
@@ -1010,6 +1332,13 @@ class IncusClient:
             raise self._error(cur.get('err') or f'The Incus operation failed ({cur.get("status")})',
                               status=code, code='INCUS_OP_FAILED', operation=op_id)
         return cur
+
+
+class _Answer:
+    """The headers of an answer read off a socket of our own, as _envelope reads them."""
+
+    def __init__(self, headers):
+        self.headers = headers
 
 
 class _RefuseAdapter(HTTPAdapter):

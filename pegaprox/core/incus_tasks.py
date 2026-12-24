@@ -37,8 +37,8 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pegaprox.core.incus_client import (
-    IncusCertChanged, IncusError, IncusNameError, api_path, scrub, valid_instance_name, valid_member,
-    valid_operation_id, valid_project,
+    IncusCertChanged, IncusError, IncusNameError, api_path, instance_path, scrub, valid_instance_name,
+    valid_member, valid_operation_id, valid_project,
 )
 from pegaprox.core.incus_guests import _epoch, _text
 
@@ -50,15 +50,25 @@ FOLLOW_ROUND = 30               # seconds one /wait may take (the request limits
 FOLLOW_MAX_S = 6 * 3600
 FOLLOW_MISSES = 5
 CHECKS_PER_PASS = 32            # own operations the step asks about one by one, per pass
+LANDING_TRIES = 30              # passes that look up the vmid of a new guest whose read failed
 LOG_LINES_MAX = 200
 TEXT_MAX = 500
 
-# what Incus calls an operation on an instance -> the stem of the Proxmox VE task type
+# what Incus calls an operation on an instance -> the stem of the Proxmox VE task type.
+# MK Dec 2026 - phase 2: rollback, rename, config change, snapshot delete and the image pull
+# (internal/server/db/operationtype, the same texts in stable-6.0)
 _KINDS = {'Starting instance': 'start', 'Stopping instance': 'stop', 'Restarting instance': 'reboot',
           'Freezing instance': 'suspend', 'Unfreezing instance': 'resume', 'Creating instance': 'create',
           'Deleting instance': 'destroy', 'Migrating instance': 'migrate',
           'Live-migrating instance': 'migrate', 'Snapshotting instance': 'snapshot',
-          'Backing up instance': 'backup'}
+          'Backing up instance': 'backup', 'Restoring snapshot': 'rollback', 'Renaming instance': 'rename',
+          'Updating instance': 'config', 'Deleting snapshot': 'delsnapshot', 'Downloading image': 'download'}
+# the actions the manager names an operation by, where the stem is another word
+_STEMS = {'delete': 'destroy', 'restore': 'rollback', 'update': 'config', 'image download': 'download',
+          'image_download': 'download'}
+# a task of no guest: its type has no qm/vz in front (PVE's template download is 'download')
+_GUESTLESS = ('download',)
+HOOKS_MAX = 16                  # done-hooks per action
 _PROGRESS_KEY = re.compile(r'^[a-z0-9_]{0,64}progress\Z')
 _PUBLIC = ('upid', 'node', 'type', 'status', 'exitstatus', 'error', 'starttime', 'endtime', 'user',
            'pegaprox_user', 'id', 'vmid', 'project', 'name', 'description', 'may_cancel', 'progress',
@@ -67,7 +77,10 @@ _PUBLIC = ('upid', 'node', 'type', 'status', 'exitstatus', 'error', 'starttime',
 
 def pve_type(kind, itype):
     """The Proxmox VE task type of an action on a guest: qmstart, vzshutdown, qmigrate,
-    vzdump, ..."""
+    vzdump, ...; 'download' for an image pull, which acts on no guest."""
+    kind = _STEMS.get(kind, kind)
+    if kind in _GUESTLESS:
+        return kind
     if kind == 'migrate':
         return 'qmigrate' if itype == 'virtual-machine' else 'vzmigrate'
     if kind == 'backup':
@@ -93,7 +106,9 @@ def instance_of(url):
 
 def progress_of(md):
     """The progress texts of an operation's metadata ('..._progress' keys, and percent
-    and stage of 'progress'), nothing else of it."""
+    and stage of 'progress'), nothing else of it. 'progress' is left out when a text
+    names its stage already: Incus 7.0.2 sends create_instance_from_image_unpack_progress
+    "Unpacking image: 100% (1.22kB/s)" next to the stage create_instance_from_image_unpack."""
     if not isinstance(md, dict):
         return ''
     out = []
@@ -103,6 +118,8 @@ def progress_of(md):
             out.append(_text(v, 120))
         elif k == 'progress' and isinstance(v, dict):
             stage, pct = _text(v.get('stage'), 60), _text(v.get('percent'), 8)
+            if stage and isinstance(md.get(f'{stage}_progress'), str):
+                continue
             if stage or pct:
                 out.append(' '.join(x for x in (stage, f'{pct}%' if pct else '') if x))
         if len(out) >= 4:
@@ -114,27 +131,71 @@ class IncusTasksMixin:
 
     # -- the operations PegaProx starts ---------------------------------------------------
 
-    def _track_op(self, resp, action, ref, node, user=None, ip=None):
+    def _track_op(self, resp, action, ref, node, user=None, ip=None, extra=None):
         """Keep the operation `resp` (the 202 of a call about the guest `ref`) as a task
-        and follow it to its end. Returns its id, None when Incus answered at once."""
+        and follow it to its end. Returns its id, None when Incus answered at once.
+        extra: what a done-hook of the action needs and the operation does not say (the new
+        name of a rename), handed to it as task['_extra']."""
         op = resp.metadata if isinstance(resp.metadata, dict) else {}
         upid = resp.operation if resp.kind == 'async' else None
         if not valid_operation_id(upid):
             self.invalidate('instances')
             return None
+        return self._keep_new(upid, op, action, ref['itype'], node, user, ip, extra, ref=dict(ref),
+                              project=ref['project'], name=ref['name'], vmid=ref['vmid'])
+
+    def _track_new_op(self, resp, action, project, name, itype, node, user=None, ip=None, extra=None):
+        """The same for an operation that makes what has no vmid yet: a create or a clone
+        (itype the Incus type of the new instance), or an image pull (itype None, name the
+        alias). The vmid is looked up once it succeeded, by the uuid the new instance has,
+        and handed out on the active only (incus_get_vmid(create=ha.is_active())): until
+        then the task has none. MK Dec 2026 - phase 2. Returns the operation id, None when
+        Incus answered at once."""
+        op = resp.metadata if isinstance(resp.metadata, dict) else {}
+        upid = resp.operation if resp.kind == 'async' else None
+        if not valid_operation_id(upid):
+            self.invalidate('instances', 'images')
+            return None
+        return self._keep_new(upid, op, action, itype, node, user, ip, extra, ref=None, project=project,
+                              name=name, vmid=None, new={'project': project, 'name': name, 'itype': itype})
+
+    def _keep_new(self, upid, op, action, itype, node, user, ip, extra, *, ref, project, name, vmid, new=None):
         started = _epoch(op.get('created_at')) or self._wall()
-        ent = {'upid': upid, 'node': node, 'type': pve_type(action, ref['itype']), 'status': 'running',
+        ent = {'upid': upid, 'node': node, 'type': pve_type(action, itype), 'status': 'running',
                'exitstatus': None, 'error': None, 'starttime': int(started), 'endtime': None,
-               'user': self.cert_name or 'incus', 'pegaprox_user': user or None, 'id': str(ref['vmid']),
-               'vmid': ref['vmid'], 'project': ref['project'], 'name': ref['name'],
+               'user': self.cert_name or 'incus', 'pegaprox_user': user or None,
+               'id': str(vmid) if vmid is not None else '', 'vmid': vmid, 'project': project, 'name': name,
                'description': _text(op.get('description'), 120), 'may_cancel': op.get('may_cancel') is True,
                'progress': progress_of(op.get('metadata')), 'source': 'pegaprox',
-               '_action': action, '_ref': dict(ref), '_ip': ip, '_followed': False, '_done_at': None}
+               '_action': action, '_ref': ref, '_new': new, '_extra': extra, '_ip': ip, '_followed': False,
+               '_done_at': None}
         with self._task_lock:
             self._ops[upid] = ent
             self._keep_ops()
         self._spawn_follower(upid)
         return upid
+
+    def on_op_done(self, action, fn):
+        """Have fn(task, op) called when an operation of ours of `action` ended, before the
+        guest is read anew (_guest_landed): task is the row with its private keys (status
+        'OK' or 'failed', _ref the guest, _new and _extra), op the last operation object of
+        Incus or None when it was not seen to end. A hook decides by task['status'] what to
+        do; it may set task['_ref'] to the guest as it is now (the new name of a rename) or
+        to None when there is none to read (deleted). It runs in the follower or the refresh
+        step: what it raises is logged and holds up nothing. One hook once per action."""
+        if not callable(fn):
+            raise TypeError('on_op_done needs a callable')
+        with self._task_lock:
+            hooks = self.__dict__.setdefault('_op_done_hooks', {})
+            have = hooks.setdefault(_STEMS.get(action, action), [])
+            if fn not in have:
+                if len(have) >= HOOKS_MAX:
+                    raise ValueError(f'More than {HOOKS_MAX} hooks for {action}')
+                have.append(fn)
+
+    def _hooks_for(self, action):
+        with self._task_lock:
+            return list((self.__dict__.get('_op_done_hooks') or {}).get(_STEMS.get(action, action)) or ())
 
     def _keep_ops(self):
         """Under _task_lock: a finished operation goes DONE_KEPT_S after it ended (by our
@@ -211,10 +272,18 @@ class IncusTasksMixin:
             return
         with self._task_lock:
             ent = self._ops.get(upid)
+            new = ent.get('_new') if ent is not None and ent['status'] == 'running' else None
+        if code == 200 and new and new.get('itype'):
+            # the vmid before the task says it ended: who follows the task reads it there
+            self._new_landed(upid, new)
+        with self._task_lock:
+            ent = self._ops.get(upid)
             if ent is None or ent['status'] != 'running':
                 return
             ent['_done_at'] = self._wall()
-            ent['endtime'] = int(_epoch(op.get('updated_at')) or ent['_done_at'])
+            # MK Dec 2026 - when we saw it end: Incus 7.0.2 leaves updated_at at the start of
+            # an operation whose metadata never changed (a snapshot, a restart)
+            ent['endtime'] = int(ent['_done_at'])
             ent['progress'] = progress_of(op.get('metadata')) or ent['progress']
             if code == 200:
                 ent['status'] = ent['exitstatus'] = 'OK'
@@ -222,7 +291,7 @@ class IncusTasksMixin:
                 err = _text(scrub(op.get('err')), TEXT_MAX) or ('Cancelled' if code == 401 else 'Failed')
                 ent['status'], ent['exitstatus'], ent['error'] = 'failed', err, err
             ended = dict(ent)
-        self._after_op(ended, cancelled=code == 401, patch=patch)
+        self._after_op(ended, cancelled=code == 401, patch=patch, op=op)
 
     def _op_vanished(self, upid):
         """Incus no longer knows one of our operations and nobody saw it end (a member or
@@ -247,12 +316,22 @@ class IncusTasksMixin:
                 if ent['status'] == 'running':
                     ent.update(status='failed', exitstatus=why, error=why, endtime=int(now), _done_at=now)
 
-    def _after_op(self, ent, cancelled, patch, audit=True):
-        """An operation of ours ended: the guest is read anew for the lists, and one that
-        failed goes to the audit log for whoever asked for it."""
+    def _after_op(self, ent, cancelled, patch, audit=True, op=None):
+        """An operation of ours ended: a new guest gets its vmid, the done-hooks of the
+        action run, the guest is read anew for the lists, and one that failed goes to the
+        audit log for whoever asked for it."""
         self.invalidate('instances')
+        new = ent.get('_new')
+        if new is not None:
+            self.invalidate('images')
+        for fn in self._hooks_for(ent.get('_action')):
+            try:
+                fn(ent, op)
+            except Exception as e:
+                self.logger.error(f"A done-hook of {ent.get('_action')} failed after {ent['upid']}: "
+                                  f"{scrub(f'{type(e).__name__}: {e}')[:300]}")
         ref = ent.get('_ref')
-        if patch and ref:
+        if patch and ref and new is None:
             try:
                 self._guest_landed(ref, ent['upid'], ent.get('pegaprox_user'))
             except Exception as e:
@@ -262,15 +341,19 @@ class IncusTasksMixin:
         action = ent.get('_action') or ''
         self.logger.warning(f"{action or ent['type']} of {ent.get('project')}/{ent.get('name')} "
                             f"(operation {ent['upid']}) {'was cancelled' if cancelled else 'failed'}: {ent['error']}")
-        if not audit or cancelled or not ref:
+        if not audit or cancelled or not (ref or new):
             return
         try:
             from pegaprox.utils.audit import log_audit
-            vm_type = 'qemu' if ref.get('itype') == 'virtual-machine' else 'lxc'
-            what = f"{vm_type.upper()} {ref.get('vmid')} on {ent['node']}"
+            if ref:
+                vm_type = 'qemu' if ref.get('itype') == 'virtual-machine' else 'lxc'
+                what = f"{vm_type.upper()} {ref.get('vmid')} on {ent['node']}"
+            else:
+                vm_type = {'virtual-machine': 'qemu', 'container': 'lxc'}.get(new.get('itype'), 'image')
+                what = f"{vm_type.upper()} {new.get('project')}/{new.get('name')} on {ent['node']}"
             user = ent.get('pegaprox_user') or 'system'
             name = getattr(self.config, 'name', None) or self.id
-            if action == 'start':
+            if action == 'start' and ref:
                 # what start_tasks writes for a start of Proxmox VE that failed in its task
                 log_audit(user, 'vm.start_failed', f"{what} - start failed: {ent['error']}", ip_address=ent.get('_ip'),
                           cluster=name, cluster_id=self.id)
@@ -282,6 +365,39 @@ class IncusTasksMixin:
                           ip_address=ent.get('_ip'), cluster=name, cluster_id=self.id, severity='warning')
         except Exception as e:
             self.logger.warning(f"The failure of operation {ent['upid']} was not audited: {type(e).__name__}")
+
+    def _new_landed(self, upid, new):
+        """A create or clone of ours succeeded: the vmid of the new instance, by its uuid,
+        into its task (incus_get_vmid, handed out on the active only)."""
+        client = self._client
+        if client is None:
+            return
+        try:
+            inst = client.get(instance_path(new['name']), project=new['project'])
+        except IncusError as e:
+            self.logger.warning(f"The new instance {new['project']}/{new['name']} was not read after "
+                                f"{upid}: {e.message}")
+            return
+        cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
+        uid = cfg.get('volatile.uuid')
+        if not isinstance(uid, str) or inst.get('type') != new['itype']:
+            return
+        from pegaprox.core import ha
+        from pegaprox.core.db import get_db
+        try:
+            vmid = get_db().incus_get_vmid(self.id, uid.lower(), new['project'], new['name'], new['itype'],
+                                           create=ha.is_active())
+        except Exception as e:
+            self.logger.error(f"No vmid for {new['project']}/{new['name']}: {scrub(f'{type(e).__name__}: {e}')[:200]}")
+            return
+        if vmid is None:
+            return
+        ref = {'vmid': vmid, 'uuid': uid.lower(), 'project': new['project'], 'name': new['name'],
+               'itype': new['itype']}
+        with self._task_lock:
+            kept = self._ops.get(upid)
+            if kept is not None:
+                kept.update(vmid=vmid, id=str(vmid), _ref=ref)
 
     # -- the operations of the cluster (refresh step) -------------------------------------
 
@@ -314,6 +430,10 @@ class IncusTasksMixin:
                         rows[row['upid']] = row
                         raw[row['upid']] = op
         with self._task_lock:
+            for upid, row in rows.items():
+                seen = self._listed_ops.get(upid)
+                if row['endtime'] and seen and seen.get('endtime'):
+                    row['endtime'] = seen['endtime']
             self._listed_ops = rows
             # ours that nobody follows (more than FOLLOWERS_MAX at once, or a wait that kept
             # failing), CHECKS_PER_PASS of them a pass: the ones asked about longest ago first,
@@ -334,6 +454,16 @@ class IncusTasksMixin:
                         self._op_vanished(upid)
                     continue
             self._op_ended(upid, op, patch=False)
+        # MK Dec 2026 - a create or clone of ours that succeeded while its guest or the map
+        # could not be read has no vmid yet: looked up again, the operation is not sent again
+        with self._task_lock:
+            landing = [(u, e['_new']) for u, e in self._ops.items()
+                       if e['status'] == 'OK' and e['vmid'] is None and (e.get('_new') or {}).get('itype')
+                       and e.get('_landing', 0) < LANDING_TRIES][:CHECKS_PER_PASS]
+            for u, _new in landing:
+                self._ops[u]['_landing'] = self._ops[u].get('_landing', 0) + 1
+        for upid, new in landing:
+            self._new_landed(upid, new)
 
     def _op_row(self, op, project=None, names=None):
         """The task row of an operation object of Incus, None for one that is no task: a
@@ -360,14 +490,15 @@ class IncusTasksMixin:
         location = op.get('location')
         kind = _KINDS.get(op.get('description'))
         row = {'upid': op['id'], 'node': self.node_of(location if valid_member(location) else None),
-               'type': pve_type(kind, itype) if kind and itype else (desc or 'incus'),
+               'type': pve_type(kind, itype) if kind and (itype or kind in _GUESTLESS) else (desc or 'incus'),
                'status': 'running', 'exitstatus': None, 'error': None,
                'starttime': _int(_epoch(op.get('created_at'))) or None, 'endtime': None, 'user': 'incus',
                'pegaprox_user': None, 'id': str(vmid) if vmid is not None else '', 'vmid': vmid,
                'project': proj, 'name': name, 'description': desc, 'may_cancel': op.get('may_cancel') is True,
                'progress': progress_of(op.get('metadata')), 'source': 'incus'}
         if code >= 200:
-            row['endtime'] = _int(_epoch(op.get('updated_at'))) or None
+            # when we saw it ended (see _op_ended), the listing keeps the first one
+            row['endtime'] = int(self._wall())
             if code == 200:
                 row['status'] = row['exitstatus'] = 'OK'
             else:
@@ -421,6 +552,37 @@ class IncusTasksMixin:
         rows = [r for r in self.get_tasks(limit=TASKS_KEPT + LISTED_MAX)
                 if r['node'] == node and (not errors or r['status'] == 'failed')]
         return rows[start:start + limit]
+
+    def task_running(self, upid):
+        """True while an operation of ours runs, from memory only (the quota hold of a new
+        guest lasts that long)."""
+        with self._task_lock:
+            ent = self._ops.get(upid) if isinstance(upid, str) else None
+            return ent is not None and ent['status'] == 'running'
+
+    def new_task_outcome(self, upid):
+        """(status, vmid) of an operation of ours that makes a new guest: running, OK or
+        failed, and its vmid once it is known; (None, None) for one not kept (any more). The
+        quota hold of a create or a clone lasts by it until the guest is counted."""
+        with self._task_lock:
+            ent = self._ops.get(upid) if isinstance(upid, str) else None
+            if ent is None:
+                return None, None
+            return ent['status'], ent.get('vmid')
+
+    def new_task_owner(self, upid):
+        """(True, user) for an operation of ours that makes what has no vmid yet (a create, a
+        clone, an image pull, an ISO import; _track_new_op) while it has none: user is the
+        PegaProx account that started it, None for one started outside a request. (False,
+        None) for any other. What the cancel route gates such a task by, as it has no guest.
+        MK Dec 2026"""
+        if not valid_operation_id(upid):
+            return False, None
+        with self._task_lock:
+            ent = self._ops.get(upid)
+            if ent is None or ent.get('_new') is None or ent.get('vmid') is not None:
+                return False, None
+            return True, ent.get('pegaprox_user') or None
 
     def task_vmid(self, upid):
         """The vmid of the guest an operation acts on, None when it names none (or none
@@ -518,7 +680,9 @@ class IncusTasksMixin:
 
     def stop_task(self, node, upid) -> bool:
         """Cancel an operation: DELETE /1.0/operations/<id>, sent only when Incus says it
-        is running, may be cancelled and acts on a guest PegaProx maps. Not a token, nor a
+        is running, may be cancelled and acts on a guest PegaProx maps, or is one of ours
+        that makes what has no vmid yet (new_task_owner: the route lets its starter or an
+        admin through; an image download Incus may cancel while it reads). Not a token, nor a
         websocket one: those are the console and exec sessions of whoever opened them, and
         vm.stop on a guest is no right to end someone's shell. True when Incus took it."""
         if not (valid_member(node) and valid_operation_id(upid)):
@@ -535,10 +699,11 @@ class IncusTasksMixin:
             with self._task_lock:
                 mine = self._ops.get(upid)
                 vmid = mine['vmid'] if mine else None
-            if vmid is None:
+                new = mine is not None and mine.get('_new') is not None
+            if vmid is None and not new:
                 row = self._op_row(op, None, {})
                 vmid = row['vmid'] if row else None
-            if vmid is None:
+            if vmid is None and not new:
                 self.logger.info(f'Operation {upid} names no guest PegaProx knows, it is not cancelled from here')
                 return False
             if op.get('may_cancel') is not True:

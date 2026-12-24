@@ -3478,6 +3478,11 @@ def get_guest_permissions(cluster_id):
     # restart alike (vm_action_api), so that is what those three are checked against there
     mgr = cluster_managers[cluster_id]
     asks = _XEN_POWER_ASKS if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng' else {}
+    # MK Dec 2026 (#542, phase 2) - and vm.exec on an Incus cluster, the shell
+    # inside a guest: its console window offers Shell only where the guest route would open it,
+    # which is for an admin or an ACL row that lists it (may_exec), never a role alone
+    perms = GUEST_ACTION_PERMS + (('vm.exec',) if getattr(mgr, 'cluster_type', '') == 'incus' else ())
+    from pegaprox.api.incus_console_api import may_exec
 
     one = request.args.get('vmid')
     if one is not None:
@@ -3489,12 +3494,13 @@ def get_guest_permissions(cluster_id):
             return jsonify({'error': 'type is qemu or lxc'}), 400
         if not user_can_access_vm(user, cluster_id, vmid, 'vm.view', kind):
             return jsonify({'vmid': vmid, 'permissions': []})
-        held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, asks.get(p, p), kind)
-                and (p != 'vm.backup' or by_role or (by_grant and vm_grant_carries(user, cluster_id, vmid, p, kind)))]
+        held = [p for p in perms if user_can_access_vm(user, cluster_id, vmid, asks.get(p, p), kind)
+                and (p != 'vm.backup' or by_role or (by_grant and vm_grant_carries(user, cluster_id, vmid, p, kind)))
+                and (p != 'vm.exec' or may_exec(user, cluster_id, vmid, kind))]
         return jsonify({'vmid': vmid, 'permissions': held})
 
     if acts_as_admin(user):
-        return jsonify({'all': list(GUEST_ACTION_PERMS), 'guests': {}})
+        return jsonify({'all': list(perms), 'guests': {}})
     rows = mgr.get_vm_resources(max_age=6) if mgr.is_connected else []
     if getattr(rows, 'unavailable', False):
         rows = []
@@ -3502,14 +3508,15 @@ def get_guest_permissions(cluster_id):
     guests = [(r.get('vmid'), r.get('type')) for r in rows or []
               if isinstance(r, dict) and r.get('vmid') is not None and sees(r.get('vmid'), r.get('type'))]
     everywhere, per_guest = [], {}
-    for perm in GUEST_ACTION_PERMS:
+    for perm in perms:
         may = user_vm_access(user, cluster_id, asks.get(perm, perm))
-        if getattr(may, 'everything', False) and (perm != 'vm.backup' or by_role):
+        if getattr(may, 'everything', False) and (perm != 'vm.backup' or by_role) and perm != 'vm.exec':
             everywhere.append(perm)
             continue
         for vmid, kind in guests:
             if may(vmid, kind) and (perm != 'vm.backup' or by_role
-                                   or (by_grant and vm_grant_carries(user, cluster_id, vmid, perm, kind))):
+                                   or (by_grant and vm_grant_carries(user, cluster_id, vmid, perm, kind))) \
+                    and (perm != 'vm.exec' or may_exec(user, cluster_id, vmid, kind)):
                 per_guest.setdefault(str(vmid), []).append(perm)
     return jsonify({'all': everywhere, 'guests': per_guest})
 
@@ -5811,7 +5818,16 @@ def cancel_task(cluster_id, node, upid):
         # check of the guest below, and stop_task refuses it anyway (#542)
         _tv = mgr.task_vmid(upid)
         _tvmid = str(_tv) if _tv is not None else None
-        if _tvmid is None:
+        # MK Dec 2026 (#542, phase 2) - but a create, clone, image pull
+        # or ISO import of ours has no vmid while it runs: the account that started it, or an admin
+        _new, _starter = mgr.new_task_owner(upid) if _tvmid is None else (False, None)
+        if _new:
+            from pegaprox.utils.auth import build_authz_user
+            from pegaprox.utils.rbac import acts_as_admin
+            _u = build_authz_user(request.session.get('user', ''), request.session)
+            if not (acts_as_admin(_u) or (_starter and _starter == request.session.get('user'))):
+                return jsonify({'error': 'Only the account that started this task, or an admin, cancels it'}), 403
+        elif _tvmid is None:
             return jsonify({'error': 'This operation acts on no guest PegaProx knows, it is not cancelled '
                                      'from here', 'code': 'INCUS_TASK_NO_GUEST'}), 409
     if _tvmid is not None and str(_tvmid).isdigit():

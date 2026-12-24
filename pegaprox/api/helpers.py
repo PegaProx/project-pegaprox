@@ -321,9 +321,13 @@ def save_server_settings(settings):
         # because the reads wake disks, it must stay off. The settings save and a restore
         # write them through smart_history.save, each turn with its audit line
         from pegaprox.background.smart_history import SWITCH as SMART_SWITCH, INTERVAL as SMART_INTERVAL
+        # nor the Incus image remotes: PUT /api/incus/image-remotes writes them on its own,
+        # and a form saving back an older read would put a removed remote back. A config
+        # restore leaves them as they are here, like the switches above
+        from pegaprox.core.incus_catalog import REMOTES_SETTING as INCUS_REMOTES
         settings = {k: v for k, v in settings.items()
-                    if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH,
-                                 DR_SETTING_KEY, SMART_SWITCH, SMART_INTERVAL) + OCFS2_SWITCHES}
+                    if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH, DR_SETTING_KEY,
+                                 SMART_SWITCH, SMART_INTERVAL, INCUS_REMOTES) + OCFS2_SWITCHES}
         db = get_db()
         db.save_server_settings(settings)
         return True
@@ -1271,8 +1275,15 @@ def guest_size(manager, node, vm_type, vmid):
     """{cores, memory_gb, disk_gb} of a guest as the tenant quota counts it: cores and memory
     from its row in the live view the manager keeps, disk from every volume in its config
     (the row's maxdisk is the boot disk, or a container's rootfs, alone). Where the live view
-    has no row, its config gives all three; {} when neither can be read."""
+    has no row, its config gives all three; {} when neither can be read. An Incus guest as
+    its manager counts it (guest_footprint), whose config is no PVE one."""
     from pegaprox.utils.rbac import guest_footprint, config_footprint
+    if is_incus(manager):
+        try:
+            return incus_method(manager, 'guest_footprint')(node, vmid, vm_type) or {}
+        except Exception as e:
+            logging.debug(f"[quota] Incus footprint of {vmid} unreadable: {e}")
+            return {}
     row = None
     try:
         for g_ in (manager.get_vm_resources(max_age=30) or []):
@@ -1609,6 +1620,74 @@ def pve_timed_out(what, **extra):
     from flask import jsonify
     return jsonify({**extra, 'error': f'Proxmox VE took too long to send {what}',
                     'code': PVE_TIMEOUT, 'timeout': True}), 504
+
+
+# MK Dec 2026 - Incus support, phase 2 (#542). What the Incus arms of the routes share: a
+# route asks is_incus() after its own access and permission checks, hands every write the
+# caller it checked (incus_caller), and answers a failure the way the manager said it.
+
+def is_incus(manager):
+    return getattr(manager, 'cluster_type', None) == 'incus'
+
+
+def incus_caller(user, cluster_id):
+    """The Caller of core/incus_policy a write goes out for: `user` is the identity the
+    route authorized (build_authz_user), never g.current_user. None for none, which the
+    manager refuses (403, fail closed)."""
+    from pegaprox.core.incus_policy import caller_of
+    return caller_of(user, cluster_id)
+
+
+class IncusMissing(Exception):
+    """The Incus manager has no such method (not built yet): the route answers NOT_ON_INCUS."""
+
+
+def incus_method(manager, name):
+    """The method `name` of an Incus manager; raises IncusMissing for one it does not have.
+    The gate (core/incus_routes.py) lists a route only once it has, this is the second
+    line: nothing falls through to the Proxmox VE code after an Incus arm."""
+    fn = getattr(manager, name, None)
+    if not callable(fn):
+        raise IncusMissing(name)
+    return fn
+
+
+def incus_missing():
+    from flask import jsonify
+    from pegaprox.core.incus_routes import NOT_ON_INCUS
+    return jsonify(dict(NOT_ON_INCUS)), 400
+
+
+def incus_failed(result, fallback='The Incus cluster refused it', **more):
+    """(response, status) for a manager answer of an Incus write or read that did not go
+    through: its http_status (403 a refused caller, 404 a guest that is gone, 409 a changed
+    one), its code; 500 when it says no status."""
+    from flask import jsonify
+    if not isinstance(result, dict):
+        return jsonify({'error': fallback, **more}), 500
+    status = result.get('http_status')
+    if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+        status = 500
+    body = {**more, 'error': str(result.get('error') or fallback)}
+    if result.get('code'):
+        body['code'] = str(result['code'])
+    return jsonify(body), status
+
+
+def incus_read(manager, method, args, what, kw=None):
+    """(rows, None) of an Incus read, or (None, response): NOT_ON_INCUS for a method the
+    manager does not have yet, unread_failure for an UnreadList or UnreadDict (a read that
+    did not answer is no empty list), the manager's status for a refusal."""
+    try:
+        got = incus_method(manager, method)(*args, **dict(kw or {}))
+    except IncusMissing:
+        return None, incus_missing()
+    bad = unread_failure(got, what)
+    if bad:
+        return None, bad
+    if isinstance(got, dict) and got.get('success') is False:
+        return None, incus_failed(got)
+    return got, None
 
 
 def unread_failure(result, what, **extra):

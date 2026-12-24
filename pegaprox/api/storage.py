@@ -28,6 +28,7 @@ from pegaprox.utils.rbac import user_can_access_vm
 from pegaprox.core.cache import APIRateLimiter, StorageDataCache
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, safe_error, parse_pve_error, scope_vm_rows, require_unconfined
 from pegaprox.api.helpers import upstream_failure, require_guest_node
+from pegaprox.api.helpers import is_incus, incus_read, incus_method, incus_missing, incus_failed, incus_caller, IncusMissing
 from pegaprox.utils.ssh import get_paramiko, _ssh_track_connection, ssh_password_to, ssh_blocked_for, bare_host, node_login
 from pegaprox import globals as _g
 from pegaprox.utils.ssh import read_capped as _read_capped
@@ -2886,6 +2887,11 @@ def get_available_templates(cluster_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the images PegaProx offers to pull, by alias
+        got, bad = incus_read(manager, 'get_available_templates', (request.args.get('type', 'lxc'),),
+                              'the images to pull')
+        return bad or jsonify(got)
     
     try:
         host, port = manager.host, manager.api_port
@@ -2935,6 +2941,61 @@ def get_available_templates(cluster_id):
         return jsonify({'error': safe_error(e, 'Failed to list templates')}), 500
 
 
+def _incus_download_template(cluster_id, manager):
+    """The Incus arm of the template download: a pull of an image by its alias through the
+    Incus server (POST /1.0/images, source image, mode pull), from a remote the manager
+    names, never one of the body. image_type: the one of the row of the template list
+    (container or virtual-machine), for an alias the remote has of both; without it the
+    type the catalogue lists the alias as, a container where it lists both. The answer
+    carries the task. MK Dec 2026 (#542)"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Expected a JSON object'}), 400
+    template, target_node = data.get('template'), data.get('node') or None
+    itype = data.get('image_type') or None
+    from pegaprox.core.incus_client import valid_alias
+    from pegaprox.utils.sanitization import validate_hostname
+    if target_node and not (isinstance(target_node, str) and validate_hostname(target_node)):
+        return jsonify({'error': 'Invalid node name'}), 400
+    if not valid_alias(template):
+        return jsonify({'error': 'Template is the alias of an image'}), 400
+    if itype not in (None, 'container', 'virtual-machine'):
+        return jsonify({'error': 'image_type is container or virtual-machine', 'code': 'INCUS_BAD_TYPE'}), 400
+    for key in ('server', 'protocol', 'secret', 'certificate', 'source'):
+        if key in data:
+            return jsonify({'error': f'{key} is not taken here: the remote is the one PegaProx is set up with',
+                            'code': 'INCUS_KEY_REFUSED'}), 400
+    try:
+        pull = incus_method(manager, 'download_template')
+    except IncusMissing:
+        return incus_missing()
+    from pegaprox.utils.auth import build_authz_user
+    caller = incus_caller(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+    try:
+        result = pull(target_node, data.get('storage'), template, caller=caller, itype=itype)
+    except Exception as e:
+        from pegaprox.core.federation import LeaseRefused
+        from pegaprox.core.ha import NoLease
+        if isinstance(e, (NoLease, LeaseRefused)):
+            # refused at the exit: the app answers it (503 HA_NO_LEASE, 409 FED_NO_LEASE)
+            raise
+        from pegaprox.core.incus_client import scrub
+        logging.error(f"[INCUS] image pull on {_sl(cluster_id)} failed: "
+                      f"{_sl(scrub(f'{type(e).__name__}: {e}'))[:300]}")
+        return jsonify({'error': 'The image pull failed, see the server log'}), 500
+    if not isinstance(result, dict) or not result.get('success'):
+        return incus_failed(result)
+    user = request.session.get('user', 'unknown')
+    # the operation id only: a pull Incus answered at once has none, and data is the pull's record
+    task = result.get('task') if isinstance(result.get('task'), str) else None
+    if task:
+        from pegaprox.api.helpers import register_task_user
+        register_task_user(task, user, cluster_id)
+    log_audit(user, 'template.downloaded', f"Image pull of '{template}' started", cluster=manager.config.name)
+    return jsonify({'success': True, 'message': f'Download started for {template}', 'data': task, 'upid': task,
+                    'task': task})
+
+
 @bp.route('/api/clusters/<cluster_id>/templates/download', methods=['POST'])
 @require_auth(perms=['storage.download'])
 def download_template(cluster_id):
@@ -2956,6 +3017,8 @@ def download_template(cluster_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
+    if is_incus(manager):
+        return _incus_download_template(cluster_id, manager)
     
     try:
         host, port = manager.host, manager.api_port

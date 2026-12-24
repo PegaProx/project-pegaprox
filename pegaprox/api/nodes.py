@@ -25,7 +25,7 @@ from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_rows, caller_is_scoped, require_unconfined,
                                   bounded_limit, upstream_failure, UPSTREAM_AUTH_STATUSES, parse_pve_error,
                                   require_guest_node, caller_guest_nodes)
-from pegaprox.api.helpers import unread_failure
+from pegaprox.api.helpers import unread_failure, is_incus, incus_read
 
 bp = Blueprint('nodes', __name__)
 
@@ -1033,7 +1033,14 @@ def get_cluster_networks_api(cluster_id):
     except Exception as e:
         logging.error(f"[API] cannot read the caller's guests on {_sl(cluster_id)}: {e}")
         return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
-    got = mgr.get_cluster_networks()
+    if is_incus(mgr):
+        # MK Dec 2026 (#542) - the managed networks and which guests use them, in this shape;
+        # a list that was not read is no answer that there is none
+        got, bad = incus_read(mgr, 'get_cluster_networks', (), 'the networks of this cluster')
+        if bad:
+            return bad
+    else:
+        got = mgr.get_cluster_networks()
     # XCP-ng: the pool's networks with counts, no guest and no node in them, nothing to cut
     if mine is None or getattr(mgr, 'cluster_type', None) == 'xcpng':
         return jsonify(got)

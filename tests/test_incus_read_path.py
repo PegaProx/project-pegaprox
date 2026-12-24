@@ -584,3 +584,21 @@ def test_a_failing_step_keeps_what_the_cache_had(mgr, lab, clock):
     mgr.refresh_cache(force=True)
     assert 'instances' in mgr._step_errors and mgr.is_connected
     assert set(_rows(mgr)) == set(before)
+
+
+def test_the_host_end_of_a_device_node_and_a_proxy_is_masked(mgr, lab):
+    """The host path of a disk was masked, the device node of the member a unix-char device
+    passes through and the address a proxy listens on were not."""
+    lab.instance('web1')['devices'].update({
+        'tty': {'type': 'unix-char', 'source': '/dev/ttyUSB7', 'path': '/dev/ttyS1'},
+        'blk': {'type': 'unix-block', 'source': '/dev/disk/by-id/wwn-0x5000c5', 'path': '/dev/xvdz'},
+        'web': {'type': 'proxy', 'listen': 'tcp:192.0.2.10:8443', 'connect': 'tcp:127.0.0.1:443'}})
+    vmid = _rows(mgr)[('default', 'web1')]['vmid']
+    cfg = mgr.get_vm_config('incus-1', vmid, 'lxc')['config']
+    text = repr(cfg)
+    for host_side in ('/dev/ttyUSB7', 'wwn-0x5000c5', '192.0.2.10:8443', '127.0.0.1:443'):
+        assert host_side not in text, host_side
+    devs = cfg['incus']['devices']
+    # the guest's own end stays
+    assert devs['tty']['path'] == '/dev/ttyS1' and devs['tty']['source_kind'] == 'host'
+    assert devs['blk']['path'] == '/dev/xvdz' and devs['web']['type'] == 'proxy'

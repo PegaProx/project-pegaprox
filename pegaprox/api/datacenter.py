@@ -21,6 +21,7 @@ from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.sanitization import bounded_list
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, safe_error, parse_pve_error, require_unconfined
 from pegaprox.api.helpers import upstream_failure, unread_failure, pve_refusal, pve_read_failed
+from pegaprox.api.helpers import is_incus, incus_read
 from pegaprox.utils.ssh import read_capped as _read_capped
 from pegaprox.core import nodejobs
 # the multipath probe and the reading of its answer, shared with the OCFS2 probe
@@ -2531,6 +2532,11 @@ def get_node_disks_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the disks of the member as /1.0/resources?target= has them, for the
+        # pool dialog; unread is no 'no disks'
+        got, bad = incus_read(manager, 'get_node_disks', (node,), f'the disks of {node}')
+        return bad or jsonify(got)
     disks = manager.get_node_disks(node)
     return jsonify(disks)
 
