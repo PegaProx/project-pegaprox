@@ -112,6 +112,8 @@ from pegaprox.api.helpers import node_shell_address, node_shell_refusal
 from pegaprox.api.helpers import xapi_permission_missing, upstream_failure, tenant_quota_gate, guest_size, quota_hold_alive
 from pegaprox.api.helpers import UPSTREAM_AUTH, UPSTREAM_AUTH_STATUSES, pve_refusal
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable, _checkbox
+from pegaprox.api.helpers import (is_incus, incus_caller, incus_method, incus_missing, incus_failed, IncusMissing,
+                                  incus_read as _incus_read)
 from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
@@ -841,6 +843,11 @@ def get_storage_list(cluster_id):
     # XCP-ng storage list
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
         return jsonify(manager.get_storages())
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the storage pools, one row per member for a local one; an
+        # unread list is an error here, not the [] of get_storages
+        got, bad = _incus_read(manager, 'get_cluster_storages', (), 'the storage pools of this cluster')
+        return bad or jsonify(got)
 
     try:
         host, port = manager.host, manager.api_port
@@ -886,6 +893,10 @@ def get_datastores(cluster_id):
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
         storages = manager.get_storages()
         return jsonify({'shared': storages, 'local': {}})
+    if is_incus(manager):
+        # {'shared': [...], 'local': {member: [...]}} of the pools, as below
+        got, bad = _incus_read(manager, 'get_datastores', (), 'the datastores of this cluster')
+        return bad or jsonify(got)
 
     _dc = _datastores_cache.get(cluster_id)
     if _dc and (time.time() - _dc[0]) < _DATASTORES_TTL:
@@ -1200,6 +1211,29 @@ def get_datastore_content(cluster_id, storage_name):
             if not _mine:
                 return jsonify({'error': 'Access denied: none of your guests run on this cluster'}), 403
             node = sorted(_mine)[0]
+    if is_incus(manager):
+        # the volumes of a pool; rows of a guest's own volume carry its vmid and are scoped
+        got, bad = _incus_read(manager, 'get_datastore_content', (storage_name, node or None),
+                               f'the content of storage {storage_name}')
+        if bad:
+            return bad
+        rows = [r for r in got if isinstance(r, dict)]
+        _ok = {r.get('vmid') for r in scope_vm_rows(cluster_id, [r for r in rows if r.get('vmid') is not None])}
+        # MK Dec 2026 - a row of no guest is another tenant's custom volume as well (no owner
+        # tag, a guest this cache lacks), of any project: a confined caller gets the ISOs and
+        # images of those, which every guest may use, and nothing else of nobody's
+        try:
+            _scoped = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
+                                       cluster_id)
+        except Exception as e:
+            logging.warning(f"[datastore] scope on {_sl(cluster_id)} unknown, listed as confined: {e}")
+            _scoped = True
+        resp = jsonify([r for r in rows if (r.get('vmid') in _ok if r.get('vmid') is not None
+                                            else not _scoped or r.get('content') in ('iso', 'vztmpl'))])
+        if getattr(got, 'cut', None):
+            # the pool has more volumes than one answer lists (incus_storage.MAX_VOLUMES)
+            resp.headers['X-PegaProx-Cut'] = str(got.cut)
+        return resp
     try:
         host, port = manager.host, manager.api_port
 
@@ -1337,6 +1371,14 @@ def delete_datastore_content(cluster_id, storage_name, volid):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - a custom volume of a pool; one a guest uses Incus refuses itself,
+        # and the manager answers a foreign one as a missing one
+        _vnode = request.args.get('node') or None
+        return _incus_write(cluster_id, manager, _dc_user, 'delete_datastore_content', (storage_name, volid, _vnode),
+                            what=f'delete of {_sl(volid)[:120]} on {_sl(storage_name)}',
+                            audit=('storage.content_deleted', f"Deleted {_sl(volid)[:200]} from storage "
+                                                              f"{_sl(storage_name)}" + (f" on {_sl(_vnode)}" if _vnode else '')))
     
     try:
         host, port = manager.host, manager.api_port
@@ -1415,6 +1457,77 @@ def delete_datastore_content(cluster_id, storage_name, volid):
         return jsonify({'error': safe_error(e, 'Failed to delete datastore content')}), 500
 
 
+def _incus_upload(cluster_id, manager, storage_name):
+    """The Incus arm of the upload: an ISO into a pool as a custom volume of type iso, streamed
+    from the request's file to Incus (IncusClient.upload), never read into memory. The size
+    cap and the one upload per cluster hold before the body is read, and the temp dir of this
+    host has to hold it; the free space of the pool is the manager's. A body without a length
+    cannot be checked against them before it is read, so it is refused. MK Dec 2026"""
+    if request.content_length is None:
+        return jsonify({'error': 'An upload needs its length (Content-Length)'}), 411
+    # MK Dec 2026 - the ISO cap and the one upload per cluster before request.form below
+    # has Werkzeug spool the whole multipart body to disk
+    from pegaprox.core import incus_storage as _ist
+    if request.content_length > _ist.iso_max_bytes() + _ist.UPLOAD_FORM_SLACK:
+        return jsonify({'error': f'The ISO is larger than {_ist.iso_max_bytes() / (1 << 30):g} GB, what '
+                                 f'PEGAPROX_INCUS_ISO_MAX_GB allows', 'code': 'INCUS_ISO_TOO_LARGE'}), 413
+    # the one upload per cluster is claimed here, not only asked: Werkzeug spools the whole body
+    # to the temp dir of this host at the first request.form, and N uploads at once would each
+    # spool theirs before the manager refused N-1. The manager is told it is held (claimed=True)
+    if not _ist.claim(cluster_id, 'iso'):
+        return jsonify({'error': 'Another ISO upload to this cluster runs, try again when it is done',
+                        'code': 'INCUS_UPLOAD_RUNNING'}), 409
+    try:
+        return _incus_upload_claimed(cluster_id, manager, storage_name, _ist)
+    finally:
+        _ist.release(cluster_id, 'iso')
+
+
+def _incus_upload_claimed(cluster_id, manager, storage_name, _ist):
+    import shutil
+    import tempfile
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        free = None
+    if free is None:
+        return jsonify({'error': 'The free space of the temp dir of PegaProx could not be read, the upload '
+                                 'was not taken', 'code': 'INCUS_NO_TEMP_SPACE'}), 503
+    if request.content_length + _ist.UPLOAD_TMP_RESERVE > free:
+        return jsonify({'error': f'PegaProx has {free // _ist.MIB} MiB free in its temp dir, where the upload '
+                                 f'is held while it goes to Incus: not enough for this one',
+                        'code': 'INCUS_NO_TEMP_SPACE'}), 507
+    node = request.form.get('node') or request.args.get('node') or None
+    _bad = _bad_node_or_storage(node, storage_name)
+    if _bad:
+        return _bad
+    content_type = request.form.get('content', 'iso')
+    if content_type != 'iso':
+        return jsonify({'error': 'An Incus pool takes ISO images only (content iso)'}), 400
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file provided'}), 400
+    file = request.files['file']
+    filename = os.path.basename(file.filename or '')
+    if not filename or filename.startswith('.') or not filename.lower().endswith('.iso') \
+            or any(c in filename for c in '\x00;|&$`/\\'):
+        return jsonify({'error': 'Invalid filename, an .iso is expected'}), 400
+    stream = file.stream
+    try:
+        stream.seek(0, os.SEEK_END)
+        length = stream.tell()
+        stream.seek(0)
+    except (AttributeError, OSError, ValueError):
+        return jsonify({'error': 'The upload could not be read'}), 400
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    return _incus_write(cluster_id, manager, user, 'upload_to_storage',
+                        (node, storage_name, filename, stream, content_type), kw={'length': length, 'claimed': True},
+                        what=f'upload of {_sl(filename)[:120]} to {_sl(storage_name)}',
+                        audit=('storage.upload', f"Uploaded {_sl(filename)[:120]} ({length} bytes) to storage "
+                                                 f"{_sl(storage_name)}" + (f" on {_sl(node)}" if node else '')),
+                        ok=lambda r: {'success': True, 'message': r.get('message') or f'Upload of {filename} done',
+                                      'task': r.get('task'), 'data': r.get('task')})
+
+
 @bp.route('/api/clusters/<cluster_id>/datastores/<storage_name>/upload', methods=['POST'])
 @require_auth(perms=['storage.upload'])
 def upload_to_datastore(cluster_id, storage_name):
@@ -1432,6 +1545,8 @@ def upload_to_datastore(cluster_id, storage_name):
     if error:
         return error
 
+    if is_incus(manager):
+        return _incus_upload(cluster_id, manager, storage_name)
     # XCP-ng upload handled separately
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
         if 'file' not in request.files:
@@ -5359,6 +5474,9 @@ def _config_growth(manager, node, vm_type, vmid, updates):
     container whose core limit is deleted, which then runs on every core of its node. The
     current values are the guest's own config (its raw keys), not the defaults."""
     from pegaprox.utils.rbac import memory_mb, raw_guest_config, QUOTA_UNKNOWN
+    if is_incus(manager):
+        # MK Dec 2026 - limits.cpu, limits.memory and the root size, as Incus keys them
+        return incus_method(manager, 'config_growth')(node, vmid, vm_type, updates)
     new_gb = _new_volumes_gb(manager, node, updates)
     deleted = {p.strip() for p in str(updates.get('delete') or '').split(',') if p.strip()}
     cpu = {'cores', 'sockets'} & (set(updates) | deleted)
@@ -5399,6 +5517,8 @@ def _rollback_growth(manager, node, vm_type, vmid, snapname):
     from pegaprox.utils.rbac import config_footprint
     if vm_type not in ('qemu', 'lxc'):
         return None
+    if is_incus(manager):
+        return incus_method(manager, 'rollback_growth')(node, vmid, vm_type, snapname)
     r = manager._api_get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{node}/{vm_type}/"
                          f"{vmid}/snapshot/{quote(str(snapname), safe='')}/config", timeout=15)
     snap = r.json().get('data') if r.status_code == 200 else None
@@ -5436,6 +5556,8 @@ def _resize_growth(manager, node, vm_type, vmid, disk, size):
     On XCP-ng as XAPI reads it (xcpng.xapi_resize_bytes): no unit below 4096 is GB, a '+'
     changes nothing, and the size is always the new total."""
     from pegaprox.utils.rbac import size_to_gb, QUOTA_SIZE_RE, raw_guest_config, GIB
+    if is_incus(manager):
+        return incus_method(manager, 'resize_growth')(node, vmid, vm_type, disk, size)
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
         from pegaprox.core.xcpng import xapi_resize_bytes
         want = xapi_resize_bytes(size)
@@ -5458,6 +5580,56 @@ def _resize_growth(manager, node, vm_type, vmid, disk, size):
     if not have:
         return None                 # no size to grow from in the config: open, as the quota is
     return {'disk_gb': gb - size_to_gb(have.group(1), have.group(2))}
+
+
+def _incus_clone(cluster_id, manager, user, node, vm_type, vmid, data):
+    """The Incus arm of the clone route. The new guest gets its vmid from PegaProx once Incus
+    made it (by its uuid), so a newid in the body is refused, as a tenant VMID range is: the
+    ids of the map cannot keep to one. The tenant quota counts the source's size and a guest.
+    MK Dec 2026 (#542)"""
+    refused = _incus_new_guest_refusal(data, 'newid')
+    if refused:
+        return refused
+    from pegaprox.utils.sanitization import validate_hostname
+    _tn = data.get('target_node')
+    if _tn and not (isinstance(_tn, str) and validate_hostname(_tn)):
+        return jsonify({'error': 'Invalid target node'}), 400
+    kw = {k: data.get(k) for k in ('name', 'target_node', 'target_storage', 'description')}
+    kw['full'] = data.get('full', True)
+    return _incus_write(cluster_id, manager, user, 'clone_vm', (node, vmid, vm_type, None), kw=kw,
+                        what=f'clone of {vm_type} {vmid}',
+                        grow=lambda: dict(guest_size(manager, node, vm_type, vmid), vms=1),
+                        hold={'cluster_id': cluster_id, 'vmid': None}, held_while_running=True,
+                        audit=('vm.cloned', f"{vm_type.upper()} {vmid} clone started"
+                                            + (f" as '{_sl(str(data.get('name')))[:63]}'" if data.get('name') else "")),
+                        ok=lambda r: {'message': f'Clone of {vmid} started', 'newid': None,
+                                      'data': r.get('data') or r.get('task')})
+
+
+def _incus_new_guest_refusal(config, field):
+    """Why a create or clone body cannot go to an Incus cluster as it is, None when it can:
+    a VM ID is PegaProx's to hand out there (400), and a tenant with a VMID range cannot be
+    kept to it (403 TENANT_VMID_RANGE, 503 when the range cannot be read)."""
+    if config.get(field) not in (None, ''):
+        return jsonify({'error': f'{field}: an Incus guest gets its VM ID from PegaProx once it exists',
+                        'code': 'INCUS_NO_VMID', 'field': field}), 400
+    from pegaprox.utils.rbac import tenant_vmid_range, DEFAULT_TENANT_ID, TenantRangeUnknown
+    from pegaprox.api.helpers import acting_user
+    try:
+        me = acting_user() or {}
+        start, end = tenant_vmid_range(me.get('tenant_id') or DEFAULT_TENANT_ID)
+    except TenantRangeUnknown:
+        start = None
+    except Exception as e:
+        logging.error(f"[vmid-range] Incus create: the range could not be read: {e}")
+        start = None
+    if start is None:
+        return jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                        'code': 'TENANT_VMID_RANGE', 'field': field}), 503
+    if start:
+        return jsonify({'error': f'Your tenant keeps its guests to the VM IDs {start}-{end}, which an Incus '
+                                 f'cluster cannot keep to', 'code': 'TENANT_VMID_RANGE', 'field': field}), 403
+    return None
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/clone', methods=['POST'])
@@ -5492,6 +5664,8 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
         _cerr = require_unconfined(cluster_id, user=user)
         if _cerr:
             return _cerr
+    if is_incus(manager):
+        return _incus_clone(cluster_id, manager, user, node, vm_type, vmid, data)
     # MK Nov 2026 - on Proxmox VE the target node goes into the Cloud-Init config path below:
     # a node name only (XCP-ng takes no target and its host names may hold spaces)
     from pegaprox.utils.sanitization import validate_hostname
@@ -6429,11 +6603,77 @@ def _subclusters_said(result):
 
 def _manager_failed(result, **more):
     """The answer to a manager call that did not go through: a full OCFS2 datastore is a 409
-    with its code, as on every other route the fill lock refuses; anything else stays a 500."""
+    with its code, as on every other route the fill lock refuses; one that says its status
+    (http_status, the Incus manager's: 403 a refused caller, 409 a changed guest) gets that,
+    with its code; anything else stays a 500."""
     from pegaprox.core import ocfs2_fill
     if result.get('code') == ocfs2_fill.LOCK_CODE:
         return jsonify({'error': result['error'], 'code': ocfs2_fill.LOCK_CODE, **more}), 409
+    if result.get('http_status') is not None:
+        return incus_failed(result, **more)
     return jsonify({'error': result['error'], **more}), 500
+
+
+# MK Dec 2026 - Incus support, phase 2 (#542). The Incus arm of a guest route that writes runs
+# after the route's own access and permission checks and before anything of Proxmox VE: the
+# manager method gets the PVE arguments and the caller of the identity checked here
+# (incus_policy.caller_of), and refuses the write without one. The tenant quota counts what
+# the manager says the write adds. A method the manager does not have yet is NOT_ON_INCUS.
+
+def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=None, grow=None, hold=None,
+                 ok=None, held_while_running=False):
+    """The response of the Incus arm of a write route.
+
+    method, args, kw: the manager method and what it is called with, caller= on top
+    what:  the write in words ('config change of qemu 101'), for the quota and the log
+    audit: (action, text) of the audit line once Incus took it, or result -> (action, text)
+    grow:  (manager method, args) that says what the write adds to the tenant, or the adds
+           themselves; hold: the quota hold as tenant_quota_gate takes it
+    ok:    result -> body on success; {'message', 'task'} by default
+    held_while_running: the quota hold of a new guest, which has no vmid yet, lasts as long
+           as its task runs (incus_tasks.task_running)"""
+    try:
+        call = incus_method(manager, method)
+        adds = grow
+        if isinstance(grow, tuple):
+            _grow_fn = incus_method(manager, grow[0])
+            adds = lambda: _grow_fn(*grow[1])
+    except IncusMissing:
+        return incus_missing()
+    qwarn = None
+    if adds is not None:
+        qerr, qwarn = tenant_quota_gate(user, what, adds, cluster=manager.config.name, hold=hold)
+        if qerr:
+            return qerr
+    try:
+        result = call(*args, **dict(kw or {}), caller=incus_caller(user, cluster_id))
+    except Exception as e:
+        from pegaprox.core.federation import LeaseRefused
+        from pegaprox.core.ha import NoLease
+        if isinstance(e, (NoLease, LeaseRefused)):
+            # refused at the exit, nothing went out: the app answers it as every write refused
+            # there (503 HA_NO_LEASE, 409 FED_NO_LEASE), and that answer drops the quota hold
+            raise
+        from pegaprox.core.incus_client import scrub
+        logging.error(f"[INCUS] {what} on {_sl(cluster_id)} failed: {scrub(f'{type(e).__name__}: {e}')[:300]}")
+        return jsonify({'error': f'The {what} failed, see the server log'}), 500
+    if not isinstance(result, dict) or not result.get('success'):
+        return incus_failed(result)
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    action, text = audit(result) if callable(audit) else audit
+    log_audit(usr, action, text, cluster=manager.config.name)
+    task = result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)
+    if task:
+        register_task_user(task, usr, cluster_id)
+        if held_while_running and callable(getattr(manager, 'task_running', None)):
+            quota_hold_alive(alive=lambda: manager.task_running(task))
+    push_immediate_update(cluster_id, delay=0.5)
+    body = ok(result) if ok else {'message': result.get('message') or f'{what[:1].upper()}{what[1:]} started',
+                                  'task': task}
+    if qwarn:
+        body['quota_warning'] = qwarn
+    return jsonify(body)
+
 
 
 def _config_changes_text(updates, shown=5):
@@ -7012,6 +7252,14 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
     config_updates = request.json or {}
     if not isinstance(config_updates, dict):
         return jsonify({'error': 'Expected an object of config keys'}), 400
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the keys are Incus ones, incus_policy decides which this caller sets
+        return _incus_write(cluster_id, manager, user, 'update_vm_config', (node, vmid, vm_type, config_updates),
+                            what=f'config change of {vm_type} {vmid}',
+                            grow=('config_growth', (node, vmid, vm_type, config_updates)),
+                            hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True},
+                            audit=('vm.config_changed', f"{vm_type.upper()} {vmid} config updated: "
+                                                        f"{_config_changes_text(config_updates)}"))
 
     # MK Dec 2026 (#806) - the copy a failover left at the source keeps onboot off and its NICs
     # down; anything else about it may be edited
@@ -8502,6 +8750,13 @@ def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
     
     if not disk or not size:
         return jsonify({'error': 'disk and size required'}), 400
+    if is_incus(manager):
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'resize_vm_disk', (node, vmid, vm_type, disk, size),
+                            what=f'disk resize of {vm_type} {vmid}',
+                            grow=('resize_growth', (node, vmid, vm_type, disk, size)),
+                            hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True},
+                            audit=('vm.disk_resized', f"{vm_type.upper()} {vmid} disk {_sl(disk)} resized to {_sl(size)}"))
     
     # MK Oct 2026 - a bigger disk is more of the tenant's disk quota
     _qerr, _qwarn = tenant_quota_gate(
@@ -8553,6 +8808,11 @@ def get_storage_list_api(cluster_id, node):
     from pegaprox.core.manager import STORAGE_CONTENT_TYPES
     if content and content not in STORAGE_CONTENT_TYPES:
         return jsonify({'error': f"content must be one of: {', '.join(STORAGE_CONTENT_TYPES)}"}), 400
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the pools of the member with their formats; unread is no 'none'
+        got, bad = _incus_read(manager, 'get_storage_list', (node,), f'the storages of {node}',
+                               kw={'content': content, 'formats': True})
+        return bad or jsonify(got)
     if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
         # MK Dec 2026 - strict: an answer that is no list read as "no storage here", and the
         # create wizard said so with no Retry
@@ -8580,6 +8840,9 @@ def get_network_list_api(cluster_id, node):
         return _nerr
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        got, bad = _incus_read(manager, 'get_network_list', (node,), f'the networks of {node}')
+        return bad or jsonify(got)
     networks = manager.get_network_list(node)
     return jsonify(networks)
 
@@ -8599,6 +8862,9 @@ def get_iso_list_api(cluster_id, node):
     
     manager = cluster_managers[cluster_id]
     storage = request.args.get('storage')
+    if is_incus(manager):
+        got, bad = _incus_read(manager, 'get_iso_list', (node, storage), f'the ISO images of {node}')
+        return bad or jsonify(got)
     isos = manager.get_iso_list(node, storage)
     return jsonify(isos)
 
@@ -8648,6 +8914,15 @@ def add_disk_api(cluster_id, node, vm_type, vmid):
     disk_config = request.json or {}
     if not isinstance(disk_config, dict):
         return jsonify({'error': 'Expected an object'}), 400
+    if is_incus(manager):
+        # a new volume counts at its size, an existing one attached as the manager says
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'add_disk', (node, vmid, vm_type, disk_config), what=f'new disk on {vm_type} {vmid}',
+                            grow=('add_disk_growth', (node, vmid, vm_type, disk_config)),
+                            hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True},
+                            audit=('vm.disk_added', f"{vm_type.upper()} {vmid} - disk added: "
+                                                    f"{_sl(str(disk_config.get('volume') or disk_config.get('name') or ''))[:80]} "
+                                                    f"on {_sl(str(disk_config.get('storage') or ''))[:64]}"))
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         why = _add_disk_problem(vm_type, disk_config)
         if why:
@@ -8709,6 +8984,16 @@ def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        _dd = request.args.get('delete_data', 'false').lower() == 'true'
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'remove_disk', (node, vmid, vm_type, disk_id, _dd), what=f'disk removal from {vm_type} {vmid}',
+                            # the volume is named deleted only where the manager deleted it
+                            audit=lambda r: ('vm.disk_removed', f"{vm_type.upper()} {vmid} - disk {_sl(disk_id)} removed"
+                                             + (" (data deleted)" if r.get('volume_deleted') is True
+                                                else " (data kept)" if _dd else "")),
+                            ok=lambda r: {'message': r.get('message') or 'Disk removed', 'task': r.get('task'),
+                                          **({'volume_deleted': r['volume_deleted']} if 'volume_deleted' in r else {})})
     # MK Dec 2026 - the id goes out as PVE's delete list, where any other key (args, a
     # hookscript, the lock) went too, past the root-only check of the config route
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
@@ -8815,6 +9100,12 @@ def set_cdrom_api(cluster_id, node, vmid):
         return jsonify({'error': 'Expected an object'}), 400
     iso_path = data.get('iso')  # None to eject
     drive = data.get('drive', 'ide2')
+    if is_incus(manager):
+        # an ISO volume as 'pool/volume', the drive the device name; the policy checks both
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'set_cdrom', (node, vmid, iso_path, drive), what=f'CD-ROM change of qemu {vmid}',
+                            audit=('vm.cdrom_changed', f"QEMU {vmid} - {_sl(str(drive))[:40]}: "
+                                                       + (f"{_sl(str(iso_path))[:120]} inserted" if iso_path else 'ejected')))
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         if not (isinstance(drive, str) and _CDROM_KEY_RE.fullmatch(drive)):
             return jsonify({'error': 'drive names a CD-ROM drive: ide, sata or scsi and its number'}), 400
@@ -8921,6 +9212,13 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    if is_incus(manager):
+        if not isinstance(net_config, dict):
+            return jsonify({'error': 'Expected an object'}), 400
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'add_network', (node, vmid, vm_type, net_config), what=f'new NIC on {vm_type} {vmid}',
+                            audit=('vm.network_added', f"{vm_type.upper()} {vmid} - network added: "
+                                                       f"network={_sl(str(net_config.get('network') or net_config.get('bridge') or ''))[:64]}"))
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         why = _nic_problem(vm_type, net_config,
                            net_config.get('net_id', 'net1') if isinstance(net_config, dict) else None)
@@ -8957,6 +9255,13 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    if is_incus(manager):
+        if not isinstance(net_config, dict):
+            return jsonify({'error': 'Expected an object'}), 400
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'update_network', (node, vmid, vm_type, net_id, net_config),
+                            what=f'NIC change of {vm_type} {vmid}',
+                            audit=('vm.network_updated', f"{vm_type.upper()} {vmid} - network {_sl(net_id)} updated"))
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         why = _nic_problem(vm_type, net_config, net_id)
         if why:
@@ -8991,6 +9296,10 @@ def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        return _incus_write(cluster_id, manager, build_authz_user(request.session.get('user', ''), request.session),
+                            'remove_network', (node, vmid, vm_type, net_id), what=f'NIC removal from {vm_type} {vmid}',
+                            audit=('vm.network_removed', f"{vm_type.upper()} {vmid} - network {_sl(net_id)} removed"))
     # the id goes out as the delete list: another key there drops another setting
     why = _nic_key_problem(net_id) if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng' else None
     if why:
@@ -9066,6 +9375,10 @@ def check_snapshot_capability_api(cluster_id, node, vm_type, vmid):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        got, bad = _incus_read(manager, 'check_snapshot_capability', (node, vmid, vm_type),
+                               f'the snapshot capability of {vmid}')
+        return bad or jsonify(got)
     result = manager.check_snapshot_capability(node, vmid, vm_type)
     return jsonify(result)
 
@@ -9083,6 +9396,9 @@ def get_snapshots_api(cluster_id, node, vm_type, vmid):
     if denied: return denied
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        got, bad = _incus_read(manager, 'get_snapshots', (node, vmid, vm_type), f'the snapshots of {vmid}')
+        return bad or jsonify(got)
     snapshots = manager.get_snapshots(node, vmid, vm_type)
     return jsonify(snapshots)
 
@@ -9113,6 +9429,15 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
     snapname = data.get('snapname', f'snap_{int(time.time())}')
     description = data.get('description', '')
     vmstate = data.get('vmstate', False)
+    if is_incus(mgr):
+        # a stateful one needs migration.stateful on the guest, Incus says so itself. The
+        # manager checks expires_at (expiry_of) before anything goes out
+        return _incus_write(cluster_id, mgr, user, 'create_snapshot', (node, vmid, vm_type, snapname, description, vmstate),
+                            kw={'expires_at': data.get('expires_at')},
+                            what=f'snapshot of {vm_type} {vmid}',
+                            audit=('snapshot.created', f"{vm_type.upper()} {vmid} - snapshot '{_sl(str(snapname))[:64]}' created"
+                                                       + (" (with RAM)" if vmstate else "")),
+                            ok=lambda r: {'message': f'Snapshot {snapname} created', 'task': r.get('task')})
     
     result = mgr.create_snapshot(node, vmid, vm_type, snapname, description, vmstate)
     
@@ -9154,6 +9479,11 @@ def delete_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
     if denied: return denied
 
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr):
+        return _incus_write(cluster_id, mgr, user, 'delete_snapshot', (node, vmid, vm_type, snapname),
+                            what=f'snapshot delete of {vm_type} {vmid}',
+                            audit=('snapshot.deleted', f"{vm_type.upper()} {vmid} - snapshot '{_sl(snapname)}' deleted"),
+                            ok=lambda r: {'message': 'Snapshot deleted', 'task': r.get('task')})
     result = mgr.delete_snapshot(node, vmid, vm_type, snapname)
     
     if result['success']:
@@ -9187,6 +9517,13 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
         return refused
 
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr):
+        return _incus_write(cluster_id, mgr, user, 'rollback_snapshot', (node, vmid, vm_type, snapname),
+                            what=f"rollback of {vm_type} {vmid} to '{_sl(snapname)}'",
+                            grow=('rollback_growth', (node, vmid, vm_type, snapname)),
+                            hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True},
+                            audit=('snapshot.restored', f"{vm_type.upper()} {vmid} - rolled back to snapshot '{_sl(snapname)}'"),
+                            ok=lambda r: {'message': f'Rollback to {snapname} started', 'task': r.get('task')})
 
     # MK Oct 2026 - a rollback brings the snapshot's config back: cores, memory and disks
     # taken from the guest since come back with it, past the tenant quota as on a resize
@@ -13458,6 +13795,12 @@ def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
     mgr = cluster_managers.get(cluster_id)
     if mgr is None:
         return _text_console_refusal(ws, 'Cluster not found')
+    if is_incus(mgr):
+        # MK Dec 2026 (#542) - no termproxy ticket: the console or the exec shell of the guest,
+        # opened by the manager with its certificate (api/incus_console_api.py)
+        from pegaprox.api import incus_console_api
+        return incus_console_api.relay(ws, mgr, auth=auth, user=user, by_session=by_session, cluster_id=cluster_id,
+                                       node=node, vm_type=vm_type, vmid=vmid)
 
     pve_ticket = request.args.get('ticket') or ''
     pve_host = request.args.get('host') or ''
@@ -14307,6 +14650,13 @@ def delete_vm_api(cluster_id, node, vm_type, vmid):
     data = request.json or {}
     purge = data.get('purge', False)
     destroy_unreferenced = data.get('destroyUnreferenced', False)
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the delete is an operation: its grants, ACL row and vmid go once
+        # it succeeded, in the manager's done-hook, never on a delete Incus refuses later
+        return _incus_write(cluster_id, manager, user, 'delete_vm', (node, vmid, vm_type, purge, destroy_unreferenced),
+                            what=f'delete of {vm_type} {vmid}',
+                            audit=('vm.deleted', f"{vm_type.upper()} {vmid} delete started on {_sl(node)}"),
+                            ok=lambda r: {'message': f'{vm_type.upper()} {vmid} delete started', 'task': r.get('task')})
     
     result = manager.delete_vm(node, vmid, vm_type, purge, destroy_unreferenced)
     
@@ -15658,7 +16008,14 @@ def get_templates_api(cluster_id, node):
         if not has_permission(u, 'xapi.template.view'):
             return jsonify({'error': 'Permission denied: xapi.template.view'}), 403
 
-    templates = manager.get_templates(node) or []
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the local images: no vmid, nobody's guest
+        got, bad = _incus_read(manager, 'get_templates', (node,), f'the images of {node}')
+        if bad:
+            return bad
+        templates = list(got or [])
+    else:
+        templates = manager.get_templates(node) or []
     # sec (audit): VM template rows carry a vmid and are scoped per guest, twin of the scoped
     # templates/existing route. Container templates are storage content (a volid, no vmid) and
     # XCP-ng templates carry a uuid: scope_vm_rows drops a row without a vmid, which took every
@@ -15787,6 +16144,8 @@ def _create_preflight(cluster_id, node, kind, preview=False):
                or _pool_on_create_refused(config) or _import_on_create_refused(config))
     if refused:
         return refused, None
+    if ctype == 'incus':
+        return _incus_create_preflight(manager, config, kind)
 
     from pegaprox.core.manager import CreateRefused
     if kind == 'lxc':
@@ -15884,6 +16243,37 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     return None, flight
 
 
+def _incus_create_preflight(manager, config, kind):
+    """The create checks of an Incus cluster: no root credentials (an image brings its own
+    login, cloud-init sets one), no VM ID and no tenant range (_incus_new_guest_refusal),
+    and the quota counts cores, memory (MiB) and disk_size (GiB) of the body; the manager
+    checks the rest of it against incus_policy. MK Dec 2026 (#542)"""
+    from pegaprox.core.manager import CreateRefused
+    refused = _incus_new_guest_refusal(config, 'vmid')
+    if refused:
+        return refused, None
+    size = []
+    for field, default, scale in (('cores', 1, 1), ('memory', 0, 1024.0), ('disk_size', 0, 1)):
+        value = config.get(field, default)
+        if value in (None, ''):
+            value = default
+        try:
+            if isinstance(value, bool):
+                raise ValueError(field)
+            number = float(value)
+            if not (0 <= number < 1e9):
+                raise ValueError(field)
+        except (TypeError, ValueError):
+            return (jsonify(CreateRefused(f'{field} is a number', field).body()), 400), None
+        size.append(number / scale)
+    from pegaprox.api.helpers import acting_user
+    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+    me = acting_user() or {}
+    return None, types.SimpleNamespace(manager=manager, config=config, params=None,
+                                       size=(int(size[0]) or 1, size[1], size[2]),
+                                       tenant=me.get('tenant_id') or DEFAULT_TENANT_ID, root=None, access=None)
+
+
 def _create_quota(flight, cluster_id, hold):
     """(refusal, held, check) of the tenant quota for the new guest. The create holds what it
     counted until the guest shows (hold), so two creates at the same moment do not both fit
@@ -15918,6 +16308,13 @@ def _create_quota(flight, cluster_id, hold):
 def _create_call(flight, cluster_id, node, kind, dry_run=False):
     """(refusal, result, through_root): the manager's create, through a root@pam session where
     the request asks for something only root@pam may set. A dry run opens no session."""
+    if is_incus(flight.manager):
+        try:
+            create = incus_method(flight.manager, 'create_vm' if kind == 'qemu' else 'create_container')
+        except IncusMissing:
+            return incus_missing(), None, False
+        caller = incus_caller(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+        return None, create(node, flight.config, dry_run=dry_run, caller=caller), False
     create = flight.manager.create_vm if kind == 'qemu' else flight.manager.create_container
     if dry_run:
         return None, create(node, flight.config, dry_run=True), False
@@ -15960,10 +16357,27 @@ def _create_guest(cluster_id, node, kind):
     if not result.get('success'):
         quota_release(held)
         _let_go_picks()
+        if is_incus(flight.manager):
+            return incus_failed(result)
         return jsonify(result), _create_failed_status(result)
 
     config, manager = flight.config, flight.manager
     user = getattr(request, 'session', {}).get('user', 'unknown')
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the task makes the guest, its vmid comes once it exists: the
+        # quota hold lasts as long as the task runs, the audit names what was asked for
+        task = result.get('task')
+        if task and callable(getattr(manager, 'task_running', None)):
+            quota_hold_update(held, alive=lambda: manager.task_running(task))
+            register_task_user(task, user, cluster_id)
+        else:
+            quota_release(held)
+        name = _sl(str(config.get('name') or ''))[:63] or '?'
+        log_audit(user, 'vm.create' if kind == 'qemu' else 'container.create',
+                  f"Create of {'VM' if kind == 'qemu' else 'CT'} {name} on {_sl(node)} started"
+                  + (f" (task {task})" if task else ''), cluster=manager.config.name)
+        push_immediate_update(cluster_id, delay=0.5)
+        return jsonify(result)
     # without an ID in the request the manager took the next free one
     vmid = config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
     if str(vmid).isdigit():

@@ -566,6 +566,11 @@ def execute_scheduled_action(action):
 
         # Find the node where the VM is running
         resources = mgr.get_vm_resources()
+        if getattr(resources, 'unavailable', False):
+            # MK Dec 2026 - a list that was not read is no answer that the guest is gone
+            logging.error(f"[SCHEDULER] {action_type} of {vmid} not run: the guests of {cluster_id} "
+                          f"could not be read")
+            return
         vm = next((r for r in resources if r.get('vmid') == vmid), None)
         
         if not vm:
@@ -574,6 +579,9 @@ def execute_scheduled_action(action):
         if vm.get('type') != vm_type:
             logging.error(f"[SCHEDULER] Refusing scheduled {action_type} of {vmid}: "
                           f"the schedule says {vm_type}, the guest is {vm.get('type')}")
+            return
+        if getattr(mgr, 'cluster_type', None) == 'incus':
+            _run_incus_action(mgr, cluster_id, vm, vmid, vm_type, action_type, creator, where)
             return
         
         node = quote(str(vm.get('node') or ''), safe='')
@@ -618,6 +626,39 @@ def execute_scheduled_action(action):
         logging.error(f"[SCHEDULER] Failed to execute {action_type}: {e}")
         log_audit('scheduler', f'scheduled.{action_type}.failed',
                   f"Scheduled {action_type} failed on VM {vmid} in {cluster_id}: {e}", **where)
+
+
+def _run_incus_action(mgr, cluster_id, vm, vmid, vm_type, action_type, creator, where):
+    """A scheduled action on an Incus guest: through the manager, which speaks the Incus API,
+    never a Proxmox VE path. A power action goes over vm_action as the power buttons do (its
+    names are these), a snapshot over create_snapshot for the creator as checked above.
+    MK Dec 2026 - Incus support, phase 2 (#542)"""
+    node = vm.get('node')
+    if action_type == 'snapshot':
+        snap = getattr(mgr, 'create_snapshot', None)
+        if snap is None:
+            failed = 'snapshots are not available on this Incus cluster'
+        else:
+            from pegaprox.core.incus_policy import caller_of
+            result = snap(node, vmid, vm_type, f"scheduled_{datetime.now().strftime('%Y%m%d_%H%M')}",
+                          'Scheduled snapshot', False, caller=caller_of(creator, cluster_id))
+            failed = None if isinstance(result, dict) and result.get('success') else \
+                str((result or {}).get('error') if isinstance(result, dict) else '') or 'the cluster refused it'
+    else:
+        result = mgr.vm_action(node, vmid, vm_type, action_type)
+        failed = None if isinstance(result, dict) and result.get('success') else \
+            str((result or {}).get('error') if isinstance(result, dict) else '') or 'the cluster refused it'
+    if failed:
+        from pegaprox.utils.sanitization import sanitize_log_message
+        logging.error(f"[SCHEDULER] {action_type} of {vmid} refused: {sanitize_log_message(failed)}")
+        log_audit('scheduler', f'scheduled.{action_type}.failed',
+                  f"Scheduled {action_type} failed on VM {vmid} in {cluster_id}: {failed}", **where)
+        return
+    log_audit('scheduler', f'scheduled.{action_type}', f"Scheduled {action_type} executed on VM {vmid} in {cluster_id}",
+              **where)
+    if action_type == 'start':
+        from pegaprox.core import start_tasks
+        start_tasks.follow(mgr, cluster_id, node, vmid, vm_type, result.get('data'), 'scheduler', 'scheduled start')
 
 
 def _audit_scheduled(action_type, vmid, cluster_id, response, where):

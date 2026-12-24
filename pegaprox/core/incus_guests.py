@@ -598,12 +598,18 @@ class IncusGuestsMixin:
         """{'success': True, 'config': ...} of one guest, read from Incus now: general,
         hardware, options, disks and networks the way the PVE config view reads them, the
         instance itself under 'incus' (what holds code or a secret masked), raw the
-        config. A failure carries http_status (404 unknown or gone, 400 wrong type)."""
+        config. A failure carries http_status (404 unknown or gone, 400 wrong type).
+        incus.local is the guest's own config and devices, incus.from_profiles names the
+        keys and devices its profiles give it, a disk or NIC row says whether it is local."""
         inst, etag, ref, err = self._fetch_guest(vmid, vm_type)
         if err:
             return err
         cfg = inst.get('expanded_config') if isinstance(inst.get('expanded_config'), dict) else {}
         devs = inst.get('expanded_devices') if isinstance(inst.get('expanded_devices'), dict) else {}
+        # MK Dec 2026 - phase 2: what is the guest's own and what comes from its profiles,
+        # the config writes change the one and override the other (incus_config)
+        own_cfg = inst.get('config') if isinstance(inst.get('config'), dict) else {}
+        own_devs = inst.get('devices') if isinstance(inst.get('devices'), dict) else {}
         status = STATUS.get(inst.get('status'), 'unknown')
         cpus = cpu_count(cfg.get('limits.cpu'))
         mem = parse_bytes(cfg.get('limits.memory'))
@@ -618,13 +624,16 @@ class IncusGuestsMixin:
                               'volume': _text(d.get('source'), 255) if d.get('pool') else '',
                               'host_path': bool(d.get('source') and not d.get('pool')),
                               'boot_priority': _text(d.get('boot.priority'), 8), 'root': d.get('path') == '/',
-                              'media': 'cdrom' if str(d.get('source') or '').endswith('.iso') else 'disk'})
+                              'media': 'cdrom' if name == 'cdrom' or str(d.get('source') or '').endswith('.iso')
+                              else 'disk', 'local': name in own_devs})
             elif d.get('type') == 'nic':
                 mac = d.get('hwaddr') or (inst.get('config') or {}).get(f'volatile.{name}.hwaddr')
                 nets.append({'id': name, 'network': _text(d.get('network'), 64),
                              'nictype': _text(d.get('nictype'), 32), 'parent': _text(d.get('parent'), 64),
                              'name': _text(d.get('name'), 32), 'hwaddr': _text(mac, 32),
-                             'mtu': _text(d.get('mtu'), 8), 'ipv4': _text(d.get('ipv4.address'), 64)})
+                             'mtu': _text(d.get('mtu'), 8), 'ipv4': _text(d.get('ipv4.address'), 64),
+                             'ipv6': _text(d.get('ipv6.address'), 64), 'limits_max': _text(d.get('limits.max'), 32),
+                             'local': name in own_devs})
         is_vm = ref['itype'] == 'virtual-machine'
         out = {
             'vmid': ref['vmid'], 'node': self.node_of(inst.get('location')), 'type': 'qemu' if is_vm else 'lxc',
@@ -650,7 +659,12 @@ class IncusGuestsMixin:
                       'last_used_at': _text(inst.get('last_used_at'), 40),
                       'ephemeral': inst.get('ephemeral') is True, 'stateful': inst.get('stateful') is True,
                       'config': masked_config(inst.get('config')), 'expanded_config': masked_config(cfg),
-                      'devices': masked_devices(inst.get('devices')), 'expanded_devices': masked_devices(devs)},
+                      'devices': masked_devices(inst.get('devices')), 'expanded_devices': masked_devices(devs),
+                      'local': {'config': masked_config(own_cfg), 'devices': masked_devices(own_devs)},
+                      'from_profiles': {
+                          'config': sorted(k for k in cfg if isinstance(k, str) and k not in own_cfg
+                                           and not k.startswith('volatile.')),
+                          'devices': sorted(n for n in devs if isinstance(n, str) and n not in own_devs)}},
             'lock': {'locked': False},
         }
         return {'success': True, 'config': out}
@@ -711,6 +725,11 @@ class IncusGuestsMixin:
         type, 404 unknown or gone, 409 not in a state for it, 503 not connected, 502 what
         Incus refused otherwise). `node` is the one of the URL and is not looked at, the
         guest is found by its vmid; force changes nothing, stop is a hard stop anyway."""
+        # MK Dec 2026 - no caller here, on purpose: a power action changes no config, device
+        # or profile, so core/incus_policy has nothing to ask. The right is checked before:
+        # the power route asks vm.start/vm.stop/vm.restart on the guest, a scheduled action
+        # asks it of its creator at run time, the scheduler's own tasks are an admin's.
+        # tests/test_incus_power_takes_no_caller.py pins the routes that get here
         step = POWER.get(action)
         if step is None:
             return _failure(f'Unknown action: {_text(action, 40)}', 400)

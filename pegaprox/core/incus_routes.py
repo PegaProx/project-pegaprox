@@ -47,6 +47,12 @@ INCUS_ENDPOINTS = frozenset((
     # what the caller may do on each guest (ACLs, pools, roles of our own database), for the
     # power buttons of a caller who holds them on a guest only
     'clusters.get_guest_permissions',
+    # MK Dec 2026 - the VM ACL rows of a guest, rows of our own database only. A non-admin
+    # gets vm.exec through such a row and nothing else, and a delete drops the row
+    'users.get_cluster_vm_acls',
+    'users.get_vm_acl',
+    'users.set_vm_acl',
+    'users.delete_vm_acl',
     # one guest, read from Incus with its uuid checked
     'vms.get_vm_config_api',
     'vms.get_vm_config_by_id_api',
@@ -73,6 +79,59 @@ INCUS_ENDPOINTS = frozenset((
     'alerts.delete_alert_mute',
     'alerts.list_cluster_alert_channels',
     'alerts.get_cluster_top_vms',
+
+    # MK Dec 2026 - phase 2. Each of these has an Incus arm that runs after the route's own
+    # checks and before anything of Proxmox VE; a write passes the caller it checked
+    # (incus_policy.caller_of) and the manager refuses one without it.
+    # a guest's config and devices, one PUT with If-Match through incus_policy
+    'vms.update_vm_config_api',
+    'vms.resize_vm_disk_api',
+    'vms.add_disk_api',
+    'vms.remove_disk_api',
+    'vms.set_cdrom_api',
+    'vms.add_network_api',
+    'vms.update_network_api',
+    'vms.remove_network_api',
+    # create, clone and delete; the vmid comes once the guest exists, a delete retires it
+    'vms.create_vm_api',
+    'vms.create_container_api',
+    'vms.clone_vm_api',
+    'vms.delete_vm_api',
+    # snapshots
+    'vms.check_snapshot_capability_api',
+    'vms.get_snapshots_api',
+    'vms.create_snapshot_api',
+    'vms.delete_snapshot_api',
+    'vms.rollback_snapshot_api',
+    # images: the local ones, the remote's catalogue and the pull through the Incus server
+    'vms.get_templates_api',
+    'storage.get_available_templates',
+    'storage.download_template',
+    'incus_catalog.get_catalog',
+    'incus_catalog.get_catalog_remotes',
+    'incus_catalog.pull_catalog_image',
+    'incus_catalog.get_catalog_pulls',
+    # pools, volumes and the ISO upload (streamed, capped before the body is parsed)
+    'vms.get_storage_list_api',
+    'vms.get_storage_list',                     # GET .../datacenter/storage
+    'vms.get_datastores',
+    'vms.get_datastore_content',
+    'vms.delete_datastore_content',
+    'vms.upload_to_datastore',
+    'vms.get_iso_list_api',
+    'datacenter.get_node_disks_api',
+    'incus_infra.pool_options',
+    'incus_infra.create_pool',
+    'incus_infra.delete_pool',
+    # networks
+    'vms.get_network_list_api',
+    'nodes.get_cluster_networks_api',
+    'incus_infra.create_network',
+    'incus_infra.delete_network',
+    # the connection check, reads only
+    'incus_infra.connection_check',
+    # the text console and the exec shell (vm.exec), no termproxy ticket
+    '__flask_sock.vm_terminal_websocket_proxy',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

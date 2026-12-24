@@ -112,7 +112,9 @@ _EXCLUDED = {
         ('POST', '/ssh/repin-host-keys'), ('PUT', '/rename'), ('PUT', '/group'),
         ('PUT', '/sort-order'), ('PUT', '/location'), ('POST', '/ha/claim'),
         ('GET', '/esxi-hosts'), ('POST', '/esxi-hosts'), ('DELETE', '/esxi-hosts/<host_id>'),
-        ('POST', '/connection-check'), ('POST', '/pause'), ('POST', '/resume')}),
+        ('POST', '/connection-check'), ('POST', '/pause'), ('POST', '/resume'),
+        # the connection check of an Incus cluster: its client certificate and pin, like the one above
+        ('GET', '/incus/check')}),
     # installs of software on the site's nodes
     'install': frozenset({
         ('POST', '/reports/install-debsecan'), ('POST', '/ha/install-self-fence'),
@@ -1262,9 +1264,11 @@ MIGRATION_TARGET_RULE = CLUSTER_RULE + '/migration-target'
 SERVER_RULES = frozenset({CONSOLE_TOKEN_RULE, MIGRATION_TARGET_RULE})
 CONSOLE_KINDS = ('vnc', 'shell', 'term')
 # what the browser may hand on to the leading site's console server, per kind: the PVE
-# ticket the relayed ticket call gave it, nothing else
+# ticket the relayed ticket call gave it, nothing else. MK Dec 2026 - and for the terminal
+# of an Incus guest what that route reads (api/incus_console_api.py): console or shell,
+# the first window size and the take-over, all checked again over there
 CONSOLE_PARAMS = {'vnc': ('pve_ticket', 'pve_port'), 'shell': (),
-                  'term': ('ticket', 'port', 'host', 'user')}
+                  'term': ('ticket', 'port', 'host', 'user', 'mode', 'cols', 'rows', 'force')}
 _NODE_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9.\-]{0,62}')
 # open tunnels per user, per site and in all
 TUNNELS_PER_USER = 4

@@ -27,6 +27,8 @@ PERMISSIONS = {
     'vm.snapshot': 'Create/delete snapshots',
     'vm.backup': 'Backup VMs',
     'vm.template': 'Convert to/from template',
+    # MK Dec 2026 - Incus (#542): a root shell in the guest without its login
+    'vm.exec': 'Open a root shell inside Incus guests',
 
     # Cluster permissions
     'cluster.view': 'View cluster info',
@@ -218,6 +220,12 @@ PERMISSION_WARNINGS = {
         'theirs. A holder who is not an administrator approves only plans for guests they '
         'can reach themselves, never the ones that change nodes, storage, network, firewall, '
         'HA, backup jobs, access or cluster options.'
+    ),
+    'vm.exec': (
+        'A root shell inside the guest without its password (incus exec): whoever holds it '
+        'owns the guest, whatever else their role allows there. Admins have it; it reaches '
+        'others only through a VM permission row that lists it, never through a role that '
+        'names it nor a row that inherits the role.'
     ),
     'update.manage': (
         'Not tenant-scoped. Updating or rolling back replaces and restarts this whole '
