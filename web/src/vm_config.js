@@ -8800,10 +8800,12 @@
             const [refusal, setRefusal] = useState(null);   // { error, code } of the last write the server refused
             const [dialog, setDialog] = useState(null);     // { kind, row } of the device dialog open
             const seq = useRef(0);
+            // the sent of a read again that failed, for its retry: the drafts it was to keep are still kept
+            const owed = useRef(undefined);
 
             // sent: what a write that ended had sent ({keys: {key: value}, desc}); its drafts go once the guest is read
             // again, unless they were typed on since, and every other draft stays (a disk added keeps a CPU limit
-            // typed before). Without it (the first read, a refresh) the form starts from the guest again
+            // typed before; {keys: {}} keeps them all). Without it (the first read) the form starts from the guest again
             const load = async (sent) => {
                 const my = ++seq.current;
                 setRead(r => ({ ...r, state: 'loading' }));
@@ -8819,6 +8821,7 @@
                 }
                 if (my !== seq.current) return;
                 setRead(next);
+                owed.current = next.state === 'ok' ? undefined : sent;
                 if (next.state === 'ok') {
                     if (!sent || typeof sent !== 'object' || !sent.keys) {
                         setEdits({});
@@ -8859,7 +8862,8 @@
                 }
                 const err = { error: got.body.error || (got.status ? `HTTP ${got.status}` : t('connectionError')), code: got.body.code || '' };
                 setRefusal(err);
-                if (got.status === 409 && err.code === 'INCUS_CHANGED') load();
+                // LW Dec 2026 - crossed by another write: the guest as it is now, and every draft kept to be sent again
+                if (got.status === 409 && err.code === 'INCUS_CHANGED') load({ keys: {} });
                 addToast && addToast(err.error, 'error');
                 return false;
             };
@@ -8926,7 +8930,7 @@
                 body = (
                     <div className="p-4 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400 flex items-center justify-between gap-3" data-incus-read-error="">
                         <span>{t('incusCfgReadFailed')}: {read.error}</span>
-                        <button onClick={load} className={btn}>{t('retry')}</button>
+                        <button onClick={() => load(owed.current)} className={btn} data-incus-read-retry="">{t('retry')}</button>
                     </div>
                 );
             } else if (!cfg) {

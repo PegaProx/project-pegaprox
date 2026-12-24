@@ -3080,10 +3080,14 @@
             const one = React.isValidElement(children) && typeof children.type === 'string' && /^(input|select|textarea)$/.test(children.type) ? children : null;
             const ctl = one ? (one.props.id || uid) : htmlFor;
             const said = [hint && `${uid}-hint`, error && `${uid}-error`].filter(Boolean).join(' ') || undefined;
+            const a11y = { 'aria-describedby': said, 'aria-invalid': error ? 'true' : undefined };
+            // LW Dec 2026 - a control that is not the one child (a radiogroup, a select with the input beside it)
+            // is a function child, handed what names the hint and the error to put on each control
+            const body = typeof children === 'function' ? children(a11y) : one ? React.cloneElement(one, { id: ctl, ...a11y }) : children;
             return (
                 <div className={sk.cr ? 'cr-vc-field cr-vc-wide' : undefined}>
                     <label className={sk.label} htmlFor={ctl}>{label}</label>
-                    {one ? React.cloneElement(one, { id: ctl, 'aria-describedby': said, 'aria-invalid': error ? 'true' : undefined }) : children}
+                    {body}
                     {hint && <p className={sk.hint} id={`${uid}-hint`}>{hint}</p>}
                     {error && <p className={sk.error} role="alert" id={`${uid}-error`} data-incus-error={field}>{error}</p>}
                 </div>
@@ -3268,7 +3272,8 @@
                     <IncusField label={t('incusPoolDriver')} error={show('driver')} field="driver"
                         hint={driver.guided ? t(driver.disk ? 'incusPoolDriverDiskHint' : 'incusPoolDriverDirHint')
                             : driver.missing && driver.missing.length ? incusT(t, 'incusPoolDriverMissingOn', { members: driver.missing.join(', ') }) : t('incusPoolDriverMissing')}>
-                        <div className={sk.cr ? 'cr-seg cr-cw-seg' : 'flex gap-2'} role="radiogroup" aria-label={t('incusPoolDriver')}>
+                        {(a) => (
+                        <div className={sk.cr ? 'cr-seg cr-cw-seg' : 'flex gap-2'} role="radiogroup" aria-label={t('incusPoolDriver')} {...a}>
                             {offer.map(d => (
                                 <button key={d.id} type="button" role="radio" aria-checked={f.driver === d.id} data-incus-pool-driver={d.id}
                                     data-guided={d.guided ? '1' : '0'}
@@ -3277,6 +3282,7 @@
                                     onClick={() => pickDriver(d.id)}>{d.id}</button>
                             ))}
                         </div>
+                        )}
                     </IncusField>
                     {driver.disk && driver.guided && opts.state === 'ok' && (
                         <div className="space-y-3" data-incus-pool-disks="">

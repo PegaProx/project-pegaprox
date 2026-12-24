@@ -5140,7 +5140,7 @@
             return null;
         }
 
-        // follows a task until it ends: {state: ok | failed | lost | timeout | gone, error}
+        // follows a task until it ends: {state: ok | failed | lost | refused | timeout | gone, error}
         async function incusFollow(getAuthHeaders, clusterId, node, upid, onProgress, alive) {
             const base = `/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}`;
             const end = Date.now() + INCUS_CW_FOLLOW_MS;
@@ -5152,6 +5152,8 @@
                 if (r.ok && r.data && r.data.status === 'stopped') {
                     return r.data.exitstatus === 'OK' ? { state: 'ok' } : { state: 'failed', error: String(r.data.exitstatus || '') };
                 }
+                // LW Dec 2026 - the task reads take node.view, which an account that may create need not hold
+                if (r.status === 403) return { state: 'refused', error: r.error };
                 fails = r.ok ? 0 : fails + 1;
                 // a task the server cannot read five times in a row is left to the Tasks view
                 if (fails >= 5) return { state: 'lost', error: r.error };
@@ -5324,7 +5326,10 @@
                         patchRun('pull', { task, joined: running });
                         const end = await incusFollow(getAuthHeaders, clusterId, node, task, (p) => patchRun('pull', { progress: p }), () => alive.current);
                         if (!alive.current) return;
-                        if (end.state !== 'ok') {
+                        // refused the task, not the pull: the row of the pull says how it ended as well (the server's
+                        // done-hook writes it), so the row is what is followed then, to its end
+                        const byRow = end.state === 'refused';
+                        if (end.state !== 'ok' && !byRow) {
                             patchRun('pull', { state: end.state === 'failed' ? 'failed' : 'unknown' });
                             fail(end.state === 'failed' ? (end.error || t('incusCwPullFailed')) : t('incusCwTaskLost'));
                             return;
@@ -5332,12 +5337,21 @@
                         // the row of the pull gets its fingerprint when the end of the task is handled: read it
                         // again a few times while it is not final yet
                         let row = null;
-                        for (let tries = 0; tries < INCUS_CW_PULL_READS; tries++) {
+                        let unread = 0;
+                        const until = Date.now() + INCUS_CW_FOLLOW_MS;
+                        for (let tries = 0; byRow ? Date.now() < until && unread < 5 : tries < INCUS_CW_PULL_READS; tries++) {
                             if (tries) await new Promise(res => setTimeout(res, INCUS_CW_POLL_MS));
                             const pl = await incusApi(getAuthHeaders, 'GET', `${cbase}/incus/catalog/pulls`);
                             if (!alive.current) return;
+                            unread = pl.ok ? 0 : unread + 1;
                             row = pl.ok && pl.data && Array.isArray(pl.data.pulls) ? pl.data.pulls.find(p => p && p.upid === task) : null;
                             if (row && (typeof row.fingerprint === 'string' && row.fingerprint || row.state === 'failed')) break;
+                            if (byRow && row && (row.state === 'OK' || row.state === 'unknown')) break;
+                        }
+                        if (byRow && !(row && (row.fingerprint || row.state === 'failed' || row.state === 'OK'))) {
+                            patchRun('pull', { state: 'unknown' });
+                            fail(t('incusCwTaskLost'));
+                            return;
                         }
                         image = row && typeof row.fingerprint === 'string' ? row.fingerprint : '';
                         if (!image) {
@@ -5389,7 +5403,7 @@
                     return;
                 }
                 patchRun('create', { state: end.state === 'failed' ? 'failed' : 'unknown' });
-                fail(end.state === 'failed' ? (end.error || t('creationFailed')) : t('incusCwTaskLost'));
+                fail(end.state === 'failed' ? (end.error || t('creationFailed')) : t(end.state === 'refused' ? 'incusCwTaskNotSeen' : 'incusCwTaskLost'));
             };
             // back to the draft after a failed run: a server refusal of a field opens its step
             const edit = () => { if (!run || run.state !== 'running') setRun(null); };

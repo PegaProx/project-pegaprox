@@ -418,8 +418,9 @@
                 return (
                     <IncusField label={t(ver === 'v4' ? 'incusNetV4' : 'incusNetV6')} error={show(ver)} field={ver}
                         hint={mode === 'auto' ? t('incusNetAutoHint') : undefined} htmlFor={`incus-net-${ver}`}>
+                        {(a) => (
                         <div className={sk.cr ? 'cr-cw-cols' : 'flex gap-2'}>
-                            <select className={sk.select} value={mode} onChange={e => set(ver, e.target.value)} data-incus-net-field={ver} id={`incus-net-${ver}`}>
+                            <select className={sk.select} value={mode} onChange={e => set(ver, e.target.value)} data-incus-net-field={ver} id={`incus-net-${ver}`} {...a}>
                                 <option value="auto">{t('incusNetAuto')}</option>
                                 <option value="none">{t('incusNetNone')}</option>
                                 <option value="custom">{t('incusNetCustom')}</option>
@@ -427,9 +428,10 @@
                             {mode === 'custom' && (
                                 <input className={sk.input} value={f[field]} onChange={e => set(field, e.target.value)} spellCheck={false} autoComplete="off"
                                     placeholder={ver === 'v4' ? '10.70.0.1/24' : 'fd42:70::1/64'} data-incus-net-field={field}
-                                    aria-label={t(ver === 'v4' ? 'incusNetV4' : 'incusNetV6')} />
+                                    aria-label={t(ver === 'v4' ? 'incusNetV4' : 'incusNetV6')} {...a} />
                             )}
                         </div>
+                        )}
                     </IncusField>
                 );
             };
