@@ -527,6 +527,7 @@
                                         <button
                                             type="button"
                                             key={item.id}
+                                            data-cloud-nav={item.id}
                                             className={'cloud-nav-item' + (isActive ? ' cloud-nav-item-active' : '')}
                                             onClick={() => onSelect(item.id)}
                                             title={collapsed ? item.label : undefined}
@@ -2787,7 +2788,11 @@
             const crumbs = ['Cloud', sectionLabels[section] || 'Overview'];
             if (detailRes && (section === 'vms' || section === 'containers')) crumbs.push(detailRes.name || ('#' + detailRes.vmid));
 
-            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES : null;
+            // LW Dec 2026 - an Incus cluster keeps the storage and network pages as far as the gate serves them (#542)
+            const incusHere = clusterKind(selectedCluster) === 'incus';
+            const incusPages = incusHere ? [...(incusCan(selectedCluster, 'storage') ? ['datastores', 'storage'] : []),
+                                            ...(incusCan(selectedCluster, 'networks') ? ['networks'] : [])] : [];
+            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)) : null;
             let body;
             if (hiddenPages && hiddenPages.includes(section)) {
                 // picked on another cluster, then this one was selected
@@ -2810,13 +2815,14 @@
                         body = <div className="cloud-mounted"><OciCatalogTab clusters={safeClusters} clusterId={cid} authFetch={authFetch} addToast={addToast} t={t} /></div>;
                         break;
                     case 'datastores':
-                        body = <CloudDatastores datastores={clusterDatastores} t={T} />;
+                        body = incusHere ? <div className="cloud-mounted"><IncusDatastoreTab key={cid} clusterId={cid} addToast={addToast} /></div>
+                            : <CloudDatastores datastores={clusterDatastores} t={T} />;
                         break;
                     case 'pools':
                         body = <CloudPools pools={clusterPools} t={T} />;
                         break;
                     case 'networks':
-                        body = <div className="cloud-mounted"><NetworkTab clusterId={cid} addToast={addToast} /></div>;
+                        body = <div className="cloud-mounted">{incusHere ? <IncusNetworksPanel key={cid} clusterId={cid} addToast={addToast} /> : <NetworkTab clusterId={cid} addToast={addToast} />}</div>;
                         break;
                     case 'clusters':
                         body = <CloudClusters clusters={safeClusters} resources={safeResources} allClusterMetrics={allClusterMetrics} t={T} />;
@@ -2828,7 +2834,8 @@
                         body = <div className="cloud-mounted"><CloudHaNodeNotes clusterId={cid} t={t} authFetch={authFetch} /><ProxmoxHaSection clusterId={cid} /></div>;
                         break;
                     case 'storage':
-                        body = <div className="cloud-mounted"><CloudCetrafs clusterId={cid} t={t} authFetch={authFetch} /><DatastoreTab clusterId={cid} addToast={addToast} sharedDatastoreData={clusterDatastores} /></div>;
+                        body = incusHere ? <div className="cloud-mounted"><IncusPoolsPanel key={cid} clusterId={cid} addToast={addToast} /></div>
+                            : <div className="cloud-mounted"><CloudCetrafs clusterId={cid} t={t} authFetch={authFetch} /><DatastoreTab clusterId={cid} addToast={addToast} sharedDatastoreData={clusterDatastores} /></div>;
                         break;
                     case 'mappings':
                         body = <div className="cloud-mounted">{cid && <ResourceMappingsSection clusterId={cid} addToast={addToast} />}</div>;

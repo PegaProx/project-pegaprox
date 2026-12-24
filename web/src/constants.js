@@ -25,11 +25,45 @@
         const isPveCluster = (c) => clusterKind(c) === 'proxmox';
         const CLUSTER_KIND_LABELS = { proxmox: 'Proxmox', xcpng: 'XCP-ng', esxi: 'ESXi', incus: 'Incus' };
         const clusterKindLabel = (c) => CLUSTER_KIND_LABELS[clusterKind(c)] || clusterKind(c);
-        // the kinds the create entries were there for; an Incus cluster has no create path yet
-        const clusterCreatesGuests = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
+        // LW Dec 2026 - what an Incus cluster offers beyond the read path and power (#542), one entry a
+        // feature with the routes (blueprint.function) it needs. The server's gate (core/incus_routes.py)
+        // answers every other route of an Incus cluster with NOT_ON_INCUS, so a feature is listed here
+        // only while all of its routes are listed there (tests/test_incus_ui_flags_match_the_gate.py)
+        const INCUS_FEATURES = {
+            // the create wizard: a guest from a local image, on a member or where Incus places it
+            create: ['vms.create_vm_api', 'vms.create_container_api', 'vms.get_templates_api', 'vms.get_storage_list_api',
+                     'vms.get_network_list_api', 'vms.get_cluster_nodes_status_api', 'nodes.get_node_task_status_api',
+                     'nodes.get_node_task_log_api'],
+            // an empty VM that boots an ISO volume of a pool
+            iso: ['vms.get_iso_list_api'],
+            // the images of the remotes, pulled through the Incus server before the create
+            catalog: ['incus_catalog.get_catalog_remotes', 'incus_catalog.get_catalog', 'incus_catalog.pull_catalog_image',
+                      'incus_catalog.get_catalog_pulls'],
+            // the pools and what is in them, an ISO upload, a volume taken away
+            storage: ['vms.get_storage_list', 'vms.get_datastores', 'vms.get_datastore_content', 'vms.delete_datastore_content',
+                      'vms.upload_to_datastore'],
+            // a pool made on every member from the disks they have free, and taken down again
+            pools: ['incus_infra.pool_options', 'incus_infra.create_pool', 'incus_infra.delete_pool', 'datacenter.get_node_disks_api'],
+            // the networks of the cluster, a bridge made on every member and taken down again
+            networks: ['nodes.get_cluster_networks_api', 'incus_infra.create_network', 'incus_infra.delete_network'],
+            // whether every member answers
+            check: ['incus_infra.connection_check'],
+            // of one guest: settings, disks, NICs and the CD-ROM (core/incus_policy.py decides per caller)
+            config: ['vms.update_vm_config_api', 'vms.resize_vm_disk_api', 'vms.add_disk_api', 'vms.remove_disk_api',
+                     'vms.set_cdrom_api', 'vms.add_network_api', 'vms.update_network_api', 'vms.remove_network_api'],
+            snapshots: ['vms.get_snapshots_api', 'vms.create_snapshot_api', 'vms.delete_snapshot_api', 'vms.rollback_snapshot_api',
+                        'vms.check_snapshot_capability_api'],
+            clone: ['vms.clone_vm_api'],
+            delete: ['vms.delete_vm_api'],
+            // the text console, and the shell for whoever holds vm.exec on the guest
+            console: ['__flask_sock.vm_terminal_websocket_proxy'],
+        };
+        const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
+        // the kinds the create entries were there for, and an Incus cluster while its wizard is served
+        const clusterCreatesGuests = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c)) || incusCan(c, 'create');
         // and the kinds that do more with a guest or a node than read it and switch it on and off:
         // console, settings, migrate, clone, delete, snapshots, tags, maintenance, updates, reboot.
-        // An Incus cluster has the power actions only so far, the rest answers NOT_ON_INCUS
+        // An Incus cluster is none of them: what it has of these is asked one by one with incusCan()
         const clusterHasTools = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
 
         // LW Nov 2026 (#1228) - a drag that starts in a dialog (selecting what was typed in a

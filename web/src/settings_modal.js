@@ -3006,6 +3006,194 @@
             );
         }
 
+        // LW Dec 2026 - the image remotes of the Incus clusters (api/incus_catalog_api.py) in Settings >
+        // Server: the simplestreams servers PegaProx reads the catalogue of and the Incus servers pull
+        // from. One list for the installation, so the block shows to an admin who sees every cluster and
+        // the server refuses anyone else (INCUS_REMOTES_ADMIN_ONLY). Every add and remove sends the whole
+        // list as it was last read, and the answer is the list as stored
+        const INCUS_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
+        const INCUS_REMOTES_DEFAULT_MAX = 16;
+        // only the three fields a remote has: the catalogue state the server adds is never sent back
+        function incusRemotesBody(list) {
+            return { remotes: (Array.isArray(list) ? list : []).map(r => ({ name: r.name, url: r.url, allow_private: r.allow_private === true })) };
+        }
+        // the key of what is wrong with a remote about to be added, '' when the server may judge it
+        function incusRemoteProblem(list, draft, max) {
+            const name = String((draft && draft.name) || '').trim();
+            const url = String((draft && draft.url) || '').trim();
+            if (!INCUS_REMOTE_NAME_RE.test(name)) return 'srvIncusRemotesBadName';
+            if ((Array.isArray(list) ? list : []).some(r => String(r.name).toLowerCase() === name.toLowerCase())) return 'srvIncusRemotesTaken';
+            if (!/^https:\/\/[^\s/?#@\\]+(\/[^\s?#@\\]*)?$/i.test(url)) return 'srvIncusRemotesBadUrl';
+            if ((Array.isArray(list) ? list.length : 0) >= (max || INCUS_REMOTES_DEFAULT_MAX)) return 'srvIncusRemotesFull';
+            return '';
+        }
+        function incusRemotesAdded(list, draft) {
+            return (Array.isArray(list) ? list : []).concat([{ name: String(draft.name).trim(), url: String(draft.url).trim(),
+                                                               allow_private: draft.allow_private === true }]);
+        }
+        function incusRemotesRemoved(list, name) {
+            return (Array.isArray(list) ? list : []).filter(r => r.name !== name);
+        }
+
+        function IncusImageRemotesSection({ t, addToast, getAuthHeaders }) {
+            const { haStandby } = useAuth();
+            const [data, setData] = useState(null);
+            const [loadError, setLoadError] = useState('');
+            const [refused, setRefused] = useState('');
+            const [saving, setSaving] = useState(false);
+            const [draft, setDraft] = useState({ name: '', url: '', allow_private: false });
+
+            const load = useCallback(async () => {
+                try {
+                    const r = await fetch(`${API_URL}/incus/image-remotes`, { credentials: 'include', headers: getAuthHeaders() });
+                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvIncusRemotesLoadFailed'))); return; }
+                    const d = await r.json().catch(() => null);
+                    if (!d || !Array.isArray(d.remotes)) { setLoadError(t('srvIncusRemotesLoadFailed')); return; }
+                    setData(d);
+                    setLoadError('');
+                } catch (_) {
+                    setLoadError(t('srvIncusRemotesLoadFailed'));
+                }
+            }, [getAuthHeaders, t]);
+            useEffect(() => { load(); }, [load]);
+
+            const list = data ? data.remotes : null;
+            const max = (data && data.max) || INCUS_REMOTES_DEFAULT_MAX;
+            const save = async (next, after) => {
+                if (saving || haStandby) return;
+                setSaving(true);
+                setRefused('');
+                try {
+                    const r = await fetch(`${API_URL}/incus/image-remotes`, {
+                        method: 'PUT', credentials: 'include',
+                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify(incusRemotesBody(next)),
+                    });
+                    if (r.ok) {
+                        const d = await r.json().catch(() => null);
+                        if (d && Array.isArray(d.remotes)) setData(d);
+                        else await load();
+                        addToast(t('srvIncusRemotesSaved'), 'success');
+                        if (after) after();
+                    } else {
+                        setRefused(await PegaProxApiErrors.message(r, t('srvIncusRemotesSaveFailed')));
+                        await load();
+                    }
+                } catch (_) {
+                    setRefused(t('srvIncusRemotesSaveFailed'));
+                }
+                setSaving(false);
+            };
+            const problem = list ? incusRemoteProblem(list, draft, max) : '';
+            const typed = draft.name.trim() || draft.url.trim();
+            const add = () => {
+                if (!list || problem) return;
+                save(incusRemotesAdded(list, draft), () => setDraft({ name: '', url: '', allow_private: false }));
+            };
+            const remove = (name) => {
+                if (!list || !window.confirm(t('srvIncusRemotesRemoveAsk').replace('{name}', () => name))) return;
+                save(incusRemotesRemoved(list, name));
+            };
+            const isDefault = list && data && Array.isArray(data.default)
+                && JSON.stringify(incusRemotesBody(list)) === JSON.stringify(incusRemotesBody(data.default));
+            // what PegaProx kept of a catalogue: never read, not read (and why), old (and why) or read
+            const stateOf = (r) => (!r.fetched_at ? (r.error ? 'unread' : 'new') : (r.stale ? 'stale' : 'read'));
+            const stateText = (r, kind) => kind === 'new' ? t('srvIncusRemotesNotRead')
+                : kind === 'unread' ? t('srvIncusRemotesUnread')
+                : t(kind === 'stale' ? 'srvIncusRemotesStale' : 'srvIncusRemotesRead').replace('{time}', () => fmtDate(r.fetched_at));
+            const input = 'w-full px-3 py-2 bg-proxmox-darker border border-proxmox-border rounded-lg text-white text-sm';
+
+            return (
+                <div className="bg-proxmox-dark border border-proxmox-border rounded-xl p-4 space-y-4" data-incus-remotes="">
+                    <div>
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Download />
+                            {t('srvIncusRemotesTitle')}
+                        </h4>
+                        <p className="text-sm text-gray-400 mt-1">{t('srvIncusRemotesIntro')}</p>
+                    </div>
+                    {loadError && (
+                        <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-incus-remotes-error="">
+                            <span>{loadError}</span>
+                            <button onClick={load} className="shrink-0 text-xs text-gray-300 hover:text-white underline">{t('retry')}</button>
+                        </div>
+                    )}
+                    {list && list.length === 0 && <p className="text-sm text-yellow-400" data-incus-remotes-none="">{t('srvIncusRemotesNone')}</p>}
+                    {list && list.length > 0 && (
+                        <div className="space-y-2">
+                            {list.map(r => (
+                                <div key={r.name} data-incus-remote={r.name}
+                                    className="flex items-center justify-between gap-3 p-3 rounded-lg border border-proxmox-border bg-proxmox-darker">
+                                    <div className="min-w-0">
+                                        <div className="text-sm text-white font-medium flex items-center gap-2">
+                                            <span>{r.name}</span>
+                                            {r.allow_private && <span className="px-2 py-0.5 rounded border border-yellow-500/30 bg-yellow-500/10 text-xs text-yellow-400" data-incus-remote-private="">{t('srvIncusRemotesPrivate')}</span>}
+                                        </div>
+                                        <div className="text-xs text-gray-400 mt-1" style={{ overflowWrap: 'anywhere' }} data-incus-remote-url="">{r.url}</div>
+                                        {(() => {
+                                            const kind = stateOf(r);
+                                            return (
+                                                <div className={`text-xs mt-1 ${kind === 'stale' || kind === 'unread' ? 'text-yellow-400' : 'text-gray-500'}`} data-incus-remote-state={kind}>
+                                                    {stateText(r, kind)}
+                                                    {(kind === 'stale' || kind === 'unread') && r.error && <>: <span data-incus-remote-reason="">{r.error}</span></>}
+                                                </div>
+                                            );
+                                        })()}
+                                    </div>
+                                    {haStandby ? null : (
+                                        <button onClick={() => remove(r.name)} disabled={saving} title={t('srvIncusRemotesRemove')} aria-label={t('srvIncusRemotesRemove')}
+                                            className="p-1.5 rounded text-red-400 hover:bg-red-500/10 disabled:opacity-50" data-incus-remote-remove={r.name}>
+                                            <Icons.Trash />
+                                        </button>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {list && !haStandby && (
+                        <div className="p-3 rounded-lg border border-proxmox-border space-y-3" data-incus-remotes-add="">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                <div>
+                                    <label htmlFor="incus-remote-name" className="block text-xs text-gray-400 mb-1">{t('srvIncusRemotesName')}</label>
+                                    <input id="incus-remote-name" value={draft.name} maxLength={32} autoComplete="off" spellCheck={false}
+                                        onChange={e => setDraft({ ...draft, name: e.target.value })} className={input} data-incus-remote-new="name" />
+                                </div>
+                                <div className="md:col-span-2">
+                                    <label htmlFor="incus-remote-url" className="block text-xs text-gray-400 mb-1">{t('srvIncusRemotesUrl')}</label>
+                                    <input id="incus-remote-url" value={draft.url} maxLength={256} autoComplete="off" spellCheck={false} placeholder="https://"
+                                        onChange={e => setDraft({ ...draft, url: e.target.value })} className={input} data-incus-remote-new="url" />
+                                </div>
+                            </div>
+                            <label className="flex items-start gap-2 cursor-pointer">
+                                <input type="checkbox" checked={draft.allow_private} onChange={e => setDraft({ ...draft, allow_private: e.target.checked })}
+                                    className="mt-0.5 rounded border-proxmox-border bg-proxmox-darker" data-incus-remote-new="allow_private" />
+                                <span>
+                                    <span className="block text-sm text-gray-300">{t('srvIncusRemotesAllowPrivate')}</span>
+                                    <span className="block text-xs text-gray-500">{t('srvIncusRemotesAllowPrivateHint')}</span>
+                                </span>
+                            </label>
+                            {typed && problem && <p className="text-xs text-yellow-400" data-incus-remote-problem={problem}>{t(problem).replace('{n}', () => String(max))}</p>}
+                            <div className="flex justify-end gap-2">
+                                {!isDefault && (
+                                    <button onClick={() => save(data.default)} disabled={saving} data-incus-remotes-default=""
+                                        className="px-3 py-1.5 text-sm text-gray-300 hover:text-white disabled:opacity-50">
+                                        {t('srvIncusRemotesDefault')}
+                                    </button>
+                                )}
+                                <button onClick={add} disabled={!!problem || saving} data-incus-remote-add=""
+                                    className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm text-white disabled:opacity-50">
+                                    {saving ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Plus />}
+                                    {t('srvIncusRemotesAdd')}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-incus-remotes-refused="">{refused}</div>}
+                    {list && haStandby && <HaSettingsOnActive />}
+                </div>
+            );
+        }
+
         // LW Dec 2026 (#1244) - what the search of the dialog that adds VMs to a pool looks at:
         // the id and the name of a VM, each as text, whatever their case. Several words must
         // all be found, each in one of the two.
@@ -10115,6 +10303,8 @@
                                     {/* LW Dec 2026 - an admin who sees every cluster, the same answer that opens the
                                         Federation tab. Saves on its own; the button above leaves the switches alone */}
                                     {isAdmin && fedManage && <Ocfs2SwitchesSection t={t} addToast={addToast} getAuthHeaders={getAuthHeaders} />}
+                                    {/* LW Dec 2026 - the image remotes of the Incus clusters, for the same admin; saves on its own */}
+                                    {isAdmin && fedManage && <IncusImageRemotesSection t={t} addToast={addToast} getAuthHeaders={getAuthHeaders} />}
 
                                     {/* Restart Server Section */}
                                     <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl">

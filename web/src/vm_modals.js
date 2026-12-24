@@ -29,7 +29,9 @@
         // Delete VM Modal Component
         // NS: Added confirmation input after someone accidentally deleted prod VM
         // Better safe than sorry...
-        function DeleteVmModal({ vm, clusterId, onDelete, onClose }) {
+        // LW Dec 2026 - incus (#542, phase 2): Incus deletes a stopped guest only, and its purge and
+        // unreferenced disks are Proxmox VE's; what the delete takes with it is said instead
+        function DeleteVmModal({ vm, clusterId, onDelete, onClose, incus = false }) {
             const { t } = useTranslation();
             const [confirmName, setConfirmName] = useState('');
             const [purge, setPurge] = useState(false);
@@ -38,7 +40,8 @@
 
             const isQemu = vm.type === 'qemu';
             const displayName = vm.name || `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
-            const canDelete = confirmName === vm.vmid.toString();
+            const incusUp = incus && vm.status !== 'stopped';
+            const canDelete = confirmName === vm.vmid.toString() && !incusUp;
 
             const handleDelete = async () => {
                 if (!canDelete) return;
@@ -85,12 +88,21 @@
                                 </div>
                             </div>
 
-                            {vm.status === 'running' && (
+                            {vm.status === 'running' && !incus && (
                                 <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-sm text-yellow-400">
                                     ⚠️ {isQemu ? t('vmStillRunning') : t('ctStillRunning')}
                                 </div>
                             )}
+                            {incusUp && (
+                                <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-sm text-yellow-400" data-incus-delete-running="">
+                                    {t('incusDeleteStopFirst')}
+                                </div>
+                            )}
+                            {incus && (
+                                <p className="text-sm text-gray-400" data-incus-delete-note="">{t('incusDeleteNote')}</p>
+                            )}
 
+                            {!incus && (
                             <div className="space-y-3">
                                 <label className="flex items-center gap-2 text-sm text-gray-300">
                                     <input
@@ -113,6 +125,7 @@
                                     </label>
                                 )}
                             </div>
+                            )}
 
                             <div>
                                 <label className="block text-sm text-gray-400 mb-2">
@@ -144,6 +157,276 @@
                             </button>
                         </div>
                     </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the clone of an Incus guest (#542, phase 2): a copy under a new name, on a member and a
+        // pool the account picks or where the guest is. No VM ID is asked: PegaProx gives the copy one once
+        // Incus made it, and the route refuses one sent along. onClone is the dashboard's, as for Proxmox VE
+        // LW Dec 2026 - an instance name as Incus takes it (validate.IsHostname): a leading digit too, all digits not
+        const INCUS_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+        const incusNameOk = (name) => INCUS_NAME_RE.test(String(name || '')) && !/^[0-9]+$/.test(String(name));
+        function IncusCloneModal({ vm, nodes, clusterId, onClone, onClose }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { getAuthHeaders } = useAuth();
+            const [name, setName] = useState(`${(vm.name || 'guest').slice(0, 56)}-copy`);
+            const [target, setTarget] = useState('');
+            const [pool, setPool] = useState('');
+            const [description, setDescription] = useState('');
+            const [pools, setPools] = useState(null);   // null: not read (yet), the select offers the default only
+            const [busy, setBusy] = useState(false);
+            const member = target || vm.node;
+            useEffect(() => {
+                let stale = false;
+                setPools(null);
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(member)}/storage`,
+                      { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => { if (!stale) setPools(Array.isArray(rows) ? rows.map(r => String((r && (r.storage || r.name)) || '')).filter(Boolean) : null); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, member]);
+            const nameOk = incusNameOk(name);
+            const go = async () => {
+                if (!nameOk || busy) return;
+                setBusy(true);
+                const done = await onClone(vm, { name, full: true, target_node: target || undefined,
+                                                 target_storage: pool || undefined, description: description || undefined });
+                setBusy(false);
+                if (done === true) onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            const label = isCorporate ? 'corp-vm-section-title' : 'block text-sm text-gray-400 mb-1';
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80'} data-incus-clone={vm.vmid}>
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'}
+                        style={isCorporate ? { maxWidth: '520px', width: '100%' } : undefined}>
+                        <div className={isCorporate ? 'corp-vm-modal-header' : 'flex items-center gap-3 p-5 border-b border-proxmox-border'}>
+                            <Icons.Copy />
+                            <div className="min-w-0">
+                                <div className={isCorporate ? 'corp-vm-modal-title' : 'font-semibold text-white'}>{t('clone')}: {vm.name || vm.vmid}</div>
+                                <div className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-400'}>{vm.node}{vm.project ? ` · ${vm.project}` : ''}</div>
+                            </div>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4'}>
+                            <div>
+                                <label className={label}>{t('name')}</label>
+                                <input className={field} value={name} onChange={e => setName(e.target.value.trim())} data-incus-clone-name="" autoFocus />
+                                {!nameOk && <p className="text-xs text-red-400 mt-1" data-incus-clone-bad-name="">{t('incusNameRule')}</p>}
+                            </div>
+                            <div>
+                                <label className={label}>{t('targetNode')}</label>
+                                <select className={field} value={target} onChange={e => { setTarget(e.target.value); setPool(''); }} data-incus-clone-target="">
+                                    <option value="">{t('incusCloneSameMember')} ({vm.node})</option>
+                                    {(nodes || []).filter(n => n !== vm.node).map(n => <option key={n} value={n}>{n}</option>)}
+                                </select>
+                            </div>
+                            <div>
+                                <label className={label}>{t('targetStorage')}</label>
+                                <select className={field} value={pool} onChange={e => setPool(e.target.value)} data-incus-clone-pool="">
+                                    <option value="">{t('incusCloneSamePool')}</option>
+                                    {(pools || []).map(p => <option key={p} value={p}>{p}</option>)}
+                                </select>
+                            </div>
+                            <div>
+                                <label className={label}>{t('description')}</label>
+                                <input className={field} value={description} onChange={e => setDescription(e.target.value)} />
+                            </div>
+                            <p className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-500'}>{t('incusCloneNote')}</p>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex justify-end gap-3 p-4 border-t border-proxmox-border bg-proxmox-dark'}>
+                            <button onClick={onClose} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-4 py-2 text-gray-300 hover:text-white'}>{t('cancel')}</button>
+                            <button onClick={go} disabled={!nameOk || busy} data-incus-clone-go=""
+                                className={isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'flex items-center gap-2 px-4 py-2 bg-proxmox-orange rounded-lg text-white disabled:opacity-50'}>
+                                {busy ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Copy className="w-4 h-4" />} {t('clone')}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the snapshots of an Incus guest (#542, phase 2), for the snapshot tab of the guest view
+        // and the configuration dialog: GET .../snapshots (name, description, snaptime, vmstate, expires_at,
+        // no 'current' row), take one, restore one, delete one. A list that did not come is said with a retry,
+        // never shown as no snapshots. A stateful one keeps the memory too and needs migration.stateful on the
+        // guest; Incus says so itself when it is missing. A write answers with its task: the list is read
+        // again right away and once more a little later
+        function incusSnapTime(v) {
+            if (typeof v === 'number' && v > 0) return new Date(v * 1000);
+            if (typeof v === 'string' && v && !v.startsWith('0001-')) {
+                const d = new Date(v);
+                return isNaN(d.getTime()) ? null : d;
+            }
+            return null;
+        }
+        function IncusSnapshotsPanel({ vm, clusterId, acts = true, corporate = false, addToast }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', rows: null, error: '' });
+            const [showNew, setShowNew] = useState(false);
+            const [name, setName] = useState('');
+            const [desc, setDesc] = useState('');
+            const [stateful, setStateful] = useState(false);
+            const [busy, setBusy] = useState('');
+            const seq = useRef(0);
+            const later = useRef(null);
+            const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/snapshots`;
+            const running = vm.status === 'running';
+            const ask = (url, opts = {}) => fetch(url, { ...opts, credentials: 'include', headers: { ...(opts.headers || {}), ...getAuthHeaders() } });
+            const load = async () => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await ask(base);
+                    const body = await r.json().catch(() => null);
+                    next = r.ok && Array.isArray(body)
+                        ? { state: 'ok', rows: body.filter(s => s && typeof s === 'object' && s.name && s.name !== 'current'), error: '' }
+                        : { state: 'error', rows: null, error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}` };
+                } catch (e) {
+                    next = { state: 'error', rows: null, error: String((e && e.message) || e) };
+                }
+                if (my === seq.current) setRead(next);
+            };
+            useEffect(() => {
+                setRead({ state: 'loading', rows: null, error: '' });
+                setShowNew(false);
+                load();
+                return () => { seq.current++; clearTimeout(later.current); };
+            }, [clusterId, vm.vmid, vm.node, vm.type]);
+            const write = async (what, url, opts, okText) => {
+                setBusy(what);
+                try {
+                    const r = await ask(url, opts);
+                    const body = await r.json().catch(() => null);
+                    if (r.ok) {
+                        if (addToast) addToast(okText);
+                        load();
+                        clearTimeout(later.current);
+                        later.current = setTimeout(load, 2500);
+                        return true;
+                    }
+                    if (addToast) addToast((body && body.error) || `HTTP ${r.status}`, 'error');
+                } catch (e) {
+                    if (addToast) addToast(t('connectionError'), 'error');
+                } finally {
+                    setBusy('');
+                }
+                return false;
+            };
+            const take = async () => {
+                const body = { description: desc, vmstate: stateful && running ? 1 : 0 };
+                if (name.trim()) body.snapname = name.trim();
+                const ok = await write('new', base, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+                                       t('incusSnapTakenToast'));
+                if (ok) { setShowNew(false); setName(''); setDesc(''); setStateful(false); }
+            };
+            const restore = (s) => {
+                if (!window.confirm(t('incusSnapRestoreAsk').replace('{name}', s.name))) return;
+                write(`restore:${s.name}`, `${base}/${encodeURIComponent(s.name)}/rollback`, { method: 'POST' }, t('incusSnapRestoring'));
+            };
+            const drop = (s) => {
+                if (!window.confirm(t('incusSnapDeleteAsk').replace('{name}', s.name))) return;
+                write(`delete:${s.name}`, `${base}/${encodeURIComponent(s.name)}`, { method: 'DELETE' }, t('incusSnapDeleted'));
+            };
+            const nameBad = name.trim() !== '' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(name.trim());
+            const btn = corporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
+            const field = corporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
+            const rows = read.rows ? [...read.rows].sort((a, b) => (Number(b.snaptime) || 0) - (Number(a.snaptime) || 0)) : null;
+            return (
+                <div className="space-y-3" data-incus-snapshots={vm.vmid} data-incus-read-state={read.state}>
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-medium flex items-center gap-2">
+                            <Icons.Clock className="w-4 h-4" />{t('snapshotsTab')}
+                            {rows && <span className="text-xs text-gray-500">({rows.length})</span>}
+                        </h3>
+                        <div className="flex items-center gap-2">
+                            <button onClick={load} disabled={read.state === 'loading'} className={btn} title={t('refresh')}>
+                                <Icons.RefreshCw className={`w-3.5 h-3.5 ${read.state === 'loading' ? 'animate-spin' : ''}`} />
+                            </button>
+                            {acts && (
+                                <button onClick={() => setShowNew(v => !v)} data-incus-snap-new=""
+                                    className={corporate ? 'corp-vm-btn corp-vm-btn-primary' : 'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-proxmox-orange text-white'}>
+                                    <Icons.Plus className="w-3 h-3" /> {t('createSnapshot')}
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                    {acts && showNew && (
+                        <div className="p-3 rounded-lg border border-proxmox-border space-y-2" data-incus-snap-form="">
+                            <div>
+                                <label className="block text-xs text-gray-400 mb-1">{t('snapshotName')}</label>
+                                <input className={field} value={name} onChange={e => setName(e.target.value)} placeholder={t('incusSnapNameAuto')} data-incus-snap-name="" />
+                                {nameBad && <p className="text-xs text-red-400 mt-1" data-incus-snap-bad-name="">{t('incusSnapNameRule')}</p>}
+                            </div>
+                            <div>
+                                <label className="block text-xs text-gray-400 mb-1">{t('description')}</label>
+                                <input className={field} value={desc} onChange={e => setDesc(e.target.value)} data-incus-snap-desc="" />
+                            </div>
+                            {running && (
+                                <label className="flex items-start gap-2 text-xs text-gray-300">
+                                    <input type="checkbox" checked={stateful} onChange={e => setStateful(e.target.checked)} data-incus-snap-stateful="" />
+                                    <span>{t('incusSnapStateful')}<span className="block text-gray-500">{t('incusSnapStatefulHint')}</span></span>
+                                </label>
+                            )}
+                            <div className="flex justify-end gap-2">
+                                <button onClick={() => setShowNew(false)} className={btn}>{t('cancel')}</button>
+                                <button onClick={take} disabled={nameBad || busy === 'new'} data-incus-snap-take=""
+                                    className={corporate ? 'corp-vm-btn corp-vm-btn-primary' : 'px-3 py-1.5 rounded-lg text-xs bg-proxmox-orange text-white disabled:opacity-50'}>
+                                    {busy === 'new' ? <Icons.RotateCw className="w-3 h-3 animate-spin inline" /> : null} {t('createSnapshot')}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {read.state === 'error' && (
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-read-error="">
+                            <span>{t('incusSnapReadFailed')}: {read.error}</span>
+                            <button onClick={load} className={btn}>{t('retry')}</button>
+                        </div>
+                    )}
+                    {rows === null ? (
+                        read.state === 'loading' && <div className="text-sm text-gray-500">{t('loading')}</div>
+                    ) : rows.length === 0 ? (
+                        <div className="text-sm text-gray-500 py-4 text-center" data-incus-snap-none="">{t('incusSnapNone')}</div>
+                    ) : (
+                        <table className="w-full text-sm">
+                            <thead>
+                                <tr className="text-left text-xs text-gray-500">
+                                    <th className="pb-2 pr-3 font-medium">{t('name')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('incusSnapMade')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('incusSnapExpires')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('description')}</th>
+                                    <th className="pb-2 font-medium"></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(s => {
+                                    const made = incusSnapTime(s.snaptime);
+                                    const ends = incusSnapTime(s.expires_at);
+                                    return (
+                                        <tr key={s.name} className="border-t border-proxmox-border" data-incus-snap={s.name}>
+                                            <td className="py-1.5 pr-3 font-mono">
+                                                {s.name}
+                                                {s.vmstate ? <span className="ml-2 px-1.5 py-0.5 rounded text-xs bg-blue-500/10 text-blue-400" data-incus-snap-ram="">{t('incusSnapWithRam')}</span> : null}
+                                            </td>
+                                            <td className="py-1.5 pr-3 text-gray-400">{made ? made.toLocaleString() : '-'}</td>
+                                            <td className="py-1.5 pr-3 text-gray-400" data-incus-snap-expiry="">{ends ? ends.toLocaleString() : t('never')}</td>
+                                            <td className="py-1.5 pr-3 text-gray-400">{s.description || ''}</td>
+                                            <td className="py-1.5 text-right whitespace-nowrap">
+                                                {acts && (<>
+                                                    <button onClick={() => restore(s)} disabled={!!busy} className={btn} data-incus-snap-restore={s.name}>{t('rollback')}</button>
+                                                    <button onClick={() => drop(s)} disabled={!!busy} className={`${btn} ml-1`} data-incus-snap-delete={s.name}>{t('delete')}</button>
+                                                </>)}
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    )}
                 </div>
             );
         }
@@ -982,8 +1265,10 @@
             // Proxmox HA only exists on a PVE cluster: an XCP-ng or ESXi guest gets no card and no read
             const pveHa = (clusterType || 'proxmox') === 'proxmox';
             // LW Dec 2026 - an Incus instance (#542): power, load, history and what Incus says of it. Incus has
-            // no lock; console, configuration, migration, clone and delete are not there for it in phase 1
+            // no lock. Phase 2: its console, configuration, clone and delete where the gate lets them through
+            // (incusCan); migration, SPICE and HA stay Proxmox VE's
             const incus = clusterType === 'incus';
+            const offers = (what) => !incus || incusCan({ cluster_type: clusterType }, what);
             const [incusCfg, setIncusCfg] = useState(null);
             
             const [haEnabled, setHaEnabled] = useState(false);
@@ -1618,16 +1903,17 @@
                                     </button>
                                 </>
                             )}
-                            {consoles && !incus && (
+                            {consoles && offers('console') && (!incus || vm.status === 'running') && (
                             <button
                                 onClick={() => onOpenConsole(vm)}
+                                data-incus-tool={incus ? 'console' : undefined}
                                 className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all"
                             >
                                 <Icons.Monitor />
                                 {t('console')}
                             </button>
                             )}
-                            {!consoles && !incus && (
+                            {!consoles && offers('console') && (!incus || vm.status === 'running') && (
                                 <HaOnActiveLink vm={vm} clusterId={clusterId}
                                     className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all" />
                             )}
@@ -1643,9 +1929,10 @@
                                     {t('spiceConsole') || 'SPICE'}
                                 </button>
                             )}
-                            {!incus && (
+                            {offers('config') && (
                             <button
                                 onClick={() => onOpenConfig(vm)}
+                                data-incus-tool={incus ? 'config' : undefined}
                                 className="flex items-center justify-center gap-2 p-3 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-gray-300 transition-all"
                             >
                                 <Icons.Cog />
@@ -1685,9 +1972,10 @@
                                     {t('crossClusterMigrate')}
                                 </button>
                             )}
-                            {!incus && (
+                            {offers('clone') && (
                             <button
                                 onClick={onClone}
+                                data-incus-tool={incus ? 'clone' : undefined}
                                 className="flex items-center gap-2 px-3 py-2 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-sm text-gray-300 transition-all"
                             >
                                 <Icons.Copy />
@@ -1718,9 +2006,10 @@
                                     </button>
                                 </>
                             )}
-                            {!incus && (
+                            {offers('delete') && (
                             <button
                                 onClick={onDelete}
+                                data-incus-tool={incus ? 'delete' : undefined}
                                 className="flex items-center gap-2 px-3 py-2 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-lg text-sm text-red-400 transition-all"
                             >
                                 <Icons.Trash />
@@ -1857,8 +2146,10 @@
             const displayName = vm.name || `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
             const isRunning = vm.status === 'running';
             // LW Dec 2026 - an Incus instance (#542): power, load and history, what Incus says of it. No lock, no
-            // console preview, snapshots, configuration, migration, clone or delete for it in phase 1
+            // console preview. Phase 2: its text console, snapshots, configuration, clone and delete where the
+            // gate lets them through (incusCan); migration and SPICE stay Proxmox VE's
             const incus = clusterType === 'incus';
+            const offers = (what) => !incus || incusCan({ cluster_type: clusterType }, what);
 
             // NS Jun 2026 — console-tile preview. Pull one VNC frame off the running
             // VM server-side (no SSH, no agent) and show it in place of the generic
@@ -1973,8 +2264,8 @@
                 if (activeDetailTab === 'snapshots' && !incus) fetchSnapshots();
                 return () => { snapSeqRef.current++; };
             }, [vm.vmid, clusterId]);
-            // an Incus instance has no snapshots tab yet: one opened on the guest before goes back to the summary
-            useEffect(() => { if (incus && activeDetailTab === 'snapshots') setActiveDetailTab('summary'); }, [incus, activeDetailTab]);
+            // an Incus instance without the snapshot routes has no snapshots tab: one opened on the guest before goes back to the summary
+            useEffect(() => { if (incus && !offers('snapshots') && activeDetailTab === 'snapshots') setActiveDetailTab('summary'); }, [incus, activeDetailTab]);
 
             const handleCreateSnap = async () => {
                 if (!snapName.trim()) return;
@@ -2379,19 +2670,19 @@
                             )}
                         </>
                     )}
-                    {consoles && isQemu && isRunning && !incus && (
-                        <button onClick={() => onOpenConsole(vm)}>
+                    {consoles && isRunning && (incus ? offers('console') : isQemu) && (
+                        <button onClick={() => onOpenConsole(vm)} data-incus-tool={incus ? 'console' : undefined}>
                             <Icons.Terminal className="w-3 h-3" /> {t('console')}
                         </button>
                     )}
-                    {!consoles && isRunning && !incus && <HaOnActiveLink vm={vm} clusterId={clusterId} button iconClass="w-3 h-3" />}
+                    {!consoles && isRunning && offers('console') && <HaOnActiveLink vm={vm} clusterId={clusterId} button iconClass="w-3 h-3" />}
                     {consoles && isQemu && isRunning && !incus && onOpenSpice && (
                         <button onClick={() => onOpenSpice(vm)} title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}>
                             <Icons.ExternalLink className="w-3 h-3" /> {t('spiceConsole') || 'SPICE'}
                         </button>
                     )}
-                    {!incus && (
-                    <button onClick={() => onOpenConfig(vm)}>
+                    {offers('config') && (
+                    <button onClick={() => onOpenConfig(vm)} data-incus-tool={incus ? 'config' : undefined}>
                         <Icons.Settings className="w-3 h-3" /> {t('configure')}
                     </button>
                     )}
@@ -2418,8 +2709,8 @@
                                         <Icons.Globe className="w-3.5 h-3.5" /> {t('crossClusterMigrate')}
                                     </button>
                                 )}
-                                {!incus && (
-                                <button onClick={() => { onClone(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
+                                {offers('clone') && (
+                                <button onClick={() => { onClone(vm); setShowActionsMenu(false); }} data-incus-tool={incus ? 'clone' : undefined} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                     <Icons.Copy className="w-3.5 h-3.5" /> {t('clone')}
                                 </button>
                                 )}
@@ -2451,9 +2742,9 @@
                                         <span className="w-3.5 h-3.5" /> {t('editVmWebLink') || 'Edit Web URL…'}
                                     </button>
                                 )}
-                                {acts && !incus && (<>
+                                {acts && offers('delete') && (<>
                                 <div className="my-1" style={{borderTop: '1px solid var(--corp-border-medium)'}}></div>
-                                <button onClick={() => { onDelete(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
+                                <button onClick={() => { onDelete(vm); setShowActionsMenu(false); }} data-incus-tool={incus ? 'delete' : undefined} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
                                     <Icons.Trash className="w-3.5 h-3.5" /> {t('delete')}
                                 </button>
                                 </>)}
@@ -2541,11 +2832,11 @@
                     {/* Tab Strip - Clarity style */}
                     {isCorpRedesigned ? (
                         <CrTabs id="guest" active={activeDetailTab} label={displayName}
-                            onChange={id => { setActiveDetailTab(id); if (id === 'snapshots') fetchSnapshots(); }}
+                            onChange={id => { setActiveDetailTab(id); if (id === 'snapshots' && !incus) fetchSnapshots(); }}
                             tabs={[
                                 { id: 'summary', label: t('summary'), icon: <Icons.Monitor /> },
                                 { id: 'monitor', label: t('monitor'), icon: <Icons.BarChart /> },
-                                !incus && { id: 'snapshots', label: t('snapshotsTab'), icon: <Icons.Clock /> },
+                                offers('snapshots') && { id: 'snapshots', label: t('snapshotsTab'), icon: <Icons.Clock /> },
                                 { id: 'timeline', label: t('tlTab'), icon: <Icons.Activity />, hook: { 'data-corp-vm-timeline': '' } },
                             ].filter(Boolean)} />
                     ) : (
@@ -2553,16 +2844,16 @@
                         <button className={activeDetailTab === 'summary' ? 'active' : ''} onClick={() => setActiveDetailTab('summary')}>
                             <Icons.Monitor className="w-3 h-3 inline mr-1" />{t('summary')}
                         </button>
-                        {!incus && (
+                        {offers('snapshots') && (
                         <button className={activeDetailTab === 'snapshots' ? 'active' : ''}
-                            onClick={() => { setActiveDetailTab('snapshots'); fetchSnapshots(); }}>
+                            onClick={() => { setActiveDetailTab('snapshots'); if (!incus) fetchSnapshots(); }}>
                             <Icons.Clock className="w-3 h-3 inline mr-1" />{t('snapshotsTab') || 'Snapshots'}
                         </button>
                         )}
                         <button className={activeDetailTab === 'timeline' ? 'active' : ''} onClick={() => setActiveDetailTab('timeline')} data-corp-vm-timeline>
                             <Icons.Activity className="w-3 h-3 inline mr-1" />{t('tlTab')}
                         </button>
-                        {!incus && (
+                        {offers('config') && (
                         <button onClick={() => onOpenConfig(vm)}>
                             <Icons.Settings className="w-3 h-3 inline mr-1" />{t('configure')}
                         </button>
@@ -3097,7 +3388,12 @@
                     )}
 
                     {/* NS: Mar 2026 - inline snapshots tab */}
-                    {activeDetailTab === 'snapshots' && (
+                    {activeDetailTab === 'snapshots' && incus && (
+                        <div className="p-4">
+                            <IncusSnapshotsPanel vm={vm} clusterId={clusterId} acts={acts} corporate addToast={addToast} />
+                        </div>
+                    )}
+                    {activeDetailTab === 'snapshots' && !incus && (
                         <div className="p-4 space-y-3">
                             <div className="flex items-center justify-between mb-2">
                                 <h3 className="text-[13px] font-medium flex items-center gap-1.5" style={{color: '#e9ecef'}}>

@@ -2540,8 +2540,14 @@
 
         // --- the wizard ----------------------------------------------------------------------------
 
+        // LW Dec 2026 (#542) - clusterType incus: the guest comes from an image, in the wizard of an Incus cluster
+        function CrCreateGuest(props) {
+            if (props.clusterType === 'incus') return <CrIncusCreateGuest {...props} />;
+            return <CrPveCreateGuest {...props} />;
+        }
+
         // authFetch: for a VM from a blueprint (its picker and deploy), onOpenGuest(cid, guest): the guest it made
-        function CrCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints, authFetch, onOpenGuest }) {
+        function CrPveCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints, authFetch, onOpenGuest }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, isAdmin, haReadOnly } = useAuth();
             const kind = vmType === 'lxc' ? 'lxc' : 'qemu';
@@ -3150,4 +3156,325 @@
                 reason: typeof d.reason === 'string' ? d.reason : '', required: typeof d.required === 'string' ? d.required : '',
                 quota: d.quota && typeof d.quota === 'object' ? d.quota : null,
             };
+        }
+
+        // --- an Incus guest ----------------------------------------------------------------------------
+        // LW Dec 2026 (#542) - the Incus wizard in the kit: the reads and the run are useIncusCreate's
+        // (create_modals.js), the same data-incus-cw hooks as in Modern, so one test drives either layout
+
+        function CrIncusUnread({ id, read, onRetry }) {
+            const { t } = useTranslation();
+            return (
+                <div className="cr-callout cr-callout-warning" role="status" data-incus-cw-unread={id}>
+                    <Icons.AlertTriangle className="w-4 h-4" />
+                    <div><span className="cr-mono">-</span> {read.why || t('incusNotRead')}</div>
+                    {onRetry && <button type="button" className="cr-btn cr-btn-xs" onClick={onRetry} data-incus-cw-retry={id}>{t('retry')}</button>}
+                </div>
+            );
+        }
+
+        function CrIncusPickRows({ rows, picked, onPick, hook }) {
+            return (
+                <div className="cr-cw-bp-rows" role="list" {...hook}>
+                    {rows.map(r => (
+                        <div key={r.key} className="cr-cw-bp-item" role="listitem">
+                            <button type="button" className={`cr-cw-bp-row${picked(r) ? ' cr-cw-bp-picked' : ''}`} aria-pressed={picked(r)}
+                                disabled={r.usable === false} title={r.why || undefined} onClick={() => onPick(r)} {...r.hook}>
+                                <span className="cr-strong">{r.title}</span>
+                                <span className="cr-cw-bp-meta">{r.meta}</span>
+                            </button>
+                        </div>
+                    ))}
+                </div>
+            );
+        }
+
+        function CrIncusCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onClose, onCreated }) {
+            const w = useIncusCreate({ clusterId, vmType, nodes, initialNode, onCreated });
+            const { t, f, run } = w;
+            const [at, setAt] = useState(0);
+            const [reached, setReached] = useState(0);
+            const [shown, setShown] = useState({});
+            const step = INCUS_CW_STEPS[at];
+            const errs = shown[step] ? w.errsOf(step) : [];
+            const errOf = (field) => {
+                const e = errs.find(x => x.field === field);
+                if (e) return t(e.key);
+                return w.srvErr && w.srvErr.field === field ? w.srvErr.error : '';
+            };
+            const isVm = f.kind === 'qemu';
+            const next = () => {
+                setShown(s => ({ ...s, [step]: true }));
+                if (w.errsOf(step).length) return;
+                setAt(at + 1);
+                setReached(r => Math.max(r, at + 1));
+            };
+            const backToDraft = () => {
+                w.edit();
+                const st = w.srvErr && INCUS_CW_FIELD_STEP[w.srvErr.field];
+                if (st) setAt(INCUS_CW_STEPS.indexOf(st));
+            };
+            const ctl = (field, base) => ({ 'data-incus-cw-field': field, className: `${base}${errOf(field) ? ' cr-vc-invalid' : ''}`,
+                                            'aria-invalid': errOf(field) ? 'true' : undefined });
+            const Err = ({ field }) => (errOf(field) ? <p className="cr-vc-error" role="alert" data-incus-cw-error={field}>{errOf(field)}</p> : null);
+            const loading = (id) => <p className="cr-vc-hint" data-incus-cw-loading={id}><span className="cr-spinner" aria-hidden="true" /> {t('loading')}</p>;
+            const size = (n) => (n != null ? `${incusGib(n)} GiB` : '-');
+
+            const sourceStep = () => {
+                const imgs = w.rd.images || { state: 'loading', rows: [] };
+                const cat = w.catalog;
+                const ans = cat.answer || {};
+                return (
+                    <>
+                        <CrVcSection id="incus-source" title={t('incusCwStepSource')}>
+                            <div className="cr-cw-cols">
+                                <div className="cr-seg cr-cw-seg" role="radiogroup" aria-label={t('type')}>
+                                    {['lxc', 'qemu'].map(k => (
+                                        <button key={k} type="button" role="radio" aria-checked={f.kind === k} className={f.kind === k ? 'active' : undefined}
+                                            data-incus-cw-kind={k} onClick={() => w.setKind(k)}>{t(k === 'qemu' ? 'incusTypeVm' : 'incusTypeContainer')}</button>
+                                    ))}
+                                </div>
+                                <div className="cr-seg cr-cw-seg" role="tablist" aria-label={t('incusCwImage')}>
+                                    {w.srcs.map(s => (
+                                        <button key={s} type="button" role="tab" aria-selected={f.src === s} className={f.src === s ? 'active' : undefined}
+                                            data-incus-cw-src={s} onClick={() => w.setSrc(s)}>
+                                            {t(s === 'local' ? 'incusCwSrcLocal' : s === 'catalog' ? 'incusCwSrcCatalog' : 'incusCwSrcIso')}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        </CrVcSection>
+                        {f.src === 'local' && (
+                            imgs.state === 'unread' || imgs.state === 'error' ? <CrIncusUnread id="images" read={imgs} onRetry={w.readNodeLists} />
+                            : imgs.state === 'loading' && !imgs.rows.length ? loading('images')
+                            : !w.images.length ? <p className="cr-vc-hint" data-incus-cw-empty="images">{t(w.catalogOn ? 'incusCwNoLocalImagesCatalog' : 'incusCwNoLocalImages')}</p>
+                            : <CrIncusPickRows hook={{ 'data-incus-cw-images': '' }} picked={r => !!f.pick && f.pick.fingerprint === r.fingerprint}
+                                onPick={r => w.pickLocal(r)}
+                                rows={w.images.map(img => ({ ...img, title: img.label, hook: { 'data-incus-cw-image': img.fingerprint },
+                                                             meta: img.usable ? [img.desc, img.arch, img.size != null ? size(img.size) : ''].filter(Boolean).join(' · ') : img.why }))} />
+                        )}
+                        {f.src === 'catalog' && (
+                            <>
+                                {w.remotes.state === 'unread' || w.remotes.state === 'error' ? <CrIncusUnread id="remotes" read={w.remotes} onRetry={w.readRemotes} />
+                                : w.remotes.state === 'ok' && !w.remotes.rows.length ? <p className="cr-vc-hint" data-incus-cw-empty="remotes">{t('incusCwNoRemotes')}</p>
+                                : (
+                                    <div className="cr-cw-cols">
+                                        <CrVcField label={t('incusCwRemote')}>
+                                            <select className="cr-select cr-vc-input" value={w.remote} onChange={e => w.set('remote', e.target.value)} data-incus-cw-remote="">
+                                                {w.remotes.rows.map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
+                                            </select>
+                                        </CrVcField>
+                                        <CrVcField label={t('search')}>
+                                            <input className="cr-input cr-vc-input cr-cw-search" value={f.q} onChange={e => w.set('q', e.target.value)}
+                                                placeholder={t('incusCwSearch')} spellCheck={false} autoComplete="off" data-incus-cw-q="" />
+                                        </CrVcField>
+                                    </div>
+                                )}
+                                {cat.state === 'unread' || cat.state === 'error' ? <CrIncusUnread id="catalog" read={cat} onRetry={w.readCatalog} />
+                                : cat.state === 'loading' && !cat.rows.length ? loading('catalog')
+                                : cat.state === 'idle' ? null
+                                : (
+                                    <>
+                                        {ans.stale && (
+                                            <div className="cr-callout cr-callout-warning" role="status" data-incus-cw-stale="" data-age={ans.age} data-why={ans.stale_reason || ''}>
+                                                <Icons.Clock className="w-4 h-4" />
+                                                <div>{incusT(t, 'incusCwStale', { min: Math.max(1, Math.round((Number(ans.age) || 0) / 60)), why: ans.stale_reason || '-' })}</div>
+                                            </div>
+                                        )}
+                                        {!cat.rows.length ? <p className="cr-vc-hint" data-incus-cw-empty="catalog">{t('incusCwNoMatch')}</p> : (
+                                            <CrIncusPickRows hook={{ 'data-incus-cw-catalog': '' }}
+                                                picked={r => !!f.pick && f.pick.src === 'catalog' && f.pick.alias === r.alias} onPick={r => w.pickCatalog(r)}
+                                                rows={cat.rows.map(img => ({ ...img, title: img.alias, hook: { 'data-incus-cw-cat': img.alias },
+                                                                             meta: [img.desc, img.arch, size(img.size), img.version].filter(Boolean).join(' · ') }))} />
+                                        )}
+                                        {ans.truncated && <p className="cr-vc-hint" data-incus-cw-truncated="">{incusT(t, 'incusCwTruncated', { n: cat.rows.length, total: ans.total })}</p>}
+                                        <p className="cr-vc-hint">{t('incusCwPullHint')}</p>
+                                    </>
+                                )}
+                            </>
+                        )}
+                        {f.src === 'iso' && (() => {
+                            const rd = w.rd.isos || { state: 'loading', rows: [] };
+                            if (rd.state === 'unread' || rd.state === 'error') return <CrIncusUnread id="isos" read={rd} onRetry={w.readNodeLists} />;
+                            if (rd.state === 'ok' && !w.isos.length) return <p className="cr-vc-hint" data-incus-cw-empty="isos">{t('incusCwNoIsos')}</p>;
+                            return (
+                                <CrVcField label={t('incusCwSrcIso')} hint={t('incusCwIsoHint')}>
+                                    <select className="cr-select cr-vc-input" value={(f.pick && f.pick.volid) || ''} onChange={e => w.pickIso(e.target.value)} data-incus-cw-iso="">
+                                        <option value="">{t('incusCwPickIso')}</option>
+                                        {w.isos.map(s => <option key={s.volid} value={s.iso || s.volid}>{s.size ? `${s.iso || s.volid} (${size(s.size)})` : (s.iso || s.volid)}</option>)}
+                                    </select>
+                                </CrVcField>
+                            );
+                        })()}
+                        <Err field="image" />
+                        <Err field="iso" />
+                    </>
+                );
+            };
+
+            const listSelect = (field, key, rd, rows, label) => {
+                const st = rd || { state: 'loading', rows: [] };
+                return (
+                    <CrVcField label={label}>
+                        {st.state === 'unread' || st.state === 'error' ? <CrIncusUnread id={key} read={st} onRetry={w.readNodeLists} /> : (
+                            <select {...ctl(field, 'cr-select cr-vc-input')} value={f[field]} onChange={e => w.set(field, e.target.value)}>
+                                <option value="">{t('incusCwFromProfile')}</option>
+                                {rows}
+                            </select>
+                        )}
+                        <Err field={field} />
+                    </CrVcField>
+                );
+            };
+
+            const resourcesStep = () => (
+                <>
+                    <CrVcSection id="incus-guest" title={t('incusCwStepResources')}>
+                        <div className="cr-vc-grid">
+                            <CrVcField label={t('name')} wide>
+                                <input {...ctl('name', 'cr-input cr-vc-input')} value={f.name} onChange={e => w.set('name', e.target.value)}
+                                    spellCheck={false} autoComplete="off" placeholder="web-1" />
+                                <Err field="name" />
+                            </CrVcField>
+                            <CrVcField label={t('incusCwPlacement')} wide>
+                                <select {...ctl('placement', 'cr-select cr-vc-input')} value={f.placement} onChange={e => w.set('placement', e.target.value)}>
+                                    <option value="auto">{t('incusCwPlacementAuto')}</option>
+                                    {w.members.rows.map(m => (
+                                        <option key={m.node} value={m.node} disabled={m.status !== 'online'}>
+                                            {m.status === 'online' ? m.node : `${m.node} (${t('offline')})`}
+                                        </option>
+                                    ))}
+                                </select>
+                                <Err field="placement" />
+                            </CrVcField>
+                        </div>
+                    </CrVcSection>
+                    <CrVcSection id="incus-size" title={t('incusCwSize')}>
+                        <div className="cr-cw-grid-3">
+                            {[['cores', 'cores', t('cores')], ['memory', 'memory', t('incusCwMemoryMib')], ['disk', 'disk_size', t('incusCwRootSizeGib')]].map(([k, field, label]) => (
+                                <CrVcField key={k} label={label}>
+                                    <input {...ctl(field, 'cr-input cr-vc-input cr-cw-num')} value={f[k]} onChange={e => w.set(k, e.target.value)} inputMode="numeric" />
+                                    <Err field={field} />
+                                </CrVcField>
+                            ))}
+                        </div>
+                    </CrVcSection>
+                    <CrVcSection id="incus-where" title={t('incusCwWhere')}>
+                        <div className="cr-vc-grid">
+                            {listSelect('storage', 'storages', w.rd.storages, w.storages.map(s => (
+                                <option key={s.storage} value={s.storage}>{s.avail != null ? `${s.storage} (${incusT(t, 'incusCwFree', { n: incusGib(s.avail) })})` : s.storage}</option>
+                            )), t('incusCwPool'))}
+                            {listSelect('network', 'networks', w.rd.networks, w.networks.map(n => {
+                                const name = n.name || n.iface;
+                                return <option key={name} value={name}>{n.cidr ? `${name} (${n.cidr})` : name}</option>;
+                            }), t('network'))}
+                        </div>
+                    </CrVcSection>
+                </>
+            );
+
+            const optionsStep = () => (
+                <CrVcSection id="incus-cloudinit" title={t('incusCwCloudInit')}>
+                    <p className="cr-vc-hint">{t('incusCwCloudInitHint')}</p>
+                    <CrVcField label={t('incusCwUserData')} wide>
+                        <textarea {...ctl('cloudinit_user_data', 'cr-vc-textarea cr-mono')} rows={7} spellCheck={false} value={f.userData}
+                            placeholder="#cloud-config" onChange={e => w.set('userData', e.target.value)} />
+                        <Err field="cloudinit_user_data" />
+                    </CrVcField>
+                    <CrVcField label={t('incusCwNetConfig')} wide>
+                        <textarea {...ctl('cloudinit_network_config', 'cr-vc-textarea cr-mono')} rows={4} spellCheck={false} value={f.netConfig}
+                            onChange={e => w.set('netConfig', e.target.value)} />
+                        <Err field="cloudinit_network_config" />
+                    </CrVcField>
+                    {w.canStart && (
+                        <div className="cr-vc-toggle">
+                            <label className="cr-vc-switch">
+                                <input type="checkbox" role="switch" checked={!!f.start} onChange={e => w.set('start', e.target.checked)} data-incus-cw-field="start" />
+                                <span className="cr-vc-switch-track" aria-hidden="true"><span className="cr-vc-switch-thumb"></span></span>
+                                <span className="cr-vc-switch-label">{t('incusCwStartAfter')}</span>
+                            </label>
+                        </div>
+                    )}
+                </CrVcSection>
+            );
+
+            const raw = incusCwFacts(f);
+            const confirmStep = () => (
+                <CrVcSection id="incus-confirm" title={t('incusCwStepConfirm')}>
+                    <dl className="cr-nc-kv cr-cw-kv" data-incus-cw-summary="">
+                        {incusCwSummary(w).map(([k, label, value]) => (
+                            <div key={k} className="cr-nc-kv-row">
+                                <dt>{label}</dt>
+                                <dd className="cr-cw-kv-val" data-incus-cw-sum={k} data-value={raw[k]}>{value}</dd>
+                            </div>
+                        ))}
+                    </dl>
+                    {f.pick && f.pick.src === 'catalog' && <p className="cr-vc-hint">{t('incusCwPullFirst')}</p>}
+                </CrVcSection>
+            );
+
+            const runView = () => (
+                <CrVcSection id="incus-run" title={t('incusCwRun')}>
+                    <div className="cr-vc-list" data-incus-cw-run={run.state}>
+                        {incusCwRunRows(w).map(r => (
+                            <div key={r.id} className="cr-vc-row" data-incus-cw-task={r.id} data-state={r.state}>
+                                <span className="cr-vc-row-main">
+                                    {r.state === 'running' ? <span className="cr-spinner" aria-hidden="true" />
+                                        : <CrBadge tone={r.state === 'ok' ? 'success' : r.state === 'failed' ? 'error' : 'neutral'}>
+                                            {t(r.state === 'ok' ? 'incusCwStateOk' : r.state === 'failed' ? 'incusCwStateFailed' : r.state === 'unknown' ? 'incusCwStateUnknown' : 'incusCwStateWaiting')}
+                                          </CrBadge>}
+                                    <span className="cr-vc-row-label">{r.label}</span>
+                                </span>
+                                {r.joined && <span className="cr-vc-hint" data-incus-cw-joined="">{t('incusCwPullJoined')}</span>}
+                                {r.progress && <span className="cr-vc-row-val cr-mono" data-incus-cw-progress={r.id}>{r.progress}</span>}
+                            </div>
+                        ))}
+                    </div>
+                    {run.state === 'failed' && (
+                        <div className="cr-callout cr-callout-error" role="alert" data-incus-cw-failed=""><Icons.AlertCircle className="w-4 h-4" /><div>{run.error}</div></div>
+                    )}
+                    {run.state === 'done' && (
+                        <div className="cr-callout cr-callout-success" role="status" data-incus-cw-done="">
+                            <Icons.CheckCircle className="w-4 h-4" /><div>{incusT(t, f.start ? 'incusCwDoneStarted' : 'incusCwDone', { name: String(f.name || '').trim() })}</div>
+                        </div>
+                    )}
+                    {run.state === 'running' && <p className="cr-vc-hint">{t('incusCwRunHint')}</p>}
+                </CrVcSection>
+            );
+
+            const body = run ? runView() : step === 'source' ? sourceStep() : step === 'resources' ? resourcesStep()
+                : step === 'options' ? optionsStep() : confirmStep();
+            const blocked = INCUS_CW_STEPS.some(s => w.errsOf(s).length);
+            const footer = (
+                <>
+                    <CrButton onClick={onClose} data-incus-cw-close="">{run && run.state !== 'failed' ? t('close') : t('cancel')}</CrButton>
+                    {run && run.state === 'failed' && <CrButton onClick={backToDraft} data-incus-cw-edit="">{t('incusCwEdit')}</CrButton>}
+                    {!run && at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={() => setAt(at - 1)} data-incus-cw-back="">{t('back')}</CrButton>}
+                    {!run && step !== 'confirm' && <CrButton variant="primary" onClick={next} data-incus-cw-next="">{t('next')}</CrButton>}
+                    {!run && step === 'confirm' && (
+                        <CrButton variant="primary" icon={<Icons.Plus />} onClick={w.go} disabled={blocked} data-incus-cw-create="">
+                            {t(isVm ? 'incusCwCreateVm' : 'incusCwCreateCt')}
+                        </CrButton>
+                    )}
+                </>
+            );
+            return (
+                <CrUpdDialog id="create-incus" title={incusT(t, isVm ? 'incusCwTitleVmOn' : 'incusCwTitleCtOn', { cluster: clusterName || clusterId })}
+                    sub={t('incusCwSub')} busy={false} onCancel={onClose} footer={footer} wide sticky>
+                    <div className="cr-cw" data-incus-cw={f.kind}>
+                        {!run && (
+                            <div className="cr-cw-stepbar">
+                                <CrSteps id="create-incus" steps={INCUS_CW_STEPS.map(s => ({ id: s, label: t(INCUS_CW_STEP_WORD[s]) }))} at={at} reached={reached}
+                                    onPick={(n) => { if (n < at || !INCUS_CW_STEPS.slice(at, n).some(s => w.errsOf(s).length)) setAt(n); }} label={t('incusCwSteps')} />
+                            </div>
+                        )}
+                        <div className="cr-cw-step" data-incus-cw-body={run ? 'run' : step}>
+                            {w.srvErr && !run && (
+                                <div className="cr-callout cr-callout-error" role="alert" data-incus-cw-srv-error=""><Icons.AlertCircle className="w-4 h-4" /><div>{w.srvErr.error}</div></div>
+                            )}
+                            {body}
+                        </div>
+                    </div>
+                </CrUpdDialog>
+            );
         }

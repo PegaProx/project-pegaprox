@@ -618,6 +618,10 @@
                                                         <td className="px-4 py-2 text-white">
                                                             {formatTaskType(task.type)}
                                                             {task.vmid && <span className="text-gray-500 ml-1">({task.vmid})</span>}
+                                                            {/* LW Dec 2026 - how far an Incus operation is, as it says itself (create, image pull; #542) */}
+                                                            {isRunning && typeof task.progress === 'string' && task.progress && (
+                                                                <span className="block text-xs text-blue-400 truncate max-w-xs" data-task-progress="" title={task.progress}>{task.progress}</span>
+                                                            )}
                                                         </td>
                                                         <td className="px-4 py-2">
                                                             <span className={`px-2 py-0.5 rounded text-xs ${
@@ -1587,7 +1591,7 @@
                                     <Icons.Settings className="w-3.5 h-3.5" />
                                 </button>
                             )}
-                            {isAdmin && onCheckConnection && isPveCluster(cluster) && (
+                            {isAdmin && onCheckConnection && (isPveCluster(cluster) || incusCan(cluster, 'check')) && (
                                 <button
                                     onClick={(e) => { e.stopPropagation(); onCheckConnection(cluster); }}
                                     className="p-1 rounded hover:bg-green-500/10 text-gray-500 hover:text-green-400 transition-colors"
@@ -2031,8 +2035,33 @@
             fail: { icon: 'XCircle', cls: 'text-red-400' },
             skip: { icon: 'Info', cls: 'text-gray-500' },
         };
+        // LW Dec 2026 - the check of an Incus cluster (#542): GET .../incus/check, read-only as
+        // well, with kinds of its own (core/incus_network.py) and no SSH, privileges or PVE role
+        const CONN_CHECK_INCUS_HINTS = {
+            no_identity: 'connCheckIncusHintNoIdentity', cert_expires_soon: 'connCheckIncusHintCertExpiresSoon',
+            cert_expired: 'connCheckIncusHintCertExpired', server_cert_expires_soon: 'connCheckIncusHintServerCertExpiresSoon',
+            api_unreachable: 'connCheckIncusHintApiUnreachable', api_timeout: 'connCheckIncusHintApiTimeout',
+            api_cert_changed: 'connCheckIncusHintApiCertChanged', api_untrusted: 'connCheckIncusHintApiUntrusted',
+            api_version_refused: 'connCheckIncusHintApiVersionRefused', api_slow: 'connCheckIncusHintApiSlow',
+            api_no_host: 'connCheckIncusHintApiNoHost', api_no_fallback: 'connCheckIncusHintApiNoFallback',
+            member_offline: 'connCheckIncusHintMemberOffline', member_unreachable: 'connCheckIncusHintMemberUnreachable',
+            member_address_refused: 'connCheckIncusHintMemberAddressRefused',
+            member_evacuated: 'connCheckIncusHintMemberEvacuated', versions_mixed: 'connCheckIncusHintVersionsMixed',
+            extensions_missing: 'connCheckIncusHintExtensionsMissing', needs_connection: 'connCheckIncusHintNeedsConnection',
+            members_unread: 'connCheckIncusHintMembersUnread',
+        };
+        const CONN_CHECK_INCUS_SECTIONS = [
+            ['identity', 'connCheckIncusKindIdentity', ['identity']],
+            ['server_cert', 'connCheckIncusKindServerCert', ['server_cert']],
+            ['api', 'connCheckIncusKindApiHost', ['api_host']],
+            ['fallbacks', 'connCheckIncusKindApiFallbacks', ['api_fallbacks']],
+            ['members', 'connCheckIncusKindMember', ['member']],
+            ['versions', 'connCheckIncusKindVersions', ['versions']],
+            ['extensions', 'connCheckIncusKindExtensions', ['extensions']],
+        ];
 
         function ConnectionCheckModal({ cluster, onClose, authFetch, apiUrl, t }) {
+            const incus = clusterKind(cluster) === 'incus';
             const [withSsh, setWithSsh] = React.useState(true);
             const [running, setRunning] = React.useState(false);
             const [report, setReport] = React.useState(null);
@@ -2044,10 +2073,12 @@
             const run = async () => {
                 setRunning(true); setError('');
                 try {
-                    const res = await authFetch(`${apiUrl}/clusters/${cluster.id}/connection-check`, {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ssh: withSsh }),
-                    });
+                    const res = incus
+                        ? await authFetch(`${apiUrl}/clusters/${cluster.id}/incus/check`)
+                        : await authFetch(`${apiUrl}/clusters/${cluster.id}/connection-check`, {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ ssh: withSsh }),
+                        });
                     const body = res ? await res.json().catch(() => ({})) : {};
                     if (res && res.ok) setReport(body);
                     else setError(body.error || t('connCheckFailed'));
@@ -2058,7 +2089,7 @@
             };
 
             const hint = (it) => {
-                const key = it.hint && CONN_CHECK_HINTS[it.hint];
+                const key = it.hint && (incus ? CONN_CHECK_INCUS_HINTS : CONN_CHECK_HINTS)[it.hint];
                 if (!key) return null;
                 return t(key).replace('{seconds}', String(it.retry_in ?? ''));
             };
@@ -2136,6 +2167,61 @@
                 }
             };
 
+            const until = (iso) => iso
+                ? <span className="text-xs text-gray-400">{t('validUntil')} {new Date(iso).toLocaleDateString()}</span> : null;
+            const badge = (s) => <span className="text-xs px-1.5 py-0.5 rounded bg-proxmox-dark border border-proxmox-border">{s}</span>;
+            const incusBody = (it) => {
+                switch (it.kind) {
+                    case 'identity':
+                    case 'server_cert':
+                        if (!it.fingerprint && !it.name) return null;
+                        return (<div>
+                            <div className="text-sm font-medium flex flex-wrap items-center gap-2">
+                                {it.name ? mono(it.name) : null}
+                                {it.fingerprint && <span className="text-xs text-gray-400">{mono(it.fingerprint)}</span>}
+                                {until(it.expires)}
+                            </div>
+                            {it.restricted && <div className="text-xs text-gray-400">{t('connCheckIncusRestricted').replace('{projects}', (it.projects || []).join(', ') || '-')}</div>}
+                        </div>);
+                    case 'api_host':
+                        if (!it.host) return null;
+                        return (<div className="text-sm font-medium flex flex-wrap items-center gap-2">
+                            {mono(it.host)}
+                            {it.member && <span className="text-xs text-gray-400">{it.member}</span>}
+                            {it.version && badge(`Incus ${it.version}`)}
+                            {it.ms != null && <span className="text-xs text-gray-400">{it.ms} ms</span>}
+                        </div>);
+                    case 'api_fallbacks':
+                        return <div className="text-sm font-medium">{t('connCheckOneAddress')}</div>;
+                    case 'member':
+                        if (!it.member) return null;
+                        return (<div>
+                            <div className="text-sm font-medium flex flex-wrap items-center gap-2">
+                                {mono(it.member)}
+                                {it.address && <span className="text-xs text-gray-400">{mono(it.address)}</span>}
+                                {it.incus_status && badge(it.incus_status)}
+                                {it.version && badge(`Incus ${it.version}`)}
+                                {it.ms != null && <span className="text-xs text-gray-400">{it.ms} ms</span>}
+                            </div>
+                            {(it.os || it.kernel) && <div className="text-xs text-gray-400">{[it.os, it.kernel].filter(Boolean).join(' - ')}</div>}
+                            {it.status !== 'ok' && it.message && <div className="text-xs text-gray-500">{it.message}</div>}
+                        </div>);
+                    case 'versions':
+                        return (it.versions || []).length ? (
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                                {it.versions.map(v => <span key={v} className="text-xs px-2 py-0.5 rounded bg-proxmox-dark border border-proxmox-border">Incus {mono(v)}</span>)}
+                            </div>) : null;
+                    case 'extensions':
+                        // the API names, the server's words for what each one carries as the title
+                        return (it.missing || []).length ? (
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                                {it.missing.map((x, n) => <span key={x} title={(it.affects || [])[n] || ''} className="text-xs px-2 py-0.5 rounded bg-proxmox-dark border border-proxmox-border">{mono(x)}</span>)}
+                            </div>) : null;
+                    default:
+                        return null;
+                }
+            };
+
             const row = (it, i) => {
                 const tone = CONN_CHECK_TONE[it.status] || CONN_CHECK_TONE.skip;
                 const Icon = Icons[tone.icon];
@@ -2144,7 +2230,7 @@
                     <div key={it.id} data-check-item={it.id} data-check-status={it.status} className={`flex gap-3 py-2 ${i ? 'border-t border-proxmox-border' : ''}`}>
                         <Icon className={`w-4 h-4 mt-0.5 flex-shrink-0 ${tone.cls}`} />
                         <div className="min-w-0 flex-1">
-                            {body(it)}
+                            {(incus ? incusBody : body)(it)}
                             {h && <div className={`text-xs mt-1 ${it.status === 'fail' ? 'text-red-300' : it.status === 'warn' ? 'text-yellow-300' : 'text-gray-400'}`}>{h}</div>}
                             {it.detail && <div className="text-xs text-gray-500 mt-0.5 font-mono break-all">{it.detail}</div>}
                         </div>
@@ -2164,13 +2250,15 @@
                             <button onClick={onClose} className="text-gray-400 hover:text-white" title={t('close')}><Icons.X className="w-4 h-4" /></button>
                         </div>
                         <div className="px-6 py-4 overflow-y-auto">
-                            <p className="text-sm text-gray-400">{t('connCheckIntro')}</p>
-                            <p className="text-xs text-gray-500 mt-1">{t('connCheckPveOnly')}</p>
+                            <p className="text-sm text-gray-400">{t(incus ? 'connCheckIncusIntro' : 'connCheckIntro')}</p>
+                            {!incus && <p className="text-xs text-gray-500 mt-1">{t('connCheckPveOnly')}</p>}
                             <div className="flex flex-wrap items-center justify-between gap-3 mt-4">
+                                {incus ? <span /> : (
                                 <label className="flex items-center gap-2 text-sm cursor-pointer">
                                     <input type="checkbox" checked={withSsh} disabled={running} onChange={e => setWithSsh(e.target.checked)} />
                                     {t('connCheckWithSsh')}
                                 </label>
+                                )}
                                 <button onClick={run} disabled={running}
                                     className="px-4 py-2 rounded-lg text-sm font-medium bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 flex items-center gap-2">
                                     {running ? <Icons.Loader className="w-4 h-4 animate-spin" /> : <Icons.Activity className="w-4 h-4" />}
@@ -2186,7 +2274,7 @@
                                         <span className="px-2 py-1 rounded bg-red-500/10 text-red-400">{s.fail} {t('connCheckFailedCount')}</span>
                                         {s.skip > 0 && <span className="px-2 py-1 rounded bg-gray-500/10 text-gray-400">{s.skip} {t('connCheckSkipped')}</span>}
                                     </div>
-                                    {CONN_CHECK_SECTIONS.map(([sid, titleKey, kinds]) => {
+                                    {(incus ? CONN_CHECK_INCUS_SECTIONS : CONN_CHECK_SECTIONS).map(([sid, titleKey, kinds]) => {
                                         const items = (report.items || []).filter(i => kinds.includes(i.kind));
                                         if (!items.length && !(sid === 'ssh' && report.ssh_checked === false)) return null;
                                         return (
@@ -2206,6 +2294,8 @@
                                     <div className="text-xs text-gray-500 mt-4">{t('connCheckCheckedAt').replace('{time}', new Date(report.checked_at).toLocaleString()).replace('{s}', (report.duration_ms / 1000).toFixed(1))}</div>
                                 </div>
                             )}
+                            {/* what works with the credential and the PVE role: the routes behind both are PVE's */}
+                            {!incus && (<>
                             <div className="mt-4 pt-4 border-t border-proxmox-border">
                                 <button type="button" data-check-toggle="capabilities" onClick={() => setShowCaps(!showCaps)}
                                     className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-gray-500 hover:text-white">
@@ -2222,6 +2312,7 @@
                                 </button>
                                 {showRole && <div className="mt-2"><PveRoleRecipe /></div>}
                             </div>
+                            </>)}
                         </div>
                     </div>
                 </div>
@@ -19266,10 +19357,12 @@
             useEffect(() => {
                 if (!isCorpRedesigned && activeTab === 'updates') setActiveTab('settings');
             }, [isCorpRedesigned, activeTab]);
-            // LW Dec 2026 - and the tabs an Incus cluster has none of, open on another cluster (#542)
+            // LW Dec 2026 - and the tabs an Incus cluster has none of, open on another cluster (#542); the
+            // datastores tab stays while it serves its pools (incusCan storage, phase 2)
             const toolsHere = !selectedCluster || clusterHasTools(selectedCluster);
             useEffect(() => {
-                if (!toolsHere && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)) setActiveTab('overview');
+                if (!toolsHere && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)
+                    && !(activeTab === 'datastore' && incusCan(selectedCluster, 'storage'))) setActiveTab('overview');
             }, [toolsHere, activeTab]);
             // the Timeline filters the alert strip picked hold for that one visit of that cluster
             const crPickCid = selectedCluster ? selectedCluster.id : null;
@@ -23078,6 +23171,13 @@
             // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own.
             // coded: a refusal with a code of its own (a full OCFS2 datastore) leads with its headline, as
             // the preview of the redesign's wizard has it; the classic wizard keeps the server's sentence
+            // LW Dec 2026 - the Incus wizard (#542) sends its create itself and follows the task to its end:
+            // the guest list is read again then, and once more a moment later when the vmid is handed out
+            const incusGuestMade = (cid) => {
+                if (!cid) return;
+                fetchClusterResources(cid);
+                setTimeout(() => fetchClusterResources(cid), 2000);
+            };
             // LW Dec 2026 - clusterId: the cluster a wizard was opened and previewed on; the selection may
             // have moved to another one since (the task center switches it)
             const handleCreateVm = async (vmType, node, config, { coded = false, clusterId = null } = {}) => {
@@ -23413,6 +23513,8 @@
                     node: resource.node,
                     type: resource.type,
                     host: cluster?.host,
+                    // LW Dec 2026 - an Incus guest opens its text console and shell (IncusConsoleModal, #542)
+                    incus: clusterKind(cluster) === 'incus',
                 };
                 const id = `${cId}:${resource.type}:${resource.vmid}:${resource.node}`;
                 setConsoleStack(prev => prev.some(c => c.id === id)
@@ -23437,6 +23539,9 @@
                 setConfigVm(resource);
                 setConfigTab(typeof tab === 'string' ? tab : null);
             };
+            // LW Dec 2026 - whether a guest of the dialogs below is an Incus one (#542, phase 2): its
+            // configuration, clone and delete have dialogs of their own
+            const incusGuest = (vm) => !!vm && clusterKind(allClusters.find(c => c.id === (vm._clusterId || selectedCluster?.id))) === 'incus';
 
             const handleCloseConfig = () => {
                 // NS: Feb 2026 - Refresh correct cluster's resources after config changes
@@ -23535,7 +23640,8 @@
                         ...favMenuItems(isFavorite('cluster', cluster.id), () => toggleFavorite('cluster', cluster.id)),
                         { label: t('refreshData') || 'Refresh', icon: <Icons.RefreshCw className="w-3.5 h-3.5" />, onClick: () => { fetchSidebarClusterData(cluster.id); if (selectedCluster?.id === cluster.id) { fetchClusterMetrics(cluster.id); fetchClusterResources(cluster.id); } } },
                         { separator: true },
-                        ...(!isPveCluster(cluster) ? [] : [
+                        // LW Dec 2026 - an Incus cluster has a check of its own since phase 2 (#542)
+                        ...(!(isPveCluster(cluster) || incusCan(cluster, 'check')) ? [] : [
                             { perm: 'cluster.config', label: t('connCheckTitle'), icon: <Icons.Activity className="w-3.5 h-3.5" />, onClick: () => setConnCheckCluster(cluster) },
                         ]),
                         { perm: 'cluster.config', label: t('reconfigureCluster') || 'Re-configure', icon: <Icons.Settings className="w-3.5 h-3.5" />, onClick: () => setReconfigureCluster(cluster) },
@@ -23638,18 +23744,34 @@
                     if (isQemu) {
                         powerItems.splice(4, 0, { perm: 'vm.restart', label: t('forceReset') || 'Force Reset', icon: <Icons.Zap className="w-3.5 h-3.5" />, onClick: () => handleVmAction(vm, 'reset'), disabled: !isRunning, danger: true });
                     }
-                    // LW Dec 2026 - an Incus guest has its power actions here and no more (#542): console,
-                    // settings, migrate, pools, clone, snapshots and delete ask routes it answers with NOT_ON_INCUS
-                    if (!clusterHasTools(allClusters.find(cl => cl.id === cId))) {
+                    // LW Dec 2026 - an Incus guest has its power actions here (#542), and since phase 2 its
+                    // console, settings, clone, snapshot and delete where the gate lets them through (incusCan).
+                    // Migration and pools stay out: they ask routes it answers with NOT_ON_INCUS
+                    const vmCluster = allClusters.find(cl => cl.id === cId);
+                    if (!clusterHasTools(vmCluster)) {
                         // LW Dec 2026 - a frozen guest (paused) is resumed: Incus starts only a stopped one
                         const incusPower = vm.status !== 'paused' ? powerItems : [
                             { perm: 'vm.start', label: t('resume') || 'Resume', icon: <Icons.PlayCircle className="w-3.5 h-3.5" style={{color: '#60b515'}} />, onClick: () => handleVmAction(vm, 'resume') },
                             ...powerItems.slice(1),
                         ];
+                        const has = (what) => clusterKind(vmCluster) === 'incus' && incusCan(vmCluster, what);
+                        const tools = [
+                            ...(!has('console') ? [] : haConsolesElsewhere ? onActiveItems('vm.console', haConsoleSearch(vm), !isRunning) : [
+                                { perm: 'vm.console', label: t('console') || 'Console', icon: <Icons.Terminal className="w-3.5 h-3.5" />, onClick: () => handleOpenConsole(vm), disabled: !isRunning, console: true },
+                            ]),
+                            ...(has('config') ? [{ perm: 'vm.config', label: t('editSettings') || 'Settings', icon: <Icons.Settings className="w-3.5 h-3.5" />, onClick: () => handleOpenConfig(vm) }] : []),
+                            ...(has('clone') ? [{ perm: 'vm.clone', label: t('clone') || 'Clone', icon: <Icons.Copy className="w-3.5 h-3.5" />, onClick: () => setDashCloneVm(vm) }] : []),
+                            ...(has('snapshots') ? [{ perm: 'vm.snapshot', label: t('snapshot') || 'Snapshot', icon: <Icons.Camera className="w-3.5 h-3.5" />, onClick: () => setDashSnapshotVm(vm) }] : []),
+                        ];
                         return [
                             { label: t('power') || 'Power', icon: <Icons.Power className="w-3.5 h-3.5" />, submenu: incusPower },
                             { separator: true },
+                            ...tools,
                             ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm), cId),
+                            ...(has('delete') ? [
+                                { separator: true },
+                                { perm: 'vm.delete', label: t('delete') || 'Delete', icon: <Icons.Trash className="w-3.5 h-3.5" />, onClick: () => setDashDeleteVm(vm), danger: true },
+                            ] : []),
                         ];
                     }
 
@@ -23921,10 +24043,14 @@
                 }
                 // LW Dec 2026 - no New VM or New Container where the cluster has no create path (Incus, #542)
                 if (selectedCluster && !clusterCreatesGuests(selectedCluster)) delete cloudActions.createVm;
-                // and of a guest and a host what such a cluster has: power, metrics, the host's own page
+                // and of a guest and a host what such a cluster has: power, metrics, the host's own page.
+                // LW Dec 2026 - an Incus guest has its console (text console and shell), settings, clone,
+                // snapshot and delete as far as the gate lets them through (incusCan, phase 2)
                 if (selectedCluster && !clusterHasTools(selectedCluster)) {
+                    const keep = { openConsole: 'console', openConfig: 'config', clone: 'clone', del: 'delete', snapshot: 'snapshots' };
                     ['openConsole', 'openSpice', 'openLxcShell', 'openConfig', 'migrate', 'clone', 'del', 'crossMigrate',
                      'snapshot', 'bulkMigrate', 'nodeAction', 'maintenanceToggle', 'startUpdate']
+                        .filter(k => !(keep[k] && incusCan(selectedCluster, keep[k])))
                         .forEach(k => { delete cloudActions[k]; });
                 }
                 return (
@@ -23961,9 +24087,11 @@
                         {/* Resource-action modals — shared dashboard state, mounted here too so
                             they surface over the cloud shell. The classic copies live in the main
                             return; the skins are mutually exclusive so only one set ever mounts. */}
-                        {configVm && (configVm._clusterId || selectedCluster) && (
+                        {configVm && (configVm._clusterId || selectedCluster) && (incusGuest(configVm) ? (
+                            <IncusConfigModal vm={configVm} clusterId={configVm._clusterId || selectedCluster.id} onClose={handleCloseConfig} addToast={addToast} isCorporate={false} />
+                        ) : (
                             <ConfigModal vm={configVm} clusterId={configVm._clusterId || selectedCluster.id} allClusters={allClusters} dashboardAuthFetch={authFetch} onClose={handleCloseConfig} addToast={addToast} isCorporate={false} />
-                        )}
+                        ))}
                         {cloudBulk && (
                             <GuestBulkActionModal action={cloudBulk.action} guests={cloudBulk.guests} authFetch={authFetch}
                                 onFinished={() => { const cid = selectedCluster?.id; if (cid) setTimeout(() => fetchClusterResources(cid), 1500); }}
@@ -23979,11 +24107,13 @@
                         {dashMigrateVm && (
                             <MigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         )}
-                        {dashCloneVm && (
+                        {dashCloneVm && (incusGuest(dashCloneVm) ? (
+                            <IncusCloneModal vm={dashCloneVm} nodes={Object.keys(clusterMetrics)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
+                        ) : (
                             <CloneVmModal vm={dashCloneVm} nodes={Object.keys(clusterMetrics)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} storages={clusterDatastores} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
-                        )}
+                        ))}
                         {dashDeleteVm && (
-                            <DeleteVmModal vm={dashDeleteVm} clusterId={dashDeleteVm._clusterId || selectedCluster?.id} onDelete={handleDeleteVm} onClose={() => setDashDeleteVm(null)} />
+                            <DeleteVmModal vm={dashDeleteVm} clusterId={dashDeleteVm._clusterId || selectedCluster?.id} onDelete={handleDeleteVm} onClose={() => setDashDeleteVm(null)} incus={incusGuest(dashDeleteVm)} />
                         )}
                         {dashCrossClusterVm && allClusters.length > 1 && (
                             <CrossClusterMigrateModal vm={dashCrossClusterVm} sourceCluster={selectedCluster} clusters={allClusters} onMigrate={handleCrossClusterMigrate} onClose={() => setDashCrossClusterVm(null)} />
@@ -23992,12 +24122,14 @@
                             <CreateSnapshotModal isQemu={dashSnapshotVm.type === 'qemu'} loading={dashSnapshotLoading} onSubmit={handleDashSnapshotSubmit} onClose={() => setDashSnapshotVm(null)} />
                         )}
                         {showCreateVm && selectedCluster && (
-                            <CreateVmModal vmType={showCreateVm} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} nodes={Object.keys(clusterMetrics)} onCreate={handleCreateVm} onClose={() => setShowCreateVm(null)} />
+                            <CreateVmModal vmType={showCreateVm} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} nodes={Object.keys(clusterMetrics)} onCreate={handleCreateVm} onCreated={(made) => incusGuestMade((made && made.clusterId) || selectedCluster.id)} onClose={() => setShowCreateVm(null)} />
                         )}
                         {consoleStack.map(c => (
-                            c.info ? (
+                            !c.info ? null : c.info.incus ? (
+                                <IncusConsoleModal key={c.id} vm={c.vm} clusterId={c.vm._clusterId || selectedCluster?.id} onClose={() => handleCloseConsole(c.id)} hidden={c.id !== activeConsoleId} />
+                            ) : (
                                 <ConsoleModal key={c.id} vm={c.vm} consoleInfo={c.info} clusterId={c.vm._clusterId || selectedCluster?.id} onClose={() => handleCloseConsole(c.id)} hidden={c.id !== activeConsoleId} />
-                            ) : null
+                            )
                         ))}
                         {lxcShellVm && (
                             <LxcShellModal vm={lxcShellVm} clusterId={lxcShellVm._clusterId || selectedCluster?.id} addToast={addToast} onClose={() => setLxcShellVm(null)} />
@@ -24680,8 +24812,10 @@
                 // this site's own; for another site's cluster they live at that site
                 if (selectedCluster?.fed && (['site-recovery', 'plugins', 'settings'].includes(tab.id)
                     || (typeof tab.id === 'string' && tab.id.startsWith('plugin:')))) return false;
-                // LW Dec 2026 - an Incus cluster has no datastores page, site recovery or compliance yet (#542)
-                if (selectedCluster && !clusterHasTools(selectedCluster) && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)) return false;
+                // LW Dec 2026 - an Incus cluster has no datastores page, site recovery or compliance yet (#542);
+                // the datastores page comes back with its pools (incusCan storage, phase 2)
+                if (selectedCluster && !clusterHasTools(selectedCluster) && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)
+                    && !(tab.id === 'datastore' && incusCan(selectedCluster, 'storage'))) return false;
                 // #390 - admin role always passes (matches backend has_permission shortcut).
                 if (tab.id === 'site-recovery') return can('site_recovery.view');
                 if (tab.id === 'plugins') return can('plugins.view');
@@ -27057,6 +27191,7 @@
                                         {/* Datacenter Tab */}
                                         {activeTab === 'datacenter' && (
                                             <DatacenterTab clusterId={selectedCluster.id} addToast={addToast} summaryOnly={!clusterHasTools(selectedCluster)}
+                                                incus={clusterKind(selectedCluster) === 'incus' ? selectedCluster : null}
                                                 initialSection={datacenterSection} onSectionShown={() => setDatacenterSection(null)}
                                                 crDc={isCorpRedesigned ? { cluster: selectedCluster, entry: allClusterMetrics[selectedCluster.id], metrics: clusterMetrics,
                                                     guests: clusterResources, stores: clusterDatastores, qdevice: qdeviceByCluster[selectedCluster.id], nav: crTaskNav } : undefined} />
@@ -27065,6 +27200,7 @@
                                         {/* Datastore Tab */}
                                         {activeTab === 'datastore' && (
                                             <DatastoreTab clusterId={selectedCluster.id} addToast={addToast} initialStorage={selectedSidebarDatastore?.name || null} initialNode={selectedSidebarDatastore?.node || null} initialPick={selectedSidebarDatastore} sharedDatastoreData={clusterDatastores}
+                                                incus={incusCan(selectedCluster, 'storage')}
                                                 guests={isCorpRedesigned ? clusterResources : undefined}
                                                 crTasks={isCorpRedesigned ? tasks : undefined}
                                                 sharedDatastoreRead={isCorpRedesigned ? crDsReadsRef.current[selectedCluster.id] : undefined}
@@ -34633,7 +34769,16 @@
                     )}
 
                     {/* Config Modal */}
-                    {configVm && (configVm._clusterId || selectedCluster) && (
+                    {configVm && (configVm._clusterId || selectedCluster) && (incusGuest(configVm) ? (
+                        <IncusConfigModal
+                            vm={configVm}
+                            clusterId={configVm._clusterId || selectedCluster.id}
+                            onClose={handleCloseConfig}
+                            addToast={addToast}
+                            isCorporate={isCorporate}
+                            initialTab={configTab || undefined}
+                        />
+                    ) : (
                         <ConfigModal
                             vm={configVm}
                             clusterId={configVm._clusterId || selectedCluster.id}
@@ -34644,7 +34789,7 @@
                             isCorporate={isCorporate}
                             initialTab={configTab || undefined}
                         />
-                    )}
+                    ))}
 
                     {/* Node Config Modal */}
                     {configNode && selectedCluster && (
@@ -34692,7 +34837,15 @@
                             onClose={() => setDashMigrateVm(null)}
                         />
                     )}
-                    {dashCloneVm && (
+                    {dashCloneVm && (incusGuest(dashCloneVm) ? (
+                        <IncusCloneModal
+                            vm={dashCloneVm}
+                            nodes={Object.keys(clusterMetrics)}
+                            clusterId={dashCloneVm._clusterId || selectedCluster?.id}
+                            onClone={handleCloneVm}
+                            onClose={() => setDashCloneVm(null)}
+                        />
+                    ) : (
                         <CloneVmModal
                             vm={dashCloneVm}
                             nodes={Object.keys(clusterMetrics)}
@@ -34701,13 +34854,14 @@
                             onClone={handleCloneVm}
                             onClose={() => setDashCloneVm(null)}
                         />
-                    )}
+                    ))}
                     {dashDeleteVm && (
                         <DeleteVmModal
                             vm={dashDeleteVm}
                             clusterId={dashDeleteVm._clusterId || selectedCluster?.id}
                             onDelete={handleDeleteVm}
                             onClose={() => setDashDeleteVm(null)}
+                            incus={incusGuest(dashDeleteVm)}
                         />
                     )}
                     {dashCrossClusterVm && allClusters.length > 1 && (
@@ -34730,16 +34884,19 @@
                     )}
 
                     {/* Create VM/CT Modal. LW Dec 2026 - Corporate Redesigned creates a VM or a container of a
-                        Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one */}
-                    {showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
+                        Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one. An Incus
+                        cluster (#542, phase 2) goes to that wizard too, which takes its kind as clusterType */}
+                    {showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && ['proxmox', 'incus'].includes(clusterKind(selectedCluster)) ? (
                         <CrCreateGuest
                             key={`${selectedCluster.id}|${showCreateVm}`}
                             vmType={showCreateVm}
+                            clusterType={clusterKind(selectedCluster)}
                             clusterId={selectedCluster.id}
                             clusterName={selectedCluster.display_name || selectedCluster.name}
                             nodes={Object.keys(clusterMetrics)}
                             initialNode={createVmNode}
                             onCreate={(type, node, body, cid) => handleCreateVm(type, node, body, { coded: true, clusterId: cid })}
+                            onCreated={(made) => incusGuestMade((made && made.clusterId) || selectedCluster.id)}
                             onBlueprints={crTaskNav ? () => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openBlueprints(selectedCluster.id); } : undefined}
                             authFetch={authFetch}
                             onOpenGuest={crTaskNav ? (cid, guest) => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openGuest(cid, guest); } : undefined}
@@ -34752,6 +34909,7 @@
                             clusterType={selectedCluster.cluster_type || 'proxmox'}
                             nodes={Object.keys(clusterMetrics)}
                             onCreate={handleCreateVm}
+                            onCreated={(made) => incusGuestMade((made && made.clusterId) || selectedCluster.id)}
                             onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
                         />
                     ))}
@@ -34865,7 +35023,15 @@
                     {/* NS May 2026 — multi-console: every open tab stays mounted,
                         only the active one is visible. RFB / term state survives switching. */}
                     {consoleStack.map(c => (
-                        c.info ? (
+                        !c.info ? null : c.info.incus ? (
+                            <IncusConsoleModal
+                                key={c.id}
+                                vm={c.vm}
+                                clusterId={c.vm._clusterId || selectedCluster?.id}
+                                onClose={() => handleCloseConsole(c.id)}
+                                hidden={c.id !== activeConsoleId}
+                            />
+                        ) : (
                             <ConsoleModal
                                 key={c.id}
                                 vm={c.vm}
@@ -34874,7 +35040,7 @@
                                 onClose={() => handleCloseConsole(c.id)}
                                 hidden={c.id !== activeConsoleId}
                             />
-                        ) : null
+                        )
                     ))}
 
                     {/* Console tab bar — only when 2+ open or when one is open and minimisable */}

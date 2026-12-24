@@ -971,6 +971,431 @@
             );
         }
 
+        // LW Dec 2026 - xterm.js and its fit addon for the Incus terminal, from /static and from the
+        // pinned CDN copy when the file is missing there (never in air-gap mode), as the termproxy one loads them
+        const INCUS_XTERM = [
+            ['Terminal', '/static/js/xterm.min.js', 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js', 'xterm@5.3.0'],
+            ['FitAddon', '/static/js/xterm-addon-fit.min.js', 'https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js', 'xterm-addon-fit@0.8.0'],
+        ];
+        async function incusXterm() {
+            let airGap = false;
+            try { airGap = localStorage.getItem('pegaprox-air-gap') === '1'; } catch (_) {}
+            if (!document.getElementById('xterm-css')) {
+                const link = document.createElement('link');
+                link.id = 'xterm-css'; link.rel = 'stylesheet';
+                link.href = '/static/css/xterm.min.css';
+                link.onerror = () => { if (!airGap) link.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css'; };
+                document.head.appendChild(link);
+            }
+            for (const [name, local, cdn, pin] of INCUS_XTERM) {
+                if (window[name]) continue;
+                await new Promise((res, rej) => {
+                    const s = document.createElement('script');
+                    s.src = local;
+                    s.onload = res;
+                    s.onerror = () => {
+                        if (airGap) { rej(new Error(`${local} missing in air-gap mode`)); return; }
+                        s.src = cdn;
+                        if (SRI_HASHES[pin]) { s.integrity = SRI_HASHES[pin]; s.crossOrigin = 'anonymous'; }
+                        s.onload = res; s.onerror = rej;
+                    };
+                    document.head.appendChild(s);
+                });
+            }
+        }
+
+        // LW Dec 2026 - the terminal of an Incus guest (#542, phase 2): its text console (a container's,
+        // the serial one of a VM) or a shell run inside it (mode exec, vm.exec). No ticket: the socket goes
+        // to termwebsocket with ?mode=, and the server opens the operation on Incus with its own certificate
+        // (api/incus_console_api.py); no secret of it reaches the page. The framing is the termproxy
+        // terminal's: input as text, {type:'resize'} as JSON, {status} frames from the server
+        function IncusTerminal({ vm, clusterId, mode, force = false, onState }) {
+            const { t } = useTranslation();
+            const { sessionId } = useAuth();
+            const boxRef = useRef(null);
+            const [state, setState] = useState('loading');
+            const onStateRef = useRef(onState);
+            onStateRef.current = onState;
+
+            useEffect(() => {
+                if (!boxRef.current) return;
+                let term = null, ws = null, fit = null, gone = false, onResize = null, last = 'loading';
+                const say = (next, message = '') => {
+                    if (gone) return;
+                    last = next;
+                    setState(next);
+                    if (onStateRef.current) onStateRef.current(next, message);
+                };
+                const sendSize = () => {
+                    if (!term || !fit) return;
+                    try { fit.fit(); } catch (_) {}
+                    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+                };
+                (async () => {
+                    try {
+                        await incusXterm();
+                    } catch (e) {
+                        say('error', e.message);
+                        return;
+                    }
+                    if (gone) return;
+                    term = new window.Terminal({
+                        cursorBlink: true, fontSize: 14, fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+                        theme: { background: '#1a1a2e', foreground: '#e4e4e7', cursor: '#e4e4e7' },
+                    });
+                    fit = new window.FitAddon.FitAddon();
+                    term.loadAddon(fit);
+                    term.open(boxRef.current);
+                    try { fit.fit(); } catch (_) {}
+                    term.write(`${t('connectingWs')}...\r\n`);
+                    // a short-lived token, not the session, goes into the URL
+                    let token = '';
+                    try {
+                        const r = await fetch(`${API_URL}/ws/token`, { method: 'POST', credentials: 'include', headers: { 'X-Session-ID': sessionId } });
+                        if (r.ok) token = (await r.json()).token || '';
+                    } catch (_) {}
+                    if (gone) return;
+                    const q = new URLSearchParams({ token, mode, cols: String(term.cols || 80), rows: String(term.rows || 24) });
+                    if (force) q.set('force', '1');
+                    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                    ws = new WebSocket(`${proto}//${window.location.host}/api/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/termwebsocket?${q}`);
+                    ws.onmessage = (ev) => {
+                        const data = ev.data;
+                        if (typeof data === 'string' && data[0] === '{') {
+                            let msg = null;
+                            try { msg = JSON.parse(data); } catch (_) {}
+                            if (msg && msg.status === 'connected') { term.clear(); say('connected'); sendSize(); return; }
+                            if (msg && msg.status === 'error') {
+                                term.write(`\r\n\x1b[31m${msg.message || 'Error'}\x1b[0m\r\n`);
+                                say('error', msg.message || '');
+                                return;
+                            }
+                        }
+                        // bytes go in whole, a character split between two frames stays one
+                        if (typeof data === 'string') term.write(data);
+                        else if (data instanceof ArrayBuffer) term.write(new Uint8Array(data));
+                        else if (data instanceof Blob) data.arrayBuffer().then(b => { if (!gone) term.write(new Uint8Array(b)); });
+                    };
+                    ws.onclose = (ev) => {
+                        if (gone) return;
+                        term.write(`\r\n\x1b[33m${t('incusTermEnded')} (${ev.code || '?'}${ev.reason ? ` - ${ev.reason}` : ''})\x1b[0m\r\n`);
+                        if (last !== 'error') say('ended');
+                    };
+                    term.onData(d => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(d); });
+                    onResize = sendSize;
+                    window.addEventListener('resize', onResize);
+                })();
+                return () => {
+                    gone = true;
+                    if (onResize) window.removeEventListener('resize', onResize);
+                    if (ws) try { ws.close(); } catch (_) {}
+                    if (term) try { term.dispose(); } catch (_) {}
+                };
+            }, [clusterId, vm.node, vm.type, vm.vmid, mode, force]);
+
+            return (
+                <div className="w-full h-full relative" data-incus-term={mode} data-incus-term-state={state}>
+                    <div ref={boxRef} className="w-full h-full" />
+                    {state === 'loading' && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/80">
+                            <span className="text-gray-400">{t('connectingWs')}…</span>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the console window of an Incus guest (#542, phase 2). Console is the text console
+        // Incus has for each guest; Shell runs a login shell inside it and is offered only where the account
+        // holds vm.exec on this guest (GET .../guest-permissions): an admin, or an explicit ACL row, no role.
+        // Read or not, nothing here opens a shell the server would not: it asks again. A VM gets its shell
+        // through the incus-agent. Only an admin takes over a console another client holds (force)
+        function IncusConsoleModal({ vm, clusterId, onClose, hidden = false }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { isAdmin, getAuthHeaders } = useAuth();
+            const [mode, setMode] = useState('console');
+            const [mayExec, setMayExec] = useState(false);
+            const [term, setTerm] = useState({ state: 'loading', message: '' });
+            const [force, setForce] = useState(false);
+            const [gen, setGen] = useState(0);
+            const isQemu = vm.type === 'qemu';
+
+            useEffect(() => {
+                let stale = false;
+                setMayExec(false);
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/guest-permissions?vmid=${encodeURIComponent(vm.vmid)}&type=${encodeURIComponent(vm.type)}`,
+                      { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(body => { if (!stale) setMayExec(!!(body && Array.isArray(body.permissions) && body.permissions.includes('vm.exec'))); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, vm.vmid, vm.type]);
+            // a shell the answer does not allow is not kept open
+            useEffect(() => { if (!mayExec && mode === 'exec') setMode('console'); }, [mayExec, mode]);
+            // a tab of the console bar that comes back fits its terminal to the window again
+            useEffect(() => { if (!hidden) window.dispatchEvent(new Event('resize')); }, [hidden]);
+
+            const pick = (next) => { if (next !== mode) { setForce(false); setTerm({ state: 'loading', message: '' }); setMode(next); } };
+            const again = (withForce) => { setForce(!!withForce); setTerm({ state: 'loading', message: '' }); setGen(g => g + 1); };
+            const held = mode === 'console' && term.state === 'error' && /already connected/i.test(term.message || '');
+            const title = vm.name ? `${vm.name} (${vm.vmid})` : `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
+            const meta = `${t(mode === 'exec' ? 'incusShellTitle' : 'incusConsoleTitle')} · ${vm.node}`;
+            const note = mode === 'exec' ? (isQemu ? t('incusShellVmNote') : t('incusShellNote'))
+                : isQemu ? t('incusConsoleVmNote') : '';
+            const modeBtn = (id, label, icon) => (
+                <button key={id} onClick={() => pick(id)} data-incus-mode={id} aria-pressed={mode === id}
+                    className={isCorporate ? `corp-vm-btn ${mode === id ? 'corp-vm-btn-primary' : 'corp-vm-btn-ghost'}`
+                        : `flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs ${mode === id ? 'bg-proxmox-orange text-white' : 'bg-proxmox-dark text-gray-300 hover:text-white'}`}>
+                    {icon} {label}
+                </button>
+            );
+            const modes = (
+                <div className="flex items-center gap-1" data-incus-console-modes="">
+                    {modeBtn('console', t('console'), <Icons.Monitor className="w-3.5 h-3.5" />)}
+                    {mayExec && modeBtn('exec', t('shell'), <Icons.Terminal className="w-3.5 h-3.5" />)}
+                </div>
+            );
+            const after = (term.state === 'ended' || term.state === 'error') && (
+                <div className="flex items-center gap-2">
+                    {held && isAdmin && (
+                        <button onClick={() => again(true)} data-incus-console-force=""
+                            className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-3 py-1.5 rounded-lg text-xs bg-yellow-600 text-white hover:bg-yellow-700'}>
+                            {t('incusConsoleTakeOver')}
+                        </button>
+                    )}
+                    <button onClick={() => again(false)} data-incus-console-again=""
+                        className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-3 py-1.5 rounded-lg text-xs bg-proxmox-dark text-gray-300 hover:text-white'}>
+                        <Icons.RefreshCw className="w-3.5 h-3.5 inline" /> {t('incusConsoleAgain')}
+                    </button>
+                </div>
+            );
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop bg-black/80'}
+                    style={hidden ? { display: 'none' } : undefined} data-incus-console={vm.vmid}>
+                    <div className={isCorporate
+                        ? 'corp-vm-modal'
+                        : 'w-full max-w-5xl h-[80vh] bg-proxmox-card border border-proxmox-border rounded-2xl shadow-2xl overflow-hidden flex flex-col'}
+                        style={isCorporate ? { maxWidth: '1280px', width: '100%', height: '82vh', maxHeight: '82vh' } : undefined}>
+                        {isCorporate ? (
+                            <div className="corp-vm-modal-header">
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <Icons.Terminal className="w-5 h-5" style={{color: 'var(--corp-accent, #49afd9)'}} />
+                                    <div className="min-w-0">
+                                        <div className="corp-vm-modal-title truncate">{title}</div>
+                                        <div className="corp-vm-modal-meta">{meta}</div>
+                                    </div>
+                                </div>
+                                <div className="corp-vm-modal-actions">
+                                    {after}
+                                    {modes}
+                                    <button onClick={onClose} className="corp-vm-btn corp-vm-btn-ghost" title={t('close')}>
+                                        <Icons.X />
+                                    </button>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-proxmox-border bg-proxmox-dark">
+                                <div className="flex items-center gap-3 min-w-0">
+                                    <Icons.Terminal />
+                                    <div className="min-w-0">
+                                        <h2 className="font-semibold text-white truncate">{title}</h2>
+                                        <p className="text-xs text-gray-400">{meta}</p>
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-3">
+                                    {after}
+                                    {modes}
+                                    <button onClick={onClose} className="p-2 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-400" title={t('close')}>
+                                        <Icons.X />
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                        {note && <div className="px-4 py-1.5 text-xs text-gray-400" data-incus-console-note={mode}>{note}</div>}
+                        <div className="flex-1 bg-black overflow-hidden" style={{minHeight: 0}}>
+                            <IncusTerminal key={`${mode}:${gen}`} vm={vm} clusterId={clusterId} mode={mode} force={force}
+                                onState={(state, message) => setTerm({ state, message })} />
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - one read of an Incus member (#542, phase 2): GET .../nodes/<member>/<what> and its rows,
+        // or why there are none. No answer, or one that is no list, is an error and never "none" (the manager
+        // answers an unread list with a 503). The rows of the last read stay while a refresh is out; only the
+        // newest read lands
+        function useIncusMemberRead(clusterId, node, what) {
+            const { getAuthHeaders } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', rows: null, error: '' });
+            const seq = useRef(0);
+            const load = React.useCallback(async () => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(node)}/${what}`,
+                                          { credentials: 'include', headers: getAuthHeaders() });
+                    const body = await r.json().catch(() => null);
+                    next = r.ok && Array.isArray(body) ? { state: 'ok', rows: body, error: '' }
+                        : { state: 'error', rows: null, error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}` };
+                } catch (e) {
+                    next = { state: 'error', rows: null, error: String((e && e.message) || e) };
+                }
+                if (my === seq.current) setRead(next);
+            }, [clusterId, node, what]);
+            useEffect(() => {
+                setRead({ state: 'loading', rows: null, error: '' });
+                load();
+                return () => { seq.current++; };
+            }, [load]);
+            return { ...read, reload: load };
+        }
+
+        // the tabs of an Incus member that read it: its storage (the pools and disks of the member, the
+        // routes of the create and pool features) and its networks (those of the create feature)
+        function incusMemberTabs(kind) {
+            const c = { cluster_type: kind };
+            if (!incusCan(c, 'create')) return [];
+            return [...(incusCan(c, 'pools') ? ['incus-storage'] : []), 'incus-network'];
+        }
+
+        // what the rows of the storage, disk and network reads of a member say, whichever of the names the
+        // manager gives them (the PVE ones where it keeps those)
+        const incusPoolRow = (r) => ({
+            name: String(r.storage || r.name || ''), driver: String(r.type || r.driver || ''),
+            // pool_status is Incus' own word (Created, Pending, Errored), status the PVE one
+            status: String(r.pool_status || r.status || ''),
+            used: typeof r.used === 'number' ? r.used : null, total: typeof r.total === 'number' ? r.total : null,
+            shared: r.shared === 1 || r.shared === true,
+        });
+        const incusDiskRow = (r) => ({
+            name: String(r.devpath || r.device || (r.id ? `/dev/${r.id}` : '') || r.name || ''),
+            size: typeof r.size === 'number' ? r.size : null, model: String(r.model || ''), kind: String(r.type || ''),
+            used: r.used === false || r.used === '' || r.used == null ? '' : r.used === true ? 'yes' : String(r.used),
+        });
+        const incusNetRow = (r) => ({
+            name: String(r.iface || r.name || ''), kind: String(r.type || ''),
+            managed: r.managed === true || r.managed === 1, status: String(r.status || (r.active ? 'active' : '')),
+            address: String(r.cidr || r.address || r['ipv4.address'] || r.ipv4 || ''),
+            description: String(r.description || r.comments || ''),
+        });
+
+        // the read of a member in the classic and Corporate node modal: a table, its error with a retry,
+        // never an empty table for a read that failed
+        function IncusMemberTable({ read, id, title, columns, rowOf, empty, actions }) {
+            const { t } = useTranslation();
+            const rows = Array.isArray(read.rows) ? read.rows.filter(r => r && typeof r === 'object').map(rowOf) : null;
+            return (
+                <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border" data-incus-member-read={id} data-incus-read-state={read.state}>
+                    <div className="flex items-center justify-between mb-3">
+                        <div className="text-sm font-medium text-white">{title}</div>
+                        <div className="flex items-center gap-2">
+                            {actions}
+                            <button onClick={read.reload} disabled={read.state === 'loading'} title={t('refresh')}
+                                className="p-1.5 rounded text-gray-400 hover:text-white disabled:opacity-50">
+                                <Icons.RefreshCw className={`w-3.5 h-3.5 ${read.state === 'loading' ? 'animate-spin' : ''}`} />
+                            </button>
+                        </div>
+                    </div>
+                    {read.state === 'error' && (
+                        <div className="flex items-center justify-between gap-3 p-3 mb-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-read-error="">
+                            <span>{t('incusMemberReadFailed')}: {read.error}</span>
+                            <button onClick={read.reload} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-white">{t('retry')}</button>
+                        </div>
+                    )}
+                    {rows === null ? (
+                        <div className="text-sm text-gray-500">{read.state === 'loading' ? t('loading') : '-'}</div>
+                    ) : rows.length === 0 ? (
+                        <div className="text-sm text-gray-500" data-incus-read-empty="">{empty}</div>
+                    ) : (
+                        <table className="w-full text-sm">
+                            <thead>
+                                <tr className="text-left text-xs text-gray-500">
+                                    {columns.map(c => <th key={c.k} className="pb-2 pr-3 font-medium">{c.label}</th>)}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map((r, i) => (
+                                    <tr key={`${r.name}:${i}`} className="border-t border-proxmox-border" data-incus-row={r.name}>
+                                        {columns.map(c => <td key={c.k} className={`py-1.5 pr-3 ${c.mono ? 'font-mono' : ''} text-gray-300`}>{c.cell(r) || '-'}</td>)}
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            );
+        }
+
+        // the guided create of a pool or a network on every member, the dialogs of the datacenter views
+        // (storage.js, networking.js): for whoever holds the permission of its route, not on a standby
+        function useIncusMemberCreate(what) {
+            const { isAdmin, user, haReadOnly } = useAuth();
+            const [open, setOpen] = useState(false);
+            const c = { cluster_type: 'incus' };
+            const may = what === 'pool' ? incusCan(c, 'pools') && incusHolds(isAdmin, user, haReadOnly, 'storage.create')
+                : incusCan(c, 'networks') && incusHolds(isAdmin, user, haReadOnly, 'node.network');
+            return { may, open, setOpen };
+        }
+
+        // LW Dec 2026 - the Storage tab of an Incus member: its pools as the member has them and its block
+        // devices. A new pool is one for the whole cluster, made with the guided dialog of the storage view
+        function IncusMemberStorage({ clusterId, node }) {
+            const { t } = useTranslation();
+            const pools = useIncusMemberRead(clusterId, node, 'storage');
+            const disks = useIncusMemberRead(clusterId, node, 'disks');
+            const make = useIncusMemberCreate('pool');
+            const bytes = (n) => (typeof n === 'number' ? formatBytes(n) : '');
+            return (
+                <div className="space-y-4" data-incus-member-storage={node}>
+                    {make.open && <IncusPoolCreateDialog clusterId={clusterId} onClose={() => make.setOpen(false)}
+                        onCreated={() => { pools.reload(); disks.reload(); }} />}
+                    <IncusMemberTable read={pools} id="pools" title={t('incusStoragePools')} rowOf={incusPoolRow} empty={t('incusMemberNoPools')}
+                        actions={make.may && <button onClick={() => make.setOpen(true)} data-incus-member-create="pool"
+                            className="px-2 py-1 rounded text-xs bg-proxmox-orange text-white">{t('incusPoolCreate')}</button>}
+                        columns={[
+                            { k: 'name', label: t('name'), mono: true, cell: r => r.name },
+                            { k: 'driver', label: t('incusPoolDriver'), cell: r => r.driver },
+                            { k: 'status', label: t('status'), cell: r => r.status },
+                            { k: 'usage', label: t('used'), cell: r => (r.used === null && r.total === null ? '' : `${bytes(r.used) || '-'} / ${bytes(r.total) || '-'}`) },
+                        ]} />
+                    <IncusMemberTable read={disks} id="disks" title={t('disks')} rowOf={incusDiskRow} empty={t('incusMemberNoDisks')}
+                        columns={[
+                            { k: 'name', label: t('incusDiskDevice'), mono: true, cell: r => r.name },
+                            { k: 'size', label: t('size'), cell: r => bytes(r.size) },
+                            { k: 'model', label: t('model'), cell: r => r.model },
+                            { k: 'used', label: t('incusDiskInUse'), cell: r => r.used || t('incusDiskFree') },
+                        ]} />
+                    <p className="text-xs text-gray-500">{t('incusMemberStorageNote')}</p>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the Network tab of an Incus member: the networks it has, managed by Incus or not
+        function IncusMemberNetworks({ clusterId, node }) {
+            const { t } = useTranslation();
+            const nets = useIncusMemberRead(clusterId, node, 'networks');
+            const make = useIncusMemberCreate('network');
+            return (
+                <div className="space-y-4" data-incus-member-networks={node}>
+                    {make.open && <IncusNetworkCreateDialog clusterId={clusterId} onClose={() => make.setOpen(false)} onCreated={() => nets.reload()} />}
+                    <IncusMemberTable read={nets} id="networks" title={t('network')} rowOf={incusNetRow} empty={t('incusMemberNoNetworks')}
+                        actions={make.may && <button onClick={() => make.setOpen(true)} data-incus-member-create="network"
+                            className="px-2 py-1 rounded text-xs bg-proxmox-orange text-white">{t('incusNetCreate')}</button>}
+                        columns={[
+                            { k: 'name', label: t('name'), mono: true, cell: r => r.name },
+                            { k: 'kind', label: t('type'), cell: r => r.kind },
+                            { k: 'managed', label: t('incusNetManaged'), cell: r => (r.managed ? t('yes') : t('no')) },
+                            { k: 'address', label: t('address'), mono: true, cell: r => r.address },
+                            { k: 'status', label: t('status'), cell: r => r.status },
+                        ]} />
+                    <p className="text-xs text-gray-500">{t('incusMemberNetworkNote')}</p>
+                </div>
+            );
+        }
+
         // LW May 2026 — SMART data viewer modal. Replaces the alert(JSON.stringify(...))
         // call site that used to sit on every Disk row's SMART button. PVE returns
         // one of two shapes from /nodes/<n>/disks/smart:
@@ -3653,9 +4078,13 @@
             };
 
             // LW: XCP-ng doesn't have Ceph, repos differ, subscription not applicable
+            // LW Dec 2026 - phase 2: and its storage and networks, read from Incus where the gate serves those
+            // reads (incusMemberTabs); the incus- tabs load themselves
             const allTabs = isIncus ? [
                 { id: 'summary', label: t('summary'), icon: Icons.Activity },
                 { id: 'performance', label: t('performance'), icon: Icons.BarChart },
+                ...incusMemberTabs(clusterType).map(id => (id === 'incus-storage'
+                    ? { id, label: t('storage'), icon: Icons.HardDrive } : { id, label: t('network'), icon: Icons.Network })),
                 { id: 'tasks', label: t('tasks'), icon: Icons.Play },
                 { id: 'timeline', label: t('tlTab'), icon: Icons.Clock },
             ] : isXcpng ? [
@@ -3698,7 +4127,7 @@
                 // LW Oct 2026 (#1143) - the shell loads nothing here, and the spinner in between
                 // unmounted its terminal right after it mounted: two sessions per visit
                 // the timeline loads itself (TimelineView)
-                if (tab === 'shell' || tab === 'timeline') return;
+                if (tab === 'shell' || tab === 'timeline' || tab.startsWith('incus-')) return;
                 const mine = (tabSeq.current[tab] || 0) + 1;
                 tabSeq.current[tab] = mine;
                 setLoading(true);
@@ -5790,6 +6219,9 @@
                                         </div>
                                     )}
 
+                                    {activeTab === 'incus-storage' && isIncus && <IncusMemberStorage clusterId={clusterId} node={node} />}
+                                    {activeTab === 'incus-network' && isIncus && <IncusMemberNetworks clusterId={clusterId} node={node} />}
+
                                     {activeTab === 'timeline' && (
                                         <TimelineView clusterId={clusterId} node={node} t={t}
                                             authFetch={(u, o = {}) => fetch(u, { ...o, credentials: 'include', headers: { ...(o.headers || {}), ...authHeaders } }).catch(() => null)} />
@@ -7547,7 +7979,8 @@
             // LW Dec 2026 - an Incus member (#542): summary, monitor and its guests. No node actions, no shell, no
             // configure or hardware tab: they need SSH or an API Incus does not have
             const crIncus = isCorpRedesigned && crKind === 'incus';
-            const nodeTabs = crIncus ? ['summary', 'monitor', 'vms'] : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
+            // LW Dec 2026 - phase 2: and its storage pools, disks and networks as Incus reads them (cr_node.js)
+            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), 'vms'] : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
             // ... and keeps it until the view shows another node
             useEffect(() => { setCrBmc(null); setUpdAsk(null); }, [clusterId, node]);
             // LW Nov 2026 - unsaved edits of a configure card in the redesign: the cards report them, and a
@@ -7988,7 +8421,8 @@
                     )}
                 </div>
             );
-            const nodeTabLabel = (tab) => (tab === 'summary' ? t('summary') : tab === 'monitor' ? t('monitor') : tab === 'configure' ? t('configure') : tab === 'hardware' ? (t('hardware') || 'Hardware') : tab === 'vms' ? 'VMs' : tab === 'shell' ? 'Shell' : t('subscriptionInfo'));
+            const nodeTabLabel = (tab) => (tab === 'summary' ? t('summary') : tab === 'monitor' ? t('monitor') : tab === 'configure' ? t('configure') : tab === 'hardware' ? (t('hardware') || 'Hardware') : tab === 'vms' ? 'VMs' : tab === 'shell' ? 'Shell'
+                : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : t('subscriptionInfo'));
 
             return (
                 <div className="space-y-0" ref={crRootRef}>
@@ -8844,6 +9278,16 @@
                         )}
 
                         {/* VMs Tab */}
+                        {activeDetailTab === 'incus-storage' && crIncus && (
+                            <CrBoundary key={`${navKey}/incus-storage`} id="node-incus-storage">
+                                <CrNodeIncusStorage clusterId={clusterId} node={node} />
+                            </CrBoundary>
+                        )}
+                        {activeDetailTab === 'incus-network' && crIncus && (
+                            <CrBoundary key={`${navKey}/incus-network`} id="node-incus-network">
+                                <CrNodeIncusNetworks clusterId={clusterId} node={node} />
+                            </CrBoundary>
+                        )}
                         {activeDetailTab === 'vms' && (isCorpRedesigned ? (
                             // LW Nov 2026 - the redesign: search, filters and sorting of the node's guests (cr_node.js)
                             <CrBoundary key={navKey} id="node-guests">

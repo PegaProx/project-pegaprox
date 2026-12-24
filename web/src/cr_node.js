@@ -2225,6 +2225,90 @@
             );
         }
 
+        // LW Dec 2026 - a read of an Incus member in the redesign (#542, phase 2): the rows of
+        // useIncusMemberRead (node_modals.js) in a table, the error of a read that failed with its retry.
+        // A failed read shows no rows, not an empty table
+        function CrNodeIncusList({ read, id, title, columns, rowOf, empty, actions }) {
+            const { t } = useTranslation();
+            const rows = useMemo(() => (Array.isArray(read.rows) ? read.rows.filter(r => r && typeof r === 'object').map(rowOf) : []),
+                [read.rows, rowOf]);
+            const err = read.state === 'error' ? `${t('incusMemberReadFailed')}: ${read.error}` : null;
+            return (
+                <div className="cr-nn" data-incus-member-read={id} data-incus-read-state={read.state}>
+                    <div className="cr-nn-bar">
+                        <h3 className="cr-nn-title">{title}</h3>
+                        <CrNcUpdating on={read.state === 'loading' && Array.isArray(read.rows)} />
+                        <div className="cr-nn-acts">
+                            {actions}
+                            <CrButton icon={<Icons.RotateCw />} onClick={read.reload} disabled={read.state === 'loading' && !read.rows}>{t('refresh')}</CrButton>
+                        </div>
+                    </div>
+                    {err && (
+                        <div className="cr-callout cr-callout-warning" role="status" data-incus-read-error="">
+                            <Icons.AlertTriangle className="w-4 h-4" />
+                            <div><p>{err}</p></div>
+                            <button type="button" className="cr-btn cr-btn-xs" onClick={read.reload}>{t('retry')}</button>
+                        </div>
+                    )}
+                    <CrTable id={`incus-${id}`} columns={columns} rows={err ? [] : rows} rowKey={r => r.name}
+                        loading={read.state === 'loading' && !read.rows} error={err} emptyText={empty} ariaLabel={title}
+                        rowAttrs={r => ({ 'data-incus-row': r.name })} maxHeight={360} />
+                </div>
+            );
+        }
+
+        function CrNodeIncusStorage({ clusterId, node }) {
+            const { t } = useTranslation();
+            const pools = useIncusMemberRead(clusterId, node, 'storage');
+            const disks = useIncusMemberRead(clusterId, node, 'disks');
+            const make = useIncusMemberCreate('pool');
+            const bytes = (n) => (typeof n === 'number' ? formatBytes(n) : '');
+            const poolCols = useMemo(() => [
+                { key: 'name', label: t('name'), width: 160, mono: true, render: r => r.name },
+                { key: 'driver', label: t('incusPoolDriver'), width: 110, render: r => r.driver || '-' },
+                { key: 'status', label: t('status'), width: 110, render: r => r.status || '-' },
+                { key: 'usage', label: t('used'), flex: true, min: 140, sortValue: r => r.used,
+                  render: r => (r.used === null && r.total === null ? '-' : crFill(t('crUsedOf'), { used: bytes(r.used) || '-', total: bytes(r.total) || '-' })) },
+            ], [t]);
+            const diskCols = useMemo(() => [
+                { key: 'name', label: t('incusDiskDevice'), width: 160, mono: true, render: r => r.name },
+                { key: 'size', label: t('size'), width: 100, align: 'right', sortValue: r => r.size, render: r => bytes(r.size) || '-' },
+                { key: 'model', label: t('model'), flex: true, min: 120, render: r => r.model || '-' },
+                { key: 'used', label: t('incusDiskInUse'), width: 140, render: r => r.used || t('incusDiskFree') },
+            ], [t]);
+            return (
+                <div className="cr-nc-page" data-incus-member-storage={node}>
+                    {make.open && <IncusPoolCreateDialog clusterId={clusterId} onClose={() => make.setOpen(false)}
+                        onCreated={() => { pools.reload(); disks.reload(); }} />}
+                    <CrNodeIncusList read={pools} id="pools" title={t('incusStoragePools')} columns={poolCols} rowOf={incusPoolRow} empty={t('incusMemberNoPools')}
+                        actions={make.may && <CrButton variant="primary" onClick={() => make.setOpen(true)} data-incus-member-create="pool">{t('incusPoolCreate')}</CrButton>} />
+                    <CrNodeIncusList read={disks} id="disks" title={t('disks')} columns={diskCols} rowOf={incusDiskRow} empty={t('incusMemberNoDisks')} />
+                    <p className="cr-muted">{t('incusMemberStorageNote')}</p>
+                </div>
+            );
+        }
+
+        function CrNodeIncusNetworks({ clusterId, node }) {
+            const { t } = useTranslation();
+            const nets = useIncusMemberRead(clusterId, node, 'networks');
+            const make = useIncusMemberCreate('network');
+            const cols = useMemo(() => [
+                { key: 'name', label: t('name'), width: 150, mono: true, render: r => r.name },
+                { key: 'kind', label: t('type'), width: 110, render: r => r.kind || '-' },
+                { key: 'managed', label: t('incusNetManaged'), width: 100, sortValue: r => (r.managed ? 1 : 0), render: r => (r.managed ? t('yes') : t('no')) },
+                { key: 'address', label: t('address'), flex: true, min: 140, mono: true, render: r => r.address || '-' },
+                { key: 'status', label: t('status'), width: 100, render: r => r.status || '-' },
+            ], [t]);
+            return (
+                <div className="cr-nc-page" data-incus-member-networks={node}>
+                    {make.open && <IncusNetworkCreateDialog clusterId={clusterId} onClose={() => make.setOpen(false)} onCreated={() => nets.reload()} />}
+                    <CrNodeIncusList read={nets} id="networks" title={t('network')} columns={cols} rowOf={incusNetRow} empty={t('incusMemberNoNetworks')}
+                        actions={make.may && <CrButton variant="primary" onClick={() => make.setOpen(true)} data-incus-member-create="network">{t('incusNetCreate')}</CrButton>} />
+                    <p className="cr-muted">{t('incusMemberNetworkNote')}</p>
+                </div>
+            );
+        }
+
         // --- the tasks sub tab ------------------------------------------------------------------
 
         // the open task: its log (the task center's reader), and while it runs its status every 2 s,
