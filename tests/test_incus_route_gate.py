@@ -103,6 +103,20 @@ class _Page:
         self.closed = self.closed or (reason, message)
 
 
+class _ServerStub:
+    """simple_websocket.Server as flask-sock takes it: called (before 1.0) or through
+    Server.accept() (1.0 and on); each hands the route a new _Page."""
+
+    def __init__(self, pages):
+        self.pages = pages
+
+    def __call__(self, *_a, **_kw):
+        self.pages.append(_Page())
+        return self.pages[-1]
+
+    accept = __call__
+
+
 def _hit(client, rule, method, websocket=False):
     """The status a route answers with, or what it raised (TESTING lets an exception out).
     A WebSocket route signs in with the walk's session (?session=, as the legacy page did)
@@ -115,7 +129,7 @@ def _hit(client, rule, method, websocket=False):
         kw['headers'] = dict(_UPGRADE)
         if getattr(client, 'session_id', None):
             url += f'?session={client.session_id}'
-        socket = mock.patch.object(flask_sock, 'Server', lambda *a, **k: pages.append(_Page()) or pages[-1])
+        socket = mock.patch.object(flask_sock, 'Server', _ServerStub(pages))
     try:
         with socket:
             r = getattr(client, method.lower())(url, **kw)
