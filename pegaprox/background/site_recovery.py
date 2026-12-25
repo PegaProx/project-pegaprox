@@ -2084,6 +2084,18 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
 
     src_mgr = cluster_managers.get(src_id)
     tgt_mgr = cluster_managers.get(tgt_id)
+    # MK Dec 2026 - the heartbeat's own run (it alone hands over no approved list): a source an
+    # admin put behind a reverse proxy since the heartbeat claimed the plan is held as the
+    # heartbeat holds one (_held_by_the_proxy), before it is asked or a guest started.
+    # An emergency failover by hand goes on
+    if failover_type == 'emergency' and authorized_vmids is None and _behind_a_proxy(src_mgr):
+        log_audit('system', 'site_recovery.auto_failover_blocked',
+                  f"Auto-failover for '{_sl(plan['name'])}' held: its source cluster was put behind a "
+                  f"reverse proxy before the run began")
+        _abort_before_move(plan_id, event_id, plan, 'Auto-failover held: the source cluster is reached '
+                                                    'through a reverse proxy, whose outage is no sign that '
+                                                    'the site is down')
+        return
     if failover_type == 'emergency' and src_mgr is not None and not getattr(src_mgr, 'is_connected', False):
         # MK Dec 2026 (#806) - not connected is what PegaProx last saw, not what is: three
         # failed calls set it and only a login clears it. A source that answers is logged in
@@ -3107,6 +3119,28 @@ def _failed_by_the_outage(repl, down_since):
     return last_ok >= down_since - interval - OUTAGE_GRACE
 
 
+def _behind_a_proxy(mgr):
+    return getattr(getattr(mgr, 'config', None), 'via_proxy', False) is True
+
+
+def _held_by_the_proxy(plan, src_mgr):
+    """MK Dec 2026 - True when the plan's source is reached through a reverse proxy
+    (via_proxy): the proxy is its only door, a proxy that is away looks like a site that is
+    down while its guests run on, and no node is asked past it to tell the two apart.
+    Nothing is started on that, the outage clock goes; an emergency failover by hand stays."""
+    plan_id = plan['id']
+    if not _behind_a_proxy(src_mgr):
+        _proxy_logged.discard(plan_id)
+        return False
+    _last_fail_times.pop(plan_id, None)
+    if plan_id not in _proxy_logged:
+        _proxy_logged.add(plan_id)
+        logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' held: its source "
+                       f"cluster is reached through a reverse proxy, whose outage is no "
+                       f"sign that the site is down")
+    return True
+
+
 def _heartbeat_check():
     """Check all plans with auto_failover enabled.
     If source cluster unreachable for failover_timeout seconds, trigger emergency failover."""
@@ -3197,19 +3231,8 @@ def _heartbeat_check():
                             f"cluster is paused")
             continue
         _paused_logged.discard(plan_id)
-        if getattr(getattr(src_mgr, 'config', None), 'via_proxy', False) is True:
-            # MK Dec 2026 - behind a reverse proxy the proxy is the source's only door
-            # (via_proxy): a proxy that is away looks like a site that is down while its
-            # guests run on, and no node is asked past it to tell the two apart. Nothing is
-            # started on that; an emergency failover by hand stays
-            _last_fail_times.pop(plan_id, None)
-            if plan_id not in _proxy_logged:
-                _proxy_logged.add(plan_id)
-                logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' held: its source "
-                               f"cluster is reached through a reverse proxy, whose outage is no "
-                               f"sign that the site is down")
+        if _held_by_the_proxy(plan, src_mgr):
             continue
-        _proxy_logged.discard(plan_id)
         src_reachable = answers(plan['source_cluster'])
 
         if src_reachable:
@@ -3331,6 +3354,11 @@ def _heartbeat_check():
             if plan_is_external(plan) and _binding_moved(db, plan, vms):
                 logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' waits: the plan was edited "
                                f"while its provider was asked")
+                continue
+            # MK Dec 2026 - and the source's switch as it is now: put behind a reverse proxy while
+            # this pass asked the clusters, the replicas and the provider, it holds the plan as
+            # the check at the top does
+            if _held_by_the_proxy(plan, cluster_managers.get(plan['source_cluster'])):
                 continue
 
             logger.error(f"[SR] AUTO-FAILOVER triggered for '{_sl(plan['name'])}' after {int(elapsed)}s")

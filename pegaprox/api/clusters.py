@@ -436,19 +436,87 @@ def _touches_proxy(cfg, data):
     return on and 'host' in data and not same_host(data['host'], getattr(cfg, 'host', ''))
 
 
-def _store_proxy_edit(cluster_id, mgr, kept):
+def _proxy_edit_checks(mgr, cluster_id, data, locked):
+    """(error, whether the body edits the reverse proxy) for PUT and PATCH, under _adding
+    where `locked`. MK Dec 2026 - checked as the manager is now: an admin's switch that landed
+    since the check before the lock makes a via_proxy that was its old value a switch back,
+    one for an administrator alone (PROXY_NEEDS_ADMIN); an edit of the proxy on a manager a
+    re-configure put away meanwhile is refused (CLUSTER_CHANGED)."""
+    if not locked:
+        return None, False
+    refused = _via_proxy_error(data, getattr(mgr, 'cluster_type', 'proxmox'), via_proxy_of(mgr.config))
+    if refused:
+        return refused, False
+    proxy_edit = _touches_proxy(mgr.config, data)
+    if proxy_edit and cluster_managers.get(cluster_id) is not mgr:
+        return _changed_meanwhile(), False
+    return None, proxy_edit
+
+
+class _Staged:
+    """MK Dec 2026 - an edit of the reverse proxy whose row is written before it acts past its
+    config (_store_proxy_edit). The own root passwords of nodes it clears go first all the
+    same, so none is offered where it was not typed for, but their values are kept to be put
+    back when the row is not stored (`cleared`); the audit of that and the reset of the login
+    wait for the stored row (`then`). `kept`: the config before the edit."""
+
+    def __init__(self, cfg=None):
+        self.kept = dict(vars(cfg)) if cfg is not None else None
+        self.cleared = {}
+        self.then = []
+
+    def keep_passwords(self, cluster_id, nodes):
+        if nodes:
+            held = get_db().node_credential_secrets(cluster_id)
+            self.cleared.update({n: held[n] for n in nodes if n in held})
+
+
+def _once_stored(staged, fn):
+    """fn now, or once the row of a staged edit is stored (_Staged)."""
+    if staged is None:
+        fn()
+    else:
+        staged.then.append(fn)
+
+
+def _store_proxy_edit(cluster_id, staged, undo, what='nothing was changed'):
     """The row of an edit of the reverse proxy, written and checked (save_cluster_row): a
     switch the next start does not know of is none, and its audit entry would say what is
-    not stored. One that cannot be stored puts the config as it was before the edit (`kept`)
-    back. The error answer, or None."""
+    not stored. One that cannot be stored is undone (`undo`), with the node passwords it
+    cleared put back; else what waited for the row runs (_Staged.then). The error answer,
+    or None."""
     try:
         save_cluster_row(cluster_id)
     except Exception as e:
-        vars(mgr.config).update(kept)
+        undo()
         logging.error(f"Could not store the reverse proxy edit of cluster {_sl(cluster_id)}: {e}")
-        return jsonify({'error': 'The change could not be stored, so nothing was changed - check the '
-                                 'server logs'}), 500
+        lost = _put_back_node_passwords(cluster_id, staged)
+        body = {'error': f'The change could not be stored, so {what} - check the server logs'}
+        if lost:
+            body['error'] = (f"The change could not be stored, so {what} but the own root password of "
+                             f"node(s) {', '.join(lost)}, which could not be put back: enter it again - "
+                             f"check the server logs")
+            body['node_passwords_cleared'] = lost
+        return jsonify(body), 500
+    for fn in staged.then:
+        fn()
     return None
+
+
+def _put_back_node_passwords(cluster_id, staged):
+    """The own root passwords a staged edit cleared, stored again when its row was not. The
+    nodes whose password could not be."""
+    from pegaprox.core import node_creds
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    lost = []
+    for node, password in sorted(staged.cleared.items()):
+        try:
+            node_creds.store(cluster_id, node, password, usr)
+        except Exception as e:
+            logging.error(f"Could not put back the root password of node {_sl(node)} of cluster "
+                          f"{_sl(cluster_id)}: {type(e).__name__}")
+            lost.append(node)
+    return lost
 
 
 @bp.route('/api/clusters', methods=['POST'])
@@ -535,6 +603,16 @@ def add_cluster():
     with _adding:
         if cluster_type == 'proxmox':
             refused = _already_added_refusal(manager)
+            if refused:
+                return refused
+        if via_proxy_of(config):
+            # MK Dec 2026 - one behind a reverse proxy is stored before it runs and is answered
+            # or audited, as a switch is (_store_proxy_edit): the next start would not know it
+            def _not_added():
+                cluster_managers.pop(cluster_id, None)
+                _drop_candidate(manager)
+            cluster_managers[cluster_id] = manager
+            refused = _store_proxy_edit(cluster_id, _Staged(), _not_added, 'the cluster was not added')
             if refused:
                 return refused
         manager.start()
@@ -1364,6 +1442,10 @@ def reconfigure_cluster(cluster_id):
         return refused
     if cluster_type == 'incus':
         return _reconfigure_incus(cluster_id, data, username)
+    # MK Dec 2026 - left out it is the switch checked here, not a copy of the running config
+    # further down: an admin's switch in between, switched back while the connection is
+    # tested, came into the copy past this check and the one under the lock
+    data.setdefault('via_proxy', proxy_before[0])
 
     # Validate required fields (same as add_cluster)
     for field in ['name', 'host', 'user']:
@@ -1462,15 +1544,28 @@ def reconfigure_cluster(cluster_id):
         # nodes' own passwords. Where it points the cluster elsewhere those go, as in
         # _config_edit_checks, before the new manager resolves a single node
         cleared = []
+        # MK Dec 2026 - a switch or a new proxy is stored before it runs, is answered or audited
+        # (_store_proxy_edit), and the node passwords it clears come back when it is not
+        staged = _Staged() if _proxy_moved(proxy_before, new_config) else None
         if cluster_type == 'proxmox':
             moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
             if moved:
-                cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved)
+                cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved, staged)
             elif 'node_endpoints' in data:
                 cleared = _drop_moved_node_passwords(
                     cluster_id, data.get('name') or cluster_id,
                     getattr(old_mgr.config, 'node_endpoints', None) or {},
-                    getattr(new_config, 'node_endpoints', None) or {})
+                    getattr(new_config, 'node_endpoints', None) or {}, staged)
+        if staged is not None:
+            # in place for the write, which takes the running manager's; the old one back
+            # (it still runs) when the row is not stored
+            def _not_swapped():
+                cluster_managers[cluster_id] = old_mgr
+                _drop_candidate(new_mgr)
+            cluster_managers[cluster_id] = new_mgr
+            refused = _store_proxy_edit(cluster_id, staged, _not_swapped, 'nothing was re-configured')
+            if refused:
+                return refused
 
         # Stop old manager, swap in new one
         try:
@@ -4028,32 +4123,36 @@ def _config_edit_checks(mgr, data):
     return None, {'creds': creds, 'moved': moved}
 
 
-def _drop_node_passwords(cluster_id, cluster_name, moved):
+def _drop_node_passwords(cluster_id, cluster_name, moved, staged=None):
     """MK Oct 2026 (#1136) - the root passwords of single nodes are stored secrets of the
     cluster as well, and go wherever the cluster then says its nodes are. Nobody typed
     them again for this edit, so they are dropped like the cluster's own. Before the edit
-    is applied: a drop that fails stops the edit. Returns the nodes that lost theirs."""
+    is applied: a drop that fails stops the edit. Returns the nodes that lost theirs.
+    `staged`: an edit of the reverse proxy (_Staged), kept to be put back, audited once stored."""
     from pegaprox.core import node_creds
     usr = getattr(request, 'session', {}).get('user', 'system')
     gone = [r['node'] for r in node_creds.state(cluster_id) if r.get('has_password')]
+    if staged is not None:
+        staged.keep_passwords(cluster_id, gone)
     for node in gone:
         node_creds.clear(cluster_id, node, usr)
     # what this process placed where came from the old endpoint
     node_creds.forget_cluster(cluster_id)
     if gone:
-        log_audit(usr, 'cluster.node_credential_removed',
-                  f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
-                  f"{', '.join(moved)} changed and they were not entered again", cluster=cluster_name)
+        _once_stored(staged, lambda: log_audit(
+            usr, 'cluster.node_credential_removed',
+            f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
+            f"{', '.join(moved)} changed and they were not entered again", cluster=cluster_name))
     return gone
 
 
-def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps):
+def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps, staged=None):
     """The own root passwords (#1136) of the nodes an edit of node_endpoints points at
     another address or port. Each went to its node's old listener only, and where several
     nodes share one forward a port is all that tells them apart: an entry that moved,
     a swap of two ports included, takes its node's password along nowhere. Nobody typed
     them again, so they go, as _drop_node_passwords does for a move of the cluster.
-    Returns the nodes that lost theirs."""
+    Returns the nodes that lost theirs. `staged` as there."""
     from pegaprox.core import node_creds
     changed = {n for n in set(old_eps) | set(new_eps) if (old_eps.get(n) or {}) != (new_eps.get(n) or {})}
     if not changed:
@@ -4061,29 +4160,37 @@ def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps):
     usr = getattr(request, 'session', {}).get('user', 'system')
     gone = sorted(r['node'] for r in node_creds.state(cluster_id)
                   if r.get('has_password') and r.get('node') in changed)
+    if staged is not None:
+        staged.keep_passwords(cluster_id, gone)
     for node in gone:
         node_creds.clear(cluster_id, node, usr)
     if gone:
-        log_audit(usr, 'cluster.node_credential_removed',
-                  f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
-                  f"their node_endpoints entry changed and they were not entered again", cluster=cluster_name)
+        _once_stored(staged, lambda: log_audit(
+            usr, 'cluster.node_credential_removed',
+            f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
+            f"their node_endpoints entry changed and they were not entered again", cluster=cluster_name))
     return gone
 
 
-def _rebind(mgr, rebind, cluster_id):
+def _rebind(mgr, rebind, cluster_id, staged=None):
     """Swap in the credential the request typed and forget the login of the old
-    destination, so the next call logs in afresh where the admin pointed it."""
+    destination, so the next call logs in afresh where the admin pointed it. In an edit
+    of the reverse proxy (`staged`) the login goes once its row is stored."""
     rebind['node_passwords_cleared'] = _drop_node_passwords(
-        cluster_id, getattr(mgr.config, 'name', cluster_id), rebind['moved'])
+        cluster_id, getattr(mgr.config, 'name', cluster_id), rebind['moved'], staged)
     for key, value in rebind['creds'].items():
         setattr(mgr.config, key, value)
-    for attr in ('_ticket', '_csrf_token', '_api_token', '_original_host'):
-        if hasattr(mgr, attr):
-            setattr(mgr, attr, None)
     # MK Dec 2026 - the PVE cluster id read at the old address need not be the new one's; the
     # next connect reads it again (a 9.2 node there answers none, and none is kept then)
     if 'host' in rebind['moved'] and hasattr(mgr.config, 'pve_cluster_id'):
         mgr.config.pve_cluster_id = ''
+    _once_stored(staged, lambda: _forget_login(mgr))
+
+
+def _forget_login(mgr):
+    for attr in ('_ticket', '_csrf_token', '_api_token', '_original_host'):
+        if hasattr(mgr, attr):
+            setattr(mgr, attr, None)
     mgr.current_host = None
     mgr.is_connected = False
     reset = getattr(mgr, '_reset_auth_failures', None)
@@ -4164,18 +4271,22 @@ def update_cluster_config(cluster_id):
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
-    # MK Dec 2026 - an edit of the reverse proxy goes under the lock a re-configure checks the
-    # switch and swaps the manager under, on the manager as it is now, and is stored before
-    # it is answered or audited (_store_proxy_edit). Any other edit as before
-    proxy_edit = _touches_proxy(mgr.config, data)
-    with _adding if proxy_edit else nullcontext():
-        if proxy_edit and cluster_managers.get(cluster_id) is not mgr:
-            return _changed_meanwhile()
-        kept = dict(vars(mgr.config)) if proxy_edit else None
+    # MK Dec 2026 - a body that names via_proxy or moves the reverse proxy goes under the lock a
+    # re-configure checks the switch and swaps the manager under, and every switch is made under:
+    # checked again there as it is now (_proxy_edit_checks). An edit of the proxy is stored
+    # before it is answered, audited or acts past its config (_store_proxy_edit). Any other
+    # edit as before
+    locked = 'via_proxy' in data or _touches_proxy(mgr.config, data)
+    with _adding if locked else nullcontext():
+        _lerr, proxy_edit = _proxy_edit_checks(mgr, cluster_id, data, locked)
+        if _lerr:
+            return _lerr
+        staged = _Staged(mgr.config) if proxy_edit else None
         if rebind:
-            _rebind(mgr, rebind, cluster_id)
+            _rebind(mgr, rebind, cluster_id, staged)
         ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
-            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
+            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'],
+            staged)
 
         # update config - only allowed fields
         updated = []
@@ -4187,10 +4298,10 @@ def update_cluster_config(cluster_id):
                 setattr(mgr.config, key, value)
                 updated.append(key)
         if 'node_endpoints' in updated:
-            _leave_a_dropped_endpoint(mgr, old_eps)
+            _once_stored(staged, lambda: _leave_a_dropped_endpoint(mgr, old_eps))
 
         if proxy_edit:
-            _serr = _store_proxy_edit(cluster_id, mgr, kept)
+            _serr = _store_proxy_edit(cluster_id, staged, lambda: vars(mgr.config).update(staged.kept))
             if _serr:
                 return _serr
         else:
@@ -4268,16 +4379,19 @@ def update_cluster_config_live(cluster_id):
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
-    # as on PUT: an edit of the reverse proxy under the lock, stored before it is answered
-    proxy_edit = _touches_proxy(mgr.config, data)
-    with _adding if proxy_edit else nullcontext():
-        if proxy_edit and cluster_managers.get(cluster_id) is not mgr:
-            return _changed_meanwhile()
-        kept = dict(vars(mgr.config)) if proxy_edit else None
+    # as on PUT: a body that names via_proxy or moves the proxy under the lock, checked again
+    # there; an edit of the proxy stored before it is answered or acts past its config
+    locked = 'via_proxy' in data or _touches_proxy(mgr.config, data)
+    with _adding if locked else nullcontext():
+        _lerr, proxy_edit = _proxy_edit_checks(mgr, cluster_id, data, locked)
+        if _lerr:
+            return _lerr
+        staged = _Staged(mgr.config) if proxy_edit else None
         if rebind:
-            _rebind(mgr, rebind, cluster_id)
+            _rebind(mgr, rebind, cluster_id, staged)
         ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
-            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
+            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'],
+            staged)
 
         updated = []
         old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
@@ -4287,10 +4401,10 @@ def update_cluster_config_live(cluster_id):
                 setattr(mgr.config, key, value)
                 updated.append(key)
         if 'node_endpoints' in updated:
-            _leave_a_dropped_endpoint(mgr, old_eps)
+            _once_stored(staged, lambda: _leave_a_dropped_endpoint(mgr, old_eps))
 
         if proxy_edit:
-            _serr = _store_proxy_edit(cluster_id, mgr, kept)
+            _serr = _store_proxy_edit(cluster_id, staged, lambda: vars(mgr.config).update(staged.kept))
             if _serr:
                 return _serr
         else:

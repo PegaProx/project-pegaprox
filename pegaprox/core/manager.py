@@ -3507,6 +3507,10 @@ class PegaProxManager:
                             self.last_successful_request = datetime.now()
                             self.connection_error = None
                             self.session = True
+                            # MK Dec 2026 - and once more with it in place: a switch that landed
+                            # in the lookup above cleared the connection before this set it
+                            if self._proxy_moved_mid_login(proxy_at):
+                                return False
 
                             self.logger.info(f"Connected to Proxmox at {host} using API Token")
                             self._reset_auth_failures()  # MK (#444)
@@ -3608,6 +3612,9 @@ class PegaProxManager:
                             # For backward compatibility - some code still checks self.session
                             # NS: this is ugly but works, passt eh
                             self.session = True  # Just a truthy value
+                            # as on the token path: a switch in the lookup takes this back
+                            if self._proxy_moved_mid_login(proxy_at):
+                                return False
 
                             if host != self.config.host:
                                 self.logger.warning(f"Connected to FALLBACK host {host} (primary {self.config.host} unavailable)")
@@ -3708,6 +3715,7 @@ class PegaProxManager:
         if now == started or not (now[0] or started[0]):
             return False
         self._ticket = self._csrf_token = None
+        self.current_host = self._original_host = None
         self.is_connected = False
         return True
 
