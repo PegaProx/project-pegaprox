@@ -942,7 +942,8 @@ delete the original first. A guest restored this way after its original was dele
 PegaProx gets the VM ID the original had. The check runs when the import operation ends; a
 PegaProx that restarts before that leaves the guest unchecked and stopped, to check by hand.
 
-One import per cluster lasts until Incus unpacked the tarball and its guest was checked, not only
+One import per cluster lasts until Incus unpacked the tarball and its guest was checked (Incus' own operations are
+asked as well, so a re-configure or a restart of PegaProx in between takes no second one), not only
 while the file is uploaded: a second import meanwhile is a `409 INCUS_IMPORT_RUNNING` with the
 task of the first. An answer Incus gives before it read the whole body (a member evacuated since
 the list was read, a name it refuses) is said with Incus' reason, not as a cut upload. The import
@@ -999,7 +1000,8 @@ checked.
 | Connection check | `cluster.config`, not for a confined user |
 | Move a guest, check a move | `vm.migrate` on the guest; a confined user only to a member one of their guests runs on |
 | Maintenance of a member | `node.maintenance`, not for a confined user |
-| Update a member, rolling update, update schedule | `node.update` (`node.reboot` with a reboot), not for a confined user |
+| Update a member | `node.update` (`node.reboot` with a reboot), not for a confined user |
+| Rolling update (start, continue), update schedule | `node.update` and `node.maintenance` (it evacuates and restores each member), `node.reboot` with a reboot, not for a confined user; a schedule asks its creator again at run time |
 | Package list, system log of a member | `node.view`, not for a confined user |
 | Refresh the package list | `node.update`, not for a confined user |
 | Shell of a member | `node.shell`, not for a confined user |
