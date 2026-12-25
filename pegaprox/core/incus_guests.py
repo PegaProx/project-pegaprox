@@ -221,6 +221,10 @@ class IncusGuestsMixin:
     # -- refresh step --------------------------------------------------------------------
 
     def _refresh_instances(self, client):
+        # MK Dec 2026 - an import not checked yet, or refused and not deleted, gets no vmid, so no start
+        # (incus_backups): which generation of its holds this list is news of, asked before it
+        marked = getattr(self, '_bk_hold_mark', None)
+        pass_ = marked(client) if marked is not None else None
         if self.restricted:
             rows, kept = self._instances_per_project(client)
         else:
@@ -231,14 +235,8 @@ class IncusGuestsMixin:
         if len(rows) > MAX_INSTANCES:
             raise IncusError(f'Incus lists more than {MAX_INSTANCES} instances', code='INCUS_TOO_LARGE')
         old = self._cache.get('guests') or {}
-        held = self.__dict__.get('_bk_held_imports')
-        if held:
-            # MK Dec 2026 - an import not checked yet, or refused and not deleted: no vmid, so no start.
-            # A refused one whose uuid was never read goes once a whole list no longer has its name
-            there = {(i.get('project') or 'default', i.get('name')) for i in rows if isinstance(i, dict)}
-            for key in [k for k, v in list(held.items()) if v == '' and k not in there and k[0] not in kept]:
-                held.pop(key, None)
-            rows = [i for i in rows if not _held_import(i, held)]
+        if pass_ is not None:
+            rows = self._bk_hold_rows(client, rows, kept, pass_)
         rows = self._one_per_uuid(rows, old)
         vmids = self.map_vmids(rows)
         by_name = {(g.project, g.name, g.itype): g.vmid for g in old.values()}

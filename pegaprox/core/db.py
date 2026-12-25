@@ -2197,6 +2197,25 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating the Incus tables: {e}")
 
+        # MK Dec 2026 - what a backup import made in an Incus cluster that gets no vmid yet: being
+        # checked (uuid NULL) or refused and not deleted ('' when its uuid was not read). Kept here so a
+        # manager in the place of the importing one, a restart and a standby that takes over hold it
+        # too (core/incus_backups.py _bk_held). Names and who imported it, nothing secret
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS incus_import_holds (
+                    cluster_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    uuid TEXT,
+                    by_user TEXT NOT NULL DEFAULT '',
+                    held_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, project, name)
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating incus_import_holds: {e}")
+
         # LW Mar 2026 - resource pools for XCP-ng (DB-backed, XAPI has no equivalent)
         try:
             cursor.execute('''
@@ -6176,6 +6195,37 @@ class PegaProxDB:
             'SELECT vmid, uuid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? '
             'AND uuid NOT LIKE ? ORDER BY vmid', (cluster_id, self.INCUS_RETIRED_UUID + '%')).fetchall()
         return [dict(r) for r in rows]
+
+    # MK Dec 2026 - the guests a backup import made that get no vmid yet (incus_backups._bk_held)
+    def incus_hold_import(self, cluster_id, project, name, uuid=None, by_user=''):
+        """Hold project/name: uuid None while it is checked, '' for a refused one whose uuid was
+        not read, else its uuid. Written over a hold of the same name."""
+        if uuid is not None:
+            uuid = str(uuid).lower()[:64]
+        self.conn.cursor().execute(
+            'INSERT INTO incus_import_holds (cluster_id, project, name, uuid, by_user, held_at) VALUES (?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(cluster_id, project, name) DO UPDATE SET uuid = excluded.uuid, by_user = excluded.by_user, '
+            'held_at = excluded.held_at',
+            (cluster_id, str(project)[:255], str(name)[:255], uuid, str(by_user or '')[:255],
+             datetime.now().isoformat()))
+        self.conn.commit()
+
+    def incus_import_holds(self, cluster_id):
+        """{(project, name): {'uuid', 'by_user', 'held_at'}} of the holds of a cluster."""
+        rows = self.conn.cursor().execute(
+            'SELECT project, name, uuid, by_user, held_at FROM incus_import_holds WHERE cluster_id = ?',
+            (cluster_id,)).fetchall()
+        return {(r['project'], r['name']): {'uuid': r['uuid'], 'by_user': r['by_user'], 'held_at': r['held_at']}
+                for r in rows}
+
+    def incus_release_import(self, cluster_id, project, name, uuid):
+        """Drop the hold of project/name, only while it is still the one of `uuid` (None: the one
+        being checked). The number of rows it dropped."""
+        cur = self.conn.cursor()
+        cur.execute('DELETE FROM incus_import_holds WHERE cluster_id = ? AND project = ? AND name = ? AND uuid IS ?',
+                    (cluster_id, project, name, uuid))
+        self.conn.commit()
+        return cur.rowcount or 0
 
     # MK Dec 2026 - the client certificate PegaProx enrolled with an Incus cluster, one per
     # cluster (#542). The key is sealed like every credential here (rotate_encryption_key,

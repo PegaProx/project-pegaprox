@@ -377,6 +377,9 @@ SYNC_TABLES = (
     # the vmids of the Incus instances, and the client certificate of each Incus cluster:
     # a standby looks the ids up and hands none out (#542)
     'incus_vmid_map', 'incus_identities',
+    # what an Incus import made that gets no vmid until it was checked: a standby that takes over
+    # holds it too (core/incus_backups.py)
+    'incus_import_holds',
     'cross_cluster_replications', 'efficient_snapshots', 'site_recovery_plans',
     'site_recovery_vms', 'snapshot_policies', 'drift_baselines', 'multi_cluster_vnets',
     # planned changes and who approved them; the drift events that point at one stay per host

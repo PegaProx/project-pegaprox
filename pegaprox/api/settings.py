@@ -7020,7 +7020,12 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                     update_waited += 10
 
             if _status() == 'cancelled' and update_task.status not in ('completed', 'failed'):
-                _log(f"Cancelled while {node_name} updates - the update goes on on the node until it is done")
+                if is_incus(mgr):
+                    # MK Dec 2026 - the exit of the wind-down has it send nothing after the command that runs
+                    _log(f"Cancelled while {node_name} updates - the command that runs ends, nothing is sent after "
+                         f"it, then {node_name} is restored")
+                else:
+                    _log(f"Cancelled while {node_name} updates - the update goes on on the node until it is done")
                 return 'stop'
 
             if update_task.status == 'failed':
@@ -7473,6 +7478,12 @@ def cancel_rolling_update(cluster_id):
         return jsonify({'error': 'Cluster not found'}), 404
     
     manager = cluster_managers[cluster_id]
+    # MK Dec 2026 - the wind-down of an Incus run restores the members it evacuated, which the
+    # maintenance routes give only with node.maintenance: the cancel asks it as the start does
+    from pegaprox.utils.auth import build_authz_user as _bau
+    refused = incus_rolling_refusal(manager, _bau(request.session.get('user', ''), request.session))
+    if refused:
+        return refused
     opened = rolling_runs.open_run(manager, cluster_id)
     if opened is None:
         return jsonify({'error': 'No rolling update in progress'}), 400
