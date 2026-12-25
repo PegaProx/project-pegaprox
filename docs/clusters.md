@@ -116,6 +116,11 @@ configured under another entry, both entries are marked after the next connect.
 
 ## A cluster behind a reverse proxy
 
+**Not recommended.** A reverse proxy in front of Proxmox VE counts as insecure: TLS ends
+at the proxy, and PegaProx cannot vouch for what sits between the proxy and the nodes, or
+for the proxy itself. Use it only when the cluster cannot be reached directly. The add
+dialog says so whenever the switch is on.
+
 Some sites put a reverse proxy (nginx, HAProxy, Traefik, Caddy, ...) in front of
 pveproxy and reach the Proxmox VE API only through it. PegaProx can be told so per cluster
 with the switch **Reached through a reverse proxy** in the add dialog (`via_proxy` over
@@ -141,6 +146,16 @@ reaching a cluster through one.
   address entered for a node under *node endpoints* ([node-endpoints.md](node-endpoints.md))
   is that node's address for SSH as before, but the API connection does not fail over
   onto it: on the proxy's port it would be a way past the proxy.
+- **The QDevice view** shows whether the cluster has a QDevice and how it is set up, but
+  not what each node's daemon says of itself: the proxy may hand each request to another
+  node, so no answer through it is tied to a node. No node counts as connected to the
+  QNetd host there, for the alert rule, the Prometheus export and the quorum check of a
+  rolling update alike (which therefore waits on a two-node cluster with a QDevice).
+- **No automatic failover from it.** Site Recovery does not fail over on its own from a
+  source cluster behind the proxy: a proxy that is away looks like a site that is down
+  while its guests run on, and with one door nothing tells the two apart. The plan's
+  auto-failover is held (the log says so once); an emergency failover by hand works as
+  before.
 - **The proxy is no node.** PegaProx does not take the proxy's address for the address
   of a node: no SSH login (with the cluster's credential or the one an operator types for
   the node shell) goes to the proxy host, and the VNC SSH tunnel (`vnc_tunnel`) is not
@@ -175,6 +190,11 @@ server {
 
     location / {
         proxy_pass https://192.0.2.11:8006;
+        # the leg to pveproxy, verified: the CA of the nodes' certificates (the cluster's
+        # /etc/pve/pve-root-ca.pem, copied here) and a name in the node's certificate
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/ssl/pve-root-ca.pem;
+        proxy_ssl_name pve1;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
@@ -183,12 +203,17 @@ server {
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
-        client_max_body_size 0;
+        # the largest ISO or template you upload through PegaProx (it takes 100 GB at most
+        # unless PEGAPROX_MAX_UPLOAD_SIZE says otherwise)
+        client_max_body_size 100g;
     }
 }
 ```
 
-The cluster is then added with host `pve.example.com` and API port `443`.
+The cluster is then added with host `pve.example.com` and API port `443`. `pve1` stands
+for the host name of the node behind `192.0.2.11`: the certificate Proxmox VE makes for a
+node carries its host name and its address. A node with a certificate of your own (ACME
+for one) is verified against that certificate's CA instead.
 
 ### What still needs the nodes directly
 
@@ -220,8 +245,8 @@ With the switch on, the certificate PegaProx sees is the proxy's, not the nodes'
   The add dialog says so, the answer of the add carries the warning
   `PROXY_TLS_UNVERIFIED`, and the audit entry names it.
 
-The leg from the proxy to pveproxy is the proxy's to secure (for nginx, `proxy_ssl_verify`
-with the cluster's CA).
+The leg from the proxy to pveproxy is the proxy's to secure; the nginx example above
+verifies it (`proxy_ssl_verify` with the cluster's CA).
 
 ### Who may switch it, and the audit log
 
@@ -229,7 +254,7 @@ with the cluster's CA).
   re-configuring a cluster. Anyone else gets 403 with the code `PROXY_NEEDS_ADMIN`; sending
   the value the cluster has already is fine. A cluster type other than Proxmox VE gets 400
   `PROXY_PVE_ONLY` for `via_proxy: true`, and a value that is not a boolean is refused
-  with 400.
+  with 400. Left out or `null`, it stays what it is.
 - Each of these writes an audit entry with who did it, the cluster, the host and port,
   and whether certificate checking is on or off:
   - `cluster.proxy_on`: a cluster added with the switch on, or switched on;
@@ -251,8 +276,14 @@ PATCH /api/clusters/<id>/config    {"via_proxy": false}
 `PUT /api/clusters/<id>`, `PATCH /api/clusters/<id>/config` and
 `POST /api/clusters/<id>/reconfigure`; a re-configure that leaves it out keeps it. It is
 read back in `GET /api/clusters`, in `GET /api/clusters/<id>/config/export` and in the
-report of the connection check. When it is switched, PegaProx logs in to the cluster
-afresh. With certificate checking off the answers of the add, the re-configure and an
+report of the connection check. When it is switched, or the host changes while it is on,
+PegaProx logs in to the cluster afresh; a login that was on its way then is dropped. Such
+an edit is stored before it is answered: one that cannot be stored answers 500 and changes
+nothing. Such an edit and a re-configure of the same cluster do not undo each other: a
+re-configure during which such an edit landed answers 409 `CLUSTER_CHANGED`, and so does
+such an edit that lands while a re-configure puts its new connection in place; neither
+changes anything then.
+With certificate checking off the answers of the add, the re-configure and an
 edit that touches `via_proxy`, `host` or `ssl_verification` carry
 
 ```
