@@ -308,6 +308,56 @@ def test_a_login_on_its_way_when_the_proxy_is_switched_on_is_dropped(monkeypatch
         assert (got, m.is_connected, m.current_host) == (True, True, '10.9.0.2')
 
 
+@pytest.mark.parametrize('token', [False, True], ids=['password', 'api-token'])
+@pytest.mark.parametrize('switched', [True, False], ids=['switched-meanwhile', 'as-before'])
+def test_a_login_past_its_check_does_not_commit_over_a_switch(monkeypatch, token, switched):
+    """The answer of the fallback node is in and the login has looked at the switch: still
+    off. It looks the host up before it notes it, and an admin switches the cluster behind
+    a proxy meanwhile, which clears the connection (_after_proxy_switch). The login then
+    noted the node past the proxy as connected over that. Without the switch as before."""
+    import requests
+    from pegaprox.api.clusters import _after_proxy_switch
+    m = PegaProxManager('cmid', PegaProxConfig({
+        'name': 'mid', 'host': 'pve-old.example.test', 'user': 'root@pam!pp' if token else 'root@pam',
+        'pass': PASSWORD, 'ssl_verification': False, 'fallback_hosts': ['10.9.0.2']}))
+    monkeypatch.setattr(m, '_try_create_api_token', lambda *a, **k: None)
+    monkeypatch.setattr(m, '_note_pve_cluster_id', lambda *a, **k: None)
+    looked = []
+
+    def lookup(host):
+        looked.append(host)
+        if switched:
+            m.config.via_proxy, m.config.host = True, 'proxy.example.test'
+            _after_proxy_switch(m)
+        return host
+    monkeypatch.setattr(m, '_resolve_host', lookup)
+
+    class _Login:
+        def __init__(self, *a, **k):
+            self.verify, self.headers, self.cookies = True, {}, {}
+
+        def mount(self, *a, **k):
+            pass
+
+        def post(self, url, data=None, timeout=None, **kw):
+            if url.split('//')[1].split(':')[0] != '10.9.0.2':
+                raise requests.exceptions.ConnectTimeout('no answer')
+            return _Answer({'ticket': 'PVE:root@pam:new', 'CSRFPreventionToken': 'csrf'})
+
+        def get(self, url, **kw):
+            return self.post(url)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(mgrmod.requests, 'Session', _Login)
+    got = m.connect_to_proxmox()
+    assert looked == ['10.9.0.2']
+    if switched:
+        assert (got, m.is_connected, m.current_host, m._ticket) == (False, False, None, None)
+    else:
+        assert (got, m.is_connected, m.current_host) == (True, True, '10.9.0.2')
+
+
 # --- the QDevice view ---------------------------------------------------------------------------
 
 QDEVICE = {'State': 'Connected', 'Model': 'Net', 'QNetd host': '10.0.0.9', 'Algorithm': 'Fifty-Fifty split',
@@ -400,3 +450,77 @@ def test_site_recovery_fails_over_from_no_source_behind_the_proxy(db, managers, 
         assert heartbeat.fired, 'the outage of a source without the switch fails over as before'
     finally:
         heartbeat.sr._proxy_logged.clear()
+
+
+@pytest.mark.parametrize('switched', [True, False], ids=['switched-meanwhile', 'as-before'])
+def test_site_recovery_claims_no_failover_for_a_source_switched_while_it_was_asked(db, managers, heartbeat,
+                                                                                   monkeypatch, switched):
+    """The heartbeat finds the source direct and asks it, and an admin puts it behind a
+    reverse proxy while it waits for the answer. The plan was claimed and its failover
+    started on what was seen before the switch. Without the switch the outage fails over
+    as before."""
+    plan_id = _plan(db)
+    src = _up('prod', connected=False)
+    managers['prod'] = src
+    managers['dr'] = _up('dr')
+    asked = []
+
+    def probe(mgr):
+        asked.append(mgr.config.name)
+        if switched:
+            src.config.via_proxy = True
+        return False
+    monkeypatch.setattr(heartbeat.sr.sr_fence, 'answers', probe)
+    heartbeat.sr._proxy_logged.clear()
+    heartbeat.sr._last_fail_times[plan_id] = 1.0
+    try:
+        heartbeat.sr._heartbeat_check()
+        assert asked == ['prod']
+        status = db.query_one('SELECT status FROM site_recovery_plans WHERE id = ?', (plan_id,))['status']
+        if switched:
+            assert (heartbeat.fired, status) == ([], 'ready')
+            assert plan_id not in heartbeat.sr._last_fail_times and plan_id in heartbeat.sr._proxy_logged
+        else:
+            assert heartbeat.fired == [(plan_id, 'emergency')] and status == 'running'
+    finally:
+        heartbeat.sr._proxy_logged.clear()
+
+
+def test_the_heartbeats_run_holds_for_a_source_switched_after_its_claim(db, managers, heartbeat, monkeypatch):
+    """Claimed on a direct source that was away, the run begins after an admin put the
+    source behind a reverse proxy: a proxy that cannot tell whether a guest still runs let
+    its replica start beside it, unfenced. The heartbeat's own run is held there, before it
+    asks the source or starts a guest; an emergency failover by hand goes on."""
+    import contextlib
+    import pegaprox.api.site_recovery as sr_api
+    sr = heartbeat.sr
+    plan_id = _plan(db)
+    src = _up('prod', connected=False)
+    managers['prod'] = src
+    managers['dr'] = _up('dr')
+    spawned, looked = [], []
+    monkeypatch.setattr(sr_api, '_safe_spawn_failover', lambda fn, *a: spawned.append((fn, a)) or True)
+    monkeypatch.setattr(sr.sr_fence, 'answers', lambda mgr: False)
+
+    class _GoesOn(Exception):
+        pass
+
+    def look_again(mgr):
+        looked.append(mgr.config.name)
+        raise _GoesOn()
+    monkeypatch.setattr(sr, '_look_again', look_again)
+    sr._last_fail_times[plan_id] = 1.0
+    sr._heartbeat_check()
+    (run, args), = spawned
+    assert args == (plan_id, 'emergency')
+    src.config.via_proxy = True          # the admin's switch, before the run's first turn
+    with contextlib.suppress(_GoesOn):
+        run(*args)
+    assert looked == [], 'the run went on to ask the source'
+    assert db.query_one('SELECT status FROM site_recovery_plans WHERE id = ?', (plan_id,))['status'] == 'failed'
+    event = db.query_one('SELECT status, details FROM site_recovery_events WHERE plan_id = ?', (plan_id,))
+    assert event['status'] == 'failed' and 'reverse proxy' in event['details']
+    # by hand, with the guests the route approved, it goes on to ask the source
+    with contextlib.suppress(_GoesOn):
+        sr.execute_failover(plan_id, 'emergency', [100])
+    assert looked == ['prod']

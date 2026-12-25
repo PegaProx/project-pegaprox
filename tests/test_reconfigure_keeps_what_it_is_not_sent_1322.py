@@ -32,7 +32,7 @@ def held(claimed, no_cluster, monkeypatch):
         setattr(claimed.mgr.config, k, v)
     dropped = []
     monkeypatch.setattr(clusters_api, '_drop_node_passwords',
-                        lambda cid, name, moved: dropped.append(moved) or [])
+                        lambda cid, name, moved, staged=None: dropped.append(moved) or [])
     claimed.dropped = dropped
     return claimed
 

@@ -447,6 +447,157 @@ def test_a_switch_waits_for_a_re_configure_that_puts_its_manager_in_place(api, s
     assert _proxy_audit(db) == []
 
 
+def test_a_re_configure_takes_the_switch_it_checked_not_one_from_in_between(api, seed, db, connects,
+                                                                           monkeypatch):
+    """The operator's re-configure leaves the switch out and is checked with it off. An admin
+    switches it on before the body copies what it leaves out from the running config, and off
+    again while the connection is tested: under the lock it is as checked. The copy from in
+    between switched it on, past the admin check, audited under the operator's name."""
+    u = _users(api, seed)
+    m = _existing()
+    endpoints = clusters_api._node_endpoints_error
+
+    def between(data):
+        m.config.via_proxy = True       # what an admin's PATCH .../config does at this point
+        return endpoints(data)
+    monkeypatch.setattr(clusters_api, '_node_endpoints_error', between)
+
+    def connect(self):
+        connects.append(self.config.host)
+        if self is not m:
+            m.config.via_proxy = False  # and switched off again while the test waits
+        self.is_connected = True
+        return True
+    monkeypatch.setattr(PegaProxManager, 'connect_to_proxmox', connect)
+    r = _reconfigure(u.op)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert ppglobals.cluster_managers['c1'].config.via_proxy is False
+    assert _proxy_audit(db) == []
+
+
+@pytest.mark.parametrize('method, path', [('put', '/api/clusters/c1'), ('patch', '/api/clusters/c1/config')])
+def test_a_switch_back_is_checked_again_under_the_lock(api, seed, db, connects, monkeypatch, method, path):
+    """The operator sends via_proxy true, what it is: no switch, past the check. An admin
+    switches it off before the edit takes the lock, and under it the operator's true is a
+    switch on again, an administrator's alone. The admin's own true is one, audited."""
+    u = _users(api, seed)
+    m = _existing(via_proxy=True, check_interval=300)
+    checks = clusters_api._config_edit_checks
+
+    def between(mgr, data):
+        m.config.via_proxy = False      # an admin's switch off, landing here
+        return checks(mgr, data)
+    monkeypatch.setattr(clusters_api, '_config_edit_checks', between)
+    r = getattr(u.op, method)(path, json={'via_proxy': True, 'check_interval': 120})
+    assert r.status_code == 403 and r.get_json()['code'] == 'PROXY_NEEDS_ADMIN', r.get_data(as_text=True)
+    assert (m.config.via_proxy, m.config.check_interval) == (False, 300)
+    assert _proxy_audit(db) == []
+    r = getattr(u.admin, method)(path, json={'via_proxy': True})
+    assert r.status_code == 200 and m.config.via_proxy is True
+    assert [row['user'] != 'op' for row in _audit(db, 'cluster.proxy_on')] == [True]
+
+
+@pytest.mark.parametrize('method, path', [('put', '/api/clusters/c1'), ('patch', '/api/clusters/c1/config')])
+def test_a_body_naming_the_switch_lets_no_admin_switch_in_while_it_edits(api, seed, db, connects,
+                                                                         monkeypatch, method, path):
+    """The same true is no switch, and it went without the lock: an admin's switch off that
+    landed while it set the fields was undone by its true, as the operator's proxy_on. It
+    takes the lock every switch is made under, and the admin's switch comes after it."""
+    u = _users(api, seed)
+    m = _existing(via_proxy=True)
+    state = clusters_api._proxy_state
+    admin = []
+
+    def fields_next(cfg):
+        # read just before the fields are set: an admin's switch lands here unless the
+        # edit holds the lock, else it waits for the edit
+        if not admin:
+            admin.append('waits' if clusters_api._adding.locked() else 'landed')
+            if admin == ['landed']:
+                m.config.via_proxy = False
+        return state(cfg)
+    monkeypatch.setattr(clusters_api, '_proxy_state', fields_next)
+    r = getattr(u.op, method)(path, json={'via_proxy': True, 'check_interval': 120})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    if admin == ['waits']:
+        m.config.via_proxy = False
+    assert m.config.via_proxy is False, "the admin's switch off was undone by the operator's true"
+    assert _proxy_audit(db) == []
+
+
+def test_an_add_behind_the_proxy_that_cannot_be_stored_is_not_added(api, seed, db, connects, monkeypatch):
+    """Answered 201 and audited, an add whose row was not stored was gone at the next start.
+    Now it is not added: no manager runs, nothing is audited. One without the switch is
+    saved as before."""
+    u = _users(api, seed)
+    started = []
+    monkeypatch.setattr(PegaProxManager, 'start', lambda self: started.append(self.config.name))
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', _boom)
+    r = u.admin.post('/api/clusters', json=_add_body())
+    assert r.status_code == 500 and 'not added' in r.get_json()['error'], r.get_data(as_text=True)
+    assert ppglobals.cluster_managers == {} and started == []
+    assert _audit(db, 'cluster.added') == [] and _proxy_audit(db) == []
+    r = u.admin.post('/api/clusters', json=_add_body(name='plain', via_proxy=False))
+    assert r.status_code == 201, r.get_data(as_text=True)
+    assert started == ['plain']
+
+
+def test_a_re_configure_of_the_proxy_that_cannot_be_stored_keeps_the_old_manager(api, seed, db, connects,
+                                                                                monkeypatch):
+    """A switch on with the proxy at a new host: the old manager was stopped, the new one ran
+    and was audited, and the next start took the row from before. Now the old one runs on,
+    the node passwords the move cleared are back, nothing is audited. A re-configure that
+    leaves the proxy as it is is saved as before."""
+    u = _users(api, seed)
+    m = _existing()
+    db.save_node_credential('c1', 'pve1', 'node-pw', 'alice')
+    stopped = []
+    monkeypatch.setattr(PegaProxManager, 'stop', lambda self: stopped.append(self))
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', _boom)
+    r = _reconfigure(u.admin, via_proxy=True, host='proxy.example.test')
+    assert r.status_code == 500 and 'nothing was re-configured' in r.get_json()['error'], r.get_data(as_text=True)
+    assert ppglobals.cluster_managers['c1'] is m and stopped == []
+    assert (m.config.via_proxy, m.config.host) == (False, ROW['host'])
+    assert db.node_credential_secrets('c1') == {'pve1': 'node-pw'}
+    assert _audit(db, 'cluster.reconfigured') == [] and _proxy_audit(db) == []
+    assert _audit(db, 'cluster.node_credential_removed') == []
+    r = _reconfigure(u.admin)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert ppglobals.cluster_managers['c1'] is not m and stopped == [m]
+
+
+@pytest.mark.parametrize('body', [{'via_proxy': True, 'host': 'proxy.example.test', 'pass': 'pw2'},
+                                  {'via_proxy': True, 'node_endpoints': {}}], ids=['host', 'node-endpoints'])
+@pytest.mark.parametrize('method, path', [('put', '/api/clusters/c1'), ('patch', '/api/clusters/c1/config')])
+def test_a_switch_with_a_move_that_cannot_be_stored_keeps_the_node_passwords_and_the_login(
+        api, seed, db, connects, monkeypatch, method, path, body):
+    """The switch moves where the node passwords go (a new host, an endpoint taken away):
+    they were cleared, audited and the login dropped before the row was written, and a row
+    that was not stored put the config back alone, the answer saying nothing was changed.
+    Now the passwords are back, nothing is audited, the login stays. Stored, the same edit
+    clears them, says so and logs in afresh."""
+    u = _users(api, seed)
+    m = _existing(node_endpoints={'pve1': {'host': '10.0.0.11'}})
+    db.save_node_credential('c1', 'pve1', 'node-pw', 'alice')
+    m.current_host, m.is_connected, m._ticket = ROW['host'], True, 'PVE:root@pam:old'
+    stored = clusters_api.save_cluster_row
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', _boom)
+    r = getattr(u.admin, method)(path, json=dict(body))
+    assert r.status_code == 500 and 'nothing was changed' in r.get_json()['error'], r.get_data(as_text=True)
+    assert 'node_passwords_cleared' not in r.get_json()
+    assert db.node_credential_secrets('c1') == {'pve1': 'node-pw'}
+    assert _audit(db, 'cluster.node_credential_removed') == []
+    assert (m.current_host, m.is_connected, m._ticket) == (ROW['host'], True, 'PVE:root@pam:old')
+    assert (m.config.via_proxy, m.config.host, m.config.pass_) == (False, ROW['host'], 'pw')
+    assert m.config.node_endpoints == {'pve1': {'host': '10.0.0.11'}}
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', stored)
+    r = getattr(u.admin, method)(path, json=dict(body))
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert r.get_json()['node_passwords_cleared'] == ['pve1']
+    assert db.node_credential_secrets('c1') == {} and len(_audit(db, 'cluster.node_credential_removed')) == 1
+    assert (m.current_host, m.is_connected, m.config.via_proxy) == (None, False, True)
+
+
 # --- the field goes where a cluster field goes --------------------------------------------------
 
 def test_the_switch_survives_the_row_the_config_and_a_save_without_it(db):
