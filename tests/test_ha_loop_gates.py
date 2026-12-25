@@ -64,6 +64,13 @@ GATES = [
     ('pegaprox/core/manager.py', 'PegaProxManager.start_ha_monitor',
      ['_ha_discover_fallback_hosts', 'connect_to_proxmox', 'Thread'], []),
     ('pegaprox/core/xcpng.py', 'XcpngManager._run_loop', ['run_balance_check'], ['wait']),
+    # MK Dec 2026 - Incus phase 3b: the loop's balancer round, and the balancer itself
+    ('pegaprox/core/incus.py', 'IncusCore._run_loop', ['_run_tick'], ['wait']),
+    ('pegaprox/core/incus_balancer.py', 'IncusBalancerMixin._balance_tick', ['_bal_settle', 'spawn'], []),
+    # the check of a round, in a greenlet of its own
+    ('pegaprox/core/incus_balancer.py', 'IncusBalancerMixin._bal_round', ['run_balance_check'], []),
+    ('pegaprox/core/incus_balancer.py', 'IncusBalancerMixin.run_balance_check',
+     ['_bal_check', 'worker_takes_writes_for'], []),
     # the live view (#625 v2): managers run on a standby, so what they reach that acts
     # or writes a synced table is gated where it happens, not only at the call site.
     # Behaviour in tests/test_ha_v2_managers.py.
@@ -98,7 +105,9 @@ TOP_GATED = {'run_cross_cluster_balance_check', 'recover_orphan_runs',
              'PegaProxManager.run_balance_check', 'PegaProxManager.start_ha_monitor',
              'save_config', 'PegaProxManager._try_create_api_token',
              'PegaProxManager.renew_management_token',
-             'PegaProxManager._ha_recovery_worker', 'XcpngManager.run_balance_check'}
+             'PegaProxManager._ha_recovery_worker', 'XcpngManager.run_balance_check',
+             'IncusBalancerMixin._balance_tick', 'IncusBalancerMixin.run_balance_check',
+             'IncusBalancerMixin._bal_round'}
 
 # per host, never behind the gate
 UNGATED = {

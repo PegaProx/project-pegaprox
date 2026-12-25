@@ -1,0 +1,315 @@
+"""The healing of an Incus cluster and the balancer on it in the web UI (#542, phase 3b, B5).
+
+The Settings tab of an Incus cluster (Modern and Corporate Redesigned) has a Healing card and a
+balancer card in place of the HA and balancing sections of Proxmox VE; Cloud shows the Healing card
+as its HA page, and the Datacenter summary of Corporate Redesigned says it beside the quorum an Incus
+cluster has none of. The card reads GET .../ha/status (enabled, healing_threshold, offline_threshold,
+remote_pools, nodes, protected_vms, recovery_in_progress) and says what it read: a status that did
+not come is said with a retry and never as healing off. Only an administrator sets the threshold
+(PUT .../incus/healing {healing_threshold}); without a remote pool Incus would evacuate a member
+and bring no guest back, so a threshold above 0 goes out only with accept_local ticked. The
+balancer card says that only running stateful VMs move, live, and keeps dry run until it is
+switched off; each setting goes by PATCH .../config and counts as saved only where the answer names
+it in updated_fields, else the switch goes back and the page says so. Balance now shows what the
+server answered (a refusal while Incus balances itself). The members excluded from balancing come
+from GET .../excluded-nodes. The Proxmox VE cluster of the same page keeps its HA and balancing
+sections (counterproof).
+
+The built bundle in headless Chromium against the fake of tests/_incus_ui3b.py. LW Dec 2026
+"""
+import copy
+
+from _incus_ui3a import say3a
+from _incus_ui3b import HA_STATUS, open_app, seen, writes  # noqa: F401
+from test_ha_ui import browser  # noqa: F401
+from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait
+
+
+def _settings(app, cluster='Lab'):
+    page = app.page
+    if cluster == 'Lab':
+        _modern_cluster(app)
+    else:
+        page.get_by_text(cluster, exact=True).first.click()
+        page.get_by_text('pve1').first.wait_for(timeout=8000)
+    page.locator('button', has_text='Settings').first.click()
+    page.wait_for_timeout(400)
+    return page
+
+
+def _heal(page):
+    card = page.locator('[data-incus-heal]').first
+    card.wait_for(timeout=8000)
+    _wait(page, lambda: card.get_attribute('data-incus-heal-state') != 'loading')
+    return card
+
+
+def _fact(card, k):
+    return card.locator(f'[data-incus-heal-fact="{k}"] span').nth(1).inner_text().strip()
+
+
+def test_runtime_modern_the_healing_is_read_and_its_threshold_set(open_app):
+    app = open_app(layout='modern')
+    page = _settings(app)
+    card = _heal(page)
+    assert card.get_attribute('data-incus-heal-state') == 'ok'
+    assert card.locator('[data-incus-heal-on]').get_attribute('data-incus-heal-on') == '1'
+    assert _fact(card, 'offline') == '20 s' and _fact(card, 'remote') == 'ceph1' and _fact(card, 'guests') == '1'
+    assert 'incus-3 (offline)' in _fact(card, 'members')
+    assert card.locator('[data-incus-heal-noremote]').count() == 0
+    box = card.locator('[data-incus-heal-input]')
+    assert box.input_value() == '300'
+    save = card.locator('[data-incus-heal-save]')
+    assert save.is_disabled()                      # nothing changed yet
+    box.fill('abc')
+    assert card.locator('[data-incus-heal-bad]').count() == 1 and save.is_disabled()
+    box.fill('600')
+    reads = len(seen(app, 'GET', '/ha/status'))
+    save.click()
+    assert _wait(page, lambda: writes(app, 'PUT', '/incus/healing'))
+    assert writes(app, 'PUT', '/incus/healing')[0][2] == {'healing_threshold': 600}
+    # read again after the save, the answer of Incus is what is shown
+    assert _wait(page, lambda: len(seen(app, 'GET', '/ha/status')) > reads)
+    assert _wait(page, lambda: card.locator('[data-incus-heal-said="ok"]').count() == 1)
+    assert box.input_value() == '600'
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_without_a_remote_pool_a_threshold_needs_accept_local(open_app):
+    ha = dict(copy.deepcopy(HA_STATUS), healing_threshold=0, enabled=False, remote_pools=[], protected_vms=[])
+    refusal = (409, {'error': 'No remote pool: Incus would evacuate the member and bring no guest back',
+                     'code': 'INCUS_NO_REMOTE_POOL'})
+    app = open_app(layout='modern', ha=ha)
+    page = _settings(app)
+    card = _heal(page)
+    # off is said as off, and the missing remote pool is a warning
+    assert card.locator('[data-incus-heal-on]').get_attribute('data-incus-heal-on') == '0'
+    assert card.locator('[data-incus-heal-noremote]').count() == 1
+    assert _fact(card, 'remote') == '-'
+    card.locator('[data-incus-heal-input]').fill('120')
+    save = card.locator('[data-incus-heal-save]')
+    assert save.is_disabled(), 'a threshold without a remote pool went out without accept_local'
+    card.locator('[data-incus-heal-local]').check()
+    app.server.answers[('PUT', '/incus/healing')] = refusal
+    save.click()
+    assert _wait(page, lambda: writes(app, 'PUT', '/incus/healing'))
+    assert writes(app, 'PUT', '/incus/healing')[0][2] == {'healing_threshold': 120, 'accept_local': True}
+    said = card.locator('[data-incus-heal-said="error"]')
+    said.wait_for(timeout=5000)
+    assert refusal[1]['error'] in said.inner_text()
+    # switched off again needs no accept_local
+    app.server.answers.clear()
+    card.locator('[data-incus-heal-input]').fill('0')
+    assert card.locator('[data-incus-heal-local]').count() == 0 and save.is_disabled()   # 0 is what was read
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_status_that_was_not_read_is_never_healing_off(open_app):
+    app = open_app(layout='modern', ha=(503, {'error': 'The healing status of this cluster was not read: no answer'}))
+    page = _settings(app)
+    card = _heal(page)
+    assert card.get_attribute('data-incus-heal-state') == 'unread'
+    err = card.locator('[data-incus-read-error="ha-status"]')
+    assert 'was not read: no answer' in err.inner_text()
+    assert card.locator('[data-incus-heal-on]').count() == 0 and card.locator('[data-incus-heal-form]').count() == 0
+    assert say3a('incusHealOff') not in card.inner_text()
+    app.server.ha = copy.deepcopy(HA_STATUS)
+    err.locator('button').click()
+    assert _wait(page, lambda: card.get_attribute('data-incus-heal-state') == 'ok')
+    assert card.locator('[data-incus-heal-on]').get_attribute('data-incus-heal-on') == '1'
+
+
+def test_runtime_healing_in_progress_is_said(open_app):
+    ha = dict(copy.deepcopy(HA_STATUS), recovery_in_progress=['incus-3'])
+    app = open_app(layout='modern', ha=ha)
+    card = _heal(_settings(app))
+    assert 'incus-3' in card.locator('[data-incus-heal-recovering]').inner_text()
+
+
+def test_runtime_cloud_an_account_that_is_no_admin_reads_the_healing_and_sets_nothing(open_app):
+    from test_incus_cluster_views_ui import INCUS, VM
+    app = open_app(layout='cloud', clusters=[INCUS], resources=[VM], admin=False)
+    page = app.page
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    page.locator('.cloud-nav-item', has_text=say3a('cloudNavHa')).first.click()
+    card = _heal(page)
+    assert card.get_attribute('data-incus-heal-state') == 'ok'
+    assert card.locator('[data-incus-heal-form]').count() == 0
+    assert card.locator('[data-incus-heal-admin-only]').count() == 1
+    assert not writes(app, 'PUT', '/incus/healing')
+
+
+def test_runtime_cloud_the_ha_page_of_an_incus_cluster_is_its_healing(open_app):
+    from test_incus_cluster_views_ui import INCUS, VM
+    app = open_app(layout='cloud', clusters=[INCUS], resources=[VM])
+    page = app.page
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    nav = [x.strip() for x in page.locator('.cloud-nav-item').all_inner_texts()]
+    assert say3a('cloudNavHa') in nav, nav
+    page.locator('.cloud-nav-item', has_text=say3a('cloudNavHa')).first.click()
+    card = _heal(page)
+    assert card.locator('[data-incus-heal-form]').count() == 1
+    # none of the HA of Proxmox VE: its groups and resources are not read for an Incus cluster
+    assert not [c for c in app.server.calls if '/ha/groups' in c[1] or '/ha/resources' in c[1]], app.server.calls
+    assert not _refused(app), _refused(app)
+
+
+def _bal(page):
+    card = page.locator('[data-incus-bal]').first
+    card.wait_for(timeout=8000)
+    return card
+
+
+def _flip(card, key):
+    card.locator(f'[data-incus-bal-toggle="{key}"] .toggle-switch').click()
+
+
+def test_runtime_modern_the_balancer_moves_live_vms_only_and_keeps_dry_run(open_app):
+    app = open_app(layout='modern')
+    page = _settings(app)
+    card = _bal(page)
+    assert card.locator('[data-incus-bal-live-only]').count() == 1
+    # what Proxmox VE balances besides: containers, local disks, a prediction; none of it here
+    for gone in ('balanceContainers', 'balanceLocalDisks', 'predictiveBalancing', 'excludedPools'):
+        assert say3a(gone) not in card.inner_text(), gone
+    assert card.locator('[data-incus-bal-dry]').count() == 0
+    _flip(card, 'dry_run')
+    assert _wait(page, lambda: writes(app, 'PATCH', '/config'))
+    assert writes(app, 'PATCH', '/config')[0][2] == {'dry_run': True}
+    assert card.locator('[data-incus-bal-toggle="dry_run"]').get_attribute('data-on') == '1'
+    assert card.locator('[data-incus-bal-dry]').count() == 1
+    _flip(card, 'auto_migrate')
+    assert _wait(page, lambda: len(writes(app, 'PATCH', '/config')) == 2)
+    assert writes(app, 'PATCH', '/config')[1][2] == {'auto_migrate': True}
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_setting_the_server_did_not_keep_goes_back(open_app):
+    """The edit route of an Incus cluster leaves out a field it does not take and still answers 200:
+    the switch that only looked as if it did something goes back, and the page says so."""
+    app = open_app(layout='modern', kept=())
+    page = _settings(app)
+    card = _bal(page)
+    _flip(card, 'dry_run')
+    assert _wait(page, lambda: writes(app, 'PATCH', '/config'))
+    assert _wait(page, lambda: card.locator('[data-incus-bal-toggle="dry_run"]').get_attribute('data-on') == '0')
+    assert _wait(page, lambda: say3a('incusBalNotKept').split('{')[0] in page.locator('body').inner_text())
+
+
+def test_runtime_balance_now_says_what_the_server_answered(open_app):
+    why = 'Incus balances this cluster itself (cluster.rebalance.threshold is set): PegaProx moves nothing'
+    answers = {('POST', '/balance-now'): (409, {'error': why, 'code': 'INCUS_REBALANCE_ON'})}
+    app = open_app(layout='modern', answers=answers)
+    page = _settings(app)
+    card = _bal(page)
+    card.locator('[data-incus-bal-now]').click()
+    said = card.locator('[data-incus-bal-now-said="error"]')
+    said.wait_for(timeout=5000)
+    assert why in said.inner_text()
+    app.server.answers.clear()
+    page.wait_for_timeout(300)
+    card.locator('[data-incus-bal-now]').click()
+    assert _wait(page, lambda: card.locator('[data-incus-bal-now-said="ok"]').count() == 1)
+    assert 'Balance check started' in card.locator('[data-incus-bal-now-said]').inner_text()
+    assert len(writes(app, 'POST', '/balance-now')) == 2
+
+
+def test_runtime_the_members_excluded_from_balancing(open_app):
+    app = open_app(layout='modern', excluded=['incus-3'])
+    page = _settings(app)
+    card = _bal(page)
+    row = card.locator('[data-incus-bal-excluded-node="incus-3"]')
+    row.wait_for(timeout=5000)
+    row.locator('button').click()
+    assert _wait(page, lambda: writes(app, 'DELETE', '/excluded-nodes/incus-3'))
+    assert _wait(page, lambda: card.locator('[data-incus-bal-excluded-node]').count() == 0)
+    card.locator('[data-incus-bal-exclude-pick]').select_option('incus-2')
+    card.locator('[data-incus-bal-exclude]').click()
+    assert _wait(page, lambda: writes(app, 'POST', '/excluded-nodes/incus-2'))
+    assert _wait(page, lambda: card.locator('[data-incus-bal-excluded-node="incus-2"]').count() == 1)
+
+
+def test_runtime_an_exclusion_list_that_was_not_read_is_said(open_app):
+    answers = {('GET', '/excluded-nodes'): (503, {'error': 'the configuration could not be read'})}
+    app = open_app(layout='modern', answers=answers)
+    card = _bal(_settings(app))
+    err = card.locator('[data-incus-read-error="excluded-nodes"]')
+    err.wait_for(timeout=5000)
+    assert 'could not be read' in err.inner_text()
+    assert say3a('noExcludedNodes') not in card.inner_text()
+    assert card.locator('[data-incus-bal-exclude]').count() == 0
+
+
+def test_runtime_corporate_redesigned_the_settings_and_the_datacenter_line(open_app):
+    ha = dict(copy.deepcopy(HA_STATUS), recovery_in_progress=['incus-3'])
+    app = open_app(layout='corporate-redesigned', ha=ha)
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="settings"]').first.click()
+    card = _heal(page)
+    assert card.get_attribute('data-incus-heal-state') == 'ok' and _bal(page).count() == 1
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    line = page.locator('[data-cr-dc-line="healing"]')
+    line.wait_for(timeout=8000)
+    # 'Not read yet' while it is read, then what it read
+    assert _wait(page, lambda: 'Not read' not in line.inner_text())
+    assert say3a('incusHealTitle') in line.inner_text()
+    assert 'incus-3' in page.locator('[data-cr-dc-line="healing-now"]').inner_text()
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_corporate_redesigned_a_status_not_read_is_said_on_the_datacenter_line(open_app):
+    app = open_app(layout='corporate-redesigned', ha=(503, {'error': 'no answer from Incus'}))
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    line = page.locator('[data-cr-dc-line="healing"]')
+    line.wait_for(timeout=8000)
+    assert _wait(page, lambda: 'no answer from Incus' in line.inner_text())
+    assert say3a('incusHealOff') not in line.inner_text()
+
+
+def test_runtime_a_proxmox_cluster_keeps_its_ha_and_balancing(open_app):
+    """Counterproof: the PVE cluster of the same page has its balancing and HA sections, and none of
+    the Incus cards; its Datacenter summary has no healing line, its Cloud HA page the PVE groups."""
+    app = open_app(layout='modern')
+    page = _settings(app, cluster='Testi')
+    page.get_by_text(say3a('balancingConfig'), exact=True).first.wait_for(timeout=8000)
+    assert page.get_by_text(say3a('proxmoxNativeHa'), exact=True).count() >= 1
+    assert page.locator('[data-incus-heal]').count() == 0 and page.locator('[data-incus-bal]').count() == 0
+    assert not seen(app, 'GET', '/excluded-nodes')
+
+    cr = open_app(layout='corporate-redesigned')
+    cr.page.locator('.corp-tree-item', has_text='Testi').first.click()
+    cr.page.locator('[data-cr-tab="datacenter"]').first.click()
+    cr.page.locator('[data-cr-dc-sum]').first.wait_for(timeout=8000)
+    cr.page.wait_for_timeout(800)
+    assert cr.page.locator('[data-cr-dc-line="healing"]').count() == 0
+
+    from test_ha_ui import CLUSTER, VM
+    cl = open_app(layout='cloud', clusters=[CLUSTER], resources=[VM])
+    cl.page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    cl.page.locator('.cloud-nav-item', has_text=say3a('cloudNavHa')).first.click()
+    cl.page.wait_for_timeout(1500)
+    assert cl.page.locator('[data-incus-heal]').count() == 0
+    assert cl.page.locator('.cloud-mounted').count() >= 1
+
+
+def test_runtime_guests_that_were_not_counted_and_the_warnings_of_incus_are_said(open_app):
+    why = 'the volumes of pool ceph1 could not be read: timeout'
+    ha = dict(copy.deepcopy(HA_STATUS), protected_vms=None, protected_error=why,
+              warnings=['Incus waits cluster.offline_threshold (20 s) at least before it heals'])
+    app = open_app(layout='modern', ha=ha)
+    card = _heal(_settings(app))
+    # a count that was not made is no 0
+    assert _fact(card, 'guests') == '-'
+    assert card.locator('[data-incus-heal-fact="guests"] [title]').get_attribute('title') == why
+    assert 'offline_threshold (20 s)' in card.locator('[data-incus-heal-warnings]').inner_text()
+    # the route takes a week at most
+    card.locator('[data-incus-heal-input]').fill('604801')
+    assert card.locator('[data-incus-heal-bad]').count() == 1
+    card.locator('[data-incus-heal-input]').fill('604800')
+    assert card.locator('[data-incus-heal-bad]').count() == 0 and not card.locator('[data-incus-heal-save]').is_disabled()

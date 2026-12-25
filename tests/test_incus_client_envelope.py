@@ -206,7 +206,8 @@ def test_members_their_state_and_the_metrics_text(fake, client):
     assert state['storage_pools']['local']['space']['total'] > 0
     with pytest.raises(IncusError) as e:
         client.get(member_path('incus2', 'state'))
-    assert e.value.status == 500
+    # MK Dec 2026 - seen on Incus 7.0.2: an offline member's state is a 503, not a 500
+    assert (e.value.status, e.value.message) == (503, 'Cluster member "incus2" is offline')
     text = client.text(api_path('metrics'), target='incus1')
     assert 'incus_cpu_seconds_total{cpu="1",mode="user",name="web1",project="default",type="container"}' in text
     assert 'name="db1"' not in text

@@ -31,11 +31,13 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
 # the dashboard once it made its guest (onCreated), and that wizard again: the labels of its fields, the warnings of a
 # create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs, a task read refused,
+# and the project of an Incus create (LW Dec 2026, #542 phase 3b): the projects the caller may make guests in, the
+# images the picked one takes, the pull and the create into it, a project the server refused leading back to Source,
 # and with the add dialog in four parts, which Corporate Redesigned draws in its own kit (CrAddClusterDialog), with
 # the reverse proxy switch of a Proxmox VE cluster (LW Dec 2026), its state told to who may not switch it and the
 # type bar of the redesign as toggle buttons, a Tab there that keeps the field in sight and the warning that the
 # switch is not recommended; the create wizard before it is byte for byte as it was
-CLASSIC_SHA256 = '00d6a4d41f4fb056e422ca0cb61fcddd741d750d68e4903c19b573aeec57b297'
+CLASSIC_SHA256 = '6bdc3b227d96b7050d7cebe6c5f65dea0b3aac829f0069b2ca41a65e1289e3e9'
 
 
 def _read(*parts):

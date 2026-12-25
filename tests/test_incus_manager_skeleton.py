@@ -35,7 +35,8 @@ NOT_YET = ('reboot_vm',
            # (tests/test_incus_migrate.py, tests/test_incus_evacuate_restore.py)
            'get_vnc_ticket',
            # MK Dec 2026 - phase 3a: start_node_update works (tests/test_incus_node_update.py)
-           '_create_session', '_api_get', 'api_port', 'run_balance_check')
+           # MK Dec 2026 - phase 3b: run_balance_check works (tests/test_incus_balancer.py)
+           '_create_session', '_api_get', 'api_port')
 
 
 @pytest.fixture

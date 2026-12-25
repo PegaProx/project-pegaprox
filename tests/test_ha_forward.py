@@ -1169,7 +1169,8 @@ def test_every_route_kept_from_forwarding_exists(api):
     kept = lists['_STANDBY_NOT_FORWARDED'] | lists['_STANDBY_CONSOLES']
     missing = [e for e in kept if e not in served]
     assert missing == []
-    assert len(lists['_STANDBY_NOT_FORWARDED']) >= 19 and len(lists['_STANDBY_CONSOLES']) == 5
+    # MK Dec 2026 - 6: the SPICE session of an Incus VM (phase 3b) is a console write
+    assert len(lists['_STANDBY_NOT_FORWARDED']) >= 19 and len(lists['_STANDBY_CONSOLES']) == 6
 
 
 def test_a_standby_forwards_none_of_them(fwd, seed):

@@ -171,6 +171,10 @@ class Phase3aServer(Phase2Server):
                 return 200, {'success': True, 'task': None}
         if sub == '/node-progress' and method == 'GET':
             return 200, {'maintenance': {}, 'updating': {}}
+        # LW Dec 2026 (phase 3b, B5) - what the balancer card of the settings reads, which the gate serves since 3b
+        # (tests/_incus_ui3b.py answers the rest of 3b)
+        if method == 'GET' and sub in ('/excluded-nodes', '/excluded-vms'):
+            return 200, {'excluded_nodes': []} if sub == '/excluded-nodes' else {'excluded_vms': []}
         if sub == '/updates/check' and method == 'POST':
             self.writes.append((method, sub, query, body))
             nodes = {n: {'success': True, 'count': len(UPDATES), 'updates': [dict(u) for u in UPDATES]}

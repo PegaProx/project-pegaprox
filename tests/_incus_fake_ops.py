@@ -119,7 +119,7 @@ from urllib.parse import quote, unquote
 from OpenSSL import SSL
 
 from _incus_fake_store import REMOTE_DRIVERS
-from _incus_fake_ws import _Reply, _async, _body, _byte_size, _error, _inst_url, _recursion, _rfc3339, _sync
+from _incus_fake_ws import _Reply, _async, _body, _byte_size, _error, _inst_url, _int, _recursion, _rfc3339, _sync
 
 EVACUATE_MODES = ('auto', 'migrate', 'live-migrate', 'refresh-migrate', 'stop', 'stateful-stop', 'force-stop')
 MAINTENANCE = ('Evacuated', 'Evacuating', 'Restoring')
@@ -252,10 +252,17 @@ class OpsMixin:
     import_uuid_error = ('Failed importing backup: Failed creating instance record: an instance with '
                          'volatile.uuid "{uuid}" exists (fake)')
 
+    heal_every = 60.0
+
     def _ops_init(self):
         self.moves = []
         self.exports = []
         self.backup_uploads = []
+        self.heals = []                 # one row per "Healing cluster" operation made
+        self._heal_plans = []
+        self._down_seen = {}            # member -> first round that saw it down without member_down
+        self._tasks_start = self._tasks_last = None
+        self._in_tasks = False
         self._move_failures = {}        # (project, name) -> [err, times]
         self._export_cut = None
         self._export_stall = None
@@ -344,14 +351,24 @@ class OpsMixin:
                            caller_fp='cli', location=name)
         return failures
 
-    def member_down(self, name):
-        """The member stops answering (Offline); what ran on it stops, last_state kept."""
+    @staticmethod
+    def _is_down(m):
+        """A member that does not answer: Offline, or one the healing set Evacuated while it
+        is still down (Incus shows the state, the heartbeat is old all the same)."""
+        return bool(m) and (m.get('status') == 'Offline' or (m.get('_down_at') is not None
+                                                              and m.get('status') in MAINTENANCE))
+
+    def member_down(self, name, pingable=False):
+        """The member stops answering (Offline); what ran on it stops, last_state kept.
+        pingable: its address still answers a ping, so the healing leaves it alone."""
         with self.lock:
             m = self.members[name]
             if '_was' in m:
                 return
             m['_was'] = m['status']
             m['status'] = 'Offline'
+            m['_down_at'] = self.now()
+            m['_pingable'] = bool(pingable)
             _member_message(m)
             for inst in self.instances.values():
                 if inst['location'] == name and inst['status'] in ('Running', 'Frozen'):
@@ -365,6 +382,8 @@ class OpsMixin:
         with self.lock:
             m = self.members[name]
             m['status'] = m.pop('_was', m['status'] if m['status'] != 'Offline' else 'Online')
+            m.pop('_down_at', None)
+            m.pop('_pingable', None)
             _member_message(m)
             if rebooted:
                 m['_boot_at'] = self.now()
@@ -377,6 +396,166 @@ class OpsMixin:
         for inst in started:
             self.lifecycle('instance-started', _inst_url(inst), inst['project'], inst['name'], caller_fp='boot',
                            location=name)
+
+    # -- what the leader runs every minute: healing and rebalance (MK Dec 2026, phase 3b) --------
+
+    def plan_heal(self, outcome='success', err='', duration=None, hold=False):
+        """plan_operation for the next "Healing cluster" operation."""
+        from _incus_fake import OpPlan
+        plan = OpPlan(outcome, err, duration, False, hold, None)
+        with self.lock:
+            self._heal_plans.append(plan)
+        return plan
+
+    def _leader(self):
+        return next((n for n, m in self.members.items() if 'database-leader' in m.get('roles', ())),
+                    next(iter(self.members), 'none'))
+
+    def heal_threshold(self):
+        """ClusterHealingThreshold in seconds: 0 is off, else at least the offline threshold."""
+        n = _int(self.server_value('cluster.healing_threshold'), 0)
+        return 0 if n <= 0 else max(n, _int(self.server_value('cluster.offline_threshold'), 20))
+
+    def _cluster_tasks(self):
+        """autoHealClusterTask and autoRebalanceClusterTask, once per heal_every on the clock."""
+        if not self.clustered or self._in_tasks:
+            return
+        now = self.now()
+        first = False
+        with self.lock:
+            if self._tasks_start is None or now < self._tasks_start:
+                self._tasks_start = self._tasks_last = now      # the daemon's start (a test may set its clock)
+                first = True
+            elif now - self._tasks_last < self.heal_every:
+                return
+            self._tasks_last = now
+            self._in_tasks = True
+        try:
+            self._heal_round(now)
+            if not first:
+                self._rebalance_round(now)      # task.SkipFirst
+        finally:
+            self._in_tasks = False
+
+    def _heal_round(self, now):
+        threshold = self.heal_threshold()
+        if not threshold:
+            return
+        with self.lock:
+            if any(o.description == 'Healing cluster' and o.status_code < 200 for o in self.operations.values()):
+                return
+            since = {}
+            for n, m in self.members.items():
+                if not self._is_down(m):
+                    self._down_seen.pop(n, None)
+                    continue
+                # member_down says since when; a member seeded Offline is down from the first look on
+                since[n] = m['_down_at'] if m.get('_down_at') is not None else self._down_seen.setdefault(n, now)
+            down = [n for n, m in sorted(self.members.items())
+                    if n in since and m['status'] != 'Evacuated' and not m.get('_pingable')
+                    and now - since[n] >= threshold]
+            if not down:
+                return
+            for n in down:
+                self.members[n].setdefault('_down_at', since[n])
+                self.members[n]['status'] = 'Evacuating'
+                _member_message(self.members[n])
+
+        def healed():
+            with self.lock:
+                for n in down:
+                    failures = self._heal_guests(n)
+                    if failures:
+                        raise ValueError('Failed to evacuate instances:\n - ' + '\n - '.join(failures))
+                    m = self.members[n]
+                    m['status'] = 'Evacuated'
+                    if '_was' in m:
+                        m['_was'] = 'Evacuated'
+                    _member_message(m)
+            for n in down:
+                self.lifecycle('cluster-member-healed', f'/1.0/cluster/members/{quote(n, safe="")}',
+                               caller_fp='heal', location=self._leader())
+
+        def undo():
+            with self.lock:
+                for n in down:
+                    m = self.members[n]
+                    if m['status'] == 'Evacuating':
+                        m['status'] = 'Offline' if self._is_down(m) else 'Online'
+                        _member_message(m)
+        self.heals.append({'members': list(down), 'at': now})
+        self._new_op('', 'Healing cluster', {}, self._leader(), healed, rollback=undo, plans=self._heal_plans)
+
+    def _heal_one(self, inst, member):
+        """evacuateInstancesFunc in mode heal with the migrate of healClusterMember: True when it moved."""
+        action = self._evac_action(inst)
+        if action in ('live-migrate', 'refresh-migrate'):
+            action = 'migrate'
+        if action != 'migrate':
+            return False
+        target = self._candidate(inst, member)
+        if target is None:
+            return False
+        root = self.pools.get((self._expanded(inst)[1].get('root') or {}).get('pool') or '')
+        if not inst['config'].get('volatile.evacuate.origin'):
+            inst['config']['volatile.evacuate.origin'] = member
+        if root is None or root.get('driver') not in REMOTE_DRIVERS:
+            return False        # a local pool: nothing to heal
+        start = self._autostart(inst)
+        self._move_now(inst, target, caller_fp='heal')
+        if start:
+            self._evac_start(inst, 'heal')
+        return True
+
+    def _heal_guests(self, member):
+        failures = []
+        for inst in sorted((i for i in self.instances.values() if i['location'] == member),
+                           key=lambda i: (i['project'], i['name'])):
+            try:
+                self._heal_one(inst, member)
+            except ValueError as e:
+                failures.append(f'{inst["project"]}/{inst["name"]}: {e}')
+        return sorted(failures)
+
+    def _member_score(self, m):
+        # calculateScore from the member state: memory used / total and load1 / cpus (fake)
+        st = self._member_state(m)['sysinfo']
+        mem = (st['total_ram'] - st['free_ram']) * 100 / max(1, st['total_ram'])
+        cpu = st['load_averages'][0] * 100 / max(1, m.get('_cpus') or 1)
+        return int((int(mem) + int(cpu)) / 2)
+
+    def _rebalance_round(self, now):
+        interval = _int(self.server_value('cluster.rebalance.interval'), 0)
+        if interval <= 0 or int(round((now - self._tasks_start) / 60.0)) % interval:
+            return
+        threshold = _int(self.server_value('cluster.rebalance.threshold'), 20)
+        batch = _int(self.server_value('cluster.rebalance.batch'), 1)
+        cooldown = self.server_value('cluster.rebalance.cooldown') or '6H'
+        wall = int(self.wall().timestamp())
+        with self.lock:
+            online = [(self._member_score(m), n) for n, m in self.members.items() if m['status'] == 'Online']
+            if len(online) < 2:
+                return
+            online.sort(reverse=True)
+            (top, busy), (low, idle) = online[0], online[-1]
+            if top == 0 or int((top - low) / top * 100) < threshold:
+                return
+            moved = 0
+            for inst in sorted((i for i in self.instances.values() if i['location'] == busy),
+                               key=lambda i: (i['project'], i['name'])):
+                if moved >= batch:
+                    break
+                if inst['status'] != 'Running' or self._evac_action(inst) != 'live-migrate':
+                    continue
+                last = _int(inst['config'].get('volatile.rebalance.last_move'), 0)
+                if last and wall < last + _expiry_seconds(cooldown):
+                    continue
+                try:
+                    self._move_now(inst, idle, live=True, caller_fp='rebalance')
+                except ValueError:
+                    continue
+                inst['config']['volatile.rebalance.last_move'] = str(wall)
+                moved += 1
 
     def tick(self):
         """One round of what Incus runs on its own: operations end, expired backups go."""
@@ -406,13 +585,14 @@ class OpsMixin:
         auto = cfg.get('boot.autostart', '')
         return is_true(auto) or (auto in ('', 'last-state') and cfg.get('volatile.last_state.power') == 'RUNNING')
 
-    def _move_refusal(self, inst, target, live, refresh=False):
+    def _move_refusal(self, inst, target, live, refresh=False, caller=None):
         """(status, text) instancePost answers a move of inst to target with, None when it
-        takes it. live: the live flag as sent."""
+        takes it. live: the live flag as sent; caller: the certificate that sent it (None for
+        Incus itself: an evacuation, a restore, the healing)."""
         if target and not self.clustered:
             return 400, 'Target only allowed when clustered'
         src = self.members.get(inst['location']) if self.clustered else None
-        if not target and src is not None and src['status'] == 'Offline':
+        if not target and self._is_down(src):
             return 400, "Can't perform action as server is currently offline"
         if refresh and live:
             return 400, "Refresh migration can't be used with a stateful migration"
@@ -421,12 +601,15 @@ class OpsMixin:
             return 400, 'Instance must be stopped for a stateless move to another cluster member'
         if not target:
             return 400, 'the fake does not speak a migration without a target (fake)'
+        refused = self.target_refusal(caller, inst['project'], target)
+        if refused:
+            return refused
         if target.startswith('@'):
             return 400, 'the fake does not speak a cluster group as target (fake)'
         m = self.members.get(target)
         if m is None:
             return 404, f'Cluster member {_go_q(target)} not found'
-        if m['status'] == 'Offline':
+        if self._is_down(m):
             return 400, 'Target cluster member is offline'
         if target == inst['location']:
             return 400, 'Requested target server is the same as current server'
@@ -518,7 +701,7 @@ class OpsMixin:
         _, devs = self._expanded(inst)
         root_pool = self.pools.get((devs.get('root') or {}).get('pool') or '') or {}
         src_m = self.members.get(src) or {}
-        if src_m.get('status') == 'Offline' and root_pool.get('driver') not in REMOTE_DRIVERS:
+        if self._is_down(src_m) and root_pool.get('driver') not in REMOTE_DRIVERS:
             raise ValueError(f'Failed to connect to cluster member {_go_q(src)} (fake)')
         following = []
         for k, d in sorted(devs.items()):
@@ -556,7 +739,7 @@ class OpsMixin:
         if refresh and not live:
             raise _Reply(400, 'the fake does not speak a refresh migration (fake)')
         with self.lock:
-            problem = self._move_refusal(inst, target, live, refresh)
+            problem = self._move_refusal(inst, target, live, refresh, caller=self._caller(call))
             if problem:
                 raise _Reply(*problem)
             live = live and inst['status'] in ('Running', 'Frozen')
@@ -718,7 +901,7 @@ class OpsMixin:
             m = self.members.get(name)
         if m is None:
             raise _Reply(404, 'Cluster member not found')
-        if m['status'] == 'Offline':
+        if self._is_down(m):
             # forwarded to that member
             raise _Reply(500, f'Failed to connect to cluster member "{name}"')
         if call.body and not isinstance(call.json, dict):
@@ -1083,6 +1266,15 @@ class OpsMixin:
         itype = info.get('type') or 'container'
         url = f'/1.0/instances/{quote(name, safe="")}' + (f'?project={quote(project, safe="")}'
                                                           if project != 'default' else '')
+        # createFromBackup asks AllowInstanceCreation before the operation (phase 3b)
+        cfg0 = dict({str(k): str(v) for k, v in info['config'].items()}, **overrides)
+        devs0 = {k: dict(v, **dev_over.get(k, {})) for k, v in (info.get('devices') or {}).items()}
+        with self.lock:
+            limit = self._limit_problem(project, new={'name': name, 'project': project, 'type': itype, 'config': cfg0,
+                                                      'devices': devs0,
+                                                      'profiles': list(info.get('profiles') or ['default'])})
+        if limit:
+            raise _Reply(500, limit)
 
         def restored():
             with self.lock:
@@ -1137,6 +1329,17 @@ def _drain(handler, left):
             left -= len(piece)
     except (OSError, ValueError):
         pass
+
+
+def _expiry_seconds(text):
+    # GetExpiry as seconds from now (months and years as 30 and 365 days)
+    units = {'S': 1, 'M': 60, 'H': 3600, 'd': 86400, 'w': 7 * 86400, 'm': 30 * 86400, 'y': 365 * 86400}
+    total = 0
+    for part in str(text or '').split():
+        mt = re.match(r'^(\d+)([SMHdwmy])$', part)
+        if mt:
+            total += int(mt.group(1)) * units[mt.group(2)]
+    return total
 
 
 def _member_message(m):
