@@ -1094,25 +1094,28 @@ class UnreadList(list):
     its body or our own reason, `offline` for a cluster out of reach. The node reads below
     answer it too, and their routes turn it into an error (api/helpers.unread_failure).
     `timed_out`: PVE took the request but did not answer in time, which is no cluster
-    out of reach (a 504 there).
+    out of reach (a 504 there). `code`: the error code a read of an Incus member over SSH
+    gives its refusal (SSH_DISABLED, INCUS_NO_SSH_KEY, ...), None for the generic one.
     """
-    __slots__ = ('text', 'status', 'offline', 'timed_out')
+    __slots__ = ('text', 'status', 'offline', 'timed_out', 'code')
     unavailable = True
 
-    def __init__(self, text='', status=0, offline=False, timed_out=False):
+    def __init__(self, text='', status=0, offline=False, timed_out=False, code=None):
         super().__init__()
         self.text, self.status, self.offline, self.timed_out = text, status, offline, timed_out
+        self.code = code
 
 
 class UnreadDict(dict):
     """The {} of a read whose answer is an object, when it did not answer. Same fields as
     UnreadList. MK Nov 2026"""
-    __slots__ = ('text', 'status', 'offline', 'timed_out')
+    __slots__ = ('text', 'status', 'offline', 'timed_out', 'code')
     unavailable = True
 
-    def __init__(self, text='', status=0, offline=False, timed_out=False):
+    def __init__(self, text='', status=0, offline=False, timed_out=False, code=None):
         super().__init__()
         self.text, self.status, self.offline, self.timed_out = text, status, offline, timed_out
+        self.code = code
 
 
 def unread(kind, response=None, error=None):

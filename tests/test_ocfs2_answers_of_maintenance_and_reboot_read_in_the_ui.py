@@ -115,6 +115,8 @@ def _toggle(enable, status, body):
 const toasts = [], calls = [], refreshed = [];
 const API_URL = '/api';
 const selectedCluster = { id: 'cluster1' };
+// LW Dec 2026 - phase 3a (A6): the handler asks the kind of the cluster, an Incus member goes its own way (#542)
+const allClusters = [selectedCluster], clusterKind = (c) => (c ? (c.cluster_type || 'proxmox') : '');
 const haReadOnly = false, haRefusedRef = { current: null };
 const setMaintDialog = () => calls.push('dialog');
 const confirm = () => true;
@@ -166,6 +168,8 @@ def _enter(answers, typed):
 const toasts = [], bodies = [], asked = [];
 const API_URL = '/api';
 const selectedCluster = { id: 'cluster1' };
+// LW Dec 2026 - phase 3a (A6): the handler asks the kind of the cluster, an Incus member goes its own way (#542)
+const allClusters = [selectedCluster], clusterKind = (c) => (c ? (c.cluster_type || 'proxmox') : '');
 const haReadOnly = false, haRefusedRef = { current: null };
 const setMaintDialog = () => {};
 const confirm = () => true;

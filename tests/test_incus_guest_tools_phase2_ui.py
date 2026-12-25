@@ -141,17 +141,21 @@ def _cr_list(app, cluster='Lab'):
 
 def test_runtime_the_corporate_rows_offer_clone_and_delete_of_an_incus_guest(open_app):
     """The row tools of the Corporate table: clone and delete where the cluster offers them, an Incus
-    one too; migrate stays a tool of Proxmox VE."""
+    one too; since phase 3a migrate as well, in the Incus mode of the migrate dialog (whose move check
+    the phase 2 fake refuses: it is a route of phase 3a)."""
     app = open_app(layout='corporate-redesigned')
     page = _cr_list(app)
     row = _row(page, 'web1')
-    assert row.locator('button[title="Migrate"]').count() == 0
+    row.locator('button[title="Migrate"]').first.click()
+    page.locator('[data-incus-migrate="100"]').wait_for(timeout=5000)
+    page.get_by_role('button', name='Cancel').first.click()
     row.locator('button[title="Clone"]').first.click()
     page.locator('[data-incus-clone="100"]').wait_for(timeout=5000)
     page.get_by_role('button', name='Cancel').first.click()
     _row(page, 'alp1').locator('button[title="Delete"]').first.click()
     page.locator('[data-incus-delete-note]').first.wait_for(timeout=5000)
-    assert not _refused(app), _refused(app)
+    left = [r for r in _refused(app) if not r[1].endswith('/migrate-check')]
+    assert not left, left
     assert not app.errors, app.errors
 
 

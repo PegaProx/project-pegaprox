@@ -1028,6 +1028,192 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/incus/vms/{vmid}/backups/{name}/export": {
+      "get": {
+        "operationId": "incus_backups.export_backup_get",
+        "tags": [
+          "incus_backups"
+        ],
+        "responses": {
+          "200": {
+            "description": "The tarball as application/octet-stream with its Content-Length and Content-Disposition attachment; a download that stops coming from Incus ends short of it"
+          },
+          "400": {
+            "description": "ONLY_ON_INCUS: the cluster is no Incus cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Not an admin: the tarball is the whole guest"
+          },
+          "404": {
+            "description": "No such guest or backup"
+          },
+          "409": {
+            "description": "INCUS_EXPORT_RUNNING: an export of this user runs already; HA_STANDBY: a standby that serves no users"
+          },
+          "429": {
+            "description": "INCUS_EXPORTS_BUSY: PEGAPROX_INCUS_EXPORTS_MAX exports run already"
+          }
+        },
+        "summary": "Download a backup Incus keeps of a guest, the tarball `incus export` writes",
+        "description": "Admin only: the tarball is the whole guest. Streamed as Incus sends it, with its\nContent-Length and a file name of PegaProx (incus-<vmid>-<guest>-<backup>.tar.gz, the\nending by the compression), never cached. One export per user at a time (409\nINCUS_EXPORT_RUNNING) and PEGAPROX_INCUS_EXPORTS_MAX (4) at once (429\nINCUS_EXPORTS_BUSY); 409 HA_STANDBY on a standby that serves no users. A tarball that\nstops coming from Incus ends the download short of its length.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vmid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/backups/upload": {
+      "post": {
+        "operationId": "incus_backups.import_backup_post",
+        "tags": [
+          "incus_backups"
+        ],
+        "responses": {
+          "200": {
+            "description": "Started: {success, task, name, project, node, pool, message, warnings}"
+          },
+          "400": {
+            "description": "A name, project, member or pool that is no such thing; ONLY_ON_INCUS: the cluster is no Incus cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Not an admin: the tarball is the whole guest"
+          },
+          "409": {
+            "description": "INCUS_IMPORT_RUNNING (one import per cluster), INCUS_NAME_TAKEN or INCUS_MEMBER_EVACUATED, before the body is read"
+          },
+          "411": {
+            "description": "No Content-Length (a chunked body too)"
+          },
+          "413": {
+            "description": "INCUS_IMPORT_TOO_LARGE: past PEGAPROX_INCUS_BACKUP_MAX_GB"
+          },
+          "415": {
+            "description": "Not application/octet-stream"
+          },
+          "503": {
+            "description": "INCUS_UNREAD: the members or projects were not read"
+          },
+          "504": {
+            "description": "INCUS_IMPORT_UNKNOWN: the answer was lost and nothing tells whether the guest was made"
+          },
+          "507": {
+            "description": "INCUS_NO_SPACE: less than twice the size free on the pool"
+          }
+        },
+        "summary": "Import a backup tarball as a new guest of an Incus cluster",
+        "description": "Admin only. The body is the tarball as it is (Content-Type application/octet-stream,\n415 otherwise) with its Content-Length (411 without one, a chunked body too), at most\nPEGAPROX_INCUS_BACKUP_MAX_GB (32 GB, 413), one import per cluster at a time (409\nINCUS_IMPORT_RUNNING). Query: name (the new guest, required), node (the member it goes\nto, required on a cluster: Incus makes it on the member that gets the tarball),\nproject (default), storage (the pool; that of the root disk of the default profile\nwhen not given). Refused before the body is read: a name in use (409\nINCUS_NAME_TAKEN), a member in maintenance (409 INCUS_MEMBER_EVACUATED), less than\ntwice the size free on the pool (507 INCUS_NO_SPACE). The answer is the task; once it\nended the guest is checked as a create of the caller would be and for a uuid another\nguest has, and a refused one is deleted again (the task says why).",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the name of the new guest"
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the member the guest is made on: Incus makes an import on the member that gets the tarball, and PegaProx sends it to that member"
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the project, default when not given"
+          },
+          {
+            "name": "storage",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the pool; the one of the root disk of the project's default profile when not given"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "the tarball as it is, with its Content-Length"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
     "/api/auth/check": {
       "get": {
         "operationId": "auth.auth_check_get",

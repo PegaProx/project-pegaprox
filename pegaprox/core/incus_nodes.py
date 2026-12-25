@@ -328,6 +328,8 @@ class IncusNodesMixin:
             cpu_pct = round(cpu * 100, 2)
             mem_pct = round(mem_used / mem_total * 100, 2) if (online and mem_total) else 0
             task = self.nodes_in_maintenance.get(name)
+            # MK Dec 2026 - phase 3a: the update of a member as on Proxmox VE, the node card draws its banner from it
+            updating = self.nodes_updating.get(name)
             status[name] = {
                 'status': row['status'], 'cpu_percent': cpu_pct, 'mem_percent': mem_pct,
                 'mem_used': row['mem'], 'mem_total': mem_total,
@@ -342,7 +344,8 @@ class IncusNodesMixin:
                 'maintenance_mode': maintenance,
                 'maintenance_task': task.to_dict() if hasattr(task, 'to_dict') else None,
                 'maintenance_acknowledged': bool(getattr(task, 'acknowledged', False)),
-                'is_updating': name in self.nodes_updating, 'update_task': None,
+                'is_updating': updating is not None,
+                'update_task': updating.to_dict() if hasattr(updating, 'to_dict') else None,
                 'offline': not online, 'cpu_basis': 'guests',
                 'incus_status': m['status'], 'message': m['message'],
                 'load_unread': bool(online and sums and (sums.get('unread') or not sums.get('rated', True))),

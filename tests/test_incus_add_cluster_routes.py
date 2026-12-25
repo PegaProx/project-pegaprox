@@ -385,8 +385,9 @@ def test_an_edit_takes_the_incus_settings_and_nothing_else(incus_api, seed, fake
     admin = _admin(incus_api, seed)
     cid = _added(admin, fake)
     mgr = ppglobals.cluster_managers[cid]
+    # MK Dec 2026 - phase 3a: the SSH key is one of them now (test_incus_ssh_key_setting.py)
     r = admin.put(f'/api/clusters/{cid}', json={'name': 'renamed', 'check_interval': 60, 'auto_migrate': True,
-                                                'ssh_key': 'x', 'api_token_user': 'root@pam!t'})
+                                                'api_token_user': 'root@pam!t'})
     assert r.status_code == 200, r.data
     assert r.get_json()['updated_fields'] == ['check_interval', 'name']
     assert (mgr.config.name, mgr.config.check_interval, mgr.config.auto_migrate) == ('renamed', 60, False)

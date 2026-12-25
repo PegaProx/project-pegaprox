@@ -69,6 +69,8 @@ def register_blueprints(app):
     # image catalogue of the remotes; the guest routes stay in vms, storage and nodes
     from pegaprox.api.incus_infra_api import bp as incus_infra_bp
     from pegaprox.api.incus_catalog_api import bp as incus_catalog_bp
+    # MK Dec 2026 - phase 3a: the export and the import of backups
+    from pegaprox.api.incus_backups_api import bp as incus_backups_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -124,6 +126,7 @@ def register_blueprints(app):
     app.register_blueprint(host_status_bp)
     app.register_blueprint(incus_infra_bp)
     app.register_blueprint(incus_catalog_bp)
+    app.register_blueprint(incus_backups_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

@@ -229,7 +229,7 @@ def test_a_create_is_refused_as_incus_refuses_it(lab, body, query, want):
 
 def test_a_target_on_a_standalone_server_and_the_body_limits(ident):
     """instances_post.go:1757 and :1645 (a JSON body of 1 MiB at most); octet-stream is the
-    backup import (:1639), which the fake does not speak."""
+    backup import (:1639), which takes a tarball of the fake only."""
     with IncusFake(server_name='solo', clustered=False) as fake:
         fake.trust(ident.cert_pem)
         with _client(fake, ident) as c:
@@ -239,7 +239,9 @@ def test_a_target_on_a_standalone_server_and_the_body_limits(ident):
             assert _err(lambda: _create(c, big))[0] == 400
             st, _, out = _raw(fake, ident, 'POST', '/1.0/instances', b'\x00' * 16,
                               {'Content-Type': 'application/octet-stream'})
-            assert (st, json.loads(out)['error']) == (400, 'the fake does not speak the backup import')
+            # MK Dec 2026 - phase 3a: the fake speaks the import now (_incus_fake_ops.py), 16 zero bytes are no
+            # archive at all (lab, 3a L1)
+            assert (st, json.loads(out)['error']) == (500, 'Unsupported compression')
             assert ('default', 'x') not in fake.instances
             r = _create(c, {'name': 'x', 'source': {'type': 'none'}})
             assert _done(c, r)['location'] == 'none' and c.get(instance_path('x'))['location'] == 'none'

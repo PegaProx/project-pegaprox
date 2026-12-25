@@ -63,9 +63,13 @@ CALLS = [
 # scheduler's power methods are there since phase 2, tests/test_incus_scheduled_actions.py;
 # update_vm_config too, tests/test_incus_config_write.py; MK Dec 2026 - the create, clone,
 # delete and snapshot methods of phase 2, tests/test_incus_create_guest.py and the others)
-NOT_YET = ('reboot_vm', 'suspend_vm', 'resume_vm', 'backup_vm',
-           'migrate_vm', 'migrate_vm_manual', 'enter_maintenance_mode', 'exit_maintenance_mode',
-           'start_node_update', 'get_vnc_ticket', 'node_guests_action',
+NOT_YET = ('reboot_vm', 'suspend_vm', 'resume_vm',
+           # MK Dec 2026 - phase 3a: backup_vm works (tests/test_incus_backups.py)
+           # MK Dec 2026 - phase 3a: migrate_vm_manual and the maintenance work
+           # (tests/test_incus_migrate.py, tests/test_incus_evacuate_restore.py)
+           'migrate_vm',
+           # MK Dec 2026 - phase 3a: start_node_update works (tests/test_incus_node_update.py)
+           'get_vnc_ticket', 'node_guests_action',
            '_api_get', '_api_post', '_api_put', '_api_delete', '_create_session', 'api_port')
 
 
@@ -128,8 +132,9 @@ def test_nothing_acts_before_it_works(mgr):
 
 
 def test_the_scheduler_refuses_its_tasks_for_an_incus_cluster(mgr, monkeypatch):
-    """MK Dec 2026 - phase 2 runs the power tasks (tests/test_incus_scheduled_actions.py); a
-    backup, and a snapshot until the snapshots come, stay refused by name."""
+    """MK Dec 2026 - phase 2 runs the power tasks (tests/test_incus_scheduled_actions.py); what
+    the manager has no method for stays refused by name. Phase 3a runs a backup
+    (tests/test_incus_backups.py): on this manager, not connected, it is a failed task."""
     from pegaprox.background import scheduler
     monkeypatch.setitem(ppglobals.cluster_managers, CID, mgr)
     for action in ('start', 'stop', 'restart', 'shutdown'):
@@ -140,7 +145,7 @@ def test_the_scheduler_refuses_its_tasks_for_an_incus_cluster(mgr, monkeypatch):
         why = scheduler.task_refusal(CID, action)
         assert why and 'not supported' in why, action
     assert scheduler.execute_scheduled_task({'cluster_id': CID, 'action': 'backup', 'target_type': 'lxc',
-                                             'target_id': '100', 'target_node': 'incus1', 'name': 't'})[0] == 400
+                                             'target_id': '100', 'target_node': 'incus1', 'name': 't'})[0] == 500
 
 
 def test_each_call_answers_in_kind_on_the_fake(mgr, fake):

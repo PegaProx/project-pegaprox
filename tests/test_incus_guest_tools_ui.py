@@ -17,8 +17,8 @@ from test_incus_cluster_views_ui import _IncusServer, _modern_cluster, _refused,
 TOOL_TITLES = {'Console', 'Open Console', 'SPICE Console', 'Configuration', 'Migrate', 'Cross-Cluster Migrate', 'Tags',
                'Clone', 'Delete', 'Open in Proxmox'}
 # LW Dec 2026 (phase 2, S8) - of those an Incus guest has its console, configuration, clone and delete now
-# (incusCan, web/src/constants.js); the rest stays Proxmox VE's
-INCUS_TITLES = {'Console', 'Open Console', 'Configuration', 'Clone', 'Delete'}
+# (incusCan, web/src/constants.js), since phase 3a (A6) its move to another member; the rest stays Proxmox VE's
+INCUS_TITLES = {'Console', 'Open Console', 'Configuration', 'Clone', 'Delete', 'Migrate'}
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def test_runtime_modern_the_guest_list_offers_the_power_actions_only(open_app, k
         assert 'Shutdown' in titles and 'Reboot' in titles, (view, titles)
         if kind == 'incus':
             assert not titles & (TOOL_TITLES - INCUS_TITLES), (view, titles & TOOL_TITLES)
-            want = {'Configuration'} | ({'Clone', 'Delete'} if view == 'List View' else set())
+            want = {'Configuration', 'Migrate'} | ({'Clone', 'Delete'} if view == 'List View' else set())
             assert 'Start' in titles and want <= titles and titles & {'Console', 'Open Console'}, (view, titles)
         else:
             want = {'Configuration', 'Migrate'} | ({'Clone', 'Delete'} if view == 'List View' else set())
@@ -79,8 +79,8 @@ def test_runtime_modern_the_guest_list_offers_the_power_actions_only(open_app, k
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('button').all_inner_texts()]
     assert 'Performance' in items and 'Force Stop' in items, items
-    gone = {'Migrate', 'Cross-Cluster Migrate'}
-    assert (not gone & set(items)) if kind == 'incus' else ({'Migrate', 'Clone', 'Delete'} <= set(items)), items
+    # phase 3a (A6): Migrate of an Incus guest is its move to another member, no move to another cluster
+    assert ('Cross-Cluster Migrate' not in items and 'Migrate' in items) if kind == 'incus' else ({'Migrate', 'Clone', 'Delete'} <= set(items)), items
     assert {'Clone', 'Delete'} <= set(items), items
     page.keyboard.press('Escape')
     if kind == 'incus':
@@ -99,8 +99,8 @@ def test_runtime_modern_the_bulk_bar_of_an_incus_cluster_powers_only(open_app, k
     got = {b.get_attribute('data-bulk') for b in bar.all() if b.is_visible()}
     assert {'start', 'shutdown', 'reboot', 'stop'} <= got, got
     if kind == 'incus':
-        # LW Dec 2026 (phase 2, S8) - a snapshot of each, no tags or migration
-        assert 'snapshot' in got and not got & {'tags', 'migrate'}, got
+        # LW Dec 2026 (phase 2, S8) - a snapshot of each, no tags; phase 3a (A6) a bulk move (test_incus_migrate_ui.py)
+        assert {'snapshot', 'migrate'} <= got and 'tags' not in got, got
     else:
         assert {'snapshot', 'tags', 'migrate'} <= got, got
     assert not app.errors, app.errors
@@ -119,7 +119,8 @@ def test_runtime_modern_a_node_card_has_no_maintenance_or_guests_menu(open_app, 
     titles = _titles(page, 'body')
     assert 'Node Configuration' in titles, titles
     if kind == 'incus':
-        assert 'Enter Maintenance Mode' not in titles and page.locator('[data-node-guests]').count() == 0, titles
+        # LW Dec 2026 (phase 3a, A6) - its maintenance (test_incus_maintenance_ui.py), still no guests menu
+        assert 'Enter Maintenance Mode' in titles and page.locator('[data-node-guests]').count() == 0, titles
         assert not _refused(app), _refused(app)
     else:
         assert 'Enter Maintenance Mode' in titles and page.locator('[data-node-guests]').count() >= 1, titles
@@ -146,8 +147,8 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
     page = app.page
     _open_tree(page, 'Lab')
     menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='vm1').first)
-    # LW Dec 2026 (phase 2, S8) - and its console, settings, clone, snapshot and delete; no migration or pools
-    assert items == ['Power', 'Console', 'Settings', 'Clone', 'Snapshot', 'Add to favorites', 'Delete'], items
+    # LW Dec 2026 (phase 2, S8) - and its console, settings, clone, snapshot and delete; no pools. Phase 3a (A6): Migrate
+    assert items == ['Power', 'Console', 'Settings', 'Migrate', 'Clone', 'Snapshot', 'Add to favorites', 'Delete'], items
     menu.locator('.corp-ctx-item', has_text='Power').first.hover()
     sub = page.locator('.corp-context-menu').nth(1)
     sub.wait_for(timeout=3000)
@@ -157,14 +158,14 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
     page.mouse.click(5, 5)
 
     _menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='incus-1').first)
-    # LW Dec 2026 - phase 2: a member offers New VM and New Container (the Incus wizard)
-    assert items == ['New VM', 'New Container', 'Add to favorites', 'Refresh'], items
+    # LW Dec 2026 - phase 2: a member offers New VM and New Container (the Incus wizard); phase 3a (A6) its maintenance
+    assert items == ['New VM', 'New Container', 'Enter Maintenance Mode', 'Add to favorites', 'Refresh'], items
     page.keyboard.press('Escape')
     page.mouse.click(5, 5)
 
     _menu, items = _ctx(page, page.locator('.corp-tree-item', has_text='Lab').first)
-    for gone in ('Re-pin SSH host keys', 'Bulk Migration'):
-        assert gone not in items, (gone, items)
+    # phase 3a (A6): the bulk move of its guests is there, the host keys of the SSH tools stay Proxmox VE's
+    assert 'Re-pin SSH host keys' not in items and 'Bulk Migration' in items, items
     # the connection check is the Incus one since phase 2 (GET .../incus/check)
     assert 'Check connection' in items and 'Re-configure Cluster' in items and 'Delete Cluster' in items, items
     page.keyboard.press('Escape')
@@ -230,8 +231,9 @@ def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
     page.locator('[data-cr-tab="settings"]').first.click()
     note = page.locator('[data-incus-settings-na]')
     note.wait_for(timeout=5000)
-    assert note.inner_text().strip() == ('Balancing, its options, the update manager and SMBIOS are not available for '
-                                         'an Incus cluster in this version.')
+    # LW Dec 2026 (phase 3a, A6) - the update manager is there now (test_incus_updates_ui.py)
+    from _incus_ui3a import say3a
+    assert note.inner_text().strip() == say3a('incusSettingsNaUpd')
     body = page.locator('body').inner_text()
     assert 'Balancing Configuration' not in body and 'Auto Migrate' not in body
 
@@ -303,9 +305,10 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     tools = {'Console', 'Edit', 'SPICE Console', 'Shell', 'Migrate', 'Clone', 'Delete', 'Snapshot'}
     assert {'Shutdown', 'Reboot', 'Metrics'} <= items, items
     if kind == 'incus':
-        # LW Dec 2026 (phase 2, S8) - its console, settings, clone, snapshot and delete; no SPICE, PVE shell or migration
-        assert not items & {'SPICE Console', 'Shell', 'Migrate'}, items & tools
-        assert {'Console', 'Edit', 'Clone', 'Delete'} <= items, items
+        # LW Dec 2026 (phase 2, S8) - its console, settings, clone, snapshot and delete; no SPICE or PVE shell.
+        # Phase 3a (A6): its move to another member
+        assert not items & {'SPICE Console', 'Shell'}, items & tools
+        assert {'Console', 'Edit', 'Clone', 'Delete', 'Migrate'} <= items, items
     else:
         assert {'Console', 'Edit', 'Migrate', 'Clone', 'Delete'} <= items, items
     page.keyboard.press('Escape')
@@ -318,7 +321,9 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts() if x.strip()]
     if kind == 'incus':
-        assert items == ['Manage host'], items
+        # LW Dec 2026 (phase 3a, A6) - its maintenance, no reboot or shutdown; its update only once it is
+        # in maintenance (test_incus_maintenance_ui.py), the route refuses it otherwise
+        assert items == ['Manage host', 'Maintenance mode'], items
         assert not _refused(app), _refused(app)
     else:
         assert 'Reboot Node' in items and 'Maintenance mode' in items, items

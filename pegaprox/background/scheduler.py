@@ -395,6 +395,9 @@ _ACTION_METHODS = {'start': 'start_vm', 'stop': 'stop_vm', 'restart': 'restart_v
 # failure, while POST .../run answered that the task was executed. They are refused by name
 # rather than made to run, or tasks saved long ago would start acting after an update.
 PVE_REFUSED_ACTIONS = ('start', 'stop', 'restart', 'shutdown', 'backup')
+# MK Dec 2026 - a scheduled backup of an Incus guest expires after three days, one made by
+# hand after seven (api/vms.py INCUS_BACKUP_EXPIRY): a daily task keeps three of them
+INCUS_SCHEDULED_BACKUP_EXPIRY = 3 * 86400
 PVE_REFUSAL = ('This action is not supported for Proxmox VE scheduled tasks. Use Scheduled '
                'Actions for start, stop, shutdown and reboot, a snapshot policy, a Proxmox VE '
                'backup job or the rolling update scheduler instead.')
@@ -467,6 +470,14 @@ def execute_scheduled_task(task):
                 kw['caller'] = Caller(ADMIN, 'scheduler', cluster_id)
             result = manager.create_snapshot(target_node, int(target_id), target_type, snap_name, 'Scheduled snapshot',
                                              False, **kw)
+        elif action == 'backup' and getattr(manager, 'cluster_type', None) == 'incus':
+            # MK Dec 2026 (#542) - an admin's task (api/history.py), run as the scheduler: Incus
+            # keeps the backup with the guest, where it expires after INCUS_SCHEDULED_BACKUP_EXPIRY.
+            # No storage, the backup has none to pick
+            from pegaprox.core.incus_policy import ADMIN, Caller
+            result = manager.backup_vm(target_node, int(target_id), target_type,
+                                       caller=Caller(ADMIN, 'scheduler', cluster_id),
+                                       expires_in=INCUS_SCHEDULED_BACKUP_EXPIRY)
         elif action == 'backup':
             # XcpngManager.backup_vm takes what follows the guest type by name
             storage = task.get('backup_storage', 'local')

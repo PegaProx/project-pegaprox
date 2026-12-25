@@ -353,6 +353,12 @@ EXITS = {
     ('pegaprox/core/incus_client.py', 'probe_certificate', 'socket'): (1, 'read'),
     ('pegaprox/core/incus_client.py', 'IncusClient.open_tls_socket', 'socket'): (1, 'console'),
     ('pegaprox/core/incus_client.py', 'IncusClient._open_ws', 'ws'): (1, 'console'),
+    # MK Dec 2026 - phase 3a: the SSH side of an Incus member. The login hands out a
+    # guard_client'ed client (a factory below); the execs on it ask at each command
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_open', 'ssh-paramiko'): (1, 'guard'),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_run', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_send_reboot', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_stream', 'ssh-exec'): (1, 'client'),
     # BMC
     ('pegaprox/core/redfish.py', 'read_node_bmc_redfish._get', 'http-direct'): (1, 'read'),
     # SSH to nodes: the subprocess ladder goes through node_cmd, the paramiko one through
@@ -571,13 +577,14 @@ def test_the_inventory_counts_what_the_report_says():
     # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
     # answer at all that Site Recovery asks before it calls a site away, and the Incus client's
     # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
-    # the catalogue of the image remotes: 259 calls out of this
-    # process, 167 (function, kind) pairs in 152 functions; 45 of them guarded at the
-    # exit and 88 execs on a client from a guarded factory. No route relies on the write gate
+    # the catalogue of the image remotes, and (Incus phase 3a) the SSH login of a member with
+    # its three execs: 263 calls out of this
+    # process, 171 (function, kind) pairs in 156 functions; 46 of them guarded at the
+    # exit and 91 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 259 and len(EXITS) == 167
-    assert len({(f, q) for f, q, _k in EXITS}) == 152
-    assert by['guard'] == 45 and by['client'] == 88
+    assert sum(n for n, _v in EXITS.values()) == 263 and len(EXITS) == 171
+    assert len({(f, q) for f, q, _k in EXITS}) == 156
+    assert by['guard'] == 46 and by['client'] == 91
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
@@ -604,6 +611,8 @@ CLIENT_FACTORIES = (
     ('pegaprox/core/xcpng.py', 'XcpngManager._ssh_connect'),
     ('pegaprox/core/xhm.py', '_connect_ssh'),
     ('pegaprox/utils/ssh_security.py', 'secure_ssh_client'),
+    # MK Dec 2026 - phase 3a: the login to an Incus member
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_open'),
 )
 
 
@@ -985,6 +994,21 @@ AUTOMATIONS = {
     ('pegaprox/core/incus_events.py', 'IncusEventsMixin._start_events'): (2, 'read'),
     ('pegaprox/api/incus_console_api.py', '_pump'): (1, 'console'),
     ('pegaprox/core/incus_console.py', 'TerminalSession.__init__'): (1, 'console'),
+    # MK Dec 2026 - phase 3a: the follower of an evacuation or restore the request sent, GETs
+    # of the operation, the member and its guests only
+    ('pegaprox/core/incus_maintenance.py', 'IncusMaintenanceMixin._mnt_spawn'): (1, 'read'),
+    # MK Dec 2026 - phase 3a: the update of an Incus member (apt and its reboot over SSH), a user
+    # job; and the timer that drops its finished task from the node rows (memory only, #592)
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin.start_node_update'): (1, 'job'),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_clear_later'): (1, 'read'),
+    # the reader of the stderr of an upgrade beside its stdout: it reads the open channel only
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_stream'): (1, 'read'),
+    # MK Dec 2026 - phase 3a: a move with restart whose shutdown outlasts the request goes on
+    # as a job (ha.as_job): it waits for the stop, then moves and starts the guest
+    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_restart'): (1, 'job'),
+    # and one whose answer was lost while the guest could not be read: a job reads it again and
+    # starts it where it is (the move is never sent again)
+    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_lost'): (1, 'job'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),
@@ -1358,6 +1382,13 @@ READ_SITES = [
     # the EVPN checks of a node: ping, a TCP connect closed at once, one datagram and vtysh
     # show commands, from a request and from the watch of the verified spans (#1154)
     ('pegaprox/api/multi_sdn_checks.py', '_node_read', {'_pve_node_exec': 1}),
+    # MK Dec 2026 - phase 3a, an Incus member over SSH: its journal (journalctl), what an upgrade
+    # would install (apt-get -s), its boot id and uptime (cat) for the reboot proof, and the
+    # GET of its state through Incus that says Incus serves it again
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin.get_node_syslog', {'_ssh_exec': 1}),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin.get_node_apt_updates', {'_ssh_exec': 1}),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_boot_look', {'_ssh_exec': 1}),
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_member_serves', {'get': 1}),
 ]
 
 

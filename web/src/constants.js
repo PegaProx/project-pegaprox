@@ -57,6 +57,27 @@
             delete: ['vms.delete_vm_api'],
             // the text console, and the shell for whoever holds vm.exec on the guest
             console: ['__flask_sock.vm_terminal_websocket_proxy'],
+            // LW Dec 2026 - phase 3a: a guest moved to another member (cold, live, or stopped and started
+            // again), one or several at a time; a move between clusters stays Proxmox VE's
+            migrate: ['vms.migrate_vm_api', 'vms.migrate_check_api', 'vms.bulk_migrate_api'],
+            // a member evacuated and restored by Incus (cluster.evacuate and its restore)
+            maintenance: ['vms.set_maintenance_mode', 'vms.get_maintenance_status', 'vms.exit_maintenance_mode_api',
+                          'vms.acknowledge_maintenance_warning', 'vms.maintenance_capacity_preview_api',
+                          'vms.get_node_progress'],
+            // the apt updates of the members over SSH, one member or all of them in a rolling run
+            updates: ['vms.start_node_update', 'vms.get_update_status', 'vms.clear_update_status_api',
+                      'groups.get_node_apt_updates_api', 'groups.refresh_node_apt_api', 'settings.check_cluster_updates',
+                      'settings.get_cluster_update_status', 'settings.start_rolling_update', 'settings.cancel_rolling_update',
+                      'settings.resume_rolling_update', 'settings.clear_rolling_update_status',
+                      'settings.get_rolling_update_history', 'settings.get_rolling_update_plan',
+                      'schedules.get_update_schedule', 'schedules.set_update_schedule', 'schedules.delete_update_schedule'],
+            // the backups Incus keeps with a guest; the export and the import are an admin's
+            backups: ['vms.get_vm_backups', 'vms.create_vm_backup', 'vms.delete_vm_backup', 'incus_backups.export_backup',
+                      'incus_backups.import_backup'],
+            // the shell of a member over SSH, with the login the operator types, and the address it logs in at
+            nodeShell: ['__flask_sock.node_shell_websocket_proxy', 'nodes.get_node_ip_api'],
+            // the journal of a member over SSH
+            syslog: ['nodes.get_node_syslog_api'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served
@@ -64,6 +85,7 @@
         // and the kinds that do more with a guest or a node than read it and switch it on and off:
         // console, settings, migrate, clone, delete, snapshots, tags, maintenance, updates, reboot.
         // An Incus cluster is none of them: what it has of these is asked one by one with incusCan()
+        // (since phase 3a its moves, maintenance, updates, backups, member shell and journal too)
         const clusterHasTools = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
 
         // LW Nov 2026 (#1228) - a drag that starts in a dialog (selecting what was typed in a

@@ -442,8 +442,8 @@ def test_runtime_modern_an_incus_member_has_four_tabs_and_its_own_summary(open_a
     app = open_app(layout='modern')
     page = _node_modal(app)
     assert page.locator('[data-node-kind]').first.inner_text().strip() == 'Incus member'
-    # LW Dec 2026 (phase 2, S8) - and its storage and networks
-    assert _modal_tabs(page) == ['Summary', 'Performance', 'Storage', 'Network', 'Tasks', 'Timeline']
+    # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its shell over SSH
+    assert _modal_tabs(page) == ['Summary', 'Performance', 'Shell', 'Storage', 'Network', 'Tasks', 'Timeline']
     summary = page.locator('[data-incus-member-summary]')
     summary.wait_for(timeout=5000)
     tiles = {t: summary.locator(f'[data-incus-tile="{t}"]').inner_text() for t in ('status', 'uptime', 'cpu', 'load')}
@@ -556,8 +556,9 @@ def test_runtime_modern_an_instance_shows_what_incus_says_and_only_its_power(ope
     head = panel.inner_text()
     assert 'Virtual machine' in head and 'QEMU VM' not in head
     labels = [b.strip() for b in panel.locator('button').all_inner_texts()]
-    # LW Dec 2026 (phase 2, S8) - its console, configuration, clone and delete are there now, migration and SPICE not
-    for gone in ('SPICE', 'Migrate', 'Cross-Cluster Migrate'):
+    # LW Dec 2026 (phase 2, S8) - its console, configuration, clone and delete are there now, migration and SPICE not.
+    # Phase 3a (A6): its move to another member too (test_incus_migrate_ui.py), not one to another cluster
+    for gone in ('SPICE', 'Cross-Cluster Migrate'):
         assert not any(x == gone or x.endswith(gone) for x in labels), (gone, labels)
     for kept in ('Shutdown', 'Reboot', 'Suspend', 'Force Stop', 'Force Reset', 'Console', 'Configuration', 'Clone', 'Delete'):
         assert any(x.endswith(kept) for x in labels), (kept, labels)
@@ -653,8 +654,8 @@ def _rules_note(page):
 def test_runtime_corporate_redesigned_an_incus_member(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_node(app)
-    # LW Dec 2026 (phase 2, S8) - and its storage and networks
-    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', 'VMs']
+    # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its journal and shell over SSH
+    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', 'Syslog', 'VMs', 'Shell']
     head = page.locator('[data-cr-objhead="node"]')
     assert head.locator('[data-cr-meta="incus"]').inner_text().endswith('7.0.2')
     assert head.locator('[data-cr-meta="kind"]').inner_text().endswith('Incus member')
@@ -676,11 +677,12 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     for needle in ('7.0.2', 'database-leader, database', 'Debian GNU/Linux 13', 'Online: Fully operational', 'AMD EPYC 7302P',
                    'Tech Preview: summary, load, tasks and timeline of this member.'):
         assert needle in text, needle
-    # no node actions: only the node settings, no maintenance, reboot, update or the Proxmox VE web UI
+    # no reboot or the Proxmox VE web UI; LW Dec 2026 (phase 3a, A6) - its maintenance and its update
+    # (test_incus_maintenance_ui.py) besides the node settings
     page.locator('[data-cr-objhead="node"] button', has_text='Actions').first.click()
     menu = page.locator('.corp-dropdown').first
     menu.wait_for(timeout=3000)
-    assert [x.strip() for x in menu.locator('button').all_inner_texts()] == ['Node Settings']
+    assert [x.strip() for x in menu.locator('button').all_inner_texts()] == ['Maintenance', 'Update', 'Node Settings']
     page.keyboard.press('Escape')
     assert not [c for c in app.server.calls if c[1].endswith('/nodes/incus-1/ip')]
 
@@ -705,8 +707,8 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
 def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_guest(app, 'vm1')
-    # LW Dec 2026 (phase 2, S8) - and its snapshots
-    assert _cr_tabs(page, 'guest') == ['Summary', 'Monitor', 'Snapshots', 'Timeline']
+    # LW Dec 2026 (phase 2, S8) - and its snapshots; phase 3a (A6) its backups
+    assert _cr_tabs(page, 'guest') == ['Summary', 'Monitor', 'Snapshots', 'Backups', 'Timeline']
     head = page.locator('[data-cr-objhead]').first
     assert head.locator('[data-cr-meta="type"]').inner_text().endswith('Virtual machine')
     assert head.locator('[data-cr-meta="project"]').inner_text().endswith('default')
@@ -728,8 +730,8 @@ def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     menu = page.locator('.corp-dropdown').first
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('button').all_inner_texts()]
-    for gone in ('Migrate', 'Cross-Cluster Migrate'):
-        assert gone not in items, (gone, items)
+    # phase 3a (A6): Migrate is the move to another member, a move to another cluster stays out
+    assert 'Cross-Cluster Migrate' not in items and 'Migrate' in items, items
     assert 'Force Stop' in items and 'Force Reset' in items and 'Clone' in items and 'Delete' in items, items
     page.keyboard.press('Escape')
     assert not [c for c in app.server.calls if c[1].startswith('/api/clusters/') and c[1].endswith('/lock') or c[1].endswith('/screenshot')
@@ -780,12 +782,12 @@ def test_runtime_corporate_redesigned_pages_that_incus_has_none_of(open_app):
     page = app.page
     page.locator('.corp-tree-item', has_text='Lab').first.click()
 
-    # Updates: nothing read, the page says why
+    # Updates: LW Dec 2026 (phase 3a, A6) - the update manager of the members (test_incus_updates_ui.py); this fake
+    # of phase 1 serves none of its routes, so the page is only opened here
     page.locator('[data-cr-tab="updates"]').click()
     upd = page.locator('[data-cr-updates]')
     upd.wait_for(timeout=8000)
-    assert upd.get_attribute('data-cr-upd-state') == 'unsupported' and upd.get_attribute('data-cr-upd-kind') == 'incus'
-    assert 'PegaProx does not run updates on Incus members in this version.' in upd.inner_text()
+    assert upd.get_attribute('data-cr-upd-state') == 'incus' and upd.get_attribute('data-cr-upd-kind') == 'incus'
 
     # Reports > Insights: no forecast or right-sizing panel, the lists from the guest list stay
     page.locator('[data-cr-tab="reports"]').click()
@@ -810,8 +812,8 @@ def test_runtime_corporate_redesigned_pages_that_incus_has_none_of(open_app):
     assert hd.locator('[data-cr-hd-check-btn]').is_disabled()
 
     page.wait_for_timeout(500)
-    # none of the three asks its routes (the tabs around them read the dashboard's own lists, dashboard.js)
-    for part in ('/updates', '/insights/right-sizing', '/hardening'):
+    # none of the two asks its routes (the tabs around them read the dashboard's own lists, dashboard.js)
+    for part in ('/insights/right-sizing', '/hardening'):
         assert not [c for c in app.server.calls if c[1].startswith('/api/clusters/i1') and part in c[1]], (part, app.server.calls)
     # the scripts list of the Automation tab logs its refusal (dashboard.js), not a view of this test
     errors = [e for e in app.errors if '[Scripts] Failed to load' not in e]

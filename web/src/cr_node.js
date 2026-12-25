@@ -2309,6 +2309,38 @@
             );
         }
 
+        // LW Dec 2026 - the journal of an Incus member in the redesign (#542, phase 3a): the lines of
+        // IncusMemberSyslog's read (node_modals.js), a read that failed with its reason and a retry and no lines
+        function CrNodeIncusSyslog({ clusterId, node }) {
+            const { t } = useTranslation();
+            const read = useIncusMemberRead(clusterId, node, `syslog?limit=${INCUS_SYSLOG_LINES}`);
+            const lines = Array.isArray(read.rows) ? read.rows.map(incusSyslogLine) : null;
+            return (
+                <div className="cr-nc-page" data-incus-member-syslog={node} data-incus-read-state={read.state}>
+                    <div className="cr-nn">
+                        <div className="cr-nn-bar">
+                            <h3 className="cr-nn-title">{t('syslog')}</h3>
+                            <CrNcUpdating on={read.state === 'loading' && Array.isArray(read.rows)} />
+                            <div className="cr-nn-acts">
+                                <CrButton icon={<Icons.RotateCw />} onClick={read.reload} disabled={read.state === 'loading' && !read.rows}>{t('refresh')}</CrButton>
+                            </div>
+                        </div>
+                        {read.state === 'error' && (
+                            <div className="cr-callout cr-callout-warning" role="status" data-incus-read-error="">
+                                <Icons.AlertTriangle className="w-4 h-4" />
+                                <div><p>{t('incusSyslogReadFailed')}: {read.error}</p></div>
+                                <button type="button" className="cr-btn cr-btn-xs" onClick={read.reload}>{t('retry')}</button>
+                            </div>
+                        )}
+                        {lines === null ? (read.state === 'loading' && <p className="cr-muted">{t('loading')}</p>)
+                            : lines.length === 0 ? <p className="cr-muted" data-incus-syslog-empty="">{t('incusSyslogEmpty')}</p>
+                            : <pre className="cr-hd-pre" style={{ maxHeight: '480px' }} data-incus-syslog-lines={lines.length}>{lines.join('\n')}</pre>}
+                    </div>
+                    <p className="cr-muted">{t('incusSyslogNote')}</p>
+                </div>
+            );
+        }
+
         // --- the tasks sub tab ------------------------------------------------------------------
 
         // the open task: its log (the task center's reader), and while it runs its status every 2 s,
