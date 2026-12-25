@@ -17,6 +17,13 @@ probe and a host key for that address and the node's SSH port is already pinned 
 `config/.ssh_known_hosts` from an earlier connection. Otherwise the name gives no address,
 and a node endpoint with a `host` (below) is the way to name one.
 
+The `ssh` and `scp` commands PegaProx starts on its own host (the HA checks and the SSH
+fence, the node reads, the fallback of node commands, the ESXi commands and copies of a
+migration that run here) read that file too. Where it pins a key for the host and port a
+command dials, the command runs with `StrictHostKeyChecking=yes` and takes no new key there;
+an unknown host is still trusted on first use (`accept-new`), except in strict mode
+(`PEGAPROX_SSH_STRICT_HOST_KEYS=1`) and on a standby.
+
 **Node endpoints** name what deviates, per node.
 
 ## Setting them
