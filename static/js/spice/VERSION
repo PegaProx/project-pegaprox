@@ -1,0 +1,5 @@
+spice-html5 85262d0a4f9c0d9996575e0afa57d680fcf5bd6f (2026-11-03, spice-html5-0.3.0-57-g85262d0)
+origin: https://gitlab.freedesktop.org/spice/spice-html5.git
+copied: src/ (thirdparty included), COPYING, COPYING.LESSER, unchanged
+license: LGPL-3.0-or-later (COPYING.LESSER, with the GPL-3.0 text in COPYING);
+         src/thirdparty/{jsbn,prng4,rng,rsa}.js MIT-style (Tom Wu), src/thirdparty/sha1.js BSD (Paul Johnston)
