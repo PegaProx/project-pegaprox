@@ -59,7 +59,8 @@
             const names = crUpdNodeNames(metrics);
             const out = { kind, state: 'loading', entry: null, rows: [], pbs: [], total: null, withUpdates: null, upToDate: null,
                           failed: [], missing: [], kernel: null, security: null, checkedAt: null, stale: false, rolling: null };
-            // LW Dec 2026 - an Incus member is not updated from PegaProx in phase 1 (#542)
+            // LW Dec 2026 - an Incus member is not updated from PegaProx in phase 1 (#542); since phase 3a the page of an
+            // Incus cluster mounts the classic section instead (CrUpdates), the overview leaves Incus clusters out
             if (kind === 'esxi' || kind === 'incus') out.state = 'unsupported';
             else if (!ov) out.state = 'loading';
             else if (ov.state === 'forbidden') out.state = 'forbidden';
@@ -1608,7 +1609,7 @@
 
         // --- the page ----------------------------------------------------------------------------------
 
-        function CrUpdates({ cluster, metrics, nav, authFetch, cve }) {
+        function CrUpdates({ cluster, metrics, nav, authFetch, cve, addToast }) {
             const { t } = useTranslation();
             const { haReadOnly, user } = useAuth();
             const { holds, can } = crVmCan();
@@ -2003,6 +2004,17 @@
             const pickTab = (id) => setTab({ 'upd-nodes': 'nodes', 'upd-history': 'history', 'upd-guests': 'guests' }[id] || 'nodes');
             const goHistory = () => { pickTab('upd-history'); setTimeout(() => { const el = document.querySelector('[data-cr-tab="upd-history"]'); if (el) el.focus(); }, 0); };
 
+            // LW Dec 2026 - phase 3a: the members of an Incus cluster are updated over SSH (#542). The overview this page
+            // is drawn from (/updates-overview) leaves Incus clusters out, so the classic section reads its own check,
+            // runs and schedule here, in the frame of the page
+            if (kind === 'incus' && incusCan(c, 'updates')) {
+                return (
+                    <div className="cr-dash cr-upd" data-cr-updates="" data-cr-upd-state="incus" data-cr-upd-kind={kind}>
+                        <CrPageHeader icon={<Icons.Download />} title={t('updateManager')} sub={clusterLabel(c)} />
+                        <UpdateManagerSection key={cid} clusterId={cid} clusterName={clusterLabel(c)} addToast={addToast || (() => {})} kind="incus" />
+                    </div>
+                );
+            }
             if (kind === 'esxi' || kind === 'incus') {
                 return (
                     <div className="cr-dash cr-upd" data-cr-updates="" data-cr-upd-state="unsupported" data-cr-upd-kind={kind}>

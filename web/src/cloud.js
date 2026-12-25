@@ -1222,9 +1222,14 @@
                                 const memP = Math.round(Number(m.mem_percent) || 0);
                                 const diskP = Math.round(Number(m.disk_percent) || 0);
                                 const maint = m.maintenance_mode;
-                                // a standby keeps Manage host only (#625)
+                                // a standby keeps Manage host only (#625). LW Dec 2026 - phase 3a (A6): an Incus host
+                                // has maintenance and its update without reboot and shutdown (#542)
                                 const nodeActions = !isAdmin ? [] : !act.has('nodeAction') ? [
                                     { label: t('cloud.manageHost') || 'Manage host', icon: 'Cog', onClick: () => act.configNode(name) },
+                                    ...(act.has('maintenanceToggle') ? [{ divider: true }, maint
+                                        ? { label: t('disableMaintenance') || 'Disable maintenance', icon: 'Wrench', onClick: () => act.maintenanceToggle(name, false) }
+                                        : { label: t('startingMaintenanceMode') || 'Maintenance mode', icon: 'Wrench', onClick: () => act.maintenanceToggle(name, true) }] : []),
+                                    ...(act.has('startUpdate') ? [{ label: t('cloud.update') || 'Update (apt)', icon: 'Download', onClick: () => act.startUpdate(name, false) }] : []),
                                 ] : [
                                     { label: t('cloud.manageHost') || 'Manage host', icon: 'Cog', onClick: () => act.configNode(name) },
                                     { divider: true },
@@ -2791,7 +2796,9 @@
             // LW Dec 2026 - an Incus cluster keeps the storage and network pages as far as the gate serves them (#542)
             const incusHere = clusterKind(selectedCluster) === 'incus';
             const incusPages = incusHere ? [...(incusCan(selectedCluster, 'storage') ? ['datastores', 'storage'] : []),
-                                            ...(incusCan(selectedCluster, 'networks') ? ['networks'] : [])] : [];
+                                            ...(incusCan(selectedCluster, 'networks') ? ['networks'] : []),
+                                            // LW Dec 2026 - phase 3a (A6): the update manager of its members (#542)
+                                            ...(incusCan(selectedCluster, 'updates') ? ['updates'] : [])] : [];
             const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)) : null;
             let body;
             if (hiddenPages && hiddenPages.includes(section)) {
@@ -2944,7 +2951,7 @@
                             : <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
                         break;
                     case 'updates':
-                        body = <div className="cloud-mounted"><UpdateManagerSection clusterId={cid} clusterName={selectedCluster && (selectedCluster.display_name || selectedCluster.name)} addToast={addToast} /></div>;
+                        body = <div className="cloud-mounted"><UpdateManagerSection clusterId={cid} clusterName={selectedCluster && (selectedCluster.display_name || selectedCluster.name)} addToast={addToast} kind={clusterKind(selectedCluster)} /></div>;
                         break;
                     case 'plugins':
                         body = <CloudPlugins clusterId={cid} t={T} />;

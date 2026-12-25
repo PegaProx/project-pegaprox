@@ -3352,6 +3352,10 @@
             const [read, setRead] = useState({ state: 'loading', rows: [], why: '' });
             const [creating, setCreating] = useState(false);
             const [removing, setRemoving] = useState(null);
+            // LW Dec 2026 - phase 3a: a backup file brought in as a new guest is the cluster's, not a guest's: here too,
+            // for a cluster with no guest yet (IncusBackupImportDialog, vm_modals.js, an admin's)
+            const [importing, setImporting] = useState(false);
+            const canImport = incusCan(incus, 'backups') && !!isAdmin && !haReadOnly;
             const tok = useRef(0);
             const load = () => {
                 const my = ++tok.current;
@@ -3383,6 +3387,7 @@
             const actions = (
                 <>
                     <button type="button" className={sk.btn} onClick={load} data-incus-pools-refresh="">{t('refresh')}</button>
+                    {canImport && <button type="button" className={sk.btn} onClick={() => setImporting(true)} data-incus-backup-import-open="">{t('incusBackupImport')}</button>}
                     {canMake && <button type="button" className={sk.primary} onClick={() => setCreating(true)} data-incus-pool-new="">{t('incusPoolCreate')}</button>}
                 </>
             );
@@ -3436,6 +3441,7 @@
                     )}
                     {sk.cr && (read.state === 'unread' || read.state === 'error') && <div className="cr-panel-header"><h3 className="cr-panel-title">{t('incusPoolsTitle')}</h3><div className="cr-panel-actions">{actions}</div></div>}
                     {list}
+                    {importing && <IncusBackupImportDialog clusterId={clusterId} addToast={addToast} onClose={() => setImporting(false)} />}
                     {creating && <IncusPoolCreateDialog clusterId={clusterId} onClose={() => setCreating(false)}
                         onCreated={() => { if (addToast) addToast(t('incusPoolCreated')); load(); }} />}
                     {removing && <IncusConfirm id="pool" title={incusT(t, 'incusPoolDeleteTitle', { name: removing.name })} text={t('incusPoolDeleteText')}

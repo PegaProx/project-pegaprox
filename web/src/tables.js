@@ -93,12 +93,17 @@
         }
 
         // Node Card Component
-        function NodeCard({ name, metrics, index, clusterId, nodeUiSuffix, nodeEndpoint, onMaintenanceToggle, onStartUpdate, onOpenNodeConfig, onNodeAction, onRemoveNode, onMoveNode, isFavorite, onToggleFavorite, guestActions, onGuestsAction, nodeTools }) {
+        function NodeCard({ name, metrics, index, clusterId, nodeUiSuffix, nodeEndpoint, onMaintenanceToggle, onStartUpdate, onOpenNodeConfig, onNodeAction, onRemoveNode, onMoveNode, isFavorite, onToggleFavorite, guestActions, onGuestsAction, nodeTools, kind }) {
             const { t } = useTranslation();
             // #625 v2: a standby shows maintenance and update state, it does not change them
             const { getAuthHeaders, haReadOnly } = useAuth();
-            // LW Dec 2026 - and an Incus member has no maintenance, update, reboot or guests menu yet (#542)
+            // LW Dec 2026 - and an Incus member has no maintenance, update, reboot or guests menu yet (#542).
+            // Phase 3a: its maintenance (evacuate, restore) and its updates where the gate serves them
             const actsOnNode = !haReadOnly && nodeTools !== false;
+            const incusNode = kind === 'incus';
+            const nodeOffers = (what) => nodeTools !== false || (incusNode && incusCan({ cluster_type: 'incus' }, what));
+            const maintActs = !haReadOnly && nodeOffers('maintenance');
+            const updActs = !haReadOnly && nodeOffers('updates');
             // NS: 20 data points = last ~40s of sparkline at 2s polling interval
             const historyRef = useRef({
                 cpu: Array(20).fill(0),
@@ -297,7 +302,7 @@
                                              updateTask.status}
                                         </span>
                                         {/* Dismiss button for completed/failed */}
-                                        {actsOnNode && (updateTask.status === 'completed' || updateTask.status === 'failed') && (
+                                        {updActs && (updateTask.status === 'completed' || updateTask.status === 'failed') && (
                                             <button
                                                 onClick={async (e) => {
                                                     e.stopPropagation();
@@ -341,7 +346,7 @@
                                         <div className="text-xs text-red-400">
                                             ❌ {t('error')}: {updateTask.error}
                                         </div>
-                                        {actsOnNode && (
+                                        {updActs && maintActs && (
                                         <button
                                             onClick={async () => {
                                                 // First clear the update status
@@ -409,6 +414,13 @@
                                                 {t('migrating')}: <span className="text-white font-mono">{maintenanceTask.current_vm.name}</span>
                                             </div>
                                         )}
+                                        {/* LW Dec 2026 - what Incus says of its evacuation, a plain line, and the note of the task (#542) */}
+                                        {incusNode && maintenanceTask.current_vm && typeof maintenanceTask.current_vm.progress === 'string' && maintenanceTask.current_vm.progress && (
+                                            <div className="text-xs text-gray-400" data-incus-evac-progress="">{maintenanceTask.current_vm.progress}</div>
+                                        )}
+                                        {incusNode && typeof maintenanceTask.note === 'string' && maintenanceTask.note && (
+                                            <div className="text-xs text-gray-400" data-incus-evac-note="">{maintenanceTask.note}</div>
+                                        )}
                                     </>
                                 )}
                                 
@@ -448,7 +460,7 @@
                                         )}
                                         
                                         {/* Proceed or Exit buttons */}
-                                        {actsOnNode && (
+                                        {maintActs && (
                                         <div className="flex gap-2">
                                             <button
                                                 onClick={async () => {
@@ -480,23 +492,28 @@
                                 )}
                                 
                                 {/* After acknowledging completed_with_errors OR normal completed - show full menu */}
-                                {actsOnNode && (maintenanceTask?.status === 'completed' || (maintenanceTask?.status === 'completed_with_errors' && metrics.maintenance_acknowledged)) && (
+                                {maintActs && (maintenanceTask?.status === 'completed' || (maintenanceTask?.status === 'completed_with_errors' && metrics.maintenance_acknowledged)) && (
                                     <div className="space-y-2 mt-2">
                                         {/* Show warning reminder if there were errors */}
                                         {maintenanceTask?.status === 'completed_with_errors' && maintenanceTask?.failed_vms?.length > 0 && (
                                             <div className="p-2 bg-orange-500/10 border border-orange-500/20 rounded-lg text-xs text-orange-400 flex items-center gap-2">
                                                 <Icons.AlertTriangle className="w-3 h-3" />
-                                                {maintenanceTask.failed_vms.length} {t('vmsWillBeStopped') || 'VM(s) will be stopped during reboot'}
+                                                {/* LW Dec 2026 - on an Incus member these were stopped in place, the restore starts them */}
+                                                {incusNode ? t('incusVmsStayStopped').replace('{n}', maintenanceTask.failed_vms.length)
+                                                    : <>{maintenanceTask.failed_vms.length} {t('vmsWillBeStopped') || 'VM(s) will be stopped during reboot'}</>}
                                             </div>
                                         )}
                                         <div className="flex gap-2">
+                                            {updActs && (
                                             <button
                                                 onClick={() => setShowUpdateConfirm(true)}
                                                 className="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 bg-blue-500/20 hover:bg-blue-500/30 border border-blue-500/30 rounded-lg text-blue-400 text-xs font-medium transition-colors"
+                                                data-node-update={name}
                                             >
                                                 <Icons.Download />
                                                 {t('updateAndReboot')}
                                             </button>
+                                            )}
                                             <button
                                                 onClick={() => onMaintenanceToggle(name, false)}
                                                 className="flex-1 px-3 py-1.5 bg-green-500/20 hover:bg-green-500/30 border border-green-500/30 rounded-lg text-green-400 text-xs font-medium transition-colors"
@@ -504,6 +521,7 @@
                                                 {t('exitMaintenance')}
                                             </button>
                                         </div>
+                                        {actsOnNode && (<>
                                         <div className="flex gap-2">
                                             <button
                                                 onClick={() => setShowRebootConfirm(true)}
@@ -540,6 +558,7 @@
                                                 {t('removeNodeFromCluster') || 'Remove'}
                                             </button>
                                         </div>
+                                        </>)}
                                     </div>
                                 )}
                                 
@@ -620,7 +639,7 @@
                                     )}
                                 </div>
                             )}
-                            {actsOnNode && !isInMaintenance && !isUpdating && (
+                            {maintActs && !isInMaintenance && !isUpdating && (
                                 <button
                                     onClick={() => { setMaintOptions({}); setShowMaintenanceConfirm(true); }}
                                     className="p-2 rounded-lg bg-proxmox-dark hover:bg-yellow-500/20 text-gray-400 hover:text-yellow-400 transition-all"
@@ -797,7 +816,7 @@
 
                     {/* Maintenance: the what-if of the evacuation, then the options (NS Oct 2026) */}
                     {showMaintenanceConfirm && (
-                        <MaintenanceDialog clusterId={clusterId} node={name} options={maintOptions} onOptions={setMaintOptions}
+                        <MaintenanceDialog clusterId={clusterId} node={name} options={maintOptions} onOptions={setMaintOptions} incus={incusNode}
                             onCancel={() => setShowMaintenanceConfirm(false)}
                             onConfirm={() => { setShowMaintenanceConfirm(false); onMaintenanceToggle(name, true, maintOptions); }} />
                     )}
@@ -998,11 +1017,16 @@
 
         // LW: Feb 2026 - compact node row for corporate overview
         // NS: Mar 2026 - added sparkline history + detail cards
-        function NodeCompactRow({ name, metrics, clusterId, nodeUiSuffix, nodeEndpoint, onOpenNodeConfig, onMaintenanceToggle, onStartUpdate, onNodeAction, onRemoveNode, onMoveNode, nodeTools }) {
+        function NodeCompactRow({ name, metrics, clusterId, nodeUiSuffix, nodeEndpoint, onOpenNodeConfig, onMaintenanceToggle, onStartUpdate, onNodeAction, onRemoveNode, onMoveNode, nodeTools, kind }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly } = useAuth();  // #625: read-only on a standby
-            // LW Dec 2026 - and an Incus member has no maintenance, update, reboot or guests menu yet (#542)
+            // LW Dec 2026 - and an Incus member has no maintenance, update, reboot or guests menu yet (#542).
+            // Phase 3a: its maintenance and its updates where the gate serves them, as on the node card
             const actsOnNode = !haReadOnly && nodeTools !== false;
+            const incusNode = kind === 'incus';
+            const nodeOffers = (what) => nodeTools !== false || (incusNode && incusCan({ cluster_type: 'incus' }, what));
+            const maintActs = !haReadOnly && nodeOffers('maintenance');
+            const updActs = !haReadOnly && nodeOffers('updates');
             const [expanded, setExpanded] = useState(false);
             const [showMaintenanceConfirm, setShowMaintenanceConfirm] = useState(false);
             const [maintOptions, setMaintOptions] = useState({});  // #763, #954
@@ -1126,7 +1150,7 @@
                                                 t('updateRunning')
                                             }: {updateTask.phase || '...'}</span>
                                         </div>
-                                        {actsOnNode && (updateTask.status === 'completed' || updateTask.status === 'failed') && (
+                                        {updActs && (updateTask.status === 'completed' || updateTask.status === 'failed') && (
                                             <button onClick={(e) => { e.stopPropagation();
                                                 fetch(`${API_URL}/clusters/${clusterId}/nodes/${name}/update`, { method: 'DELETE', credentials: 'include', headers: getAuthHeaders() }).catch(() => {});
                                             }} className="text-[10px] px-1.5 py-0.5 hover:text-white" style={{color: '#728b9a'}}>✕</button>
@@ -1175,7 +1199,7 @@
                                         </div>
                                     )}
                                     {/* NS: force/exit buttons - only when NOT yet acknowledged */}
-                                    {actsOnNode && !metrics.maintenance_acknowledged && (maintenanceTask.status === 'completed_with_errors' || (maintenanceTask.failed_vms && maintenanceTask.failed_vms.length > 0)) && (
+                                    {maintActs && !metrics.maintenance_acknowledged && (maintenanceTask.status === 'completed_with_errors' || (maintenanceTask.failed_vms && maintenanceTask.failed_vms.length > 0)) && (
                                         <div className="mt-1.5 flex items-center gap-2">
                                             {/* LW Nov 2026 - only once the evacuation is over, before that the acknowledgement unlocked nothing (#1394) */}
                                             {maintenanceTask.status === 'completed_with_errors' && (
@@ -1197,7 +1221,9 @@
                                     {metrics.maintenance_acknowledged && maintenanceTask.failed_vms && maintenanceTask.failed_vms.length > 0 && (
                                         <div className="mt-1.5 text-[11px]" style={{color: '#efc006'}}>
                                             <Icons.AlertTriangle className="w-2.5 h-2.5 inline mr-1" />
-                                            {maintenanceTask.failed_vms.length} {t('vmsWillBeStopped') || 'VM(s) will be stopped during reboot'}
+                                            {/* LW Dec 2026 - on an Incus member these were stopped in place, the restore starts them */}
+                                            {incusNode ? t('incusVmsStayStopped').replace('{n}', maintenanceTask.failed_vms.length)
+                                                : <>{maintenanceTask.failed_vms.length} {t('vmsWillBeStopped') || 'VM(s) will be stopped during reboot'}</>}
                                         </div>
                                     )}
                                 </div>
@@ -1237,9 +1263,9 @@
                                 <Icons.ExternalLink className="w-3 h-3" style={{color: '#49afd9'}} /> {t('openInProxmox') || 'Open in Proxmox'}
                             </button>
                         )}
-                        {actsOnNode && (<>
+                        {maintActs && (<>
                         {!isInMaintenance ? (
-                            <button onClick={() => { setMaintOptions({}); setShowMaintenanceConfirm(true); }}>
+                            <button onClick={() => { setMaintOptions({}); setShowMaintenanceConfirm(true); }} data-node-maint-enter={name}>
                                 <Icons.Wrench className="w-3 h-3" style={{color: '#efc006'}} /> {t('enterMaintenance') || t('maintenance')}
                                     </button>
                                 ) : (
@@ -1247,12 +1273,12 @@
                                         <button onClick={() => onMaintenanceToggle && onMaintenanceToggle(name, false)}>
                                             <Icons.X className="w-3 h-3" style={{color: '#60b515'}} /> {t('exitMaintenance')}
                                         </button>
-                                        {canUpdate && (
-                                            <button onClick={() => setShowUpdateConfirm(true)}>
+                                        {canUpdate && updActs && (
+                                            <button onClick={() => setShowUpdateConfirm(true)} data-node-update={name}>
                                                 <Icons.Download className="w-3 h-3" style={{color: '#49afd9'}} /> {t('startUpdate')}
                                             </button>
                                         )}
-                                        {maintenanceTask?.status && (['completed', 'completed_with_errors'].includes(maintenanceTask.status) || metrics?.maintenance_acknowledged) && (
+                                        {actsOnNode && maintenanceTask?.status && (['completed', 'completed_with_errors'].includes(maintenanceTask.status) || metrics?.maintenance_acknowledged) && (
                                             <>
                                                 {onRemoveNode && <button onClick={() => onRemoveNode(name)}><Icons.Trash className="w-3 h-3" style={{color: '#f54f47'}} /> {t('removeNodeFromCluster')}</button>}
                                                 {onMoveNode && <button onClick={() => onMoveNode(name)}><Icons.ArrowRight className="w-3 h-3" /> {t('moveNodeToCluster')}</button>}
@@ -1260,6 +1286,7 @@
                                         )}
                                     </>
                                 )}
+                                {actsOnNode && (<>
                                 <button onClick={() => setShowRebootConfirm(true)}>
                                     <Icons.RotateCw className="w-3 h-3" style={{color: '#efc006'}} /> {t('reboot')}
                                 </button>
@@ -1267,13 +1294,14 @@
                                     <Icons.Power className="w-3 h-3" style={{color: '#f54f47'}} /> {t('shutdown')}
                                 </button>
                                 </>)}
+                                </>)}
                             </div>
                         </div>
                     )}
 
                     {/* Confirmation Modals */}
                     {showMaintenanceConfirm && (
-                        <MaintenanceDialog clusterId={clusterId} node={name} options={maintOptions} onOptions={setMaintOptions}
+                        <MaintenanceDialog clusterId={clusterId} node={name} options={maintOptions} onOptions={setMaintOptions} incus={incusNode}
                             onCancel={() => setShowMaintenanceConfirm(false)}
                             onConfirm={() => { onMaintenanceToggle && onMaintenanceToggle(name, true, maintOptions); setShowMaintenanceConfirm(false); }} />
                     )}
@@ -1653,9 +1681,11 @@
             const tools = !tableCluster || clusterHasTools(tableCluster);
             const toolActs = acts && tools;
             // LW Dec 2026 - phase 2: an Incus guest has its console, settings, snapshot, clone and delete where
-            // the gate lets them through (incusCan); tags, migration and the Proxmox links stay out
+            // the gate lets them through (incusCan); tags, migration and the Proxmox links stay out.
+            // Phase 3a: and its move to another member (migrateActs); a move between clusters stays out
             const incusHere = !tools && clusterKind(tableCluster) === 'incus';
             const offers = (what) => tools || (incusHere && incusCan(tableCluster, what));
+            const migrateActs = acts && offers('migrate');
             const { isCorporate } = useLayout(); // LW: Feb 2026 - corporate defaults to table view
             // NS Mar 2026 - per-VM sparkline history for table view
             const vmHistRef = useRef({});
@@ -2313,7 +2343,7 @@
                                             {b.label}
                                         </button>
                                     ))}
-                                    {tools && (
+                                    {offers('migrate') && (
                                     <button onClick={() => setShowBulkMigrate(true)} data-bulk="migrate"
                                         className="corp-toolbar-filter" style={{color: '#49afd9'}}>
                                         {t('migrate')}
@@ -2444,7 +2474,7 @@
                                     {b.label}
                                 </button>
                             ))}
-                            {tools && (
+                            {offers('migrate') && (
                             <button
                                 onClick={() => setShowBulkMigrate(true)}
                                 data-bulk="migrate"
@@ -2699,7 +2729,7 @@
                                                     <Icons.Cog />
                                                 </button>
                                                 )}
-                                                {toolActs && (
+                                                {migrateActs && (
                                                 <button
                                                     onClick={() => setShowMigrateModal(resource)}
                                                     className="p-1.5 rounded-lg hover:bg-cyan-500/20 text-gray-400 hover:text-cyan-400 transition-all"
@@ -2727,7 +2757,7 @@
                                                     <>
                                                         <div className="fixed inset-0 z-40" onClick={() => setOpenDropdown(null)} />
                                                         <div className="absolute right-0 bottom-full mb-1 w-48 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl z-50 py-1 animate-fade-in">
-                                                            {toolActs && (<>
+                                                            {migrateActs && (
                                                             <button
                                                                 onClick={() => { setShowMigrateModal(resource); setOpenDropdown(null); }}
                                                                 className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-proxmox-hover flex items-center gap-2"
@@ -2735,6 +2765,8 @@
                                                                 <Icons.ArrowRight className="w-4 h-4" />
                                                                 {t('migrate')}
                                                             </button>
+                                                            )}
+                                                            {toolActs && (<>
                                                             {(migrateTargets || clusters || []).length > 1 && (
                                                                 <button
                                                                     onClick={() => { setShowCrossClusterMigrate(resource); setOpenDropdown(null); }}
@@ -3076,10 +3108,8 @@
                                                                     <Icons.Star className={`w-3.5 h-3.5 ${isFav(resource) ? 'fill-yellow-400 text-yellow-400' : ''}`} />
                                                                 </button>
                                                             )}
-                                                            {toolActs && (
-                                                            <button onClick={() => setShowMigrateModal(resource)} className="corp-action-btn" title={t('migrate')}><Icons.ArrowRight className="w-3.5 h-3.5" /></button>
-                                                            )}
-                                                            {/* LW Dec 2026 - clone and delete where the cluster offers them, an Incus one too; migrate stays a tool */}
+                                                            {migrateActs && <button onClick={() => setShowMigrateModal(resource)} className="corp-action-btn" title={t('migrate')}><Icons.ArrowRight className="w-3.5 h-3.5" /></button>}
+                                                            {/* LW Dec 2026 - clone and delete where the cluster offers them, an Incus one too */}
                                                             {acts && offers('clone') && (
                                                             <button onClick={() => setShowCloneModal(resource)} className="corp-action-btn" title={t('clone')}><Icons.Copy className="w-3.5 h-3.5" /></button>
                                                             )}
@@ -3136,7 +3166,7 @@
                                                             <Icons.BarChart />
                                                         </button>
                                                         {acts && (<>
-                                                        {tools && (<>
+                                                        {offers('migrate') && (
                                                         <button
                                                             onClick={() => setShowMigrateModal(resource)}
                                                             className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-cyan-500/20 text-gray-400 hover:text-cyan-400 transition-all"
@@ -3144,6 +3174,8 @@
                                                         >
                                                             <Icons.ArrowRight />
                                                         </button>
+                                                        )}
+                                                        {tools && (<>
                                                         {(migrateTargets || clusters || []).length > 1 && (
                                                             <button
                                                                 onClick={() => setShowCrossClusterMigrate(resource)}
@@ -3482,8 +3514,16 @@
                         />
                     ))}
 
-                    {/* Single VM Migrate Modal */}
-                    {showMigrateModal && (
+                    {/* Single VM Migrate Modal (an Incus guest moves to another member, LW Dec 2026) */}
+                    {showMigrateModal && (incusHere ? (
+                        <IncusMigrateModal
+                            vm={showMigrateModal}
+                            nodes={nodes}
+                            clusterId={clusterId}
+                            onMigrate={onMigrate}
+                            onClose={() => setShowMigrateModal(null)}
+                        />
+                    ) : (
                         <MigrateModal
                             vm={showMigrateModal}
                             nodes={nodes}
@@ -3491,7 +3531,7 @@
                             onMigrate={onMigrate}
                             onClose={() => setShowMigrateModal(null)}
                         />
-                    )}
+                    ))}
 
                     {/* Bulk Migrate Modal */}
                     {showBulkMigrate && (
@@ -3499,6 +3539,7 @@
                             vms={selectedVms}
                             nodes={nodes}
                             clusterId={clusterId}
+                            incus={incusHere}
                             onMigrate={onBulkMigrate}
                             onClose={() => {
                                 setShowBulkMigrate(false);
@@ -3833,7 +3874,8 @@
                 {migrate && onBulkMigrate && (
                     <BulkMigrateModal vms={migrate.vms} nodes={migrate.nodes} clusterId={migrate.clusterId}
                         onMigrate={async (args) => { const r = await onBulkMigrate(args); if (r && r.ok) later(3000); return r; }}
-                        onClose={() => setMigrate(null)} />
+                        onClose={() => setMigrate(null)}
+                        incus={clusterKind((clusters || []).find(c => c && c.id === migrate.clusterId)) === 'incus'} />
                 )}
             </>);
             const pickBox = (g) => (

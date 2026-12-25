@@ -1228,7 +1228,8 @@
 
         // LW Dec 2026 - the summary of an Incus instance (#542): usage from the guest list, what Incus and the guest
         // say of it and the last hour of its metrics. None of the health lines of a PVE guest: lock, QEMU agent, HA,
-        // backups and the migration check are Proxmox VE's, or not there for Incus in phase 1
+        // backups and the migration check are Proxmox VE's. Since phase 3a an Incus guest has its backups in a tab
+        // of its own (IncusBackupsPanel) and its move check in the migrate dialog (IncusMigrateModal)
         function CrVmIncusSummary(p) {
             const { t } = useTranslation();
             const { vm, isQemu, isRunning } = p;

@@ -2262,7 +2262,10 @@
         // would do, next to the evacuation options. The server action is never held back by
         // the check: a refused or failed what-if falls back to the old capacity pre-check, and
         // only a blocked verdict asks for a tick first.
-        function MaintenanceDialog({ clusterId, node, options, onOptions, onCancel, onConfirm }) {
+        // LW Dec 2026 - incus: a member of an Incus cluster (#542, phase 3a). Incus evacuates it itself (the member
+        // state API), so there is no what-if to run: the capacity preview of the member, the evacuation mode
+        // (IncusEvacOptions) and what Incus does with a guest that has backups
+        function MaintenanceDialog({ clusterId, node, options, onOptions, onCancel, onConfirm, incus = false }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const { isCorporate } = useLayout();
@@ -2273,21 +2276,27 @@
                 let gone = false;
                 const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}`;
                 (async () => {
-                    try {
-                        const r = await fetch(`${base}/whatif`, {
-                            method: 'POST', credentials: 'include',
-                            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-                            body: JSON.stringify({ type: 'maintenance', nodes: [node] }),
-                        });
-                        const d = r.ok ? await r.json() : null;
-                        if (d && d.verdict && d.verdict.level) { if (!gone) setCheck({ state: 'ok', report: d }); return; }
-                    } catch (_) { /* the old pre-check below */ }
+                    if (!incus) {
+                        try {
+                            const r = await fetch(`${base}/whatif`, {
+                                method: 'POST', credentials: 'include',
+                                headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+                                body: JSON.stringify({ type: 'maintenance', nodes: [node] }),
+                            });
+                            const d = r.ok ? await r.json() : null;
+                            if (d && d.verdict && d.verdict.level) { if (!gone) setCheck({ state: 'ok', report: d }); return; }
+                        } catch (_) { /* the old pre-check below */ }
+                    }
                     let text = '';
                     try {
                         const pv = await fetch(`${base}/nodes/${encodeURIComponent(node)}/maintenance-preview?threshold=90`,
                             { credentials: 'include', headers: getAuthHeaders() });
                         if (pv.ok) text = maintPreviewText(t, await pv.json());
-                    } catch (_) { /* nothing to add */ }
+                        // an Incus preview that did not come is said, it is no "nothing to add"
+                        else if (incus) text = t('incusMaintPreviewFailed');
+                    } catch (_) {
+                        if (incus) text = t('incusMaintPreviewFailed');
+                    }
                     if (!gone) setCheck({ state: 'fallback', text });
                 })();
                 return () => { gone = true; };
@@ -2334,11 +2343,14 @@
                             </div>
                         </div>
 
-                        <p className="text-xs text-gray-400 mb-3">{t('maintenanceDesc')}</p>
+                        <p className="text-xs text-gray-400 mb-3">{t(incus ? 'incusMaintDesc' : 'maintenanceDesc')}</p>
 
                         <div className="space-y-2 mb-4" data-testid="maint-check" data-state={check.state}>
                             {check.state === 'loading' && <p className="text-xs text-gray-500">{t('maintDlgChecking')}</p>}
-                            {check.state === 'fallback' && (
+                            {check.state === 'fallback' && incus && (
+                                <p className={`text-xs ${check.text ? 'text-yellow-400' : 'text-gray-400'}`} data-incus-maint-preview="">{check.text || t('maintDlgFallbackNone')}</p>
+                            )}
+                            {check.state === 'fallback' && !incus && (
                                 <div data-testid="maint-fallback" className="text-xs text-gray-300 space-y-1">
                                     <p className="text-gray-500">{t('maintDlgFallback')}</p>
                                     <p className={check.text ? 'text-yellow-400' : 'text-gray-400'}>{check.text || t('maintDlgFallbackNone')}</p>
@@ -2370,7 +2382,8 @@
                         </div>
 
                         <div className="mb-4">
-                            <MaintenanceEvacOptions clusterId={clusterId} node={node} value={options} onChange={onOptions} />
+                            {incus ? <IncusEvacOptions value={options} onChange={onOptions} />
+                                : <MaintenanceEvacOptions clusterId={clusterId} node={node} value={options} onChange={onOptions} />}
                         </div>
 
                         {blocked && (
@@ -2551,6 +2564,70 @@
             );
         }
 
+        // LW Dec 2026 - how Incus empties a member (#542, phase 3a): the mode of cluster.evacuate for all its guests
+        // or, left empty, what each guest says itself (auto unless set), or no evacuation at all. A guest with a
+        // backup is moved away but not back: Incus refuses to move a guest that has backups, the restore too
+        const INCUS_EVAC_MODES = [['', 'incusEvacOwn'], ['auto', 'incusEvacAuto'], ['live-migrate', 'incusEvacLive'],
+            ['migrate', 'incusEvacMigrate'], ['stop', 'incusEvacStop'], ['stateful-stop', 'incusEvacStatefulStop'],
+            ['force-stop', 'incusEvacForceStop']];
+        function IncusEvacOptions({ value, onChange }) {
+            const { t } = useTranslation();
+            const v = value || {};
+            const skip = v.skip_evacuation === true;
+            return (
+                <div className="space-y-2 text-sm" data-incus-evac="">
+                    <label className="block text-xs text-gray-400">{t('incusEvacMode')}</label>
+                    <select value={v.mode || ''} disabled={skip} onChange={e => onChange({ ...v, mode: e.target.value })} data-incus-evac-mode=""
+                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50">
+                        {INCUS_EVAC_MODES.map(([m, k]) => <option key={m || 'own'} value={m}>{t(k)}</option>)}
+                    </select>
+                    <label className="flex items-start gap-2 cursor-pointer text-xs text-gray-300">
+                        <input type="checkbox" checked={skip} onChange={e => onChange({ ...v, skip_evacuation: e.target.checked })} data-incus-evac-skip=""
+                            className="mt-0.5 w-4 h-4 flex-shrink-0 rounded border-proxmox-border bg-proxmox-dark" />
+                        <span>{t('incusEvacSkip')}</span>
+                    </label>
+                    {skip && <p className="text-xs text-red-400" data-incus-evac-skip-warn="">{t('incusEvacSkipWarn')}</p>}
+                    {!skip && <p className="text-xs text-yellow-400" data-incus-evac-backups="">{t('incusMaintBackups')}</p>}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - out of maintenance on an Incus member (#542, phase 3a): Incus restores it, the guests it
+        // moved away come back and the ones it stopped start again; skip leaves them where they are now
+        function IncusRestoreDialog({ node, onCancel, onConfirm }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const [skip, setSkip] = useState(false);
+            return (
+                <div className={isCorporate ? 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60' : 'fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60'}
+                    onClick={onCancel}>
+                    <div className={isCorporate ? 'w-full max-w-md bg-proxmox-card border border-proxmox-border p-5' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-2xl shadow-2xl p-6'}
+                        data-incus-restore={node} onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-3 mb-3">
+                            <div className="p-2 bg-green-500/10 rounded-lg"><Icons.Wrench /></div>
+                            <div>
+                                <h3 className="text-base font-semibold text-white">{t('exitMaintenance')}</h3>
+                                <p className="text-sm text-gray-400">{node}</p>
+                            </div>
+                        </div>
+                        <p className="text-xs text-gray-400 mb-3">{t('incusRestoreDesc')}</p>
+                        <label className="flex items-start gap-2 cursor-pointer mb-4 text-sm text-gray-300">
+                            <input type="checkbox" checked={skip} onChange={e => setSkip(e.target.checked)} data-incus-restore-skip=""
+                                className="mt-0.5 w-4 h-4 flex-shrink-0 rounded border-proxmox-border bg-proxmox-dark" />
+                            <span>{t('incusRestoreSkip')}<span className="block text-xs text-gray-500">{t('incusRestoreSkipHint')}</span></span>
+                        </label>
+                        <div className={isCorporate ? 'flex justify-end gap-2' : 'flex gap-3'}>
+                            <button type="button" onClick={onCancel} className={isCorporate ? 'px-3 py-1.5 text-[13px] border border-proxmox-border hover:text-white'
+                                : 'flex-1 px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-gray-300 font-medium hover:bg-proxmox-hover transition-colors'}>{t('cancel')}</button>
+                            <button type="button" onClick={() => onConfirm(skip ? 'skip' : '')} data-incus-restore-go=""
+                                className={isCorporate ? 'px-3 py-1.5 text-[13px] text-white bg-green-600 hover:bg-green-700'
+                                    : 'flex-1 px-4 py-2.5 bg-green-600 hover:bg-green-700 rounded-lg text-white font-medium transition-colors'}>{t('exitMaintenance')}</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
         // the maintenance dialog of a node: the plan of this node only, from the route the
         // maintenance itself needs the permission of
         function MaintenanceEvacOptions({ clusterId, node, value, onChange }) {
@@ -2565,7 +2642,10 @@
         }
 
         // update Manager Section Component (for Settings tab)
-        function UpdateManagerSection({ clusterId, clusterName, addToast }) {
+        // LW Dec 2026 - kind 'incus': the members of an Incus cluster (#542, phase 3a), updated over SSH with apt.
+        // Incus evacuates each member itself and moves the disks along, so the local-disk and Ceph options are
+        // not offered; the run proves a reboot by the member's new boot ID
+        function UpdateManagerSection({ clusterId, clusterName, addToast, kind = 'proxmox' }) {
             const { t } = useTranslation();
             const { getAuthHeaders, isAdmin, user, haReadOnly, haServing } = useAuth();
             // #644-class: gate the update-manager controls on the backend perms they
@@ -2605,6 +2685,7 @@
             const [evacuationTimeout, setEvacuationTimeout] = useState(1800);  // NS: 30 min default
             const [rebootTimeout, setRebootTimeout] = useState(600);  // NS Apr 2026 (#328): 10 min default, extend for Ceph/slow-boot nodes
             const [allowLocalDisks, setAllowLocalDisks] = useState(false);  // #330
+            const incus = kind === 'incus';
             const [cephHealthGate, setCephHealthGate] = useState('off');  // NS #403 part 2 — 'off' | 'degraded' | 'strict'
             const [migrateTemplates, setMigrateTemplates] = useState(false);  // #763
             const [relaxAntiAffinity, setRelaxAntiAffinity] = useState(false);  // #954
@@ -2950,6 +3031,8 @@
                 let gone = false;
                 setStoredPbs(null);
                 setPbsPkgs({});
+                // LW Dec 2026 - the overview leaves Incus clusters out and an Incus cluster has no PBS rows: nothing to ask
+                if (kind === 'incus') { setStoredPbs([]); return () => { gone = true; }; }
                 (async () => {
                     try {
                         const r = await fetch(`${API_URL}/updates-overview`, { credentials: 'include', headers: getAuthHeaders() });
@@ -2961,7 +3044,7 @@
                     } catch (e) { /* no stored check: the next check lists them */ }
                 })();
                 return () => { gone = true; };
-            }, [clusterId]);
+            }, [clusterId, kind]);
 
             // what the check of this session says of a PBS wins, a stored row carries no package list
             const pbsRows = {};
@@ -3067,8 +3150,8 @@
                             pause_on_evacuation_error: pauseOnEvacError,  // NS: GitHub #40
                             evacuation_timeout: evacuationTimeout,
                             reboot_timeout: rebootTimeout,  // NS Apr 2026 (#328): per-cluster override for slow-boot nodes
-                            allow_local_disks: allowLocalDisks,  // #330
-                            ceph_health_gate: cephHealthGate,  // NS #403 part 2 — hold on unsafe Ceph
+                            allow_local_disks: allowLocalDisks && !incus,  // #330
+                            ceph_health_gate: incus ? 'off' : cephHealthGate,  // NS #403 part 2 - hold on unsafe Ceph
                             notify_channels: notifyChannels,  // MK #716 - mute/un-mute the monitoring
                             migrate_templates: migrateTemplates && !skipEvacuation,  // #763
                             relax_anti_affinity: relaxAntiAffinity && !skipEvacuation,  // #954
@@ -3270,7 +3353,7 @@
             })();
 
             return(
-                <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
+                <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden" data-update-kind={kind}>
                     {/* Header - always visible */}
                     <div 
                         className="p-4 flex items-center justify-between cursor-pointer hover:bg-proxmox-hover/50 transition-colors"
@@ -3293,6 +3376,7 @@
                                         <span>{t('lastChecked')}: {lastCheckInfo}</span>
                                     )}
                                 </p>
+                                {incus && <p className="text-xs text-gray-500" data-incus-updates-note="">{t('incusUpdatesNote')}</p>}
                             </div>
                         </div>
                         <div className="flex items-center gap-2">
@@ -4239,6 +4323,7 @@
                                     <EvacOptions kind="rolling" plan={rollingPlan} skip={skipEvacuation}
                                         migrateTemplates={migrateTemplates} setMigrateTemplates={setMigrateTemplates}
                                         relaxAntiAffinity={relaxAntiAffinity} setRelaxAntiAffinity={setRelaxAntiAffinity} />
+                                    {incus && <p className="text-xs text-gray-400" data-incus-rolling-note="">{t('incusRollingNote')}</p>}
 
                                     {/* NS: Advanced options toggle */}
                                     <button
@@ -4335,6 +4420,8 @@
                                                 styled as a checkbox with a warning block so users don't flip it
                                                 without reading — copying disks over the cluster network is painful
                                                 on bigger VMs. */}
+                                            {/* LW Dec 2026 - an Incus member's guests take their disks along anyway */}
+                                            {!incus && (
                                             <label className="flex items-start gap-2 mt-3 cursor-pointer" title={t('allowLocalDisksHint') || ''}>
                                                 <input
                                                     type="checkbox"
@@ -4357,10 +4444,12 @@
                                                     )}
                                                 </div>
                                             </label>
+                                            )}
 
                                             {/* NS 2026-07-17 (#403 part 2, proxforge): Ceph health gate — hold the
                                                 rolling update instead of pulling the next node while a deployed Ceph
                                                 is still at risk (pulling a node with degraded PGs can take data offline). */}
+                                            {!incus && (
                                             <div className="mt-3">
                                                 <label className="text-sm text-white block mb-1">
                                                     {t('cephHealthGate') || 'Ceph health gate'}
@@ -4383,6 +4472,7 @@
                                                     </p>
                                                 )}
                                             </div>
+                                            )}
                                         </div>
                                     )}
                                 </div>
