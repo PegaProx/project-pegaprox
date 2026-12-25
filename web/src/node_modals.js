@@ -1110,16 +1110,19 @@
         // holds vm.exec on this guest (GET .../guest-permissions): an admin, or an explicit ACL row, no role.
         // Read or not, nothing here opens a shell the server would not: it asks again. A VM gets its shell
         // through the incus-agent. Only an admin takes over a console another client holds (force)
-        function IncusConsoleModal({ vm, clusterId, onClose, hidden = false }) {
+        // LW Dec 2026 - phase 3b: a VM has its graphical console as well (SPICE, spice_console.js) where the gate
+        // serves it; it holds the same console lock as the text console. initialMode 'vga' opens on it
+        function IncusConsoleModal({ vm, clusterId, onClose, hidden = false, initialMode = 'console', vgaAsk = 0 }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
             const { isAdmin, getAuthHeaders } = useAuth();
-            const [mode, setMode] = useState('console');
+            const isQemu = vm.type === 'qemu';
+            const mayVga = isQemu && incusCan({ cluster_type: 'incus' }, 'spice');
+            const [mode, setMode] = useState(initialMode === 'vga' && mayVga ? 'vga' : 'console');
             const [mayExec, setMayExec] = useState(false);
-            const [term, setTerm] = useState({ state: 'loading', message: '' });
+            const [term, setTerm] = useState({ state: 'loading', message: '', code: '' });
             const [force, setForce] = useState(false);
             const [gen, setGen] = useState(0);
-            const isQemu = vm.type === 'qemu';
 
             useEffect(() => {
                 let stale = false;
@@ -1136,13 +1139,17 @@
             // a tab of the console bar that comes back fits its terminal to the window again
             useEffect(() => { if (!hidden) window.dispatchEvent(new Event('resize')); }, [hidden]);
 
-            const pick = (next) => { if (next !== mode) { setForce(false); setTerm({ state: 'loading', message: '' }); setMode(next); } };
-            const again = (withForce) => { setForce(!!withForce); setTerm({ state: 'loading', message: '' }); setGen(g => g + 1); };
-            const held = mode === 'console' && term.state === 'error' && /already connected/i.test(term.message || '');
+            const pick = (next) => { if (next !== mode) { setForce(false); setTerm({ state: 'loading', message: '', code: '' }); setMode(next); } };
+            // LW Dec 2026 - the SPICE entry of this VM again while its window is open (vgaAsk counts them): to the
+            // graphical console, initialMode is read only when the window opens
+            useEffect(() => { if (vgaAsk && mayVga) pick('vga'); }, [vgaAsk]);
+            const again = (withForce) => { setForce(!!withForce); setTerm({ state: 'loading', message: '', code: '' }); setGen(g => g + 1); };
+            const held = term.state === 'error' && (mode === 'console' ? /already connected/i.test(term.message || '')
+                : mode === 'vga' && incusSpiceHeld(term.code, term.message));
             const title = vm.name ? `${vm.name} (${vm.vmid})` : `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
-            const meta = `${t(mode === 'exec' ? 'incusShellTitle' : 'incusConsoleTitle')} · ${vm.node}`;
+            const meta = `${t(mode === 'exec' ? 'incusShellTitle' : mode === 'vga' ? 'incusSpiceTitle' : 'incusConsoleTitle')} · ${vm.node}`;
             const note = mode === 'exec' ? (isQemu ? t('incusShellVmNote') : t('incusShellNote'))
-                : isQemu ? t('incusConsoleVmNote') : '';
+                : mode === 'vga' ? t('incusSpiceNote') : isQemu ? t('incusConsoleVmNote') : '';
             const modeBtn = (id, label, icon) => (
                 <button key={id} onClick={() => pick(id)} data-incus-mode={id} aria-pressed={mode === id}
                     className={isCorporate ? `corp-vm-btn ${mode === id ? 'corp-vm-btn-primary' : 'corp-vm-btn-ghost'}`
@@ -1153,6 +1160,7 @@
             const modes = (
                 <div className="flex items-center gap-1" data-incus-console-modes="">
                     {modeBtn('console', t('console'), <Icons.Monitor className="w-3.5 h-3.5" />)}
+                    {mayVga && modeBtn('vga', t('incusSpiceMode'), <Icons.Monitor className="w-3.5 h-3.5" />)}
                     {mayExec && modeBtn('exec', t('shell'), <Icons.Terminal className="w-3.5 h-3.5" />)}
                 </div>
             );
@@ -1214,8 +1222,13 @@
                         )}
                         {note && <div className="px-4 py-1.5 text-xs text-gray-400" data-incus-console-note={mode}>{note}</div>}
                         <div className="flex-1 bg-black overflow-hidden" style={{minHeight: 0}}>
-                            <IncusTerminal key={`${mode}:${gen}`} vm={vm} clusterId={clusterId} mode={mode} force={force}
-                                onState={(state, message) => setTerm({ state, message })} />
+                            {mode === 'vga' ? (
+                                <IncusSpiceScreen key={`vga:${gen}`} vm={vm} clusterId={clusterId} force={force}
+                                    onState={(state, message, code) => setTerm({ state, message, code: code || '' })} />
+                            ) : (
+                                <IncusTerminal key={`${mode}:${gen}`} vm={vm} clusterId={clusterId} mode={mode} force={force}
+                                    onState={(state, message) => setTerm({ state, message, code: '' })} />
+                            )}
                         </div>
                     </div>
                 </div>

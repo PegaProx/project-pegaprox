@@ -3227,6 +3227,8 @@
                 const ans = cat.answer || {};
                 return (
                     <>
+                        {/* LW Dec 2026 - phase 3b: the project of the guest (IncusCwProject, create_modals.js) */}
+                        <IncusCwProject w={w} kit />
                         <CrVcSection id="incus-source" title={t('incusCwStepSource')}>
                             <div className="cr-cw-cols">
                                 <div className="cr-seg cr-cw-seg" role="radiogroup" aria-label={t('type')}>
@@ -3311,6 +3313,8 @@
                         })()}
                         <Err field="image" />
                         <Err field="iso" />
+                        {/* LW Dec 2026 - a project to pick (or one the server refused): IncusCwProject draws only the picker */}
+                        {w.projects.rows.length > 0 && <Err field="project" />}
                     </>
                 );
             };

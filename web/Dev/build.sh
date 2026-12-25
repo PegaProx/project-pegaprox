@@ -61,6 +61,7 @@ SRC_FILES=(
     vm_modals.js
     vm_config.js
     vnc_secure_socket.js
+    spice_console.js
     node_modals.js
     create_modals.js
     settings_modal.js

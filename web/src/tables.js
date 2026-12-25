@@ -1696,7 +1696,8 @@
             const toolActs = acts && tools;
             // LW Dec 2026 - phase 2: an Incus guest has its console, settings, snapshot, clone and delete where
             // the gate lets them through (incusCan); tags, migration and the Proxmox links stay out.
-            // Phase 3a: and its move to another member (migrateActs); a move between clusters stays out
+            // Phase 3a: and its move to another member (migrateActs); a move between clusters stays out.
+            // Phase 3b: SPICE of a VM opens its graphical console in the page (offers('spice'))
             const incusHere = !tools && clusterKind(tableCluster) === 'incus';
             const offers = (what) => tools || (incusHere && incusCan(tableCluster, what));
             const migrateActs = acts && offers('migrate');
@@ -1718,6 +1719,11 @@
             const [filter, setFilter] = useState('all');
             const [nodeFilter, setNodeFilter] = useState('all');
             const [tagFilter, setTagFilter] = useState('all');
+            // LW Dec 2026 - phase 3b: the guests of an Incus cluster are in projects, and two projects may each have a
+            // web1. Its list has a Project column and filter; another cluster's has neither
+            const [projectFilter, setProjectFilter] = useState('all');
+            useEffect(() => { setProjectFilter('all'); }, [clusterId]);
+            const projectOf = (r) => (r && typeof r.project === 'string' && r.project) || 'default';
             // NS #431: remember the table sort per user (localStorage, keyed by
             // username so a shared browser keeps each operator's choice).
             const _sortKey = `pegaprox-vmsort-${user?.username || '_'}`;
@@ -1964,7 +1970,8 @@
                         (filter === 'lxc' && r.type === 'lxc');
                     const matchesNode = nodeFilter === 'all' || r.node === nodeFilter;
                     const matchesTag = tagFilter === 'all' || (Array.isArray(r.tags) ? r.tags : (r.tags || '').split(';')).some(t => t.trim().toLowerCase() === tagFilter.toLowerCase());
-                    return matchesSearch && matchesFilter && matchesNode && matchesTag;
+                    const matchesProject = !incusHere || projectFilter === 'all' || projectOf(r) === projectFilter;
+                    return matchesSearch && matchesFilter && matchesNode && matchesTag && matchesProject;
                 });
                 
                 // sort; a saved sort on a column that is switched off falls back to the ID
@@ -1978,6 +1985,7 @@
                     if (by === 'diskio') return (ioTotal(a) - ioTotal(b)) * dir;
                     // guests in no pool first going up
                     if (by === 'pool') return String(a.pool || '').localeCompare(String(b.pool || '')) * dir;
+                    if (by === 'project') return projectOf(a).localeCompare(projectOf(b)) * dir;
                     const aVal = a[by];
                     const bVal = b[by];
                     if (typeof aVal === 'number') return(aVal - bVal) * dir;
@@ -1985,13 +1993,13 @@
                 });
 
                 return filtered;
-            }, [resources, search, filter, nodeFilter, tagFilter, sortBy, sortDir, ipTick, cols.shown, ioSortRates, notesQuery, notesHits]);
+            }, [resources, search, filter, nodeFilter, tagFilter, projectFilter, incusHere, sortBy, sortDir, ipTick, cols.shown, ioSortRates, notesQuery, notesHits]);
             
             // Reset page when filters change - MK Jan 2026
             // NS: Also reset when cluster changes (via clusterId) to avoid showing empty page
             useEffect(() => {
                 setCurrentPage(1);
-            }, [search, filter, nodeFilter, tagFilter, sortBy, sortDir, itemsPerPage, clusterId]);
+            }, [search, filter, nodeFilter, tagFilter, projectFilter, sortBy, sortDir, itemsPerPage, clusterId]);
             
             // Paginated resources - MK Jan 2026
             const totalPages = Math.max(1, Math.ceil(filteredResources.length / itemsPerPage));
@@ -2196,6 +2204,17 @@
                 return Array.from(nodeSet).sort();
             }, [resources]);
 
+            const availableProjects = useMemo(() => (incusHere ? Array.from(new Set(resources.map(projectOf))).sort() : []),
+                [resources, incusHere]);
+            // the filter of the projects of an Incus cluster, in the toolbar of either layout
+            const projectPick = (cls) => (
+                <select value={projectFilter} onChange={e => setProjectFilter(e.target.value)} data-incus-project-filter=""
+                    aria-label={t('incusProject')} className={cls}>
+                    <option value="all">{t('incusAllProjects')}</option>
+                    {availableProjects.map(p => <option key={p} value={p}>{p}</option>)}
+                </select>
+            );
+
             const availableTags = useMemo(() => {
                 const tagSet = new Set();
                 resources.forEach(r => {
@@ -2296,6 +2315,7 @@
             const tableCols = [
                 { key: 'vmid', label: 'ID' },
                 { key: 'name', label: t('name') },
+                { key: 'project', incus: true, label: t('incusProject') },
                 { key: 'type', pick: 'type', label: t('type') },
                 { key: 'node', pick: 'node', label: t('node') },
                 { key: 'ip', pick: 'ip', label: 'IP' },
@@ -2308,7 +2328,7 @@
                 { key: 'notes', pick: 'notes', label: t('notes'), noSort: true },
                 { key: 'status', label: t('status') },
                 { key: 'actions', label: t('actions') },
-            ].filter(c => !c.pick || on(c.pick));
+            ].filter(c => (!c.pick || on(c.pick)) && (!c.incus || incusHere));
 
             return(
                 <div className={isCorporate ? 'space-y-0' : 'space-y-4'} data-resource-table={clusterId}>
@@ -2333,6 +2353,10 @@
                                     {filterLabels[f]}
                                 </button>
                             ))}
+                            {availableProjects.length > 1 && (<>
+                                <span className="corp-toolbar-divider" />
+                                {projectPick(`corp-toolbar-filter ${projectFilter !== 'all' ? 'active' : ''}`)}
+                            </>)}
                             <span className="corp-toolbar-divider" />
                             <span className="text-[11px]" style={{color: '#728b9a'}}>
                                 {filteredResources.length} {t('items') || 'items'}
@@ -2417,6 +2441,8 @@
                                     {availableNodes.map(n => <option key={n} value={n}>{n}</option>)}
                                 </select>
                             )}
+                            {availableProjects.length > 1 && projectPick(`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                                projectFilter !== 'all' ? 'bg-proxmox-orange text-white' : 'bg-proxmox-dark text-gray-400 border border-proxmox-border'}`)}
                             {availableTags.length > 0 && (
                                 <select
                                     value={tagFilter}
@@ -2725,7 +2751,7 @@
                                                     <HaOnActiveLink vm={resource} clusterId={clusterId} iconOnly
                                                         className="p-1.5 rounded-lg hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all" />
                                                 )}
-                                                {consoles && tools && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
+                                                {consoles && offers('spice') && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
                                                     <button
                                                         onClick={() => onOpenSpice(resource)}
                                                         className="p-1.5 rounded-lg hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all"
@@ -2965,6 +2991,11 @@
                                                         )}
                                                     </div>
                                                 </td>
+                                                {incusHere && (
+                                                    <td className="px-4 py-3" data-col="project">
+                                                        <span className="text-sm text-gray-300 truncate block" style={{maxWidth:'min(140px, 12vw)'}} title={projectOf(resource)}>{projectOf(resource)}</span>
+                                                    </td>
+                                                )}
                                                 {on('type') && <td className="px-4 py-3">
                                                     <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium ${
                                                         isGuestTemplate(resource)
@@ -3112,7 +3143,7 @@
                                                             {!consoles && offers('console') && resource.status === 'running' && (
                                                                 <HaOnActiveLink vm={resource} clusterId={clusterId} iconOnly className="corp-action-btn" iconClass="w-3.5 h-3.5" />
                                                             )}
-                                                            {consoles && tools && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
+                                                            {consoles && offers('spice') && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
                                                                 <button onClick={() => onOpenSpice(resource)} className="corp-action-btn" title={t('spiceConsole') || 'SPICE'}><Icons.ExternalLink className="w-3.5 h-3.5" /></button>
                                                             )}
                                                             {offers('config') && <button onClick={() => onOpenConfig(resource)} className="corp-action-btn" title={t('configuration')}><Icons.Cog className="w-3.5 h-3.5" /></button>}
@@ -3209,7 +3240,7 @@
                                                                 <Icons.Monitor />
                                                             </button>
                                                         )}
-                                                        {consoles && tools && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
+                                                        {consoles && offers('spice') && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
                                                             <button
                                                                 onClick={() => onOpenSpice(resource)}
                                                                 className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all"

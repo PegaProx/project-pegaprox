@@ -3200,6 +3200,83 @@
             );
         }
 
+        // LW Dec 2026 (#542, phase 3b) - the limits Incus keeps for a project and what its guests use of them, read
+        // only (GET .../incus/projects/<project>/limits, core/incus_projects.py project_limits): set and changed in
+        // Incus, a write over one is refused there. {limits, usage} by key, or Incus' own {resources: {key: {limit,
+        // usage}}}; -1 or nothing is no limit
+        const INCUS_LIMIT_ORDER = ['instances', 'containers', 'virtual-machines', 'cpu', 'memory', 'disk', 'processes', 'networks'];
+        function incusLimitRows(data) {
+            const res = data && typeof data === 'object' && data.resources && typeof data.resources === 'object' ? data.resources : null;
+            const limits = res ? {} : (data && typeof data.limits === 'object' && data.limits) || {};
+            const usage = res ? {} : (data && typeof data.usage === 'object' && data.usage) || {};
+            if (res) Object.keys(res).forEach(k => { const r = res[k] || {}; limits[k] = r.limit; usage[k] = r.usage; });
+            const keys = Array.from(new Set([...Object.keys(limits), ...Object.keys(usage)].map(k => k.replace(/^limits\./, ''))));
+            const rank = (k) => (INCUS_LIMIT_ORDER.includes(k) ? INCUS_LIMIT_ORDER.indexOf(k) : INCUS_LIMIT_ORDER.length);
+            const val = (m, k) => (m[k] !== undefined ? m[k] : m[`limits.${k}`]);
+            return keys.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map(k => {
+                const lim = val(limits, k), use = val(usage, k);
+                const none = lim === undefined || lim === null || lim === '' || Number(lim) === -1;
+                return { key: k, limit: none ? null : lim, usage: use === undefined || use === null ? null : use,
+                         bytes: k === 'memory' || k === 'disk' || k.startsWith('disk.') };
+            });
+        }
+        function incusLimitText(v, bytes) {
+            if (v === null) return '-';
+            const n = Number(v);
+            if (!bytes || typeof v !== 'number' || !Number.isFinite(n)) return String(v);
+            const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+            let i = 0, x = n;
+            while (x >= 1024 && i < u.length - 1) { x /= 1024; i++; }
+            return `${Math.round(x * 10) / 10} ${u[i]}`;
+        }
+        function IncusProjectLimits({ clusterId, project }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', rows: [], why: '' });
+            const tok = useRef(0);
+            const load = () => {
+                const my = ++tok.current;
+                setRead({ state: 'loading', rows: [], why: '' });
+                incusApi(getAuthHeaders, 'GET', `/clusters/${encodeURIComponent(clusterId)}/incus/projects/${encodeURIComponent(project)}/limits`).then(r => {
+                    if (tok.current !== my) return;
+                    const ok = r.ok && r.data && typeof r.data === 'object' && !Array.isArray(r.data);
+                    setRead(ok ? { state: 'ok', rows: incusLimitRows(r.data), why: '' }
+                        : { state: INCUS_UNREAD_STATUS.includes(r.status) || !r.status || r.ok ? 'unread' : 'error', rows: [],
+                            why: r.ok ? t('incusNotRead') : (r.error || (r.status ? `HTTP ${r.status}` : t('connectionError'))) });
+                });
+            };
+            useEffect(() => { load(); return () => { tok.current++; }; }, [clusterId, project]);
+            const set = read.rows.filter(r => r.limit !== null);
+            return (
+                <div className="mt-4 pt-4 border-t border-proxmox-border" data-incus-proj-limits={project} data-incus-read-state={read.state}>
+                    <h5 className="text-sm font-medium text-white mb-1">{t('incusProjLimits')}</h5>
+                    <p className="text-xs text-gray-500 mb-2">{t('incusProjLimitsHint')}</p>
+                    {read.state === 'loading' && <p className="text-sm text-gray-400">{t('loading')}</p>}
+                    {(read.state === 'unread' || read.state === 'error') && (
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 text-sm text-yellow-400" data-incus-read-error="limits">
+                            <span><span className="font-mono mr-2">-</span>{read.why}</span>
+                            <button type="button" onClick={load} className="underline">{t('retry')}</button>
+                        </div>
+                    )}
+                    {read.state === 'ok' && !set.length && <p className="text-sm text-gray-500" data-incus-proj-nolimits="">{t('incusProjNoLimits')}</p>}
+                    {read.state === 'ok' && set.length > 0 && (
+                        <table className="w-full text-sm">
+                            <tbody>
+                                {set.map(r => (
+                                    <tr key={r.key} className="border-t border-proxmox-border" data-incus-proj-limit={r.key}>
+                                        <td className="py-1.5 text-gray-400 font-mono">{r.key}</td>
+                                        <td className="py-1.5 text-right text-white" data-usage={r.usage === null ? '' : String(r.usage)} data-limit={String(r.limit)}>
+                                            {incusT(t, 'incusProjUsageOf', { used: incusLimitText(r.usage, r.bytes), limit: incusLimitText(r.limit, r.bytes) })}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            );
+        }
+
         // LW Dec 2026 (#1244) - what the search of the dialog that adds VMs to a pool looks at:
         // the id and the name of a VM, each as text, whatever their case. Several words must
         // all be found, each in one of the two.
@@ -3357,6 +3434,13 @@
             // true while the permissions of the picked pool could not be read: the panel must
             // not say that the pool has none
             const [poolPermsUnread, setPoolPermsUnread] = useState(false);
+            // LW Dec 2026 (#542, phase 3b) - on an Incus cluster the pools are its projects: a grant on one confines the
+            // account to the guests of that project. A project is made and removed in Incus, so the pool manager
+            // (create, edit, delete, members) is not offered for one
+            const poolOnIncus = clusterKind((clusters || []).find(c => c && c.id === selectedPoolCluster)) === 'incus';
+            // why the list of the pools did not come: projects that were not read are no "no projects" (said for an
+            // Incus cluster, where the server answers 503 while it has not read them)
+            const [poolsUnread, setPoolsUnread] = useState('');
             const [showAddVmToPool, setShowAddVmToPool] = useState(null); // pool_id when open
             // LW Dec 2026 (#1244) - the dialog that adds VMs to a pool: which are ticked (their
             // ids as text), what is searched for, and why a VM could not be added last time
@@ -4056,13 +4140,17 @@
                         // list of the pools of the one picked now
                         if (poolListCluster.current !== clusterId) return;
                         setPools(Array.isArray(data) ? data.filter(poolOfList) : []);
+                        setPoolsUnread('');
                     } else {
                         // LW Dec 2026 (#1244) - a read the server refused says so: the list stays
                         // empty, and the tab says that there are no pools
                         console.warn('The pools did not come:', r.status);
+                        const why = await PegaProxApiErrors.message(r, `HTTP ${r.status}`);
+                        if (poolListCluster.current === clusterId) setPoolsUnread(why || `HTTP ${r.status}`);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pools:', e);
+                    if (poolListCluster.current === clusterId) setPoolsUnread(t('connectionError'));
                 }
             };
             
@@ -7380,9 +7468,12 @@
                                     {/* Pool Permissions Sub-Tab - MK Jan 2026 */}
                                     {permSubTab === 'pools' && (
                                     <div>
-                                    <p className="text-sm text-gray-400 mb-4">
+                                    {/* LW Dec 2026 - Incus phase 3b: on an Incus cluster the pools are its projects, said instead */}
+                                    {poolOnIncus ? <p className="text-sm text-gray-400 mb-4" data-incus-proj-note="">{t('incusProjGrantNote')}</p> : (
+                                    <p className="text-sm text-gray-400 mb-4" data-pool-perms-desc="">
                                         {t('poolPermissionsDesc') || 'Grant users or groups access to Proxmox resource pools. Permissions apply to all VMs within the pool.'}
                                     </p>
+                                    )}
                                     
                                     <div className="grid grid-cols-3 gap-4">
                                         {/* Cluster & Pool Selector */}
@@ -7396,6 +7487,7 @@
                                                         setSelectedPool(null);
                                                         setPoolPermissions([]);
                                                         setPoolPermsUnread(false);
+                                                        setPoolsUnread('');
                                                         setPools([]);
                                                         setVmsWithoutPool([]);
                                                         if (e.target.value) fetchPools(e.target.value);
@@ -7416,7 +7508,7 @@
                                                         <Icons.Refresh className="w-4 h-4" />
                                                     </button>
                                                 )}
-                                                {selectedPoolCluster && (
+                                                {selectedPoolCluster && !poolOnIncus && (
                                                     <button
                                                         onClick={() => {
                                                             setShowPoolManager(true);
@@ -7432,7 +7524,7 @@
                                             
                                             {selectedPoolCluster && pools.length > 0 && (
                                                 <div className="mt-4">
-                                                    <label className="block text-sm text-gray-400 mb-2">{t('selectPool') || 'Select Pool'}</label>
+                                                    <label className="block text-sm text-gray-400 mb-2">{poolOnIncus ? t('incusProjSelect') : (t('selectPool') || 'Select Pool')}</label>
                                                     <div className="space-y-2 max-h-64 overflow-y-auto">
                                                         {pools.map(pool => (
                                                             <button
@@ -7456,7 +7548,8 @@
                                                                     {pool.poolid}
                                                                 </div>
                                                                 <div className="text-xs opacity-70 mt-1">
-                                                                    {pool.vms || 0} VMs • {pool.comment || t('noDescription') || 'No description'}
+                                                                    {/* LW Dec 2026 - phase 3b: the guests of an Incus project that could not be told now are no 0 */}
+                                                                    {pool.members_unread === true ? '-' : (pool.vms || 0)} VMs • {pool.comment || t('noDescription') || 'No description'}
                                                                 </div>
                                                             </button>
                                                         ))}
@@ -7464,18 +7557,24 @@
                                                 </div>
                                             )}
                                             
-                                            {selectedPoolCluster && pools.length === 0 && (
-                                                <div className="mt-4 text-sm text-gray-500 text-center py-4">
-                                                    {t('noPools') || 'No resource pools found in this cluster'}
+                                            {selectedPoolCluster && pools.length === 0 && (poolOnIncus && poolsUnread ? (
+                                                <div className="mt-4 p-3 rounded-lg bg-yellow-500/10 text-sm text-yellow-400" data-incus-proj-unread="">
+                                                    <span className="font-mono mr-2">-</span>{poolsUnread}
+                                                    <button type="button" onClick={() => fetchPools(selectedPoolCluster)} className="ml-3 underline">{t('retry')}</button>
                                                 </div>
-                                            )}
+                                            ) : (
+                                                <div className="mt-4 text-sm text-gray-500 text-center py-4">
+                                                    {poolOnIncus ? t('incusProjNone') : (t('noPools') || 'No resource pools found in this cluster')}
+                                                </div>
+                                            ))}
                                         </div>
                                         
                                         {/* Pool Permissions List */}
                                         <div className="col-span-2 bg-proxmox-dark border border-proxmox-border rounded-xl p-4">
                                             <div className="flex justify-between items-center mb-3">
                                                 <h4 className="font-medium text-white">
-                                                    {selectedPool ? `${t('permissionsFor') || 'Permissions for'} "${selectedPool}"` : t('poolPermissions') || 'Pool Permissions'}
+                                                    {selectedPool ? (poolOnIncus ? incusT(t, 'incusProjPermsFor', { project: selectedPool }) : `${t('permissionsFor') || 'Permissions for'} "${selectedPool}"`)
+                                                        : t('poolPermissions') || 'Pool Permissions'}
                                                 </h4>
                                                 {selectedPool && (
                                                     <button
@@ -7553,6 +7652,9 @@
                                                     {t('selectPoolFirst') || 'Select a cluster and pool to manage permissions'}
                                                 </div>
                                             )}
+                                            {selectedPool && poolOnIncus && incusCan({ cluster_type: 'incus' }, 'projects') && (
+                                                <IncusProjectLimits key={`${selectedPoolCluster}/${selectedPool}`} clusterId={selectedPoolCluster} project={selectedPool} />
+                                            )}
                                         </div>
                                     </div>
                                     
@@ -7561,7 +7663,8 @@
                                         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
                                             <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg">
                                                 <h3 className="text-lg font-semibold text-white mb-4">
-                                                    {poolPermForm.subject_id ? t('editPoolPerm') || 'Edit Pool Permission' : t('addPoolPerm') || 'Add Pool Permission'}
+                                                    {poolOnIncus ? incusT(t, poolPermForm.subject_id ? 'incusProjEditGrant' : 'incusProjAddGrant', { project: selectedPool || '' })
+                                                        : poolPermForm.subject_id ? t('editPoolPerm') || 'Edit Pool Permission' : t('addPoolPerm') || 'Add Pool Permission'}
                                                 </h3>
                                                 
                                                 <div className="space-y-4">
@@ -7638,6 +7741,8 @@
                                                             ))}
                                                         </div>
                                                         
+                                                        {/* LW Dec 2026 - phase 3b: what vm.create is on a project of an Incus cluster */}
+                                                        {poolOnIncus && <p className="mt-2 text-xs text-gray-500" data-incus-proj-create-hint="">{t('incusProjCreateHint')}</p>}
                                                         {/* Quick select buttons */}
                                                         <div className="flex gap-2 mt-2">
                                                             <button
