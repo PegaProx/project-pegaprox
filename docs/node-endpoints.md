@@ -74,7 +74,8 @@ so the address is simply the answer. It is used by
   the cluster's: after a failover the API, the console tunnel and the SSH fallbacks
   (Ceph, HA, the storage rescan) all dial the connected host on the cluster's ports, and
   an entry with a port of its own has another listener there (the forward's own sshd).
-  The automatic discovery of fallback hosts follows the same rule;
+  The automatic discovery of fallback hosts follows the same rule. A cluster reached
+  through a reverse proxy ([clusters.md](clusters.md)) never fails over onto an entry;
 - the *Open in Proxmox* links, at its address and its GUI port.
 
 The SSH port is picked by node name, not by address: several nodes behind one address on
@@ -104,7 +105,9 @@ connected host on the cluster's SSH port.
 They do not make PegaProx a reverse proxy, and they are not a way to put one in front of
 Proxmox VE. The connection is still direct TLS to the node: a forward may move the port,
 but nothing may terminate the TLS on the way. An intermediate hop that re-encrypts is
-a hop that can read and change everything on it.
+a hop that can read and change everything on it. A cluster whose API is only reachable
+through a reverse proxy has a switch of its own for that, which an administrator turns
+on and the audit log records ([clusters.md](clusters.md)).
 
 They also do not change the cluster's own connection. `host`, `ssh_port` and `api_port`
 on the cluster stay what PegaProx connects to and what every node without an entry uses.
