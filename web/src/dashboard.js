@@ -23587,6 +23587,9 @@
             // LW Dec 2026 - the nodes the tree has of a guest's cluster (its metrics, no node.view): what a move offers when
             // the dialog may not read that cluster's nodes-status
             const incusSideNodes = (vm) => Object.keys((vm._clusterId && sidebarClusterData[vm._clusterId]?.metrics) || {});
+            // LW Dec 2026 - a move asks nodes-status itself when the metrics of the selected cluster gave no node (a role
+            // with vm.migrate and node.view but no cluster.view): an empty list is no list of its members
+            const incusMoveNodes = (vm) => { const n = incusCloneNodes(vm); return Array.isArray(n) && n.length ? n : null; };
 
             const handleCloseConfig = () => {
                 // NS: Feb 2026 - Refresh correct cluster's resources after config changes
@@ -24163,7 +24166,7 @@
                             <NodeModal node={configNode} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} onClose={() => setConfigNode(null)} addToast={addToast} />
                         )}
                         {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
-                            <IncusMigrateModal vm={dashMigrateVm} nodes={incusCloneNodes(dashMigrateVm)} fallback={incusSideNodes(dashMigrateVm)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
+                            <IncusMigrateModal vm={dashMigrateVm} nodes={incusMoveNodes(dashMigrateVm)} fallback={incusSideNodes(dashMigrateVm)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         ) : (
                             <MigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         ))}
@@ -34903,7 +34906,7 @@
                     {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
                         <IncusMigrateModal
                             vm={dashMigrateVm}
-                            nodes={incusCloneNodes(dashMigrateVm)}
+                            nodes={incusMoveNodes(dashMigrateVm)}
                             fallback={incusSideNodes(dashMigrateVm)}
                             clusterId={dashMigrateVm._clusterId || selectedCluster?.id}
                             onMigrate={handleMigrate}

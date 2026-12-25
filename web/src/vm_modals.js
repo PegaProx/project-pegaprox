@@ -661,12 +661,14 @@
                 return () => { gen.current++; seq.current++; clearTimeout(later.current); };
             }, [clusterId, vm.vmid, vm.node, vm.type]);
             // LW Dec 2026 - the task a write answers with, followed until Incus ended it: '' for OK, the failure, or null
-            // for one not seen ending (the list says what is there)
+            // for one not seen ending (the list says what is there). The task status wants node.view, which a role that
+            // deletes backups need not have: refused once is not asked again, its end is not seen then
             const ended = async (upid) => {
                 const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(vm.node)}/tasks/${encodeURIComponent(upid)}/status`;
                 for (let i = 0; i < 120; i++) {
                     try {
                         const r = await ask(url);
+                        if (r.status === 401 || r.status === 403) return null;
                         const s = r.ok ? await r.json().catch(() => null) : null;
                         if (s && s.status === 'stopped') return s.exitstatus === 'OK' ? '' : String(s.exitstatus || t('taskFailed'));
                     } catch (e) { /* asked again */ }
@@ -685,6 +687,8 @@
                         const failed = follow && body && typeof body.task === 'string' && body.task ? await ended(body.task) : '';
                         if (failed) {
                             if (addToast) addToast(`${t('deleteFailed')}: ${failed}`, 'error');
+                        } else if (failed === null && addToast) {
+                            addToast(t('incusBackupDeleteUnseen'), 'warning');
                         } else if (failed === '' && addToast) {
                             addToast(`${okText}${said}`);
                         }
