@@ -998,7 +998,8 @@ open through another site in this release.
   route checked; the manager refuses a write without one (`403`, fail closed).
 - **Export.** A backup is the whole guest, its disks and its secrets: an admin's only (the role
   and the Caller), and only where consoles open (`ha.consoles_here`). The tarball is streamed
-  with an idle and a total deadline and never read into memory, the answer says
+  with an idle and a total deadline and never read into memory, never past the length Incus
+  says (without one at most the bytes an import takes, `PEGAPROX_INCUS_BACKUP_MAX_GB`), the answer says
   `Cache-Control: no-store`, and every export is audited (`backup.exported`). One per user and
   `PEGAPROX_INCUS_EXPORTS_MAX` at once bound what a signed-in admin can hold open.
 - **Import.** An admin's only. The size cap, the one import per cluster and the checks of name,

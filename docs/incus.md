@@ -723,7 +723,10 @@ A move with restart (a running guest that does not move live) shuts the guest do
 skips the guest ("Permission denied: vm.stop"). From the page the request waits 20 seconds at
 most for that shutdown; a guest that takes longer is still moved, the answer is the task of the
 shutdown and the move (then the start where it ended) follows once the guest is down. Nothing
-moves when it does not stop within 120 seconds. A bulk run waits for each shutdown itself.
+moves when it does not stop within 120 seconds, or when the target went into maintenance or
+offline meanwhile (it is asked again after the shutdown); the guest then starts again where it
+was. It is started only while its name still holds it (its uuid). A bulk run waits for each
+shutdown itself.
 
 Moves to or from another cluster (`/api/cross-cluster-migrate`, its preflight, and
 `/api/federation/migrate` for a guest of an Incus cluster at this site) answer `400
@@ -746,10 +749,12 @@ mode:
   and does not survive a restart of PegaProx.
 
 PegaProx refuses before anything is sent, and the member does not show as in maintenance
-(`409` with the code), when it is the last online member, when Incus is evacuating or restoring
-it already, when it is offline, or when a guest Incus would move has backups: Incus moves that
-guest off, but its restore would not bring it back. Delete the backups first, or evacuate with
-mode `stop`.
+(`409` with the code), when it is the last online member (a member PegaProx is evacuating at
+the same moment does not count as online), when Incus is evacuating or restoring it already,
+when it is offline, or when a guest Incus would move has backups: Incus moves that guest off, but
+its restore would not bring it back. Delete the backups first, or evacuate with mode `stop`. The
+guests of the member are read for this at that moment, not from the last refresh. A member Incus
+shows as evacuated already is registered as it is, nothing is sent again.
 
 The counters come from the guests once the evacuation has ended:
 
@@ -901,6 +906,9 @@ the file `incus export` writes and `incus import` takes.
 - A download that gets nothing from Incus for 60 seconds, or takes longer than its size allows
   (2 MiB/s, at least 5 minutes, at most 6 hours), ends short: the browser reports it as failed,
   it is never a whole file.
+- The download is never longer than the length Incus says for the tarball. A tarball Incus sends
+  without a length stops at what an import takes (`PEGAPROX_INCUS_BACKUP_MAX_GB`, 32 GiB by
+  default): the download then ends short of a whole tarball.
 - On an HA standby that serves no users it is refused (`409 HA_STANDBY`).
 - The file name has plain characters only. A refusal (one export per user, four at once, a
   standby) is said in the page with its reason.
@@ -924,7 +932,11 @@ seconds, makes no guest.
 The guest keeps what the backup holds: its uuid, its MAC addresses and its config. Once Incus
 made it, PegaProx checks it as a create of yours: a config PegaProx does not write (`raw.*`) or
 a uuid another guest of the cluster has makes PegaProx delete it again before anyone starts it
-(the task says why). On Incus 7.0.2 a backup imported next to the guest it was made of keeps
+(the task says why). Until that check said the guest stays, its task shows as running and the
+guest gets no VM ID, so it cannot be started from PegaProx; one PegaProx refused and could not
+delete keeps no VM ID either, and the task says to delete it by hand. The uuid is checked against
+the guests as Incus lists them at that moment, also one renamed outside PegaProx. On Incus 7.0.2
+a backup imported next to the guest it was made of keeps
 that guest's uuid and is deleted for it: import it under the name of a guest that is gone, or
 delete the original first. A guest restored this way after its original was deleted outside
 PegaProx gets the VM ID the original had. The check runs when the import operation ends; a
@@ -936,8 +948,8 @@ task of the first. An answer Incus gives before it read the whole body (a member
 the list was read, a name it refuses) is said with Incus' reason, not as a cut upload. The import
 dialog offers every online member of the cluster, and the Storage pools page of an Incus cluster
 has "Import backup" for an admin, for a cluster with no guest yet. The dialog says what an import
-takes (32 GB unless `PEGAPROX_INCUS_BACKUP_MAX_GB` allows more, never more than 100 GB): a file
-over 100 GB is not sent, one over 32 GB is warned of.
+takes (32 GB by default; `PEGAPROX_INCUS_BACKUP_MAX_GB` lowers or raises that, never above 100
+GB): a file over 100 GB is not sent, one over 32 GB is warned of.
 
 ## Scheduled actions
 
