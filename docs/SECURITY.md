@@ -794,20 +794,36 @@ set a remote past that check.
   and bounded (an alias as `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$` without `..`).
 - A pull, from the catalogue or by the template download, takes an alias and a configured
   remote only: a body that names `server`, `protocol`, `secret`, `certificate` or `source`
-  is refused. It is sent only with a caller (`incus_policy.caller_of`): none, a portal
-  account or a caller confined to part of the cluster is refused with `403` before anything
-  goes out. One pull per alias and type runs at a time.
+  is refused. It is sent only with a caller (`incus_policy.caller_of`): none or a portal
+  account is refused with `403` before anything goes out, and so is a caller confined to
+  part of the cluster unless the project is one of its create grants with images of its own
+  (below). One pull per alias, type and project runs at a time.
 - Air-gap mode holds for pulls as well: the Incus members are sent to no remote on the
   internet (`409 INCUS_AIR_GAP`), only to one marked `allow_private`. The address checks
   above cover PegaProx's own catalogue read only; the Incus server resolves the remote it is
   told at pull time itself. The remotes are admin-only.
 
+**Projects and grants.** A project of an Incus cluster is a pool key of `pool_permissions`
+(users and directory groups, no schema change); a grant on one confines its holder
+(`caller_is_scoped`). Which project a guest belongs to comes from the guest list, by the
+guest's vmid, never from its name (two projects may hold the same one), and the pool cache is
+dropped whenever a read of the list shows a guest that came, went or changed its project. A
+project that was not read is no empty one: its grant reaches nothing, and a cache built over
+it is kept for 25 s only. The project of a create or a pull is checked against the caller's
+grants (`vm.create` or `pool.admin`) and the certificate before any request goes to Incus,
+never taken from the request as it came; a confined caller's pull into a project without
+images of its own is refused, since it would land in the image store the whole cluster
+shares. A pull into a project the create could not use is refused before the download. The
+limits of a project are read only; a write Incus refuses for one is a `403
+INCUS_PROJECT_LIMIT`.
+
 **Who a write is made for.** Every route that writes to an Incus cluster hands the manager
 the caller it authorized (`incus_policy.caller_of`: admin, user or confined; an API token at
 its own role). Without one, for a portal account or for one of another cluster, the manager
 reads and sends nothing (`403 INCUS_NO_CALLER`). A caller confined to some guests makes no
-new guest, no clone, no pull, no pool, no network and no upload (`403`): the routes refuse
-them, and the manager again.
+clone, no pool, no network and no upload (`403`), and a new guest or a pull only in a project
+of a grant that carries `vm.create` or `pool.admin` (above): the routes refuse the rest, and
+the manager again.
 
 Three writes go out without a route, each as an admin: a snapshot task and a backup task of
 Settings (made by an admin only; the backup goes out as `Caller(ADMIN, 'scheduler', <cluster>)`
@@ -835,8 +851,8 @@ The tables are in [incus.md](incus.md#what-needs-an-admin).
   `security.*` or a VLAN, and never a physical network, which would hand the host's
   interface to the guest.
 - Changing the profile list, hiding a profile's device and removing the root disk are left
-  to an admin. A non-admin creates and clones only in the project `default` with the
-  profile `default`. No caller names an image server, a secret or a certificate in a create;
+  to an admin. A non-admin creates and clones only with the profile `default`, in a project
+  checked as above. No caller names an image server, a secret or a certificate in a create;
   a create goes past the policy before anything is read and again with the devices it
   sends, and its `architecture` is checked as a name.
 - Each write is one PUT with the ETag PegaProx read (If-Match), so a change made by someone
@@ -897,6 +913,36 @@ there.
   is at most 1 MiB, each frame must come whole within 30 s, and there is one stream per
   cluster.
 
+**The SPICE console.**
+
+- Rights: `vm.console` on the VM (`_console_authz`: cluster reach and the VM's ACL or pool
+  grant) when the session is made, on every channel socket, and again every 30 seconds on
+  the main channel; a failed check ends the whole console. The account is read from its own
+  row each time; a disabled account, a portal-only account and an account that cannot be
+  read twice in a row are refused. `force` is an administrator's.
+- The session id: 32 random bytes, bound to the account, the session or API token it was
+  made with (its end ends the console), the cluster and the VM; 60 seconds to the first
+  channel, one main channel per id, and the id is gone with the console. It is the only
+  thing in the browser's socket address (spice-html5 prints that address on errors, and the
+  page glue removes it from the console and the message area as well).
+- Incus' secrets: the operation's two secrets (data and control) stay in the PegaProx
+  process. They never reach the browser, a log line, the audit log, a task row or an error
+  text; error texts of Incus pass the client's scrub. The data secret is dropped when the
+  console closes.
+- Order of the checks on every channel: a standby that serves no users refuses first; then
+  the session id, the account, the rights, the cluster; Incus is asked nothing before the
+  main channel came and passed all of them.
+- Budgets: one console hold per console (the console budgets of the instance, account and
+  session), `PEGAPROX_INCUS_SPICE_CHANNELS` (12) of `PEGAPROX_INCUS_RELAYS_MAX` (64) taken at
+  once when the main channel comes, at most 12 channels, 1 MiB per message either way, 8
+  sessions per account, an idle limit of 30 minutes. A control socket left open would hold
+  the console lock of the VM (the text console's as well): it closes on every way the
+  console ends, the shutdown of PegaProx included.
+- The socket answers the subprotocol `binary` on the SPICE route only; every other socket
+  answers as before.
+- Audit: `vm.console` "SPICE console opened: qemu/<vmid>", with "(taken over)" for a forced
+  one.
+
 **HA and federation.** On the Incus API only `POST /1.0/instances/<name>/console` and
 `POST /1.0/instances/<name>/exec` count as console calls, which pass in every role. Every
 other Incus call that writes needs the lease, deleting a console log included, and so do
@@ -906,8 +952,10 @@ it asks the HA guard and the federation lease before it connects, and again once
 connection is up, before a byte is sent. Another site of the federation may run the Incus
 routes of pools, networks and the catalogue as one of its accounts, checked at the site that
 leads the cluster as for a local one; the connection check, which reads the client
-certificate and the pin, is not relayed. The console and the shell of an Incus guest do not
-open through another site in this release.
+certificate and the pin, is not relayed. The console, the shell and the graphical console of
+an Incus guest do not open through another site in this release. The POST that makes a SPICE
+session counts as a console call (`ha.CONSOLE_WRITES`): a standby that serves users opens it
+itself, and its channels come to the same instance.
 
 **Storage, ISO uploads and networks.**
 
@@ -969,6 +1017,31 @@ open through another site in this release.
   is asked for a token, and an Incus cluster of this site takes no guest from another site
   (`400`, as any cluster that is not Proxmox VE).
 
+**Healing.** `cluster.healing_threshold` is an admin's: the route asks the admin role, `ha.config`
+and that the caller is not confined, and the manager refuses any caller that is no admin of this
+cluster (`403`, fail closed). The write is a PATCH of that one key with `If-Match` (the ETag of the
+read right before it): a key another admin set meanwhile is never overwritten, and the member keys
+of the server (its addresses) are never written back. A lost answer is read back, never sent
+twice. Without a remote pool a threshold above 0 is refused unless the admin accepts it
+(`accept_local`). The status gives a confined caller only whether healing is on, the members their
+guests are on, and their own guests; the thresholds and pools are the cluster's. A status that was
+not read is an error, never `{}` ("off").
+
+**The balancer.** It moves guests on its own, so it acts only where it may:
+
+- never on a standby (`ha.is_active()` at the top of every check and of the round of the loop),
+  never without the federation lease on an enrolled cluster, and `ha.confirm_step` right before
+  every move;
+- it moves as `Caller(ADMIN, 'balancer')` through the same move as an admin's (phase 3a), live and
+  without restart, so every check of that move holds (backups, devices, target in maintenance);
+- `dry_run` stays on for an Incus cluster until an admin turns it off, and a `dry_run` that is no
+  boolean counts as on;
+- what it cannot read (the members' load, the excluded guests, a stale project, the cluster
+  settings) stops it, never reads as "nothing in the way";
+- one move per check, at most 6 candidates read and 30 s of reads per check, and no check while a
+  move of the balancer still runs;
+- *Balance now* is refused for a confined caller, as on Proxmox VE.
+
 **SSH to the members.**
 
 - Only to the address Incus names for that member (`member_node_ip`: no loopback unless the
@@ -1017,11 +1090,12 @@ open through another site in this release.
 is one the gate of the server lets through (`web/src/constants.js` `INCUS_FEATURES`,
 `incusCan()`; the gate is `pegaprox/core/incus_routes.py`), and
 `tests/test_incus_ui_flags_match_the_gate.py` holds the two together. The checks that matter
-stay on the server: the policy, the unconfined rule of the create, the pull, the pool, the
-network and the upload, and the permission of each route. The UI hides what a caller may not
-do and shows the refusal the server gives. A list or check that was not read (the move check,
-backups, a journal, the capacity preview) is shown as an error with its reason, never as "none"
-or "nothing blocks"; no move goes out that a block of the check refuses, and no cold move of a
+stay on the server: the policy, the project rule of the create and the pull, the unconfined
+rule of the pool, the network and the upload, and the permission of each route. The UI hides
+what a caller may not do and shows the refusal the server gives. A list or check that was not
+read (the move check, backups, a journal, the capacity preview, the projects, the limits, the
+healing status) is shown as an error with its reason, never as "none", "no limits", "off" or
+"nothing blocks"; no move goes out that a block of the check refuses, and no cold move of a
 running guest without the operator's restart tick. The backup file of an import is sent as the
 raw body, so the server reads its length and enforces the cap before the body.
 

@@ -81,11 +81,103 @@ certificate is the usual choice. With a restricted one:
 - It creates no storage pool and no network (Incus refuses that, and PegaProx says so
   before it asks), and it pulls images into its own project. A guest is created only in
   one of its projects: a create in another one is refused before anything is asked
-  (`403 INCUS_RESTRICTED`). Someone who is no admin creates in the project `default`, so
-  through a certificate without `default` only an admin creates a guest.
+  (`403 INCUS_RESTRICTED`). A create and a pull without a project go to the first project
+  of a certificate without `default` ([Where a guest is made](#where-a-guest-is-made)).
+- It sees no settings of the cluster: the healing status answers `409 INCUS_RESTRICTED`,
+  and the balancer moves nothing ([Healing](#healing), [The balancer](#the-balancer)).
 
 Projects are a column of the guest list. A name that is used in two projects is shown as
-two guests, each with its own ID.
+two guests, each with its own ID ([Projects and tenants](#projects-and-tenants)).
+
+## Projects and tenants
+
+The projects of an Incus cluster are its pools in PegaProx: *Settings > Permissions > Pool
+Permissions* lists them as projects, with their guests, and a grant on a project goes to a
+user or a directory group as a grant on a Proxmox VE pool does. There is no tenant subject of
+its own; a tenant's users get the grant.
+
+- **A grant confines.** A grant on a project confines the user to the cluster's projects
+  they hold one on, as a pool grant does on Proxmox VE: the guest list, every guest route
+  (power, console, config, snapshots, moves) and the storage lists show the guests of those
+  projects and nothing of another project. Two projects may each have a `web1`; each is its
+  own guest with its own ID, and a grant on one of the projects reaches that one only.
+- **What a grant carries.** The permissions of a pool, and on an Incus cluster `vm.create`
+  besides: the making of guests in that project. `pool.admin` carries it too.
+- **A guest that changes project** (`incus move --target-project`) takes the grants of its
+  new project with the next read of the guest list (8 s).
+- **Not read is not empty.** A project whose guests cannot be told (the guest list was not
+  read, or the list of that project keeps failing) is no empty project: the pool routes
+  answer `503`, and the grants on it reach nothing until it answers again. A project whose
+  list Incus refuses the certificate is listed with no guests and `refused: true`.
+- **In the page.** The guest lists of an Incus cluster have a **Project** column (the
+  Resources list in Modern and Corporate Redesigned, the VM and container lists in Cloud),
+  with a filter for one project where the list holds guests of more than one. The grant tab
+  names the projects, and shows a project whose guests could not be read as not read.
+- **Projects are made in Incus.** Creating, renaming and removing a project are not in this
+  release, nor is the pool manager of Proxmox VE (create, edit, delete, add guests), which an
+  Incus cluster does not offer (`400 NOT_ON_INCUS`). Create the projects on the cluster
+  (`incus project create`); PegaProx lists them within a minute.
+
+### Where a guest is made
+
+A create and the pull of a catalogue image go to a project PegaProx checks before it asks
+Incus anything; a project in the request is never taken as it came:
+
+| Caller | Project |
+|---|---|
+| Admin, or a user not confined on the cluster | any project the certificate of the cluster may use; without one, `default`, or the first project of a restricted certificate without `default` |
+| Confined, with a grant that carries `vm.create` or `pool.admin` | one of those projects; without one named, the only such project (else `400 INCUS_PROJECT_REQUIRED`) |
+| Confined without such a grant | none (`403 INCUS_CONFINED`) |
+
+A project outside these is refused: `403 INCUS_PROJECT_NOT_GRANTED` (not one of the
+caller's), `403 INCUS_RESTRICTED` (not one of the certificate's), `404 INCUS_NO_PROJECT`.
+Someone who is no admin creates with the profile `default` only. A tenant with a VM ID range
+creates no Incus guest (`403 TENANT_VMID_RANGE`), as before.
+
+The pull goes into the project the create takes, and only into one the create could use: a
+pull into another one is refused before the download starts. Through a certificate
+restricted to `tenant-a`, both the pull and the create go to `tenant-a`. A confined user
+pulls only into a project with images of its own (`features.images=true`): a project without
+them takes the images of `default`, which the whole cluster shares, and such a pull is
+refused (`403 INCUS_PROJECT_SHARED_IMAGES`); an admin pulls there.
+
+The create wizard reads `GET /api/clusters/<id>/incus/projects`: the projects the caller may
+create in, whose images each of them takes, and where the caller may pull.
+
+- With one project the wizard names it and offers no picker. With more than one it offers a
+  picker at the top of the Image step, set to the project the server names; an account
+  confined to several projects picks one.
+- It lists the local images of the picked project (those of `default` for a project without
+  images of its own), pulls a catalogue image into that project and makes the guest there.
+  Where the account may not pull, it says so and offers the local images only. A confined
+  account is listed the local images of `default`, of the projects of its grants and of its
+  guests, as its ISOs; not those of another tenant's project.
+- Projects that could not be read are said, and the wizard sends no project: the server then
+  takes the one of the table above.
+- A confined account that may create guests (`vm.create`, and a grant on a project that carries
+  `vm.create` or `pool.admin`) sees every member in the wizard, with the pools, networks and ISOs
+  of each, also before its project holds a guest: a create may go to any member. Otherwise a
+  confined account sees the members its guests run on.
+
+### Limits of a project
+
+Incus keeps limits per project (`limits.instances`, `limits.memory`, `limits.disk`, ...).
+PegaProx reads them and what the project uses of them,
+`GET /api/clusters/<id>/incus/projects/<project>/limits` (a confined user for the projects
+they hold a grant on), and the grant tab shows them for the selected project, for example
+instances 1 of 2 or memory 512 MiB of 4 GiB. Limits that could not be read are shown as not
+read, never as "no limits".
+
+A write that goes past a limit (a create, a clone, a change of the config, a new volume) is
+refused by Incus, and PegaProx answers it with `403 INCUS_PROJECT_LIMIT` and what Incus said,
+for example `Reached maximum number of instances in project "tenant-a"`. Setting or changing
+a limit is not in this release: `incus project set tenant-a limits.instances=5`.
+
+### The tenant quota
+
+The disk of an Incus guest in the tenant quota is its root volume and every custom volume it
+uses or owns (`user.pegaprox.owner`), ISOs left out, read from one volume list per pool every
+five minutes. A pool whose list did not answer leaves the lower bound of the others.
 
 ## Guest IDs
 
@@ -158,6 +250,10 @@ another guest.
   updates of a member and the rolling update over SSH, with their schedule; the system log
   and the shell of a member; backups of a guest, their download and their import as a new
   guest. Each has a section below.
+- Projects as the pools of grants, a create in a granted project, the limits of a project
+  read and custom volumes in the tenant quota; the healing status of Incus and its
+  threshold; the balancer of PegaProx for VMs that move live; the graphical (SPICE) console
+  of a VM. Each has a section below.
 
 Not in this release:
 - a restore of a backup over its guest, a file restore from a backup, backups to another
@@ -166,10 +262,15 @@ Not in this release:
   storage), a live move of a container, the migration preflight of Proxmox VE, the
   evacuation mode `refresh-migrate` and cancelling an evacuation under way;
 - members without apt, and the DNS, hosts and time settings of a member;
-- the balancer and HA of guests, and SPICE;
-- moving a disk to another pool, profile management, a project or profile choice for
-  anyone but an admin, snapshots and backups of custom volumes, and publishing, deleting or
-  aliasing images.
+- making, renaming or removing a project, setting or changing its limits, and profile
+  management (making, changing or removing a profile);
+- the HA of Proxmox VE (fencing, HA groups, the recovery worker), `cluster.offline_threshold`
+  and `cluster.evacuate` of a guest; balancing containers, the predictive balancer, affinity
+  rules and the cross-cluster balancer;
+- a graphical console of a container, and clipboard, file transfer, USB redirection, shared
+  folders and audio input in the graphical console;
+- moving a disk to another pool, a profile choice for anyone but an admin, snapshots and
+  backups of custom volumes, and publishing, deleting or aliasing images.
 
 Where one of them has a route, it answers `NOT_ON_INCUS`. The updates overview of all
 clusters does not list Incus clusters in this release; each Incus cluster has its own
@@ -197,7 +298,9 @@ guests of the cluster). Portal accounts never reach these routes.
 of a member, and *New VM* / *New Container* in Cloud) open the wizard of an Incus cluster in
 Modern, Corporate Redesigned and Cloud. It has four steps:
 
-1. **Image.** Container or VM, then where the image comes from:
+1. **Image.** The project, where the caller may create in more than one
+   ([Where a guest is made](#where-a-guest-is-made)), container or VM, then where the image
+   comes from:
    - *On the cluster*: the local images of that type. An image that only offline members
      hold is shown greyed, with the reason: no member could copy it to the new guest now.
    - *Catalogue*: the images of a configured image remote ([Images](#images)), with a
@@ -218,9 +321,10 @@ Modern, Corporate Redesigned and Cloud. It has four steps:
 The run shows its tasks with the progress Incus reports: the pull of a catalogue image (or
 the pull of the same image that already runs), then the create. The guest is made from the
 image the pull left, by its fingerprint. Closing the wizard leaves the tasks running; they
-stay in Tasks. A create the server refuses leads back to the step of the field it names, and
-a pull that was refused or failed is not followed by a create. The guest list is read again
-once the wizard made its guest.
+stay in Tasks. The account that started a create, a clone or a pull reads its task while it has
+no VM ID yet, a confined account too. A create the server refuses leads back to the step of the
+field it names, and a pull that was refused or failed is not followed by a create. The guest
+list is read again once the wizard made its guest.
 
 A create always names its guest: Incus would pick a name of its own otherwise, and a retry
 would then make a second guest. The task carries the new VM ID once the guest exists. While it runs, a second create of the same name is refused
@@ -236,7 +340,10 @@ PegaProx refuses before anything is sent:
 
 The tenant quota counts the cores, the memory and the root disk of the create and holds
 them until the task ends. An Incus create needs no root password: the image brings its own
-login, and cloud-init can set one. A confined user creates no guest (`403`).
+login, and cloud-init can set one. A confined user creates guests only in a project of their
+grants with `vm.create` or `pool.admin` ([Where a guest is made](#where-a-guest-is-made)).
+A create past a limit of the project is refused with `403 INCUS_PROJECT_LIMIT`
+([Limits of a project](#limits-of-a-project)).
 
 ### The create body
 
@@ -255,8 +362,10 @@ container) take:
   the request.
 - `cloudinit_user_data`, `cloudinit_network_config`: cloud-init for the new guest.
 - `start`, `secureboot` (a VM), `description`.
-- `project` and `profiles`: an admin's. Everyone else creates in the project `default` with
-  the profile `default`.
+- `project`: checked against the caller's grants and the certificate
+  ([Where a guest is made](#where-a-guest-is-made)); without it, the default project of
+  that table.
+- `profiles`: an admin's. Everyone else creates with the profile `default`.
 
 A field of the Proxmox VE create is taken only when it is empty; any other value is a `400`
 that names the field. A `vmid` is refused (`400 INCUS_NO_VMID`, see [Guest IDs](#guest-ids)).
@@ -313,9 +422,13 @@ PegaProx reads the catalogue of a remote itself, the way the Incus client reads 
   store.
 - In air-gap mode PegaProx pulls no image from a remote on the internet either:
   `409 INCUS_AIR_GAP`. A remote marked as a mirror on the LAN (`allow_private`) still pulls.
-- One pull per alias and type at a time: another one answers `409 INCUS_PULL_RUNNING` with
-  the task in flight. A pull whose request got no answer keeps its alias for 5 minutes,
-  since Incus may have taken it.
+- The image goes into the project the create of the guest takes (`project` in the body, else
+  that create's default), checked as the create is
+  ([Where a guest is made](#where-a-guest-is-made)); a project without images of its own
+  (`features.images=false`) holds its images in `default`.
+- One pull per alias, type and project at a time: another one answers
+  `409 INCUS_PULL_RUNNING` with the task in flight. A pull whose request got no answer keeps
+  its alias for 5 minutes, since Incus may have taken it.
 - No local alias is made. The fingerprint of the local image is in
   `GET .../incus/catalog/pulls` once the pull succeeded, and the local images list it.
 - The template download of the Proxmox VE dialogs (`POST .../templates/download`) pulls
@@ -328,8 +441,9 @@ PegaProx reads the catalogue of a remote itself, the way the Incus client reads 
 |---|---|---|
 | `GET /api/clusters/<id>/incus/catalog?remote=&q=&type=&arch=` | `vm.create` | the catalogue of one remote |
 | `GET /api/clusters/<id>/incus/catalog/remotes` | `vm.create` | the remotes and what is kept of each |
-| `POST /api/clusters/<id>/incus/catalog/pull` | `vm.create`, unconfined | `{remote, alias, type, target?}` |
-| `GET /api/clusters/<id>/incus/catalog/pulls` | `vm.create`, unconfined | the pulls of the last hour |
+| `POST /api/clusters/<id>/incus/catalog/pull` | `vm.create`; a confined user into a project of a create grant with images of its own | `{remote, alias, type, target?, project?}` |
+| `GET /api/clusters/<id>/incus/catalog/pulls` | `vm.create`; a confined user sees the pulls into the projects of their create grants | the pulls of the last hour |
+| `GET /api/clusters/<id>/incus/projects` | `vm.create` | the projects the caller may create and pull in |
 | `GET`/`PUT /api/incus/image-remotes` | `admin.settings` (`PUT`: an unconfined admin) | the list of remotes |
 
 A cluster that is no Incus cluster gets `400 ONLY_ON_INCUS` from the cluster routes here.
@@ -450,8 +564,8 @@ other refusals are `403 INCUS_KEY_REFUSED`, `INCUS_DEVICE_REFUSED` or `INCUS_ADM
   another one; `target_storage` is the pool of its root disk. Incus always makes a full
   copy; a btrfs or zfs pool shares the blocks itself. PegaProx gives the copy its own VM ID
   once it exists, no VM ID is asked (a `newid` is a `400`). Someone who is not an admin
-  clones only a guest in the project `default` with the profile `default`, and a confined
-  user clones none.
+  clones only a guest with the profile `default`, and a confined user clones none. A clone
+  past a limit of the project is a `403 INCUS_PROJECT_LIMIT`.
 - **Rename** works while the guest is stopped. Its VM ID stays. A name may start with a
   digit, in the clone and the rename as in the wizard; a name of digits alone is refused, as
   Incus does.
@@ -491,7 +605,7 @@ Scheduled snapshot tasks (Settings, scheduled tasks) run on Incus guests too.
 ## Console and shell
 
 The console window of an Incus guest opens without a Proxmox VE ticket: PegaProx opens it on
-the cluster with its own certificate and passes it through to the page. It has two modes:
+the cluster with its own certificate and passes it through to the page. It has these modes:
 
 - **Console**: the console of a container, or the serial console of a VM, so a VM shows
   what it writes to its serial port. A VM needs no agent for it. It needs `vm.console` on
@@ -500,24 +614,99 @@ the cluster with its own certificate and passes it through to the page. It has t
   Incus starts without asking for a password. It needs `vm.exec` on the guest on top of `vm.console`, and the
   window offers it only to whoever holds it. A VM runs the shell through its `incus-agent`;
   without the agent the page says "VM agent isn't currently running".
+- **Graphical**: the SPICE console of a running VM ([below](#graphical-console-spice)).
 
 - **One console at a time.** Incus gives the console of a guest to one client only. If
   another client holds it (another browser, or `incus console`), the page says so with the
   code `INCUS_CONSOLE_BUSY`. An admin can take the console over, which ends the other
-  client's console; the audit shows it as "(taken over)".
+  client's console; the audit shows it as "(taken over)". The text console and the
+  graphical console of a guest share that one console of Incus.
 - **Closing.** When the page goes away, Incus kills the shell inside the guest. Programs the
   shell started in the background keep running.
 - **Window size.** The terminal follows the page's window.
 - **Guest state.** A stopped or paused guest has no console, and neither has a guest whose
   member does not answer.
 
-There is no SPICE console for Incus in this release.
-
 The terminal socket (`.../vms/<node>/<type>/<vmid>/termwebsocket`) takes a short-lived ws
 token and these query parameters: `mode=console` (the default) or `mode=shell` (`exec` is
 taken as well), `cols` and `rows` for the first window (2 to 1000), and `force=1` to take a
-console over (admins only). In linked mode the console and the shell of an Incus guest of
-another site do not open from this site in this release.
+console over (admins only). In linked mode the console, the shell and the graphical console of
+an Incus guest of another site do not open from this site in this release.
+
+### Graphical console (SPICE)
+
+A running Incus VM has a graphical console besides its text (serial) console: the vga
+console of Incus, shown in the page by spice-html5 (vendored in `static/js/spice/`,
+unchanged from upstream commit `85262d0`, see NOTICE). It is the **Graphical** mode of the
+console window; the SPICE button of a VM opens the window in it (the guest list of Modern and
+Corporate Redesigned, the Actions menu in Cloud). Containers have no graphical console.
+
+How it opens:
+
+1. The page asks `POST /api/clusters/<id>/incus/vms/<vmid>/spice-session` (body
+   `{"force": true}` optional). PegaProx checks the account (`vm.console` on the VM), that
+   the guest is a VM and runs, and that this instance has room for one more SPICE console.
+   Nothing is opened on Incus yet. The answer holds a session id and the path of the socket
+   its channels use; the page has 60 seconds to connect its first channel.
+2. spice-html5 connects its main channel to that path (subprotocol `binary`). Only then does
+   PegaProx open the vga console on Incus (`POST /1.0/instances/<name>/console
+   {"type": "vga"}`) and its control socket.
+3. The main channel lists the other channels of the VM (display, cursor, record, playback,
+   three usbredir, webdav, inputs: 10 with main on the lab's VM). spice-html5 opens a socket
+   for each, and PegaProx gives each its own socket to the same Incus operation.
+
+The page loads spice-html5 only when a graphical console opens, and **Ctrl+Alt+Del** goes to
+the VM. Opening the graphical console of another VM in the same page ends the first one.
+
+When it ends: when the page closes its main channel (closing the window), when Incus ends
+it, after 30 minutes without a byte on any channel (`PEGAPROX_INCUS_SPICE_IDLE`, seconds),
+when the account loses `vm.console` on the VM (checked every 30 seconds), when the session
+or API token it was opened under ends, and when PegaProx stops. PegaProx closes the control
+socket first (Incus ends every channel with it), then the page's sockets, and the page says
+why.
+
+A console another client holds (another browser, the text console of the same VM,
+`incus console` on a member) is refused with close code 4409, and the page says so. Only an
+administrator is offered to take it over (`force`), which ends the other client's console.
+
+Close codes of the channel sockets: 1000 the console ended, 1003 not a SPICE channel, 1008
+refused (unknown or expired session, no right, a channel out of order), 1009 a message over
+1 MiB, 1011 Incus failed (also when the host offers no SPICE for the VM), 1013 no room on
+this instance, 4408 idle, 4409 another client holds the console, 4429 the account has too
+many consoles open.
+
+| Setting | Default | What |
+|---|---|---|
+| `PEGAPROX_INCUS_SPICE_CHANNELS` | 12 | channels per console, and how many of `PEGAPROX_INCUS_RELAYS_MAX` one console takes |
+| `PEGAPROX_INCUS_RELAYS_MAX` | 64 | relays of Incus consoles on this instance, text terminals and SPICE channels together: 64 leave room for five SPICE consoles |
+| `PEGAPROX_INCUS_SPICE_IDLE` | 1800 | seconds without traffic before a console ends |
+| sessions per account | 8 | open or waiting to connect |
+
+A SPICE console counts as one console against `PEGAPROX_MAX_CONSOLES_PER_SESSION`,
+`PEGAPROX_MAX_CONSOLES_PER_USER` and `PEGAPROX_MAX_CONSOLES`, however many channels it
+links.
+
+What it needs, and what it does not do:
+
+- The VM needs a display Incus gives it a SPICE socket for (the default of an Incus VM). A
+  host that has none closes the console at once (close code 1011, "SPICE may not be
+  available on the host").
+- There is no SPICE password (QEMU runs `disable-ticketing=on` under Incus); access is
+  PegaProx's.
+- No clipboard, audio input, USB redirection, shared folders or file transfer: spice-html5
+  links those channels but does not implement them. One display only.
+- An HA standby that does not serve users opens no console; the page uses the active
+  instance.
+
+If it does not work:
+
+- "Another client holds the console": close the other console (the text console of the
+  same VM counts), or let an administrator take it over.
+- "No room for a SPICE console": the Incus relays of this instance are in use; close a
+  console or raise `PEGAPROX_INCUS_RELAYS_MAX`.
+- The keyboard does nothing: the inputs channel links last; with
+  `PEGAPROX_INCUS_SPICE_CHANNELS` below the number of channels the VM lists it gets no
+  socket. Keep it at 12 or more.
 
 ## Storage
 
@@ -790,6 +979,122 @@ answers `supported: false` (no templates, no HA rules).
 400 and evacuates nothing. On the node card, guests Incus could not move are said as stopped by
 Incus on the member, not as guests a reboot will stop.
 
+## Healing
+
+Incus heals a cluster itself, not PegaProx: once a member has been down for
+`cluster.healing_threshold` seconds, Incus evacuates it. Only a guest whose root disk is on a
+**remote** pool (a driver Incus reports as remote, Ceph or LVM cluster for example) comes
+back on another member, cold, and is started there if it ran. A guest on a local pool stays
+where it is: its disk is on the member that is down. Incus decides per guest when it heals:
+a guest with `cluster.evacuate=stop`, or one with a device bound to its member, is not moved
+either.
+
+PegaProx shows what Incus does and sets the threshold. The HA of PegaProx for Proxmox VE
+(fencing, quorum, self-fence, the recovery worker, the HA groups) does not run on an Incus
+cluster, and its routes (enable, disable, the HA config) answer `NOT_ON_INCUS`.
+
+The **Healing** card is in the Settings tab of an Incus cluster (Modern, Corporate
+Redesigned); Cloud shows it as its High Availability page, and the Datacenter summary of
+Corporate Redesigned has one line of it next to the quorum (an Incus cluster has none). It
+reads the healing status, `GET /api/clusters/<id>/ha/status` (also `.../ha`):
+
+| Field | What it is |
+|---|---|
+| `enabled` | Healing is on: the threshold is above 0 on a cluster (a standalone server never heals). |
+| `healing_threshold` | `cluster.healing_threshold` as set, in seconds. 0 is off. |
+| `effective_threshold` | What Incus waits: a threshold below `cluster.offline_threshold` is raised to it. |
+| `offline_threshold` | `cluster.offline_threshold` (20 s unless set): when Incus takes a member for down. |
+| `remote_pools` | The pools a healing can bring guests back from. |
+| `protected_vms` | The guests whose root disk is on a remote pool. `null` with `protected_error` when a volume list failed. |
+| `nodes` | Each member: online or offline, its Incus status, its guests and how many of them are on a remote pool. A confined user gets the members their guests run on, with their own guests counted. |
+| `recovery_in_progress` | The members Incus heals right now (down and Evacuating). |
+| `rebalance` | Incus' own balancer (`cluster.rebalance.*`, see [The balancer](#the-balancer)). |
+| `warnings` | No remote pool while healing is on; a threshold below the offline threshold. |
+
+A member Incus healed while it is still down is listed as Evacuated by Incus, and PegaProx shows
+it offline until it answers again; it stays Evacuated until it is restored
+(`incus cluster restore <member>`).
+
+`protected_vms` counts every guest on a remote pool: PegaProx cannot tell `cluster.evacuate`
+without reading each guest, so a guest that has it set to `stop` is counted too. A status
+PegaProx could not read is an error (`502` or `503`), and the card shows it as not read,
+never as "healing off". A certificate restricted to projects sees no cluster settings: the
+status answers `409 INCUS_RESTRICTED`.
+
+**Setting the threshold** (`PUT /api/clusters/<id>/incus/healing`, body
+`{"healing_threshold": <seconds>, "accept_local": false}`) is an admin's, with `ha.config`.
+0 switches healing off; at most 604800 (a week).
+
+- Without a remote pool PegaProx refuses a threshold above 0 (`409 INCUS_NO_REMOTE_POOL`):
+  Incus would evacuate a member that stays down and bring none of its guests back.
+  `accept_local: true` sets it anyway, and the answer says so; the card saves it only once
+  "Turn it on without a remote pool" is ticked.
+- PegaProx reads the cluster settings and sends only this key, with the ETag of that read
+  (`If-Match`). If someone changed the settings in between, PegaProx reads them again and
+  sends once more; a second change in between is a `409 INCUS_CHANGED`. Other keys are
+  never written back.
+- If Incus does not answer, PegaProx reads the setting back and never sends it twice: set
+  (`200`) or not set (`502 INCUS_LOST`), or `504` when it cannot be read either.
+
+Not in this release: setting `cluster.offline_threshold` and `cluster.evacuate` of a guest.
+The healing itself needs shared storage, which the test lab of this release does not have: it
+is untested there.
+
+## The balancer
+
+PegaProx balances an Incus cluster as it balances a Proxmox VE cluster: when the scores (CPU %
+plus RAM %) of the busiest and the lightest member are more than the migration threshold
+plus the tolerance apart, it moves one guest from the busiest to the lightest. Its card is in
+the Settings tab of the cluster, with *Balance now* and the members and VMs excluded from
+balancing; its moves and dry-run proposals are in the balancer history
+(`GET /api/clusters/<id>/balance-history`). On Incus:
+
+- **Only running VMs with `migration.stateful=true` move, and only live.** A container is
+  never balanced, nor a VM that would have to stop. A disk on a local pool goes along: Incus
+  copies it to the new member while the VM runs, which takes as long as the disk is big. The
+  proposal and the log name the disks that are copied.
+- **Dry run is on** for every Incus cluster until an admin turns it off. A dry run writes its
+  proposal into the balancer history (status `dry_run`) and the log, and moves nothing.
+  `auto_migrate` has to be on as well for the checks of the loop; *Balance now* runs one
+  check whatever `auto_migrate` says, still honours the dry run, and shows the answer of the
+  server.
+- **One move at a time.** A check waits until the last move of the balancer has ended; its
+  history row (success or failed) is written once Incus says how it ended. A check of the
+  loop runs beside the refresh of the cluster, one at a time, so a member slow to answer it
+  does not hold the guest list.
+- A move is made only when it brings the two members closer and does not make the target
+  the busier one by more than the threshold.
+
+A guest is never moved when:
+
+- it has a backup (Incus moves no guest that has one), or a device that does not move along;
+- it is excluded from balancing, or was moved by the balancer within the cooldown;
+- its project was not read for a while (its state is not known);
+
+and no guest is moved:
+
+- to or from a member in maintenance (in Incus or in PegaProx), being updated, or excluded
+  from balancing;
+- while the load of a member was not read (PegaProx does not move on a guess);
+- while Incus balances the cluster itself: `cluster.rebalance.interval` above 0, or
+  `cluster.rebalance.threshold` set (Incus' balancer runs once the interval is above 0).
+  *Balance now* answers `409 INCUS_SELF_BALANCING` then. Unset them to leave the balancing to
+  PegaProx;
+- with a certificate restricted to projects (Incus lets it pick no member), or on a
+  standalone server;
+- on a standby instance of PegaProx, or without the federation lease on an enrolled cluster.
+
+The settings an Incus cluster takes (the cluster settings, `PATCH /api/clusters/<id>/config`):
+`enabled`, `auto_migrate`, `dry_run`, `migration_threshold` (1 to 100), `migration_tolerance`
+(0 to 100), `migration_cooldown`, `check_interval` and `excluded_nodes`. The switches take
+`true` or `false` only. The card offers the switches, the threshold and the check interval,
+and counts a setting as saved only where the server's answer names it; otherwise the switch
+goes back and the page says so. Container balancing, local-disk balancing, the predictive
+balancer, the score weights and the excluded pools are not offered on Incus.
+
+Not in this release: balancing containers, the predictive balancer, affinity rules and `plb_`
+tags, and the cross-cluster balancer.
+
 ## SSH to the members
 
 The API of Incus has no packages, no reboot and no log of a member. For these PegaProx logs in
@@ -992,12 +1297,12 @@ checked.
 
 | Action | Permission |
 |---|---|
-| Create a guest | `vm.create`, not for a confined user |
+| Create a guest | `vm.create`; a confined user in a project of a grant with `vm.create` or `pool.admin` |
 | Browse the catalogue | `vm.create` |
-| Pull an image from the catalogue | `vm.create`, not for a confined user |
+| Pull an image from the catalogue | `vm.create`; a confined user into such a project with images of its own |
 | Change a guest's configuration and devices | `vm.config` on the guest |
 | Clone, delete, snapshots | `vm.clone`, `vm.delete`, `vm.snapshot` on the guest |
-| Console | `vm.console` on the guest |
+| Console, graphical console | `vm.console` on the guest; taking one over is an admin's |
 | Shell | `vm.exec` and `vm.console` on the guest |
 | List pools, volumes, ISOs | `storage.view` |
 | Upload an ISO | `storage.upload`, not for a confined user |
@@ -1018,6 +1323,14 @@ checked.
 | List backups | `backup.view`, and `vm.view` on the guest |
 | Create, delete a backup | `vm.backup` on the guest, and `backup.create` or `backup.delete` of the role unless a grant carries `vm.backup` on the guest |
 | Download or import a backup | admin |
+| List the projects as pools, a project's guests | `cluster.view` |
+| Grant a project | `admin.users` (Settings > Pool Permissions) |
+| Limits of a project | `cluster.view`; a confined user for the projects of their grants |
+| Healing status | `ha.view` |
+| Healing threshold | admin with `ha.config`, not confined |
+| Excluded members (read) | `cluster.view`, not for a confined user |
+| Balance now, the balancer settings, excluded members (set) | `cluster.config`, not for a confined user |
+| Exclude a VM from balancing | `cluster.config`, and `vm.config` on the guest |
 
 `vm.exec` opens a root shell inside the guest without its password. Admins have it; it is in
 no other built-in role and no role template, a VM permission row that inherits the role never
@@ -1041,8 +1354,9 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 
 The identity and the guest IDs are synced to a standby, which builds its own manager of
 the cluster and reads from it; actions go through the active instance. A standby hands out
-no new guest IDs, and it refuses the console, the shell, the member shell and the download of
-a backup before it calls Incus.
+no new guest IDs, and it refuses the console, the shell, the graphical console, the member shell
+and the download of a backup before it calls Incus. The balancer runs on the active instance
+only; a standby moves nothing.
 
 After *Force leader*, the new active switches autostart (`boot.autostart`) off on the VMs
 an admin named for the members it cut out, on an Incus cluster as on Proxmox VE. It writes
