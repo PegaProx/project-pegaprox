@@ -78,6 +78,23 @@ def test_an_operation_from_the_cli_is_a_task_with_its_guest(mgr, fake):
     assert _by_id(mgr)[op.id]['status'] == 'OK'
 
 
+def test_an_operation_of_the_cli_that_ended_keeps_the_end_first_seen(mgr, fake):
+    """Read again later, an ended operation PegaProx did not start says the end it was first
+    seen with, not the time of each read (two reads across a second told two ends)."""
+    op = _cli(fake, 'Starting instance', '/1.0/instances/vm1', 'incus2', project='tenant-a')
+    assert mgr.refresh_cache(force=True)
+    fake.finish_operation(op.id)
+    clock = [1_900_000_000.0]
+    mgr._wall = lambda: clock[0]
+    first = mgr.get_task_status('incus2', op.id)
+    clock[0] += 7
+    again = mgr.get_task_status('incus2', op.id)
+    assert first['status'] == again['status'] == 'stopped'
+    assert first['endtime'] == again['endtime'] == 1_900_000_000
+    assert mgr.refresh_cache(force=True)
+    assert _by_id(mgr)[op.id]['endtime'] == 1_900_000_000
+
+
 def test_a_name_two_projects_have_is_given_to_neither(mgr, fake):
     """A state change names its instance without the project; listed for all projects
     at once, web1 of default and web1 of tenant-a cannot be told apart."""

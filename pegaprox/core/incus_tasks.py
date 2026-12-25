@@ -625,7 +625,17 @@ class IncusTasksMixin:
                     row = _public(ent)
                     row['progress'] = progress_of(op.get('metadata')) or row['progress']
                     return row
-                return self._op_row(op, None, {})
+                row = self._op_row(op, None, {})
+                # MK Dec 2026 - one of the CLI that ended keeps the end first seen, as the listing
+                # does: a row made per read said the time of each read, and two reads told two ends
+                if row is not None and row.get('endtime'):
+                    with self._task_lock:
+                        seen = self._listed_ops.get(upid)
+                        if seen and seen.get('endtime'):
+                            row['endtime'] = seen['endtime']
+                        else:
+                            self._listed_ops[upid] = dict(row)
+                return row
         if ent is not None:
             return _public(ent)
         return dict(listed) if listed else None
