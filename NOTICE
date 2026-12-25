@@ -66,3 +66,47 @@ of your modified version to those users.
 PegaProx is distributed under the AGPL-3.0 only; there is no separate proprietary
 or "white-label" license. The attribution above therefore applies to every user
 of PegaProx without exception. Licensing questions: https://pegaprox.com.
+
+
+--------------------------------------------------------------------------------
+THIRD-PARTY SOFTWARE: spice-html5 (static/js/spice/)
+--------------------------------------------------------------------------------
+
+The graphical (SPICE) console of Incus VMs runs spice-html5 in the browser:
+https://gitlab.freedesktop.org/spice/spice-html5, commit
+85262d0a4f9c0d9996575e0afa57d680fcf5bd6f (spice-html5-0.3.0-57-g85262d0). Its src/
+directory, COPYING and COPYING.LESSER are in static/js/spice/ unchanged, as upstream
+has them; static/js/spice/VERSION names the commit. PegaProx's own code around it is
+static/js/pegaprox-spice.js, outside that directory.
+
+  Copyright (C) 2012-2016 Jeremy P. White, Aric Stewart, Oliver Gutierrez,
+  Red Hat, Inc. and the other spice-html5 contributors.
+
+  spice-html5 is free software: you can redistribute it and/or modify it under the
+  terms of the GNU Lesser General Public License as published by the Free Software
+  Foundation, either version 3 of the License, or (at your option) any later
+  version (LGPL-3.0-or-later). It is distributed WITHOUT ANY WARRANTY. The license
+  texts are static/js/spice/COPYING.LESSER and static/js/spice/COPYING (the GNU
+  General Public License version 3, which the LGPL builds on).
+
+  spice-html5 ships as its own source files, which the browser loads as they are:
+  they are their Corresponding Source, and a user may replace them with another
+  version of spice-html5 under the same file names.
+
+Files within spice-html5 under licenses of their own, each stated in full in the
+head of the file:
+
+  src/thirdparty/jsbn.js, src/thirdparty/prng4.js, src/thirdparty/rng.js,
+  src/thirdparty/rsa.js
+    Copyright (c) 2003-2005 Tom Wu. All Rights Reserved.
+    MIT-style license, with the condition that all redistributions retain an
+    intact copy of the copyright notice and disclaimer.
+
+  src/thirdparty/sha1.js
+    Copyright (c) 1998 - 2009, Paul Johnston & Contributors. All rights reserved.
+    BSD license (3 clauses).
+
+  src/atKeynames.js (the key name table, alongside the LGPL of spice-html5)
+    Copyright 1990,91 by Thomas Roell, Dinkelscherben, Germany.
+    Copyright (c) 1994-2003 by The XFree86 Project, Inc.
+    Permission notices of Thomas Roell and of The XFree86 Project (MIT/X11 style).
