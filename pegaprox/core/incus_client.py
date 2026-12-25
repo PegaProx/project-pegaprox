@@ -842,10 +842,18 @@ class IncusClient:
         tls = ws = None
         try:
             tls = self.open_tls_socket(timeout=timeout)
-            ws = websocket.create_connection(url, socket=tls, redirect_limit=0, timeout=timeout,
-                                             suppress_origin=True, enable_multithread=True)
-            if getattr(ws, 'status', 101) != 101:
-                status = ws.status
+            # built here, not by create_connection(): on a 3xx websocket-client 1.9.0 hands the
+            # socket back with that status and 1.9.2 raises 'Redirect limit exhausted' without
+            # one, and the handshake it read is what still says which status it was
+            ws = websocket.WebSocket(enable_multithread=True)
+            ws.settimeout(timeout)
+            try:
+                ws.connect(url, socket=tls, redirect_limit=0, suppress_origin=True)
+            except websocket.WebSocketException:
+                if not 300 <= _ws_answer(ws) < 400:
+                    raise
+            status = _ws_answer(ws)
+            if status != 101:
                 raise self._error(f'Incus answered the upgrade of {what} with HTTP {status}, '
                                   f'which PegaProx does not follow', status=status, code='INCUS_REDIRECT')
             tls = None
@@ -873,12 +881,12 @@ class IncusClient:
             if timer is not None:
                 timer.close()
             if ws is not None and tls is not None:
-                # opened, then refused above
+                # not handed out: no close frame to a peer that never became a websocket
                 try:
-                    ws.close()
+                    ws.shutdown()
                 except Exception:
                     pass
-            elif tls is not None:
+            if tls is not None:
                 try:
                     tls.close()
                 except OSError:
@@ -1357,6 +1365,15 @@ def _op_id(op):
     if not valid_operation_id(op):
         raise IncusNameError('Invalid Incus operation id')
     return op
+
+
+def _ws_answer(ws):
+    """The HTTP status of the upgrade answer websocket-client read, 0 when it read none."""
+    got = getattr(ws, 'handshake_response', None)
+    try:
+        return int(getattr(got, 'status', 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _json_or_none(raw):

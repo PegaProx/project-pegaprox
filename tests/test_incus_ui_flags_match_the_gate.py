@@ -1,0 +1,129 @@
+"""The UI flags of an Incus cluster (web/src/constants.js INCUS_FEATURES, incusCan) against the gate
+of the server (pegaprox/core/incus_routes.py INCUS_ENDPOINTS), #542 phase 2.
+
+The gate answers every route of an Incus cluster it does not list with 400 NOT_ON_INCUS. The UI
+offers a feature (the create wizard, the pools, the networks, a guest's settings, its console, ...)
+only while incusCan(cluster, feature) is true, and that is the case while the feature is in
+INCUS_FEATURES. Each entry names the routes it needs by endpoint, so the two flip together: every
+endpoint of a listed feature is a route of the app under /api/clusters/<cluster_id>, and the gate
+lists it. A planted feature with a route the gate refuses has to fail the same check, or the check
+proves nothing. Every incusCan() of web/src asks a feature that is there, and no other kind of
+cluster gets an Incus feature.
+
+The runtime tests of the wizard and of the storage and network views (test_incus_create_wizard_ui.py,
+test_incus_storage_network_ui.py) hold the other half: their fake answers an Incus cluster only on
+the routes of INCUS_FEATURES and phase 1, and a view that asks another one fails them.
+LW Dec 2026
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from pegaprox.core import incus_routes
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# no em or en dash in the new code, spelled out of their code points
+DASHES = (chr(0x2014), chr(0x2013))
+SRC = os.path.join(ROOT, 'web', 'src')
+
+
+def _read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def _node(code):
+    if not shutil.which('node'):
+        pytest.skip('needs node')
+    run = subprocess.run(['node', '-'], input=code, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    return json.loads(run.stdout)
+
+
+def _helpers():
+    src = _read('web', 'src', 'constants.js')
+    return src[src.index('const clusterKind = '):src.index('const DRAG_FIELDS')]
+
+
+@pytest.fixture(scope='module')
+def features():
+    return _node(_helpers() + '\nprocess.stdout.write(JSON.stringify(INCUS_FEATURES));')
+
+
+def _gate():
+    return set(incus_routes.INCUS_ENDPOINTS)
+
+
+@pytest.fixture(scope='module')
+def routes(_integration_app):
+    """endpoint -> the rules of the app it has"""
+    out = {}
+    for rule in _integration_app.url_map.iter_rules():
+        out.setdefault(rule.endpoint, []).append(rule.rule)
+    return out
+
+
+def _problems(features, gate, routes):
+    """What keeps the features from matching the gate: [(feature, endpoint, why)]"""
+    bad = []
+    for feature, endpoints in sorted(features.items()):
+        assert endpoints, f'{feature} names no route'
+        for ep in endpoints:
+            if ep not in routes:
+                bad.append((feature, ep, 'no route of the app'))
+            elif not all(incus_routes.gated(r) for r in routes[ep]):
+                bad.append((feature, ep, 'not under /api/clusters/<cluster_id>'))
+            elif ep not in gate:
+                bad.append((feature, ep, 'refused by the gate'))
+    return bad
+
+
+def test_every_route_a_feature_needs_is_one_the_gate_lets_through(features, routes):
+    assert {'create', 'catalog', 'storage', 'pools', 'networks', 'config', 'console'} <= set(features)
+    assert not _problems(features, _gate(), routes)
+
+
+def test_a_feature_with_a_route_the_gate_refuses_fails_the_check(features, routes):
+    """Counterproof: the check sees a feature the gate does not serve, and a route that is no route."""
+    planted = dict(features, compliance=['clusters.get_predictive_analysis'], typo=['vms.create_vm_apii'])
+    bad = _problems(planted, _gate(), routes)
+    assert ('compliance', 'clusters.get_predictive_analysis', 'refused by the gate') in bad
+    assert ('typo', 'vms.create_vm_apii', 'no route of the app') in bad
+    # and a route of the wizard the gate stops listing
+    gate = _gate() - {'incus_catalog.pull_catalog_image'}
+    assert ('catalog', 'incus_catalog.pull_catalog_image', 'refused by the gate') in _problems(features, gate, routes)
+
+
+def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
+    asked = {}
+    for name in sorted(os.listdir(SRC)):
+        if not name.endswith('.js') or name == 'translations.js':
+            continue
+        text = _read('web', 'src', name)
+        for m in re.finditer(r"incusCan\([^,()]+(?:\([^()]*\))?,\s*'([A-Za-z]+)'\)", text):
+            asked.setdefault(m.group(1), set()).add(name)
+    assert {'create', 'catalog', 'iso', 'storage', 'pools', 'networks'} <= set(asked), asked
+    assert not set(asked) - set(features), {k: sorted(v) for k, v in asked.items() if k not in features}
+
+
+def test_only_an_incus_cluster_has_the_features_and_it_creates_guests(features):
+    names = sorted(features)
+    out = _node(_helpers() + '\nconst kinds = [undefined, null, {}, {cluster_type: "proxmox"}, {cluster_type: "xcpng"}, '
+                '{cluster_type: "esxi"}, {cluster_type: "incus"}, {cluster_type: "somethingnew"}];\n'
+                'const names = ' + json.dumps(names + ['nosuchfeature']) + ';\n'
+                'process.stdout.write(JSON.stringify(kinds.map(c => [names.filter(n => incusCan(c, n)), clusterCreatesGuests(c), '
+                'clusterHasTools(c)])));')
+    assert out == [[[], False, False], [[], False, False], [[], True, True], [[], True, True], [[], True, True],
+                   [[], True, True], [names, True, False], [[], False, False]]
+
+
+def test_the_flags_follow_the_house_rules():
+    src = _read('web', 'src', 'constants.js')
+    block = src[src.index('const INCUS_FEATURES = {'):src.index('const clusterHasTools')]
+    assert DASHES[0] not in block and DASHES[1] not in block
+    assert 'LW Dec 2026' in src[src.index('const clusterKindLabel'):src.index('const INCUS_FEATURES = {')]

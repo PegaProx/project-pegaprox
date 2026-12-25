@@ -766,6 +766,192 @@ pinned certificate. There is no setting that turns verification off.
   names the one left, the re-enrolment answers `old_certificate_removed: false`, for the
   admin to remove on the cluster.
 
+**The image catalogue.** PegaProx fetches the simplestreams catalogue of the image remotes
+an admin configured (Settings > Server), never a URL a caller names. The list is written by
+`PUT /api/incus/image-remotes` only, which takes an admin whom no tenant or cluster list
+limits. The bulk save of the server settings and a config restore never write it, so a form
+that saves back an older read does not bring a removed remote back, and a restore does not
+set a remote past that check.
+
+- https only, checked against the system CA store with the host name; no proxy of the
+  environment, no plain HTTP, no redirect to another host (one on the same host is followed,
+  at most 3). Connect 5 s, each read 15 s, the index 20 s, a products file 90 s and the
+  whole read of a remote 120 s. The index is read up to 1 MiB, a products file up to
+  64 MiB, both as they stream in. One read per remote at a time; whoever asks meanwhile
+  gets the rows kept, marked stale, and only a remote never read makes them wait.
+- The host is resolved before the connection and refused when any address is loopback,
+  private, shared (100.64/10), reserved or not public in another way, unless the remote is
+  marked `allow_private`; link-local, metadata, multicast and unspecified addresses stay
+  refused then too, also inside IPv6 transition addresses. The address the socket connected
+  to is checked again before TLS starts, so a DNS answer that changed in between gets
+  nowhere.
+- No signature check. The Incus client (lxc/incus `shared/simplestreams`) checks none on
+  the index and products files: it relies on TLS, and the Incus server checks the sha256 of
+  every image file the products list names when it downloads it. PegaProx does the same.
+  What PegaProx reads only decides what the list shows; the server URL of a pull is always
+  the configured one, and Incus resolves the alias against it on its own.
+- Only aliases, OS, release, variant, architecture, version and size are kept, each checked
+  and bounded (an alias as `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$` without `..`).
+- A pull, from the catalogue or by the template download, takes an alias and a configured
+  remote only: a body that names `server`, `protocol`, `secret`, `certificate` or `source`
+  is refused. It is sent only with a caller (`incus_policy.caller_of`): none, a portal
+  account or a caller confined to part of the cluster is refused with `403` before anything
+  goes out. One pull per alias and type runs at a time.
+- Air-gap mode holds for pulls as well: the Incus members are sent to no remote on the
+  internet (`409 INCUS_AIR_GAP`), only to one marked `allow_private`. The address checks
+  above cover PegaProx's own catalogue read only; the Incus server resolves the remote it is
+  told at pull time itself. The remotes are admin-only.
+
+**Who a write is made for.** Every route that writes to an Incus cluster hands the manager
+the caller it authorized (`incus_policy.caller_of`: admin, user or confined; an API token at
+its own role). Without one, for a portal account or for one of another cluster, the manager
+reads and sends nothing (`403 INCUS_NO_CALLER`). A caller confined to some guests makes no
+new guest, no clone, no pull, no pool, no network and no upload (`403`): the routes refuse
+them, and the manager again.
+
+Two writes go out without a route, each as an admin: a snapshot task of Settings (made by an
+admin only), and after Force leader the switch of `boot.autostart` off on the VMs an admin
+named for the members cut out. A power action takes no caller: it changes no config, device
+or profile, so the policy has nothing to ask, and the power route checks the right of the
+action on the guest (`vm.start`, `vm.stop`, `vm.restart`) before anything goes out.
+
+**The policy of guest writes.** Every write to an Incus guest goes through one policy
+(`core/incus_policy.py`), whichever dialog it comes from, and it checks what the write
+changes, not the whole guest: removing a key or a device needs the same right as setting it.
+The tables are in [incus.md](incus.md#what-needs-an-admin).
+
+- `volatile.*` and `raw.*` are never written through PegaProx, not even by an admin. They
+  hold Incus' own state, and they reach LXC, QEMU, AppArmor or seccomp unchanged.
+- cloud-init runs code in the guest. After the create only an admin changes it, in either
+  spelling: Incus still reads `user.user-data`, `user.vendor-data`, `user.network-config`
+  and `user.meta-data` as cloud-init data when the `cloud-init.*` key is missing, so these
+  four are no free `user.*` keys.
+- A non-admin attaches only custom volumes that no other instance uses. A confined caller
+  attaches only volumes PegaProx made for that guest (`user.pegaprox.owner` is the guest's
+  uuid), and read-only ISOs. A missing volume and a foreign one get the same answer
+  (`403 INCUS_FOREIGN_VOLUME`), so a volume name cannot be probed.
+- NICs of non-admins join managed networks only, never with `nictype`, `parent`,
+  `security.*` or a VLAN, and never a physical network, which would hand the host's
+  interface to the guest.
+- Changing the profile list, hiding a profile's device and removing the root disk are left
+  to an admin. A non-admin creates and clones only in the project `default` with the
+  profile `default`. No caller names an image server, a secret or a certificate in a create;
+  a create goes past the policy before anything is read and again with the devices it
+  sends, and its `architecture` is checked as a name.
+- Each write is one PUT with the ETag PegaProx read (If-Match), so a change made by someone
+  else in the meantime is never overwritten. It is never sent as a PATCH, because Incus
+  keeps the keys a PATCH leaves out and refuses a device removed by one. If the guest under
+  that name was deleted and made again, the uuid check sees it and nothing is written.
+- The name of a new guest is claimed before its create is sent, and a create is sent once,
+  never retried. The VM ID of a deleted guest is retired, so no grant, scheduled action or
+  favorite of it can reach another guest; its ACL row is dropped as well, and a part of that
+  cleanup that fails is audited as `vm.acl_cleanup_failed`.
+- Values of `user.*`, cloud-init and `environment.*` are masked when a config is read and in
+  the dry run of a create. The log names the keys of a change, never their values.
+- A rollback of an account that is no admin is checked by the policy against the guest as it
+  is now (the config, devices and profiles the snapshot puts back), so an old snapshot is no
+  way around the foreign-volume and admin-only checks.
+
+**`vm.exec`** opens a root shell inside an Incus guest without the guest's password
+(`incus exec`). Whoever holds it on a guest owns that guest, whatever else their role allows
+there.
+
+- Admins have it. It is not in the user or viewer role, nor in any role template; a VM
+  permission row that inherits the role never carries it (it is not in
+  `ACL_INHERITED_VM_PERMISSIONS`), and a pool grant cannot carry it.
+- It reaches anyone else only through the VM permission row of the guest that grants the
+  account the guest (by its name, by one of its directory groups, or `*`), does not inherit
+  the role and lists `vm.exec` itself. A row naming a group or `*` hands the shell to every
+  account it grants the guest. A custom role may carry the right, but the shell is
+  not handed out by a role: a role made with every box ticked would give a root shell in
+  every guest it reaches. Only someone who holds it hands it out on a row, a denial and the
+  role of an API token cap it, and the permission editor shows a warning next to it.
+- The shell also needs `vm.console` on the guest. Both rights are checked again every 30 s
+  while it is open; a shell whose right went is hung up, and Incus kills the shell in the
+  guest (programs it started in the background keep running).
+- The console window offers Shell only where the guest permissions of the account name
+  `vm.exec` (`GET /api/clusters/<id>/guest-permissions`), decided by the same per-VM check.
+  The UI is no gate: an answer that does not come is no Shell, and the terminal socket asks
+  the server again whatever the page shows.
+
+**Console, shell and events.**
+
+- Order of the checks: a standby that serves no users refuses consoles first, before any
+  call to the cluster. Then the sign-in, the console check of the guest and the shell
+  right, then the console budgets (per session, per account, per instance) and
+  `PEGAPROX_INCUS_RELAYS_MAX` (64 Incus terminals at once). Only after all of them does
+  PegaProx talk to the cluster, and the guest is checked by its uuid, so a guest made again
+  under the same name is not reached. A shell is sent only as `interactive` with
+  `wait-for-websocket`, and both sockets have to connect within 10 s.
+- Taking a console over (`force`) is for admins only, and it is audited.
+- The terminal socket of the page carries a short-lived token, the mode and the terminal
+  size only: no ticket, host or port.
+- The secrets of a console or exec operation are used only to connect its sockets. They
+  are never sent to the page, logged, put in the audit or a task row, or put in an error;
+  where Incus puts one into an error text, PegaProx removes it. The audit records the mode
+  and the guest only ("Console opened: lxc/101", "Shell opened: lxc/101").
+- Of each event PegaProx keeps only the type, action and project, and the id, class and
+  status of an operation. The rest (the socket secrets a server may put there, the command's
+  environment) is dropped when the event is read, and no event is logged. An event message
+  is at most 1 MiB, each frame must come whole within 30 s, and there is one stream per
+  cluster.
+
+**HA and federation.** On the Incus API only `POST /1.0/instances/<name>/console` and
+`POST /1.0/instances/<name>/exec` count as console calls, which pass in every role. Every
+other Incus call that writes needs the lease, deleting a console log included, and so do
+the Proxmox VE console words used as instance names: an instance called `vncproxy` is
+written to, renamed and deleted like any other. The ISO upload uses a socket of its own:
+it asks the HA guard and the federation lease before it connects, and again once the
+connection is up, before a byte is sent. Another site of the federation may run the Incus
+routes of pools, networks and the catalogue as one of its accounts, checked at the site that
+leads the cluster as for a local one; the connection check, which reads the client
+certificate and the pin, is not relayed. The console and the shell of an Incus guest do not
+open through another site in this release.
+
+**Storage, ISO uploads and networks.**
+
+- No paths. A storage pool is created from a driver and, per member, a disk of the member's
+  own disk list (picked by its `/dev/disk/by-id` name) or the size of a loop file. PegaProx
+  sends no `source` path of its own and no other config key. A bridge takes the guided keys
+  only (addresses, NAT, DHCP, DNS domain, MTU); `parent`, `bridge.external_interfaces` and
+  `raw.*` are refused. PegaProx never sets `source.wipe`.
+- A disk is listed as free when it has no partitions and no Incus pool uses it. That is all
+  `/1.0/resources` tells of a disk, so one that an LVM PV, a ZFS or RAID member or a file
+  system uses whole looks free too. Incus formats the disks picked, and a create with a disk
+  needs `"wipe": true` in its body (`400 INCUS_POOL_WIPE_UNCONFIRMED` without it).
+- Deleting a volume goes through the policy of the guest writes: a non-admin deletes no ISO
+  and no volume another guest uses, and a volume that is missing answers the same as one
+  that is not the caller's.
+- What a confined user sees: the volumes of a pool carry the VM ID of their guest (its own
+  disk, a volume made for it, a volume attached to it), and the route drops the rows of
+  other guests. The overview of networks and pools is cut to the caller's guests. A volume
+  list gives the number of users of a volume, never their names. A custom volume of nobody
+  (no owner tag, or a guest of another tenant) is not listed to a confined account.
+- ISO uploads: the size cap (`PEGAPROX_INCUS_ISO_MAX_GB`, 8 GiB by default, at most 100)
+  and the one upload per cluster are checked against the length the request states before
+  its body is parsed, so a refused upload is never spooled to disk; a body without a length
+  is refused (`411`). The cluster slot is claimed before the body is spooled, and a body the
+  temp dir of the host cannot hold is refused (`507 INCUS_NO_TEMP_SPACE`). The file goes to Incus streamed with its length in pieces of 1 MiB,
+  never buffered and never sent twice. A stream that ends short is cut, so Incus never takes
+  a part for the whole.
+- Take-backs: a pool or network create is refused while a member is offline. A pending row
+  counts as made before its request goes out, so a lost answer is taken back as well. A
+  take-back deletes only a pool or network that is Pending or Errored, never a Created one.
+- The connection check reads only. Each address is probed with a client of its own on the
+  pinned certificate; the report holds fingerprints (16 hex characters), names, versions and
+  timings, never a key, a certificate or a token.
+- Budgets: one create per pool or network name, one ISO upload and one connection check per
+  cluster at a time, claimed in one locked step. The network and pool overview is read in
+  two calls and kept for 30 seconds.
+
+**The UI follows the gate.** The UI offers an Incus feature only while every route it needs
+is one the gate of the server lets through (`web/src/constants.js` `INCUS_FEATURES`,
+`incusCan()`; the gate is `pegaprox/core/incus_routes.py`), and
+`tests/test_incus_ui_flags_match_the_gate.py` holds the two together. The checks that matter
+stay on the server: the policy, the unconfined rule of the create, the pull, the pool, the
+network and the upload, and the permission of each route. The UI hides what a caller may not
+do and shows the refusal the server gives.
+
 ---
 
 *Maintainers: NS / MK. Last revised on the 0.9.9.3 SQLCipher rollout.*

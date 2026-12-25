@@ -85,15 +85,18 @@ const kinds = [undefined, null, {}, { cluster_type: 'proxmox' }, { cluster_type:
                { cluster_type: 'incus' }, { cluster_type: 'somethingnew' }];
 console.log(JSON.stringify(kinds.map(c => [clusterKind(c), isPveCluster(c), clusterCreatesGuests(c), clusterKindLabel(c)])));
 ''')
+    # LW Dec 2026 - phase 2: an Incus cluster creates guests, in its own wizard (INCUS_FEATURES.create)
     assert out == [['', False, False, ''], ['', False, False, ''], ['proxmox', True, True, 'Proxmox'],
                    ['proxmox', True, True, 'Proxmox'], ['xcpng', False, True, 'XCP-ng'], ['esxi', False, True, 'ESXi'],
-                   ['incus', False, False, 'Incus'], ['somethingnew', False, False, 'somethingnew']]
+                   ['incus', False, True, 'Incus'], ['somethingnew', False, False, 'somethingnew']]
 
 
 def test_the_proxmox_only_sites_ask_is_pve_cluster():
     dash = _src('dashboard.js')
-    assert "{isAdmin && onCheckConnection && isPveCluster(cluster) && (" in dash
-    assert "...(!isPveCluster(cluster) ? [] : [\n                            { perm: 'cluster.config', label: t('connCheckTitle')" in dash
+    # the connection check: Proxmox VE, and since phase 2 an Incus cluster with its own check
+    assert "{isAdmin && onCheckConnection && (isPveCluster(cluster) || incusCan(cluster, 'check')) && (" in dash
+    assert ("...(!(isPveCluster(cluster) || incusCan(cluster, 'check')) ? [] : [\n"
+            "                            { perm: 'cluster.config', label: t('connCheckTitle')") in dash
     assert "if (!c || !isPveCluster(c) || c.connected === false || !can('node.view')) return;" in dash
     assert dash.count("q={!isPveCluster(selectedCluster) ? null : qdeviceByCluster[selectedCluster.id]}") == 2
     # no QDevice, connection check or quorum site is written against XCP-ng alone any more
@@ -449,9 +452,10 @@ def test_runtime_an_incus_cluster_has_its_badge_and_no_proxmox_extras_in_modern(
     page.get_by_text('Lab').first.wait_for(timeout=5000)
     badge = page.locator('[data-incus-badge]')
     assert badge.count() == 1 and badge.inner_text() == 'Incus - Tech Preview'
-    # the connection check is one button, on the Proxmox VE cluster
-    assert page.locator('button[title="Check connection"]').count() == 1
-    for name, creates in (('Testi', True), ('Lab', False)):
+    # the connection check is a button on both, the Incus one runs the check of its own (phase 2)
+    assert page.locator('button[title="Check connection"]').count() == 2
+    # LW Dec 2026 - phase 2: the Incus cluster has its create entries as well (its own wizard)
+    for name, creates in (('Testi', True), ('Lab', True)):
         page.get_by_text(name).first.click()
         page.locator('button', has_text='Resources').first.click()
         page.get_by_text('web01').first.wait_for(timeout=5000)
@@ -473,7 +477,8 @@ def test_runtime_corporate_redesigned_menu_and_badge(open_app):
     menu = page.locator('.corp-context-menu').first
     menu.wait_for(timeout=3000)
     text = menu.inner_text()
-    assert 'New VM' not in text and 'New Container' not in text and 'Check connection' not in text, text
+    # LW Dec 2026 - phase 2: New VM and New Container open the Incus wizard, and the check is the Incus one
+    assert 'New VM' in text and 'New Container' in text and 'Check connection' in text, text
     assert 'Re-configure' in text
     page.keyboard.press('Escape')
     # the Proxmox VE cluster keeps them

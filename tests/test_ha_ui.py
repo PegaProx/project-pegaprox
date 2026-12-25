@@ -4504,7 +4504,8 @@ def test_a_console_entry_in_the_menu_asks_what_the_account_holds(dash):
     assert con[:con.index('\n')].endswith('disabled: !isRunning, console: true },')
     spice = raw[raw.index("[{ perm: 'vm.console', label: t('spiceConsole')"):]
     assert spice[:spice.index('\n')].endswith('disabled: !isRunning, console: true }] : []),')
-    assert len(re.findall(r'console: true', raw)) == 3
+    # LW Dec 2026 (#542, phase 2, S8) - and the console of an Incus guest, in its own branch of the menu
+    assert len(re.findall(r'console: true', raw)) == 4
     menu = _block(dash, 'const buildContextMenuItems = ', 'while (out.length')
     assert 'raw.filter(allows);' in menu and 'item.submenu.filter(allows);' in menu
     assert 'can(i.perm)' not in menu

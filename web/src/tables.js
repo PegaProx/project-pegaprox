@@ -1652,6 +1652,10 @@
             const tableCluster = sourceCluster || (clusters || []).find(c => c.id === clusterId);
             const tools = !tableCluster || clusterHasTools(tableCluster);
             const toolActs = acts && tools;
+            // LW Dec 2026 - phase 2: an Incus guest has its console, settings, snapshot, clone and delete where
+            // the gate lets them through (incusCan); tags, migration and the Proxmox links stay out
+            const incusHere = !tools && clusterKind(tableCluster) === 'incus';
+            const offers = (what) => tools || (incusHere && incusCan(tableCluster, what));
             const { isCorporate } = useLayout(); // LW: Feb 2026 - corporate defaults to table view
             // NS Mar 2026 - per-VM sparkline history for table view
             const vmHistRef = useRef({});
@@ -2136,7 +2140,7 @@
                 { action: 'stop', label: t('forceStop'), cls: 'bg-red-600 hover:bg-red-700', icon: <Icons.XCircle /> },
                 { action: 'snapshot', label: t('snapshot'), cls: 'bg-purple-600 hover:bg-purple-700', icon: <Icons.Camera /> },
                 { action: 'tags', label: t('tags'), cls: 'bg-gray-600 hover:bg-gray-500', icon: <Icons.Tag /> },
-            ].filter(b => tools || !['snapshot', 'tags'].includes(b.action));
+            ].filter(b => tools || !['snapshot', 'tags'].includes(b.action) || (b.action === 'snapshot' && offers('snapshots')));
 
             // the star of a guest, where the dashboard hands the favorites down
             const favSet = useMemo(() => new Set(((favorites && favorites.vms) || []).map(f => `${f.cluster_id}:${f.vmid}`)), [favorites]);
@@ -2664,7 +2668,7 @@
                                                         </button>
                                                     </>
                                                 )}
-                                                {consoles && tools && resource.status === 'running' && (
+                                                {consoles && offers('console') && resource.status === 'running' && (
                                                     <button
                                                         onClick={() => onOpenConsole(resource)}
                                                         className="p-1.5 rounded-lg hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all"
@@ -2673,7 +2677,7 @@
                                                         <Icons.Monitor />
                                                     </button>
                                                 )}
-                                                {!consoles && tools && resource.status === 'running' && (
+                                                {!consoles && offers('console') && resource.status === 'running' && (
                                                     <HaOnActiveLink vm={resource} clusterId={clusterId} iconOnly
                                                         className="p-1.5 rounded-lg hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all" />
                                                 )}
@@ -2686,7 +2690,7 @@
                                                         <Icons.ExternalLink />
                                                     </button>
                                                 )}
-                                                {tools && (
+                                                {offers('config') && (
                                                 <button
                                                     onClick={() => onOpenConfig(resource)}
                                                     className="p-1.5 rounded-lg hover:bg-purple-500/20 text-gray-400 hover:text-purple-400 transition-all"
@@ -2759,7 +2763,7 @@
                                                                 {t('performance')}
                                                             </button>
                                                             {acts && (<>
-                                                            {tools && (
+                                                            {offers('clone') && (
                                                             <button
                                                                 onClick={() => { setShowCloneModal(resource); setOpenDropdown(null); }}
                                                                 className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-proxmox-hover flex items-center gap-2"
@@ -2789,7 +2793,7 @@
                                                                     </button>
                                                                 </>
                                                             )}
-                                                            {tools && (<>
+                                                            {offers('delete') && (<>
                                                             <div className="border-t border-proxmox-border my-1" />
                                                             <button
                                                                 onClick={() => { setShowDeleteConfirm(resource); setOpenDropdown(null); }}
@@ -3056,28 +3060,31 @@
                                                         </>)}
                                                         {/* management group */}
                                                         <div className="corp-action-group">
-                                                            {consoles && tools && resource.status === 'running' && (
+                                                            {consoles && offers('console') && resource.status === 'running' && (
                                                                 <button onClick={() => onOpenConsole(resource)} className="corp-action-btn" title={t('openConsole')}><Icons.Monitor className="w-3.5 h-3.5" /></button>
                                                             )}
-                                                            {!consoles && tools && resource.status === 'running' && (
+                                                            {!consoles && offers('console') && resource.status === 'running' && (
                                                                 <HaOnActiveLink vm={resource} clusterId={clusterId} iconOnly className="corp-action-btn" iconClass="w-3.5 h-3.5" />
                                                             )}
                                                             {consoles && tools && resource.status === 'running' && resource.type === 'qemu' && onOpenSpice && (
                                                                 <button onClick={() => onOpenSpice(resource)} className="corp-action-btn" title={t('spiceConsole') || 'SPICE'}><Icons.ExternalLink className="w-3.5 h-3.5" /></button>
                                                             )}
-                                                            {tools && <button onClick={() => onOpenConfig(resource)} className="corp-action-btn" title={t('configuration')}><Icons.Cog className="w-3.5 h-3.5" /></button>}
+                                                            {offers('config') && <button onClick={() => onOpenConfig(resource)} className="corp-action-btn" title={t('configuration')}><Icons.Cog className="w-3.5 h-3.5" /></button>}
                                                             {canStar && (
                                                                 <button onClick={() => onToggleFavorite(resource)} className="corp-action-btn" data-fav={isFav(resource) ? 'on' : 'off'}
                                                                     title={isFav(resource) ? t('favRemove') : t('favAdd')}>
                                                                     <Icons.Star className={`w-3.5 h-3.5 ${isFav(resource) ? 'fill-yellow-400 text-yellow-400' : ''}`} />
                                                                 </button>
                                                             )}
-                                                            {toolActs && (<>
+                                                            {toolActs && (
                                                             <button onClick={() => setShowMigrateModal(resource)} className="corp-action-btn" title={t('migrate')}><Icons.ArrowRight className="w-3.5 h-3.5" /></button>
+                                                            )}
+                                                            {/* LW Dec 2026 - clone and delete where the cluster offers them, an Incus one too; migrate stays a tool */}
+                                                            {acts && offers('clone') && (
                                                             <button onClick={() => setShowCloneModal(resource)} className="corp-action-btn" title={t('clone')}><Icons.Copy className="w-3.5 h-3.5" /></button>
-                                                            </>)}
+                                                            )}
                                                         </div>
-                                                        {toolActs && (<>
+                                                        {acts && offers('delete') && (<>
                                                         <span className="corp-toolbar-divider" style={{margin: '0 3px'}} />
                                                         <button onClick={() => setShowDeleteConfirm(resource)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash className="w-3.5 h-3.5" /></button>
                                                         </>)}
@@ -3093,7 +3100,7 @@
                                                                 <Icons.ExternalLink />
                                                             </button>
                                                         )}
-                                                        {tools && (
+                                                        {offers('config') && (
                                                         <button
                                                             onClick={() => onOpenConfig(resource)}
                                                             className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-purple-500/20 text-gray-400 hover:text-purple-400 transition-all"
@@ -3147,7 +3154,7 @@
                                                             </button>
                                                         )}
                                                         </>)}
-                                                        {consoles && tools && resource.status === 'running' && (
+                                                        {consoles && offers('console') && resource.status === 'running' && (
                                                             <button
                                                                 onClick={() => onOpenConsole(resource)}
                                                                 className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all"
@@ -3212,7 +3219,7 @@
                                                                 )}
                                                             </>
                                                         )}
-                                                        {tools && (<>
+                                                        {offers('clone') && (
                                                         <button
                                                             onClick={() => setShowCloneModal(resource)}
                                                             className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all"
@@ -3220,6 +3227,8 @@
                                                         >
                                                             <Icons.Copy />
                                                         </button>
+                                                        )}
+                                                        {offers('delete') && (
                                                         <button
                                                             onClick={() => setShowDeleteConfirm(resource)}
                                                             className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition-all"
@@ -3227,9 +3236,9 @@
                                                         >
                                                             <Icons.Trash />
                                                         </button>
+                                                        )}
                                                         </>)}
-                                                        </>)}
-                                                        {!consoles && tools && resource.status === 'running' && (
+                                                        {!consoles && offers('console') && resource.status === 'running' && (
                                                             <HaOnActiveLink vm={resource} clusterId={clusterId} iconOnly
                                                                 className="p-1.5 rounded-lg bg-proxmox-dark hover:bg-blue-500/20 text-gray-400 hover:text-blue-400 transition-all" />
                                                         )}
@@ -3449,11 +3458,20 @@
                             clusterId={clusterId}
                             onDelete={onDelete}
                             onClose={() => setShowDeleteConfirm(null)}
+                            incus={incusHere}
                         />
                     )}
 
-                    {/* Clone VM Modal */}
-                    {showCloneModal && (
+                    {/* Clone VM Modal (an Incus guest is copied under a new name, LW Dec 2026) */}
+                    {showCloneModal && (incusHere ? (
+                        <IncusCloneModal
+                            vm={showCloneModal}
+                            nodes={nodes}
+                            clusterId={clusterId}
+                            onClone={onClone}
+                            onClose={() => setShowCloneModal(null)}
+                        />
+                    ) : (
                         <CloneVmModal
                             vm={showCloneModal}
                             nodes={nodes}
@@ -3462,7 +3480,7 @@
                             onClone={onClone}
                             onClose={() => setShowCloneModal(null)}
                         />
-                    )}
+                    ))}
 
                     {/* Single VM Migrate Modal */}
                     {showMigrateModal && (
@@ -3494,6 +3512,7 @@
                             action={bulkGuests.action}
                             guests={bulkGuests.guests}
                             authFetch={authFetch}
+                            incus={incusHere}
                             onFinished={onBulkDone}
                             onClose={() => setBulkGuests(null)}
                         />

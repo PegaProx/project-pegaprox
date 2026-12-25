@@ -5,9 +5,19 @@
         // LW Nov 2026 - how long the auto-sync of an upload waits for its Proxmox VE task to end
         const CR_DS_AUTOSYNC_WAIT = 15 * 60 * 1000;
 
+        // LW Dec 2026 (#542) - incus: the pools of an Incus cluster and what is in them (IncusDatastoreTab, at the
+        // end of this file); the view below reads and writes Proxmox VE storages only
+        function DatastoreTab(props) {
+            if (props.incus) {
+                return <IncusDatastoreTab clusterId={props.clusterId} addToast={props.addToast} initialStorage={props.initialStorage}
+                    initialNode={props.initialNode} initialPick={props.initialPick} />;
+            }
+            return <PveDatastoreTab {...props} />;
+        }
+
         // Datastore Tab Component - with Storage Clusters for balancing
         // esxiPage (Corporate Redesigned): the ESXi host of PegaProx at the address of an ESXi import storage, and the way to connect one
-        function DatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown, esxiPage }) {
+        function PveDatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown, esxiPage }) {
             const { t } = useTranslation();
             const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
             // #644: gate the storage action bar on the same fine-grained perms the API
@@ -2958,3 +2968,687 @@
             );
         }
 
+
+        // ═══════════════════════════════════════════════
+        // LW Dec 2026 (#542) - Incus: the pools and their volumes
+        // A pool of an Incus cluster is made on every member (pending on each, then finalized by the
+        // server, core/incus_storage.py), so the dialog asks one free disk of each member for a driver
+        // that formats one, and none for a directory pool: no path is typed anywhere. What is in a pool
+        // is listed per member, an ISO goes up into it, a volume no guest uses comes out. The parts
+        // below draw in Modern and Cloud and in the kit of Corporate Redesigned (useIncusSkin).
+        // ═══════════════════════════════════════════════
+
+        // a pool name PegaProx sends (core/incus_client.NAME_RE)
+        const INCUS_POOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+        // the drivers PegaProx leads the create of (core/incus_storage.py GUIDED_DRIVERS): a directory needs no
+        // disk, the others take a free disk of each member or a file on its own disk (a loop file)
+        const INCUS_POOL_DRIVERS = [{ id: 'dir', disk: false }, { id: 'btrfs', disk: true }, { id: 'zfs', disk: true }, { id: 'lvm', disk: true }];
+        // what a member of a disk driver takes where no disk of it is picked
+        const INCUS_POOL_LOOP = '-loop-';
+
+        function useIncusSkin() {
+            const { isCorporate } = useLayout();
+            return isCorporate ? {
+                cr: true, input: 'cr-input cr-vc-input', select: 'cr-select cr-vc-input', btn: 'cr-btn cr-btn-default', primary: 'cr-btn cr-btn-primary',
+                danger: 'cr-btn cr-btn-danger', xs: 'cr-btn cr-btn-xs', label: 'cr-vc-label', hint: 'cr-vc-hint', muted: 'cr-muted', mono: 'cr-mono',
+                error: 'cr-vc-error', note: { warning: 'cr-callout cr-callout-warning', error: 'cr-callout cr-callout-error', info: 'cr-callout cr-callout-info',
+                                               success: 'cr-callout cr-callout-success' },
+            } : {
+                cr: false, input: 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm',
+                select: 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm',
+                btn: 'px-3 py-1.5 text-sm rounded-lg border border-proxmox-border text-gray-300 hover:text-white hover:bg-proxmox-hover disabled:opacity-50',
+                primary: 'px-3 py-1.5 text-sm rounded-lg bg-proxmox-orange text-white hover:bg-orange-600 disabled:opacity-50',
+                danger: 'px-3 py-1.5 text-sm rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:opacity-50',
+                xs: 'px-2 py-1 text-xs rounded border border-proxmox-border text-gray-300 hover:text-white disabled:opacity-50',
+                label: 'block text-sm text-gray-300 mb-1', hint: 'text-xs text-gray-500', muted: 'text-gray-400', mono: 'font-mono',
+                error: 'mt-1 text-xs text-red-400',
+                note: { warning: 'p-3 rounded-lg text-sm bg-yellow-500/10 border border-yellow-500/30 text-yellow-400',
+                        error: 'p-3 rounded-lg text-sm bg-red-500/10 border border-red-500/30 text-red-400',
+                        info: 'p-3 rounded-lg text-sm bg-blue-500/10 border border-blue-500/30 text-blue-400',
+                        success: 'p-3 rounded-lg text-sm bg-green-500/10 border border-green-500/30 text-green-400' },
+            };
+        }
+
+        // a callout in either skin; hook: its data-* attributes
+        function IncusNote({ tone = 'info', hook, children, onRetry }) {
+            const { t } = useTranslation();
+            const sk = useIncusSkin();
+            const Icon = tone === 'error' ? Icons.AlertCircle : tone === 'warning' ? Icons.AlertTriangle : tone === 'success' ? Icons.CheckCircle : Icons.Info;
+            return (
+                <div className={sk.cr ? sk.note[tone] : `${sk.note[tone]} flex items-start gap-2`} role={tone === 'error' ? 'alert' : 'status'} {...(hook || {})}>
+                    <Icon className="w-4 h-4" />
+                    <div className={sk.cr ? undefined : 'flex-1'}>{children}</div>
+                    {onRetry && <button type="button" className={sk.xs} onClick={onRetry} data-incus-retry="">{t('retry')}</button>}
+                </div>
+            );
+        }
+
+        // a list that was not read: '-' and why, never "none"
+        function IncusUnread({ id, read, onRetry }) {
+            const { t } = useTranslation();
+            return <IncusNote tone="warning" hook={{ 'data-incus-unread': id }} onRetry={onRetry}><span className="font-mono">-</span> {(read && read.why) || t('incusNotRead')}</IncusNote>;
+        }
+
+        // the frame of the pool and network dialogs, in the kit's dialog in Corporate Redesigned. LW Dec 2026 - the
+        // Modern and Cloud one takes the focus as the kit's does (CrUpdDialog): into it, kept there, back after
+        let incusDialogSeq = 0;
+        function IncusDialog({ id, title, sub, busy, onClose, footer, children }) {
+            const sk = useIncusSkin();
+            const { t } = useTranslation();
+            const ref = useRef(null);
+            const back = useRef(typeof document !== 'undefined' ? document.activeElement : null);
+            const [titleId] = useState(() => `incus-dlg-${++incusDialogSeq}`);
+            useEffect(() => {
+                if (sk.cr) return undefined;
+                if (ref.current) ref.current.focus({ preventScroll: true });
+                return () => crFocusBack(back.current);
+            }, []);
+            if (sk.cr) {
+                return (
+                    <CrUpdDialog id={`incus-${id}`} title={title} sub={sub} busy={busy} onCancel={onClose} footer={footer} sticky>
+                        <div className="cr-cw" data-incus-dialog={id}>{children}</div>
+                    </CrUpdDialog>
+                );
+            }
+            return (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
+                    <div className="w-full max-w-xl max-h-[90vh] flex flex-col bg-proxmox-card border border-proxmox-border shadow-2xl overflow-hidden rounded-xl animate-scale-in focus:outline-none"
+                        role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} ref={ref}
+                        onKeyDown={e => { if (e.key === 'Tab') crKeepTab(e, ref.current); }} data-incus-dialog={id}>
+                        <div className="flex-shrink-0 flex items-center justify-between border-b border-proxmox-border bg-proxmox-dark px-6 py-4">
+                            <div>
+                                <h2 className="font-semibold text-white" id={titleId}>{title}</h2>
+                                {sub && <p className="text-xs text-gray-400">{sub}</p>}
+                            </div>
+                            <button type="button" onClick={onClose} disabled={busy} className="p-2 hover:bg-proxmox-hover rounded-lg text-gray-400 hover:text-white" aria-label={t('close')}>
+                                <Icons.X />
+                            </button>
+                        </div>
+                        <div className="p-6 flex-1 overflow-y-auto space-y-4">{children}</div>
+                        <div className="flex-shrink-0 flex items-center justify-end gap-3 px-6 py-4 border-t border-proxmox-border bg-proxmox-dark">{footer}</div>
+                    </div>
+                </div>
+            );
+        }
+
+        // a labelled field of the dialogs. LW Dec 2026 - the label names the control (one input, select or
+        // textarea; another one is named by htmlFor), the hint and the error describe it
+        let incusFieldSeq = 0;
+        function IncusField({ label, hint, error, field, htmlFor, children }) {
+            const sk = useIncusSkin();
+            const [uid] = useState(() => `incus-field-${++incusFieldSeq}`);
+            const one = React.isValidElement(children) && typeof children.type === 'string' && /^(input|select|textarea)$/.test(children.type) ? children : null;
+            const ctl = one ? (one.props.id || uid) : htmlFor;
+            const said = [hint && `${uid}-hint`, error && `${uid}-error`].filter(Boolean).join(' ') || undefined;
+            return (
+                <div className={sk.cr ? 'cr-vc-field cr-vc-wide' : undefined}>
+                    <label className={sk.label} htmlFor={ctl}>{label}</label>
+                    {one ? React.cloneElement(one, { id: ctl, 'aria-describedby': said, 'aria-invalid': error ? 'true' : undefined }) : children}
+                    {hint && <p className={sk.hint} id={`${uid}-hint`}>{hint}</p>}
+                    {error && <p className={sk.error} role="alert" id={`${uid}-error`} data-incus-error={field}>{error}</p>}
+                </div>
+            );
+        }
+
+        const incusHolds = (isAdmin, user, haReadOnly, p) => !haReadOnly && (!!isAdmin || (Array.isArray(user && user.permissions) && user.permissions.includes(p)));
+
+        // the disks of GET .../nodes/<member>/disks a pool may take (free), and how many others there are
+        function incusFreeDisks(rows) {
+            const all = (Array.isArray(rows) ? rows : []).filter(d => d && typeof d === 'object' && typeof d.name === 'string' && d.name);
+            // LW Dec 2026 - source: what the server matches the pick by, /dev/disk/by-id where Incus names one, so a
+            // kernel name that moved to another disk since the list was read is no match
+            const free = all.filter(d => d.free === true)
+                .map(d => ({ name: d.name, source: typeof d.source === 'string' && d.source ? d.source : d.name,
+                             size: Number(d.size) || 0, model: d.model || '', kind: d.type || '' }));
+            return { free, taken: all.length - free.length };
+        }
+
+        // the body of POST .../incus/storage-pools: every member, with {disk} of its list or {} for a loop file
+        function incusPoolBody(f, members) {
+            const driver = INCUS_POOL_DRIVERS.find(d => d.id === f.driver) || INCUS_POOL_DRIVERS[0];
+            const per = {};
+            members.forEach(m => {
+                const pick = f.disks[m] || '';
+                per[m] = driver.disk && pick && pick !== INCUS_POOL_LOOP ? { disk: pick } : {};
+            });
+            const b = { name: String(f.name || '').trim(), driver: driver.id, members: per };
+            // LW Dec 2026 - the server formats a disk only on the word of the admin as well
+            if (Object.values(per).some(p => p.disk) && f.wipe) b.wipe = true;
+            const loops = driver.disk && members.some(m => f.disks[m] === INCUS_POOL_LOOP);
+            if (loops && String(f.size || '').trim()) b.size = Number(String(f.size).trim());
+            if (String(f.description || '').trim()) b.description = String(f.description).trim();
+            return b;
+        }
+
+        // the rows of GET .../datacenter/storage (one a member for a local pool) as pools
+        function incusPoolRows(rows) {
+            // a Map: a pool may be called constructor or toString
+            const by = new Map();
+            (Array.isArray(rows) ? rows : []).forEach(r => {
+                if (!r || typeof r.storage !== 'string') return;
+                if (!by.has(r.storage)) {
+                    by.set(r.storage, { name: r.storage, driver: r.type || '', status: r.pool_status || '', shared: !!r.shared,
+                                        description: r.description || '', members: [] });
+                }
+                const p = by.get(r.storage);
+                if (r.pool_status && p.status !== 'Errored') p.status = r.pool_status;
+                p.members.push({ node: r.node || '', total: Number(r.total) || 0, used: Number(r.used) || 0, read: r.status === 'available' });
+            });
+            return Array.from(by.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        }
+
+        // LW Dec 2026 - a new pool on every member. Provided for the node views as well:
+        // onCreated(answer) after the server took it, onClose either way. What it offers comes from
+        // GET .../incus/storage-pools/options (the drivers every member has, the members and whether
+        // they are online) and the disk list of each member
+        function IncusPoolCreateDialog({ clusterId, onClose, onCreated }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const sk = useIncusSkin();
+            const cbase = `/clusters/${encodeURIComponent(clusterId)}`;
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const [f, setF] = useState({ name: '', driver: 'dir', description: '', disks: {}, size: '', wipe: false });
+            const set = (k, v) => setF(o => ({ ...o, [k]: v }));
+            // LW Dec 2026 - the admin's word that the disks are formatted is given for the disks picked then:
+            // another disk or another driver asks it again
+            const pickDisk = (member, disk) => setF(o => (o.disks[member] === disk ? o : { ...o, disks: { ...o.disks, [member]: disk }, wipe: false }));
+            const pickDriver = (driver) => setF(o => (o.driver === driver ? o : { ...o, driver, wipe: false }));
+            const [opts, setOpts] = useState({ state: 'loading', rows: [], why: '', answer: null });
+            const [disks, setDisks] = useState({});
+            const [busy, setBusy] = useState(false);
+            const [err, setErr] = useState('');
+            const [shown, setShown] = useState(false);
+            const readOpts = () => {
+                setOpts(o => ({ ...o, state: 'loading' }));
+                incusApi(getAuthHeaders, 'GET', `${cbase}/incus/storage-pools/options`).then(r => {
+                    if (!alive.current) return;
+                    const ok = r.ok && r.data && Array.isArray(r.data.members) && Array.isArray(r.data.drivers);
+                    const st = incusReadState(ok ? r : { ...r, ok: false, status: r.ok ? 502 : r.status }, t,
+                        ok ? r.data.members.filter(m => m && typeof m.name === 'string') : undefined);
+                    setOpts({ ...st, answer: ok ? r.data : null });
+                });
+            };
+            useEffect(readOpts, [clusterId]);
+            const members = opts.rows;
+            const drivers = (opts.answer && opts.answer.drivers) || [];
+            const offer = INCUS_POOL_DRIVERS.map(d => {
+                const got = drivers.find(x => x && x.name === d.id);
+                return { ...d, guided: !!got && got.guided === true, missing: got && Array.isArray(got.missing) ? got.missing : (got ? [] : null) };
+            });
+            const driver = offer.find(d => d.id === f.driver) || offer[0];
+            const readDisks = (node) => {
+                setDisks(o => ({ ...o, [node]: { state: 'loading', rows: [], why: '' } }));
+                incusApi(getAuthHeaders, 'GET', `${cbase}/nodes/${encodeURIComponent(node)}/disks`).then(r => {
+                    if (!alive.current) return;
+                    const got = r.ok ? incusFreeDisks(r.data) : null;
+                    setDisks(o => ({ ...o, [node]: { ...incusReadState(r, t, got ? got.free : undefined), taken: got ? got.taken : 0 } }));
+                });
+            };
+            // the disks of each member once a driver takes one
+            useEffect(() => {
+                if (!driver.disk || opts.state !== 'ok') return;
+                members.forEach(m => { if (m.online && !disks[m.name]) readDisks(m.name); });
+            }, [driver.disk, opts.state]);
+
+            const names = members.map(m => m.name);
+            const offline = members.filter(m => !m.online).map(m => m.name);
+            const name = String(f.name || '').trim();
+            const errs = {};
+            if (!name) errs.name = t('incusPoolNameNeeded');
+            else if (!INCUS_POOL_NAME.test(name)) errs.name = t('incusPoolNameBad');
+            if (!driver.guided) errs.driver = t('incusPoolDriverMissing');
+            const picked = names.filter(m => f.disks[m] && f.disks[m] !== INCUS_POOL_LOOP);
+            const loops = driver.disk && names.some(m => f.disks[m] === INCUS_POOL_LOOP);
+            if (driver.disk) {
+                names.forEach(m => { if (!f.disks[m]) errs[`disk:${m}`] = t('incusPoolDiskNeeded'); });
+                if (picked.length && !f.wipe) errs.wipe = t('incusPoolWipeNeeded');
+                const loopMax = (opts.answer && Number(opts.answer.loop_gb_max)) || 16384;
+                const sz = String(f.size || '').trim();
+                // the size goes with a loop file only (incusPoolBody), and its field is not shown without one
+                if (loops && sz && (!/^[0-9]+$/.test(sz) || Number(sz) < 1 || Number(sz) > loopMax)) errs.size = incusT(t, 'incusPoolSizeBad', { max: loopMax });
+            }
+            const blocked = opts.state !== 'ok' || !names.length || offline.length > 0;
+            const submit = async () => {
+                setShown(true);
+                if (busy || blocked || Object.keys(errs).length) return;
+                setBusy(true);
+                setErr('');
+                const r = await incusApi(getAuthHeaders, 'POST', `${cbase}/incus/storage-pools`, incusPoolBody(f, names));
+                if (!alive.current) return;
+                setBusy(false);
+                if (!r.ok) {
+                    setErr(PegaProxApiErrors.coded(r.data, t, r.status ? t('incusPoolCreateFailed') : t('connectionError')));
+                    return;
+                }
+                if (onCreated) onCreated(r.data || {});
+                onClose();
+            };
+            const show = (k) => (shown ? errs[k] : '');
+            const footer = (
+                <>
+                    <button type="button" className={sk.btn} onClick={onClose} disabled={busy} data-incus-pool-cancel="">{t('cancel')}</button>
+                    <button type="button" className={sk.primary} onClick={submit} disabled={busy || blocked} data-incus-pool-create="">
+                        {busy ? t('incusPoolCreating') : t('incusPoolCreate')}
+                    </button>
+                </>
+            );
+            const diskField = (m) => {
+                const rd = disks[m.name];
+                const label = incusT(t, 'incusPoolDiskOf', { member: m.name });
+                if (!m.online) return <IncusField key={m.name} label={label} hint={t('offline')} field={`disk:${m.name}`}><span className={sk.muted}>-</span></IncusField>;
+                if (!rd || rd.state === 'loading') return <IncusField key={m.name} label={label} field={`disk:${m.name}`}><span className={sk.muted}>{t('loading')}</span></IncusField>;
+                if (rd.state !== 'ok') {
+                    return <IncusField key={m.name} label={label} field={`disk:${m.name}`}><IncusUnread id={`disks:${m.name}`} read={rd} onRetry={() => readDisks(m.name)} /></IncusField>;
+                }
+                return (
+                    <IncusField key={m.name} label={label} error={show(`disk:${m.name}`)} field={`disk:${m.name}`}
+                        hint={rd.rows.length ? (rd.taken ? incusT(t, 'incusPoolDisksTaken', { n: rd.taken }) : undefined) : t('incusPoolNoFreeDisk')}>
+                        <select className={sk.select} value={f.disks[m.name] || ''} data-incus-pool-disk={m.name}
+                            onChange={e => pickDisk(m.name, e.target.value)}>
+                            <option value="">{t('incusPoolPickDisk')}</option>
+                            {rd.rows.map(d => (
+                                <option key={d.source} value={d.source}>{[d.name, d.size ? `${incusGib(d.size)} GiB` : '', d.model].filter(Boolean).join(' - ')}</option>
+                            ))}
+                            <option value={INCUS_POOL_LOOP}>{t('incusPoolLoop')}</option>
+                        </select>
+                    </IncusField>
+                );
+            };
+            return (
+                <IncusDialog id="pool-create" title={t('incusPoolCreateTitle')} sub={t('incusPoolCreateSub')} busy={busy} onClose={onClose} footer={footer}>
+                    {opts.state === 'unread' || opts.state === 'error' ? <IncusUnread id="pool-options" read={opts} onRetry={readOpts} /> : null}
+                    {offline.length > 0 && (
+                        <IncusNote tone="warning" hook={{ 'data-incus-pool-offline': offline.join(',') }} onRetry={readOpts}>{incusT(t, 'incusPoolMemberOffline', { members: offline.join(', ') })}</IncusNote>
+                    )}
+                    <IncusField label={t('name')} error={show('name')} field="name">
+                        <input className={sk.input} value={f.name} onChange={e => set('name', e.target.value)} spellCheck={false} autoComplete="off"
+                            data-incus-pool-field="name" placeholder="fast" />
+                    </IncusField>
+                    <IncusField label={t('incusPoolDriver')} error={show('driver')} field="driver"
+                        hint={driver.guided ? t(driver.disk ? 'incusPoolDriverDiskHint' : 'incusPoolDriverDirHint')
+                            : driver.missing && driver.missing.length ? incusT(t, 'incusPoolDriverMissingOn', { members: driver.missing.join(', ') }) : t('incusPoolDriverMissing')}>
+                        <div className={sk.cr ? 'cr-seg cr-cw-seg' : 'flex gap-2'} role="radiogroup" aria-label={t('incusPoolDriver')}>
+                            {offer.map(d => (
+                                <button key={d.id} type="button" role="radio" aria-checked={f.driver === d.id} data-incus-pool-driver={d.id}
+                                    data-guided={d.guided ? '1' : '0'}
+                                    className={sk.cr ? (f.driver === d.id ? 'active' : undefined)
+                                        : `px-3 py-1.5 text-sm rounded-lg border ${f.driver === d.id ? 'border-proxmox-orange bg-proxmox-orange/10 text-white' : 'border-proxmox-border text-gray-400 hover:text-white'}${d.guided ? '' : ' opacity-50'}`}
+                                    onClick={() => pickDriver(d.id)}>{d.id}</button>
+                            ))}
+                        </div>
+                    </IncusField>
+                    {driver.disk && driver.guided && opts.state === 'ok' && (
+                        <div className="space-y-3" data-incus-pool-disks="">
+                            {members.map(diskField)}
+                            {loops && (
+                                <IncusField label={t('incusPoolLoopSize')} hint={t('incusPoolLoopSizeHint')} error={show('size')} field="size">
+                                    <input className={sk.input} value={f.size} onChange={e => set('size', e.target.value)} inputMode="numeric" data-incus-pool-field="size" />
+                                </IncusField>
+                            )}
+                            {picked.length > 0 && (
+                                <label className={sk.cr ? 'cr-vc-hint' : 'flex items-start gap-2 text-sm text-yellow-400'}>
+                                    <input type="checkbox" checked={f.wipe} onChange={e => set('wipe', e.target.checked)} data-incus-pool-field="wipe" /> {t('incusPoolWipe')}
+                                </label>
+                            )}
+                            {picked.length > 0 && <p className={sk.hint} data-incus-pool-wipe-unseen="">{t('incusPoolWipeUnseen')}</p>}
+                            {show('wipe') && <p className={sk.error} role="alert" data-incus-error="wipe">{show('wipe')}</p>}
+                        </div>
+                    )}
+                    <IncusField label={t('description')} field="description">
+                        <input className={sk.input} value={f.description} onChange={e => set('description', e.target.value)} data-incus-pool-field="description" />
+                    </IncusField>
+                    {err && <IncusNote tone="error" hook={{ 'data-incus-pool-error': '' }}>{err}</IncusNote>}
+                </IncusDialog>
+            );
+        }
+
+        // a short "really?" for a pool, a network or a volume taken away
+        function IncusConfirm({ id, title, text, goLabel, onClose, onGo }) {
+            const { t } = useTranslation();
+            const sk = useIncusSkin();
+            const [busy, setBusy] = useState(false);
+            const [err, setErr] = useState('');
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const go = async () => {
+                setBusy(true);
+                setErr('');
+                const e = await onGo();
+                if (!alive.current) return;
+                setBusy(false);
+                if (e) setErr(e);
+                else onClose();
+            };
+            const footer = (
+                <>
+                    <button type="button" className={sk.btn} onClick={onClose} disabled={busy} data-incus-confirm-cancel={id}>{t('cancel')}</button>
+                    <button type="button" className={sk.danger} onClick={go} disabled={busy} data-incus-confirm-go={id}>{goLabel}</button>
+                </>
+            );
+            return (
+                <IncusDialog id={`confirm-${id}`} title={title} busy={busy} onClose={onClose} footer={footer}>
+                    <p className={sk.cr ? undefined : 'text-sm text-gray-300'}>{text}</p>
+                    {err && <IncusNote tone="error" hook={{ 'data-incus-confirm-error': id }}>{err}</IncusNote>}
+                </IncusDialog>
+            );
+        }
+
+        // Datacenter > Storage of an Incus cluster: the pools, made and taken down
+        function IncusPoolsPanel({ clusterId, addToast }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
+            const sk = useIncusSkin();
+            const incus = { cluster_type: 'incus' };
+            const cbase = `/clusters/${encodeURIComponent(clusterId)}`;
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const [read, setRead] = useState({ state: 'loading', rows: [], why: '' });
+            const [creating, setCreating] = useState(false);
+            const [removing, setRemoving] = useState(null);
+            const tok = useRef(0);
+            const load = () => {
+                const my = ++tok.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                incusApi(getAuthHeaders, 'GET', `${cbase}/datacenter/storage`).then(r => {
+                    if (!alive.current || tok.current !== my) return;
+                    setRead(incusReadState(r, t, r.ok ? incusPoolRows(r.data) : undefined));
+                });
+            };
+            useEffect(load, [clusterId]);
+            const canMake = incusCan(incus, 'pools') && incusHolds(isAdmin, user, haReadOnly, 'storage.create');
+            const canDrop = incusCan(incus, 'pools') && incusHolds(isAdmin, user, haReadOnly, 'storage.delete');
+            const drop = async (p) => {
+                const r = await incusApi(getAuthHeaders, 'DELETE', `${cbase}/incus/storage-pools/${encodeURIComponent(p.name)}`);
+                if (r.ok) {
+                    if (addToast) addToast(incusT(t, 'incusPoolDeleted', { name: p.name }));
+                    load();
+                    return '';
+                }
+                return PegaProxApiErrors.coded(r.data, t, r.status ? t('incusPoolDeleteFailed') : t('connectionError'));
+            };
+            const fill = (p) => {
+                const tot = p.members.reduce((n, m) => n + m.total, 0);
+                const used = p.members.reduce((n, m) => n + m.used, 0);
+                return p.members.some(m => m.read) ? `${incusGib(used)} / ${incusGib(tot)} GiB` : '-';
+            };
+            const tone = (s) => (s === 'Created' ? 'success' : s === 'Errored' ? 'error' : s === 'Pending' ? 'warning' : 'neutral');
+            const where = (p) => (p.shared ? t('incusPoolShared') : p.members.map(m => m.node).filter(Boolean).join(', ') || '-');
+            const actions = (
+                <>
+                    <button type="button" className={sk.btn} onClick={load} data-incus-pools-refresh="">{t('refresh')}</button>
+                    {canMake && <button type="button" className={sk.primary} onClick={() => setCreating(true)} data-incus-pool-new="">{t('incusPoolCreate')}</button>}
+                </>
+            );
+            const dropBtn = (p) => (canDrop ? (
+                <button type="button" className={sk.cr ? 'cr-btn cr-btn-xs cr-btn-danger' : 'px-2 py-1 text-xs rounded border border-red-500/40 text-red-400 hover:bg-red-500/10'}
+                    onClick={() => setRemoving(p)} data-incus-pool-delete={p.name}>{t('delete')}</button>
+            ) : null);
+            let list;
+            if (read.state === 'unread' || read.state === 'error') list = <IncusUnread id="pools" read={read} onRetry={load} />;
+            else if (sk.cr) {
+                const columns = [
+                    { key: 'name', label: t('name'), flex: true, min: 140, sortValue: p => p.name, render: p => <span className="cr-strong" data-incus-pool={p.name}>{p.name}</span> },
+                    { key: 'driver', label: t('incusPoolDriver'), width: 90, mono: true, render: p => p.driver || '-' },
+                    { key: 'status', label: t('status'), width: 100, render: p => <CrBadge tone={tone(p.status)}>{p.status || '-'}</CrBadge> },
+                    { key: 'where', label: t('incusPoolWhere'), flex: true, min: 140, render: p => <span className="cr-muted">{where(p)}</span> },
+                    { key: 'fill', label: t('incusPoolUsed'), width: 140, render: p => fill(p) },
+                    { key: 'act', label: '', menuLabel: t('actions'), width: 90, sortable: false, resizable: false, render: dropBtn },
+                ];
+                list = <CrTable id="incus-pools" columns={columns} rows={read.rows} rowKey={p => p.name} rowHeight={30} loading={read.state === 'loading'}
+                    emptyText={t('incusPoolNone')} columnMenu={false} toolbar={<h3 className="cr-panel-title">{t('incusPoolsTitle')}</h3>} actions={actions} />;
+            } else {
+                list = read.state === 'loading' && !read.rows.length ? <p className="text-sm text-gray-400">{t('loading')}</p>
+                    : !read.rows.length ? <p className="text-sm text-gray-400" data-incus-pools-empty="">{t('incusPoolNone')}</p> : (
+                        <table className="w-full text-sm">
+                            <thead><tr className="text-left text-gray-400 border-b border-proxmox-border">
+                                <th className="py-2 pr-3">{t('name')}</th><th className="py-2 pr-3">{t('incusPoolDriver')}</th><th className="py-2 pr-3">{t('status')}</th>
+                                <th className="py-2 pr-3">{t('incusPoolWhere')}</th><th className="py-2 pr-3">{t('incusPoolUsed')}</th><th className="py-2" />
+                            </tr></thead>
+                            <tbody>
+                                {read.rows.map(p => (
+                                    <tr key={p.name} className="border-b border-proxmox-border/50" data-incus-pool={p.name}>
+                                        <td className="py-2 pr-3 text-white font-medium">{p.name}</td>
+                                        <td className="py-2 pr-3 font-mono text-gray-300">{p.driver || '-'}</td>
+                                        <td className="py-2 pr-3"><span className={p.status === 'Created' ? 'text-green-400' : p.status === 'Errored' ? 'text-red-400' : 'text-yellow-400'}>{p.status || '-'}</span></td>
+                                        <td className="py-2 pr-3 text-gray-400">{where(p)}</td>
+                                        <td className="py-2 pr-3 text-gray-300">{fill(p)}</td>
+                                        <td className="py-2 text-right">{dropBtn(p)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    );
+            }
+            return (
+                <div className={sk.cr ? 'cr-panel' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-4 space-y-3'} data-incus-pools={read.state}>
+                    {!sk.cr && (
+                        <div className="flex items-center justify-between">
+                            <h3 className="font-semibold text-white">{t('incusPoolsTitle')}</h3>
+                            <div className="flex items-center gap-2">{actions}</div>
+                        </div>
+                    )}
+                    {sk.cr && (read.state === 'unread' || read.state === 'error') && <div className="cr-panel-header"><h3 className="cr-panel-title">{t('incusPoolsTitle')}</h3><div className="cr-panel-actions">{actions}</div></div>}
+                    {list}
+                    {creating && <IncusPoolCreateDialog clusterId={clusterId} onClose={() => setCreating(false)}
+                        onCreated={() => { if (addToast) addToast(t('incusPoolCreated')); load(); }} />}
+                    {removing && <IncusConfirm id="pool" title={incusT(t, 'incusPoolDeleteTitle', { name: removing.name })} text={t('incusPoolDeleteText')}
+                        goLabel={t('delete')} onClose={() => setRemoving(null)} onGo={() => drop(removing)} />}
+                </div>
+            );
+        }
+
+        // the pools of the cluster as GET .../datastores has them, one entry a member for a local one
+        function incusStoreRows(ds) {
+            const out = [];
+            ((ds && ds.shared) || []).forEach(s => { if (s && typeof s.storage === 'string') out.push({ ...s, key: `${s.storage}@`, node: '' }); });
+            Object.entries((ds && ds.local) || {}).forEach(([node, list]) => {
+                (Array.isArray(list) ? list : []).forEach(s => { if (s && typeof s.storage === 'string') out.push({ ...s, key: `${s.storage}@${node}`, node }); });
+            });
+            return out.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+        }
+        const incusVolName = (volid) => String(volid || '').split('/').pop();
+
+        // the Datastore view of an Incus cluster: a pool's volumes, an ISO up, a volume out
+        function IncusDatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
+            const sk = useIncusSkin();
+            const cbase = `/clusters/${encodeURIComponent(clusterId)}`;
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const [stores, setStores] = useState({ state: 'loading', rows: [], why: '' });
+            const [sel, setSel] = useState('');
+            // LW Dec 2026 - key: the pool@member the rows are of; rows of another one are not shown, and a
+            // volume to take away is asked about with the pool and member it was listed on
+            const [content, setContent] = useState({ state: 'idle', rows: [], why: '', key: '' });
+            const [removing, setRemoving] = useState(null);     // {c, store}
+            const selRef = useRef('');
+            selRef.current = sel;
+            const [upload, setUpload] = useState(null);   // {name, pct, state, error}
+            // LW Dec 2026 - the largest ISO the server takes (PEGAPROX_INCUS_ISO_MAX_GB), from the datastores
+            // answer: a larger file is refused here, a browser that is cut off mid-send says no more than "connection error"
+            const [isoMax, setIsoMax] = useState(0);
+            const fileRef = useRef(null);
+            const tok = useRef(0);
+            const loadStores = () => {
+                setStores(s => ({ ...s, state: 'loading' }));
+                incusApi(getAuthHeaders, 'GET', `${cbase}/datastores`).then(r => {
+                    if (!alive.current) return;
+                    if (r.ok && r.data && Number(r.data.iso_max_bytes) > 0) setIsoMax(Number(r.data.iso_max_bytes));
+                    const st = incusReadState(r, t, r.ok ? incusStoreRows(r.data) : undefined);
+                    setStores(st);
+                    if (st.state === 'ok' && st.rows.length && !st.rows.some(s => s.key === sel)) setSel(st.rows[0].key);
+                });
+            };
+            useEffect(loadStores, [clusterId]);
+            // the pool of the sidebar, once the list has it: on that member where it names one (a local pool is one
+            // a member), a new pick with every click
+            const pending = useRef(null);
+            useEffect(() => { pending.current = initialStorage ? { storage: initialStorage, node: initialNode || '' } : null; }, [initialStorage, initialNode, initialPick]);
+            useEffect(() => {
+                const want = pending.current;
+                if (!want || stores.state !== 'ok') return;
+                const hit = stores.rows.find(s => s.storage === want.storage && want.node && s.node === want.node)
+                    || stores.rows.find(s => s.storage === want.storage && !s.node)
+                    || stores.rows.find(s => s.storage === want.storage);
+                if (!hit) return;
+                pending.current = null;
+                setSel(hit.key);
+            }, [initialStorage, initialNode, initialPick, stores]);
+            const store = stores.rows.find(s => s.key === sel) || null;
+            const loadContentOf = (of) => {
+                if (!of) return;
+                const my = ++tok.current;
+                setContent(c => (c.key === of.key ? { ...c, state: 'loading' } : { state: 'loading', rows: [], why: '', key: of.key }));
+                const q = of.node ? `?node=${encodeURIComponent(of.node)}` : '';
+                incusApi(getAuthHeaders, 'GET', `${cbase}/datastores/${encodeURIComponent(of.storage)}/content${q}`).then(r => {
+                    if (!alive.current || tok.current !== my) return;
+                    setContent({ ...incusReadState(r, t, r.ok && Array.isArray(r.data) ? r.data.filter(c => c && typeof c.volid === 'string') : undefined), key: of.key });
+                });
+            };
+            const loadContent = () => loadContentOf(store);
+            useEffect(() => { setRemoving(null); loadContent(); }, [sel, stores.state]);
+            // what a write that ended reads again: the pool it went to, while that one is still the one shown
+            const reloadIfShown = (of) => { if (alive.current && selRef.current === of.key) loadContentOf(of); };
+            const rows = store && content.key === store.key ? content.rows : [];
+            const canUp = incusHolds(isAdmin, user, haReadOnly, 'storage.upload');
+            const canDrop = incusHolds(isAdmin, user, haReadOnly, 'storage.delete');
+            const drop = async ({ c, store: of }) => {
+                const q = of.node ? `?node=${encodeURIComponent(of.node)}` : '';
+                const r = await incusApi(getAuthHeaders, 'DELETE', `${cbase}/datastores/${encodeURIComponent(of.storage)}/content/${encodeURIComponent(c.volid)}${q}`);
+                if (r.ok) {
+                    if (addToast) addToast(incusT(t, 'incusVolDeleted', { name: incusVolName(c.volid) }));
+                    reloadIfShown(of);
+                    return '';
+                }
+                return PegaProxApiErrors.coded(r.data, t, r.status ? t('incusVolDeleteFailed') : t('connectionError'));
+            };
+            // the ISO goes up as it is read from the disk, with its length: the server streams it to Incus
+            const send = (file) => {
+                if (!file || !store) return;
+                if (isoMax && file.size > isoMax) {
+                    setUpload({ name: file.name, pct: 0, state: 'failed', error: incusT(t, 'incusIsoTooLarge', { name: file.name, max: incusGib(isoMax) }) });
+                    return;
+                }
+                const target = store;
+                setUpload({ name: file.name, pct: 0, state: 'running', error: '' });
+                const form = new FormData();
+                form.append('content', 'iso');
+                if (target.node) form.append('node', target.node);
+                form.append('file', file, file.name);
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', `${API_URL}${cbase}/datastores/${encodeURIComponent(target.storage)}/upload`);
+                xhr.withCredentials = true;
+                xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+                const hdr = getAuthHeaders() || {};
+                Object.keys(hdr).forEach(k => { if (k.toLowerCase() !== 'content-type') xhr.setRequestHeader(k, hdr[k]); });
+                xhr.upload.onprogress = (e) => { if (alive.current && e.lengthComputable) setUpload(u => (u ? { ...u, pct: Math.round(e.loaded / e.total * 100) } : u)); };
+                xhr.onload = () => {
+                    if (!alive.current) return;
+                    let data = null;
+                    try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        setUpload(u => ({ ...u, pct: 100, state: 'ok' }));
+                        if (addToast) addToast(incusT(t, 'incusIsoUploaded', { name: file.name }));
+                        reloadIfShown(target);
+                    } else {
+                        setUpload(u => ({ ...u, state: 'failed', error: PegaProxApiErrors.coded(data, t, `${t('incusIsoUploadFailed')} (HTTP ${xhr.status})`) }));
+                    }
+                };
+                xhr.onerror = () => { if (alive.current) setUpload(u => ({ ...u, state: 'failed', error: t('connectionError') })); };
+                xhr.send(form);
+            };
+            const pick = (e) => {
+                const file = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (file) send(file);
+            };
+            const storeLabel = (s) => (s.node ? `${s.storage} (${s.node})` : s.storage);
+            const used = (c) => (c.vmid != null ? `${c.vmid}` : '-');
+            const kindOf = (c) => (c.content === 'iso' ? 'ISO' : c.content || c.format || '-');
+            const dropBtn = (c) => (canDrop && (c.vmid == null) ? (
+                <button type="button" className={sk.cr ? 'cr-btn cr-btn-xs cr-btn-danger' : 'px-2 py-1 text-xs rounded border border-red-500/40 text-red-400 hover:bg-red-500/10'}
+                    onClick={() => setRemoving({ c, store })} data-incus-vol-delete={c.volid}>{t('delete')}</button>
+            ) : null);
+
+            const tools = store && (
+                <div className={sk.cr ? 'cr-panel-actions' : 'flex items-center gap-2'}>
+                    <button type="button" className={sk.btn} onClick={loadContent} data-incus-content-refresh="">{t('refresh')}</button>
+                    {canUp && (
+                        <button type="button" className={sk.primary} onClick={() => fileRef.current && fileRef.current.click()}
+                            disabled={!!upload && upload.state === 'running'} data-incus-iso-upload="">{t('incusIsoUpload')}</button>
+                    )}
+                    <input ref={fileRef} type="file" accept=".iso" className="hidden" onChange={pick} data-incus-iso-file="" />
+                </div>
+            );
+            let list = null;
+            if (!store) list = null;
+            else if ((content.state === 'unread' || content.state === 'error') && content.key === store.key) list = <IncusUnread id="content" read={content} onRetry={loadContent} />;
+            else if (sk.cr) {
+                const columns = [
+                    { key: 'name', label: t('name'), flex: true, min: 160, sortValue: c => incusVolName(c.volid), render: c => <span className="cr-strong" data-incus-vol={c.volid}>{incusVolName(c.volid)}</span> },
+                    { key: 'kind', label: t('type'), width: 90, render: kindOf },
+                    { key: 'size', label: t('size'), width: 90, sortValue: c => Number(c.size) || 0, render: c => (c.size != null ? `${incusGib(c.size)} GiB` : '-') },
+                    { key: 'vmid', label: t('incusVolUsedBy'), width: 90, render: used },
+                    { key: 'act', label: '', menuLabel: t('actions'), width: 90, sortable: false, resizable: false, render: dropBtn },
+                ];
+                list = <CrTable id="incus-content" columns={columns} rows={rows} rowKey={c => c.volid} rowHeight={30} loading={content.state === 'loading'}
+                    emptyText={t('incusVolNone')} columnMenu={false} />;
+            } else {
+                list = content.state === 'loading' && !rows.length ? <p className="text-sm text-gray-400">{t('loading')}</p>
+                    : !rows.length ? <p className="text-sm text-gray-400" data-incus-content-empty="">{t('incusVolNone')}</p> : (
+                        <table className="w-full text-sm">
+                            <thead><tr className="text-left text-gray-400 border-b border-proxmox-border">
+                                <th className="py-2 pr-3">{t('name')}</th><th className="py-2 pr-3">{t('type')}</th><th className="py-2 pr-3">{t('size')}</th>
+                                <th className="py-2 pr-3">{t('incusVolUsedBy')}</th><th className="py-2" />
+                            </tr></thead>
+                            <tbody>
+                                {rows.map(c => (
+                                    <tr key={c.volid} className="border-b border-proxmox-border/50" data-incus-vol={c.volid}>
+                                        <td className="py-2 pr-3 text-white">{incusVolName(c.volid)}</td>
+                                        <td className="py-2 pr-3 text-gray-300">{kindOf(c)}</td>
+                                        <td className="py-2 pr-3 text-gray-300">{c.size != null ? `${incusGib(c.size)} GiB` : '-'}</td>
+                                        <td className="py-2 pr-3 text-gray-400">{used(c)}</td>
+                                        <td className="py-2 text-right">{dropBtn(c)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    );
+            }
+            const uploadNote = upload && (
+                upload.state === 'failed' ? <IncusNote tone="error" hook={{ 'data-incus-upload': 'failed' }}>{upload.error}</IncusNote>
+                : upload.state === 'ok' ? <IncusNote tone="success" hook={{ 'data-incus-upload': 'ok' }}>{incusT(t, 'incusIsoUploaded', { name: upload.name })}</IncusNote>
+                : <IncusNote tone="info" hook={{ 'data-incus-upload': 'running' }}>{incusT(t, 'incusIsoUploading', { name: upload.name, pct: upload.pct })}</IncusNote>
+            );
+            return (
+                <div className={sk.cr ? 'cr-cw' : 'space-y-4'} data-incus-datastores={stores.state}>
+                    {stores.state === 'unread' || stores.state === 'error' ? <IncusUnread id="datastores" read={stores} onRetry={loadStores} />
+                    : stores.state === 'loading' && !stores.rows.length ? <p className={sk.hint}>{t('loading')}</p>
+                    : !stores.rows.length ? <p className={sk.hint} data-incus-datastores-empty="">{t('incusPoolNone')}</p> : (
+                        <div className={sk.cr ? 'cr-cw-cols' : 'flex flex-wrap gap-2'} role="tablist" aria-label={t('incusPoolsTitle')}>
+                            {stores.rows.map(s => (
+                                <button key={s.key} type="button" role="tab" aria-selected={s.key === sel} data-incus-store={s.key} onClick={() => setSel(s.key)}
+                                    className={sk.cr ? `cr-btn ${s.key === sel ? 'cr-btn-primary' : 'cr-btn-default'}`
+                                        : `px-3 py-1.5 text-sm rounded-lg border ${s.key === sel ? 'border-proxmox-orange bg-proxmox-orange/10 text-white' : 'border-proxmox-border text-gray-400 hover:text-white'}`}>
+                                    {storeLabel(s)}{s.total ? ` - ${incusT(t, 'incusCwFree', { n: incusGib(s.avail) })}` : ''}
+                                </button>
+                            ))}
+                        </div>
+                    )}
+                    {store && (
+                        <div className={sk.cr ? 'cr-panel' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-4 space-y-3'} data-incus-content={content.state}>
+                            <div className={sk.cr ? 'cr-panel-header' : 'flex items-center justify-between'}>
+                                <h3 className={sk.cr ? 'cr-panel-title' : 'font-semibold text-white'}>{storeLabel(store)}</h3>
+                                {tools}
+                            </div>
+                            {uploadNote}
+                            {list}
+                        </div>
+                    )}
+                    {removing && <IncusConfirm id="vol" title={incusT(t, 'incusVolDeleteTitle', { name: incusVolName(removing.c.volid) })} text={t('incusVolDeleteText')}
+                        goLabel={t('delete')} onClose={() => setRemoving(null)} onGo={() => drop(removing)} />}
+                </div>
+            );
+        }

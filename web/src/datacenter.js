@@ -2129,8 +2129,9 @@
             );
         }
 
+        // incus: the cluster when it is an Incus one, for the sections of its pools and networks (#542)
         // Datacenter Tab Component
-        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc, summaryOnly }) {
+        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc, summaryOnly, incus }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, haReadOnly } = useAuth();
             const { isCorporate, isCorpRedesigned } = useLayout();
@@ -2459,7 +2460,8 @@
             // LW Dec 2026 - the datastore rows of PegaProx (GET .../cetrafs/datastores, no node login), read
             // in either layout. The CetraFS entry of Corporate Redesigned (cr_cetrafs.js) is there while the
             // cluster has a row or a storage of the plugin type; Storage stands in for it otherwise
-            const cetraMenu = useCrCetraMenu(clusterId, authFetch, cetraMay.view);
+            // (not of a cluster with the summary alone, which has no cetrafs: Incus, #542)
+            const cetraMenu = useCrCetraMenu(clusterId, authFetch, cetraMay.view && !summaryOnly);
             const cetraView = isCorpRedesigned && cetraMenu.shown;
             // a datastore of PegaProx is a directory storage: known by its row (Proxmox VE lists it on
             // /mnt/pve/<id>) or by the last status read, so its row never offers the generic edit and delete
@@ -2537,9 +2539,13 @@
                 { id: 'ceph', labelKey: 'ceph', icon: Icons.Database, descKey: 'ceph' },
                 { id: 'metricserver', labelKey: 'metricServer', icon: Icons.BarChart, descKey: 'metricserver' },
             ].filter(Boolean);
-            // LW Dec 2026 - an Incus cluster has the summary here (it comes first) and none of the Proxmox VE sections (#542)
+            // LW Dec 2026 - an Incus cluster has the summary here (it comes first) and none of the Proxmox VE sections (#542),
+            // then its pools and its networks as far as the gate of the server serves them
             if (summaryOnly) sections.splice(1);
-            useEffect(() => { if (summaryOnly && activeSection !== 'summary') setActiveSection('summary'); }, [summaryOnly, activeSection]);
+            if (incusCan(incus, 'storage')) sections.push({ id: 'incus-pools', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' });
+            if (incusCan(incus, 'networks')) sections.push({ id: 'incus-networks', labelKey: 'incusNetsTitle', icon: Icons.Network, descKey: 'sdn' });
+            const shownIds = sections.map(s => s.id).join(',');
+            useEffect(() => { if (summaryOnly && !shownIds.split(',').includes(activeSection)) setActiveSection('summary'); }, [summaryOnly, activeSection, shownIds]);
 
             const storageTypes = [
                 { id: 'dir', label: 'Directory', icon: '📁' },
@@ -2981,25 +2987,28 @@
             const fetchAllData = async () => {
                 setLoading(true);
                 try {
+                    // LW Dec 2026 - a cluster with the summary alone (Incus, #542) is asked its status only: the gate
+                    // answers the rest with NOT_ON_INCUS, and its pools and networks read themselves
+                    const pveFetch = (url) => (summaryOnly ? Promise.resolve(null) : authFetch(url));
                     // fetch everything in parallel
                     const results = await Promise.all([
                         authFetch(`${API_URL}/clusters/${clusterId}/datacenter/status`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/cluster-info`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/options`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/backup`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/replication`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/firewall/options`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/firewall/rules`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/join-info`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/cluster-info`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/options`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/backup`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/replication`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/firewall/options`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/firewall/rules`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/join-info`),
                         // MK: HA Data
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/ha/status`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/resources`),
-                        authFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/groups`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/ha/status`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/resources`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/groups`),
                         // LW: SDN Data - Feb 2026
-                        authFetch(`${API_URL}/clusters/${clusterId}/datacenter/sdn`),
+                        pveFetch(`${API_URL}/clusters/${clusterId}/datacenter/sdn`),
                         // NS: snapshot-based replication jobs (Issue #103)
-                        authFetch(`${API_URL}/clusters/${clusterId}/snapshot-replications`)
+                        pveFetch(`${API_URL}/clusters/${clusterId}/snapshot-replications`)
                     ]);
                     
                     const [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14] = results;
@@ -3993,6 +4002,7 @@
                                     key={section.id}
                                     onClick={() => setActiveSection(section.id)}
                                     title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
+                                    data-dc-section={section.id}
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`}
                                     style={{display: 'flex', alignItems: 'center', gap: 6}}
                                 >
@@ -4011,6 +4021,7 @@
                                         key={section.id}
                                         onClick={() => setActiveSection(section.id)}
                                         title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
+                                        data-dc-section={section.id}
                                         className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-all ${
                                             activeSection === section.id
                                                 ? 'bg-proxmox-orange text-white'
@@ -4040,6 +4051,9 @@
                                 </div>
                             );
                         })()}
+                        {/* LW Dec 2026 - the pools and the networks of an Incus cluster (#542) */}
+                        {activeSection === 'incus-pools' && incusCan(incus, 'storage') && <IncusPoolsPanel key={clusterId} clusterId={clusterId} addToast={addToast} />}
+                        {activeSection === 'incus-networks' && incusCan(incus, 'networks') && <IncusNetworksPanel key={clusterId} clusterId={clusterId} addToast={addToast} />}
                         {/* Summary */}
                         {activeSection === 'summary' && crSummary && (
                             <CrBoundary key={clusterId} id="dc-summary">

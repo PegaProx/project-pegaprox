@@ -349,7 +349,8 @@ def test_every_key_of_the_views_is_in_english_and_german_once_before_the_pinned_
     used = set()
     for name in VIEW_FILES:
         used |= set(re.findall(r"'(incus[A-Z][A-Za-z]*)'", _src(name)))
-    assert used == set(KEYS), sorted(used ^ set(KEYS))
+    # LW Dec 2026 (phase 2) - these views use the keys of phase 2 too, test_incus_ui_view_keys.py holds those
+    assert set(KEYS) <= used, sorted(set(KEYS) - used)
     blocks = _blocks()
     for lang in ('en', 'de'):
         lines = blocks[lang].split('\n')
@@ -383,7 +384,8 @@ def test_ha_stays_a_proxmox_card_and_the_incus_guest_drops_the_proxmox_actions()
     assert src.count('if (!incus) fetchLockStatus(() => stale);') == 2
     assert "if (incus) { setConsoleShot(null); return; }" in src
     assert '<CrVmIncusSummary vm={vm}' in src
-    assert "!incus && { id: 'snapshots', label: t('snapshotsTab')" in src
+    # LW Dec 2026 (phase 2, S8) - the snapshots tab where the gate serves the snapshot routes
+    assert "offers('snapshots') && { id: 'snapshots', label: t('snapshotsTab')" in src
 
 
 def test_the_new_code_keeps_the_house_rules():
@@ -432,7 +434,7 @@ def _modal_tabs(page):
         const modal = head.closest('.max-w-6xl') || head.closest('.corp-vm-modal');
         return Array.from(modal.querySelectorAll('button')).map(b => (b.innerText || '').trim())
             .filter(x => ['Summary', 'Performance', 'Shell', 'Network', 'System', 'Hardware', 'Disks', 'Repositories',
-                          'Tasks', 'Timeline', 'Subscription', 'Ceph'].includes(x));
+                          'Tasks', 'Timeline', 'Subscription', 'Ceph', 'Storage'].includes(x));  // Storage: phase 2
     }''')
 
 
@@ -440,7 +442,8 @@ def test_runtime_modern_an_incus_member_has_four_tabs_and_its_own_summary(open_a
     app = open_app(layout='modern')
     page = _node_modal(app)
     assert page.locator('[data-node-kind]').first.inner_text().strip() == 'Incus member'
-    assert _modal_tabs(page) == ['Summary', 'Performance', 'Tasks', 'Timeline']
+    # LW Dec 2026 (phase 2, S8) - and its storage and networks
+    assert _modal_tabs(page) == ['Summary', 'Performance', 'Storage', 'Network', 'Tasks', 'Timeline']
     summary = page.locator('[data-incus-member-summary]')
     summary.wait_for(timeout=5000)
     tiles = {t: summary.locator(f'[data-incus-tile="{t}"]').inner_text() for t in ('status', 'uptime', 'cpu', 'load')}
@@ -553,9 +556,10 @@ def test_runtime_modern_an_instance_shows_what_incus_says_and_only_its_power(ope
     head = panel.inner_text()
     assert 'Virtual machine' in head and 'QEMU VM' not in head
     labels = [b.strip() for b in panel.locator('button').all_inner_texts()]
-    for gone in ('Console', 'SPICE', 'Configuration', 'Migrate', 'Clone', 'Delete', 'Cross-Cluster Migrate'):
+    # LW Dec 2026 (phase 2, S8) - its console, configuration, clone and delete are there now, migration and SPICE not
+    for gone in ('SPICE', 'Migrate', 'Cross-Cluster Migrate'):
         assert not any(x == gone or x.endswith(gone) for x in labels), (gone, labels)
-    for kept in ('Shutdown', 'Reboot', 'Suspend', 'Force Stop', 'Force Reset'):
+    for kept in ('Shutdown', 'Reboot', 'Suspend', 'Force Stop', 'Force Reset', 'Console', 'Configuration', 'Clone', 'Delete'):
         assert any(x.endswith(kept) for x in labels), (kept, labels)
     # no Proxmox HA card, no lock read, no link into the Proxmox VE web UI
     assert 'Proxmox HA' not in head and panel.locator('button[title="Open in Proxmox"]').count() == 0
@@ -599,7 +603,8 @@ def test_runtime_modern_the_badge_and_no_create_entries(open_app):
     page.get_by_text('vm1').first.wait_for(timeout=5000)
     labels = page.evaluate('() => Array.from(document.querySelectorAll("button")).filter(b => b.offsetParent)'
                            '.map(b => (b.innerText || "").trim())')
-    assert 'Create new VM' not in labels and 'Create new Container' not in labels
+    # LW Dec 2026 - phase 2: an Incus cluster creates guests in its own wizard (test_incus_create_wizard_ui.py)
+    assert 'Create new VM' in labels and 'Create new Container' in labels
     assert not app.errors, app.errors
 
 
@@ -648,7 +653,8 @@ def _rules_note(page):
 def test_runtime_corporate_redesigned_an_incus_member(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_node(app)
-    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'VMs']
+    # LW Dec 2026 (phase 2, S8) - and its storage and networks
+    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', 'VMs']
     head = page.locator('[data-cr-objhead="node"]')
     assert head.locator('[data-cr-meta="incus"]').inner_text().endswith('7.0.2')
     assert head.locator('[data-cr-meta="kind"]').inner_text().endswith('Incus member')
@@ -699,7 +705,8 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
 def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_guest(app, 'vm1')
-    assert _cr_tabs(page, 'guest') == ['Summary', 'Monitor', 'Timeline']
+    # LW Dec 2026 (phase 2, S8) - and its snapshots
+    assert _cr_tabs(page, 'guest') == ['Summary', 'Monitor', 'Snapshots', 'Timeline']
     head = page.locator('[data-cr-objhead]').first
     assert head.locator('[data-cr-meta="type"]').inner_text().endswith('Virtual machine')
     assert head.locator('[data-cr-meta="project"]').inner_text().endswith('default')
@@ -713,16 +720,17 @@ def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     # none of the health lines of a Proxmox VE guest, no console tile
     assert page.locator('[data-cr-vm-health]').count() == 0 and page.locator('[data-cr-vm-h="ha"]').count() == 0
     labels = [x.strip() for x in head.locator('button').all_inner_texts()]
-    for gone in ('Console', 'SPICE', 'Configure'):
-        assert not any(x.endswith(gone) for x in labels), (gone, labels)
-    assert any(x.endswith('Suspend') for x in labels), labels
+    # LW Dec 2026 (phase 2, S8) - its console and configuration, no SPICE
+    assert not any(x.endswith('SPICE') for x in labels), labels
+    for kept in ('Suspend', 'Console', 'Configure'):
+        assert any(x.endswith(kept) for x in labels), (kept, labels)
     head.locator('button', has_text='Actions').first.click()
     menu = page.locator('.corp-dropdown').first
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('button').all_inner_texts()]
-    for gone in ('Migrate', 'Clone', 'Delete', 'Cross-Cluster Migrate'):
+    for gone in ('Migrate', 'Cross-Cluster Migrate'):
         assert gone not in items, (gone, items)
-    assert 'Force Stop' in items and 'Force Reset' in items, items
+    assert 'Force Stop' in items and 'Force Reset' in items and 'Clone' in items and 'Delete' in items, items
     page.keyboard.press('Escape')
     assert not [c for c in app.server.calls if c[1].startswith('/api/clusters/') and c[1].endswith('/lock') or c[1].endswith('/screenshot')
                 or 'proxmox-ha' in c[1] or 'recovery-report' in c[1] or 'migration-preflight' in c[1]]
@@ -824,7 +832,8 @@ def test_runtime_cloud_names_the_kind_and_keeps_create_and_blueprints_to_proxmox
     page.wait_for_timeout(400)
     # the blueprints and the create button of the VM list are Proxmox VE's (counterproof: the PVE cluster has both)
     assert (page.locator('[data-bp-nav="cloud-vms"]').count() == 1) == (kind == 'proxmox')
-    assert (page.locator('.cloud-btn-primary').count() >= 1) == (kind == 'proxmox')
+    # LW Dec 2026 - phase 2: the create button is there for both, the Incus one opens its own wizard
+    assert page.locator('.cloud-btn-primary').count() >= 1
     page.get_by_text('Clusters', exact=True).first.click()
     chip = page.locator('.cloud-cluster-card .cloud-chip-soft').first
     chip.wait_for(timeout=5000)

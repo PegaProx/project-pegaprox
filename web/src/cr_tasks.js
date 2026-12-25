@@ -94,6 +94,16 @@
             return null;
         }
 
+        // LW Dec 2026 - an Incus task row carries what Incus says of its own progress as text
+        // ('rootfs: 45% (12.30MB/s)'); the first percentage in it, null for a text without one. The whole number
+        // with its sign: of 1000% or -5% no part is taken for a percentage between 0 and 100
+        function crTcOwnPct(text) {
+            const m = typeof text === 'string' ? /(?:^|[^\d.])(-?\d+(?:\.\d+)?)%/.exec(text) : null;
+            const v = m ? parseFloat(m[1]) : NaN;
+            return v >= 0 && v <= 100 ? v : null;
+        }
+        const CR_TC_SAID = { flexShrink: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' };
+
         // fmtDate and fmtTime in the UI language (cr.js); they read the 12h setting without throwing
         function crDate(sec) {
             return crFmtDate(sec * 1000);
@@ -466,16 +476,20 @@
                 );
             }
             if (crTaskState(task) !== 'running') return null;
+            // the text of an Incus operation: its percentage when the log gave none, the whole text as title
+            const said = typeof task.progress === 'string' ? task.progress.trim() : '';
+            if (pct == null && said) pct = crTcOwnPct(said);
             if (pct == null) {
                 return (
-                    <span className="cr-tc-progress" data-cr-tc-busy="">
+                    <span className="cr-tc-progress" data-cr-tc-busy="" title={said || undefined}>
                         <span className="cr-tc-meter cr-tc-meter-busy" role="progressbar" aria-label={t('crTaskNoPercent')}><span /></span>
+                        {said && <span className="cr-tc-pct" data-cr-tc-said="" style={CR_TC_SAID}>{said}</span>}
                     </span>
                 );
             }
             const v = Math.round(pct * 10) / 10;
             return (
-                <span className="cr-tc-progress" data-cr-tc-pct={v}>
+                <span className="cr-tc-progress" data-cr-tc-pct={v} title={said || undefined}>
                     <span className="cr-tc-meter" role="progressbar" aria-valuenow={v} aria-valuemin={0} aria-valuemax={100} aria-label={t('progress')}>
                         <span style={{ width: `${v}%` }} />
                     </span>
@@ -792,9 +806,10 @@
                 if (crTaskState(r) !== 'running') return null;
                 if (r._job === 'esxi') return r._pct;
                 const k = crTaskKey(r);
-                if (k === dialogKey) return crParseProgress(dialogLog.lines);
-                if (paneRow && k === logKey) return crParseProgress(paneLog.lines);
-                return null;
+                let v = null;
+                if (k === dialogKey) v = crParseProgress(dialogLog.lines);
+                else if (paneRow && k === logKey) v = crParseProgress(paneLog.lines);
+                return v != null ? v : crTcOwnPct(r.progress);
             };
             // ... and closes with the drawer, a cluster switch and a scope switch
             useEffect(() => {

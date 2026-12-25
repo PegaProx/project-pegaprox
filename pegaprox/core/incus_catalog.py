@@ -1013,7 +1013,8 @@ class IncusCatalogMixin:
 
         {'success': True, 'task': upid, 'node', 'data': {upid, node, remote, alias, type,
         project}}, else {'success': False, 'error', 'code', 'http_status'} (and 'task' of the
-        pull of that alias in flight for INCUS_PULL_RUNNING)."""
+        pull of that alias in flight for INCUS_PULL_RUNNING). A pull Incus answered at once
+        has task None and data.fingerprint, the local image it names (None when it names none)."""
         refused = caller_refusal(caller, self.id)
         if refused:
             return refused.result()
@@ -1127,6 +1128,11 @@ class IncusCatalogMixin:
             if other is not None:
                 other.close()
         upid = resp.operation if resp.kind == 'async' else None
+        # MK Dec 2026 - a pull that came back at once names its image there or nowhere: no task
+        # leads the caller to it, so the answer carries it (None: Incus did not say)
+        md = resp.metadata if not upid and isinstance(resp.metadata, dict) else {}
+        fp = md.get('fingerprint')
+        fp = fp if isinstance(fp, str) and _FINGERPRINT_RE.match(fp) else None
         with book.lock:
             rec['upid'] = upid
             if upid:
@@ -1134,7 +1140,7 @@ class IncusCatalogMixin:
                 book.by_upid[upid] = rec
             else:
                 # Incus answers a pull with an operation; one that came back at once is done
-                rec['state'], rec['ended'] = 'OK', int(_wall())
+                rec['state'], rec['ended'], rec['fingerprint'] = 'OK', int(_wall()), fp
                 if book.inflight.get(key) is rec:
                     del book.inflight[key]
         if upid:
@@ -1153,9 +1159,12 @@ class IncusCatalogMixin:
             self.invalidate('images')
         self.logger.info(f"Pull of image {alias} ({itype}) from {rem['name']} on {node} started"
                          + (f' as operation {upid}' if upid else ''))
-        return {'success': True, 'task': upid, 'node': node,
-                'data': {'upid': upid, 'node': node, 'remote': rem['name'], 'alias': alias, 'type': itype,
-                         'project': project}}
+        out = {'success': True, 'task': upid, 'node': node,
+               'data': {'upid': upid, 'node': node, 'remote': rem['name'], 'alias': alias, 'type': itype,
+                        'project': project}}
+        if not upid:
+            out['data']['fingerprint'] = fp
+        return out
 
     def catalog_pulls(self):
         """The pulls of this cluster in flight and of the last hour, newest first (module text)."""

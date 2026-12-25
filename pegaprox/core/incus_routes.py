@@ -126,6 +126,7 @@ INCUS_ENDPOINTS = frozenset((
     # networks
     'vms.get_network_list_api',
     'nodes.get_cluster_networks_api',
+    'nodes.get_node_network_api',               # the Network tab of a member, host interfaces too
     'incus_infra.create_network',
     'incus_infra.delete_network',
     # the connection check, reads only

@@ -27,8 +27,11 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # storage list of a node left meanwhile dropped, and with the connection check naming the Windows
 # preparation of an ESXi migration among its features, and with the ESXi tab of the add dialog handing
 # over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026), and with the Incus tab of the
-# add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026)
-CLASSIC_SHA256 = '1d3a531c2cce54d499d3bacecf5ec8ffecc8ae269f7d28bf445d583393ef0763'
+# add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026), and with the wizard of an Incus
+# cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
+# the dashboard once it made its guest (onCreated), and that wizard again: the labels of its fields, the warnings of a
+# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs
+CLASSIC_SHA256 = '62938ea197e7b9a59b82b283134cfd11289edc1bf56557961a11fdf389bf50e9'
 
 
 def _read(*parts):
@@ -66,10 +69,14 @@ def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_prox
     dash = _read('web', 'src', 'dashboard.js')
     assert dash.count('<CrCreateGuest') == 1
     mount = dash[dash.index('<CrCreateGuest') - 400:dash.index('<CrCreateGuest')]
+    # LW Dec 2026 - and for an Incus cluster, which CrCreateGuest hands to its own wizard by clusterType (#542 phase 2)
     assert ("{showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && "
-            "(selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (") in mount
+            "['proxmox', 'incus'].includes(clusterKind(selectedCluster)) ? (") in mount
+    assert 'clusterType={clusterKind(selectedCluster)}' in dash[dash.index('<CrCreateGuest'):dash.index('<CreateVmModal', dash.index('<CrCreateGuest'))]
     # the Cloud shell keeps its own mount of the classic wizard
-    cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal vmType=\{showCreateVm\}', dash)
+    # keyed by the cluster: a wizard open while the cluster changes starts anew there
+    cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal key=\{`\$\{selectedCluster\.id\}\|\$\{showCreateVm\}`\} '
+                      r'vmType=\{showCreateVm\}', dash)
     assert cloud, 'the Cloud mount of CreateVmModal'
     # a refusal tells the wizard which body field it is about
     handler = dash[dash.index('const handleCreateVm = async'):dash.index('const handleDeleteVm = async')]

@@ -8710,3 +8710,723 @@
             );
         }
 
+
+        // ═══════════════════════════════════════════════
+        // LW Dec 2026 - the configuration of an Incus guest (#542, phase 2)
+        // ═══════════════════════════════════════════════
+        // GET .../config gives the guest's own config and devices (incus.local), what its profiles add
+        // (incus.from_profiles) and the rows of its disks and NICs, each saying whether it is the guest's
+        // own. A key goes by PUT .../config with Incus' own name, '' takes the guest's own value away and
+        // the profile's shows again; disks, the CD-ROM and NICs go by their routes. The server decides who
+        // may set what (core/incus_policy.py) and answers a refusal with its reason, which is shown as it
+        // comes. A write that crossed another one (409 INCUS_CHANGED) reads the guest again.
+
+        // the keys of the General, Resources and Snapshots tabs: [key, label, kind, hint]
+        const INCUS_CFG_KEYS = {
+            general: [
+                ['boot.autostart', 'startOnBoot', 'bool'],
+                ['boot.autostart.priority', 'incusCfgBootPriority', 'int'],
+                ['boot.autostart.delay', 'incusCfgBootDelay', 'int'],
+                ['boot.host_shutdown_timeout', 'incusCfgShutdownTimeout', 'int'],
+                ['security.protection.delete', 'incusCfgProtectDelete', 'bool'],
+                ['security.secureboot', 'incusCfgSecureBoot', 'bool', 'vm'],
+                ['migration.stateful', 'incusCfgStateful', 'bool'],
+            ],
+            resources: [
+                ['limits.cpu', 'incusCfgCpu', 'cpu'],
+                ['limits.memory', 'incusCfgMemory', 'size'],
+                ['limits.cpu.allowance', 'incusCfgCpuAllowance', 'text', 'ct'],
+                ['limits.memory.swap', 'incusCfgSwap', 'bool', 'ct'],
+                ['limits.processes', 'incusCfgProcesses', 'int', 'ct'],
+            ],
+            snapshots: [
+                ['snapshots.schedule', 'incusCfgSnapSchedule', 'text'],
+                ['snapshots.schedule.stopped', 'incusCfgSnapStopped', 'bool'],
+                ['snapshots.expiry', 'incusCfgSnapExpiry', 'text'],
+                ['snapshots.pattern', 'incusCfgSnapPattern', 'text'],
+            ],
+        };
+
+        // what a value of each kind must look like before it goes out; Incus checks it again
+        function incusCfgProblem(kind, v) {
+            if (v === '') return '';
+            if (kind === 'int') return /^\d{1,9}$/.test(v) ? '' : 'incusCfgWholeNumber';
+            if (kind === 'cpu') return /^\d{1,4}$/.test(v) || /^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(v) ? '' : 'incusCfgCpuRule';
+            if (kind === 'size') return /^\d+(\.\d+)?\s*(B|kB|MB|GB|TB|KiB|MiB|GiB|TiB)?$/.test(v) || /^\d{1,3}%$/.test(v) ? '' : 'incusCfgSizeRule';
+            return '';
+        }
+
+        // what a running guest does with a changed key: a container takes its limits at once; a VM
+        // plugs CPUs and memory in where it can, takes secure boot at the next start and refuses a
+        // stateful flip until it is stopped (driver_qemu.go Update)
+        function incusLiveNote(key, isQemu) {
+            if (!isQemu) return '';
+            if (key === 'limits.cpu') return 'incusLiveCpu';
+            if (key === 'limits.memory') return 'incusLiveMemory';
+            if (key === 'security.secureboot') return 'incusLiveNextStart';
+            if (key === 'migration.stateful') return 'incusLiveStopped';
+            return '';
+        }
+
+        // the answer of a write route: { ok, status, body }; no answer is status 0
+        async function incusCfgSend(getAuthHeaders, url, method, body) {
+            try {
+                const r = await fetch(url, {
+                    method, credentials: 'include',
+                    headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...getAuthHeaders() },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                const data = await r.json().catch(() => null);
+                return { ok: r.ok, status: r.status, body: data || {} };
+            } catch (e) {
+                return { ok: false, status: 0, body: {} };
+            }
+        }
+
+        function IncusConfigModal({ vm, clusterId, onClose, addToast, isCorporate = false, initialTab = 'general' }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders, haReadOnly } = useAuth();
+            const acts = !haReadOnly;
+            const isQemu = vm.type === 'qemu';
+            const running = vm.status === 'running';
+            const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}`;
+            const tabs = ['general', 'resources', 'devices', 'snapshots', 'advanced'];
+            const [tab, setTab] = useState(tabs.includes(initialTab) ? initialTab : 'general');
+            const [read, setRead] = useState({ state: 'loading', cfg: null, error: '' });
+            const [edits, setEdits] = useState({});
+            const [desc, setDesc] = useState(null);
+            const [newName, setNewName] = useState('');
+            const [saving, setSaving] = useState(false);
+            const [refusal, setRefusal] = useState(null);   // { error, code } of the last write the server refused
+            const [dialog, setDialog] = useState(null);     // { kind, row } of the device dialog open
+            const seq = useRef(0);
+
+            // sent: what a write that ended had sent ({keys: {key: value}, desc}); its drafts go once the guest is read
+            // again, unless they were typed on since, and every other draft stays (a disk added keeps a CPU limit
+            // typed before). Without it (the first read, a refresh) the form starts from the guest again
+            const load = async (sent) => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await fetch(`${base}/config`, { credentials: 'include', headers: getAuthHeaders() });
+                    const body = await r.json().catch(() => null);
+                    next = r.ok && body && typeof body === 'object' && body.incus && typeof body.incus === 'object'
+                        ? { state: 'ok', cfg: body, error: '' }
+                        : { state: 'error', cfg: null, error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}` };
+                } catch (e) {
+                    next = { state: 'error', cfg: null, error: String((e && e.message) || e) };
+                }
+                if (my !== seq.current) return;
+                setRead(next);
+                if (next.state === 'ok') {
+                    if (!sent || typeof sent !== 'object' || !sent.keys) {
+                        setEdits({});
+                        setDesc(null);
+                    } else {
+                        setEdits(o => Object.fromEntries(Object.entries(o).filter(([k, v]) => !(k in sent.keys && String(v).trim() === sent.keys[k]))));
+                        if (sent.desc !== undefined) setDesc(d => (d === sent.desc ? null : d));
+                    }
+                    setNewName(next.cfg.name || vm.name || '');
+                }
+            };
+            useEffect(() => { load(); return () => { seq.current++; }; }, [clusterId, vm.vmid, vm.node, vm.type]);
+
+            const cfg = read.cfg;
+            const inc = (cfg && cfg.incus) || {};
+            const own = (inc.local && inc.local.config) || inc.config || {};
+            const eff = inc.expanded_config || {};
+            const fromProfiles = new Set(((inc.from_profiles && inc.from_profiles.config) || []).filter(k => typeof k === 'string'));
+            const shown = (key) => (key in edits ? edits[key] : (eff[key] == null ? '' : String(eff[key])));
+            // LW Dec 2026 - an edit is kept as it is typed (a cron schedule has spaces) and trimmed where it is weighed and sent
+            const edited = (k) => String(edits[k]).trim();
+            const changed = Object.keys(edits).filter(k => edited(k) !== (eff[k] == null ? '' : String(eff[k])));
+            const descNow = desc === null ? (inc.description || '') : desc;
+            const descChanged = desc !== null && desc !== (inc.description || '');
+            const problems = changed.map(k => {
+                const spec = Object.values(INCUS_CFG_KEYS).flat().find(s => s[0] === k);
+                return spec ? incusCfgProblem(spec[2], edited(k)) : '';
+            }).filter(Boolean);
+
+            // a write's answer, said: the task it left, the refusal with its reason, a crossed write read again.
+            // sent: the config keys (and description) it sent, a device write sends none
+            const landed = (got, okText, sent = { keys: {} }) => {
+                if (got.ok) {
+                    setRefusal(null);
+                    addToast && addToast(got.body.task ? `${okText} - ${t('incusCfgStillRunning')}` : (got.body.message || okText));
+                    load(sent);
+                    return true;
+                }
+                const err = { error: got.body.error || (got.status ? `HTTP ${got.status}` : t('connectionError')), code: got.body.code || '' };
+                setRefusal(err);
+                if (got.status === 409 && err.code === 'INCUS_CHANGED') load();
+                addToast && addToast(err.error, 'error');
+                return false;
+            };
+
+            const save = async () => {
+                if (!changed.length && !descChanged) return;
+                setSaving(true);
+                const body = {};
+                changed.forEach(k => {
+                    // emptied: the guest's own value goes, and with it back to the profile's
+                    if (edited(k) === '') { if (k in own) body[k] = ''; }
+                    else body[k] = edited(k);
+                });
+                if (descChanged) body.description = desc;
+                // every changed field was weighed: one emptied over a profile's value sent nothing and is done too
+                const sent = { keys: Object.fromEntries(changed.map(k => [k, edited(k)])), desc: descChanged ? desc : undefined };
+                const got = Object.keys(body).length ? await incusCfgSend(getAuthHeaders, `${base}/config`, 'PUT', body) : { ok: true, body: {} };
+                setSaving(false);
+                landed(got, t('incusCfgSaved'), sent);
+            };
+            const rename = async () => {
+                const name = newName.trim();
+                if (!name || name === cfg.name) return;
+                setSaving(true);
+                const got = await incusCfgSend(getAuthHeaders, `${base}/config`, 'PUT', { name });
+                setSaving(false);
+                landed(got, t('incusCfgRenamed'));
+            };
+
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
+            const btn = isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
+            const primary = isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'px-4 py-2 bg-proxmox-orange rounded-lg text-white text-sm disabled:opacity-50';
+            const tabLabel = { general: t('general'), resources: t('resources'), devices: t('incusCfgDevices'), snapshots: t('snapshotsTab'), advanced: t('incusCfgKeys') };
+
+            const keyRow = ([key, label, kind, only]) => {
+                if ((only === 'vm' && !isQemu) || (only === 'ct' && isQemu)) return null;
+                const v = shown(key);
+                const prob = key in edits ? incusCfgProblem(kind, edited(key)) : '';
+                const live = running && key in edits ? incusLiveNote(key, isQemu) : '';
+                const set = (x) => setEdits(e => ({ ...e, [key]: x }));
+                return (
+                    <div key={key} className="grid grid-cols-3 gap-3 items-start" data-incus-key={key}>
+                        <label className="text-sm text-gray-300 pt-2">{t(label)}<span className="block font-mono text-xs text-gray-500">{key}</span></label>
+                        <div className="col-span-2">
+                            {kind === 'bool' ? (
+                                <select className={field} value={v === 'true' ? 'true' : v === 'false' ? 'false' : ''} onChange={e => set(e.target.value)} disabled={!acts}>
+                                    <option value="">{t('incusCfgUnset')}</option>
+                                    <option value="true">{t('yes')}</option>
+                                    <option value="false">{t('no')}</option>
+                                </select>
+                            ) : (
+                                <input className={field} value={v} onChange={e => set(e.target.value)} disabled={!acts} placeholder={t('incusCfgUnset')} />
+                            )}
+                            {fromProfiles.has(key) && !(key in edits) && <p className="text-xs text-gray-500 mt-1" data-incus-key-profile="">{t('incusCfgFromProfile')}</p>}
+                            {prob && <p className="text-xs text-red-400 mt-1" data-incus-key-problem={prob}>{t(prob)}</p>}
+                            {live && <p className="text-xs text-yellow-400 mt-1" data-incus-key-live={live}>{t(live)}</p>}
+                        </div>
+                    </div>
+                );
+            };
+
+            let body = null;
+            if (read.state === 'error' && !cfg) {
+                body = (
+                    <div className="p-4 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400 flex items-center justify-between gap-3" data-incus-read-error="">
+                        <span>{t('incusCfgReadFailed')}: {read.error}</span>
+                        <button onClick={load} className={btn}>{t('retry')}</button>
+                    </div>
+                );
+            } else if (!cfg) {
+                body = <div className="text-sm text-gray-500 p-4">{t('loading')}</div>;
+            } else if (tab === 'general') {
+                body = (
+                    <div className="space-y-4">
+                        <div className="grid grid-cols-3 gap-3 items-start" data-incus-rename="">
+                            <label className="text-sm text-gray-300 pt-2">{t('name')}</label>
+                            <div className="col-span-2">
+                                <div className="flex gap-2">
+                                    <input className={field} value={newName} onChange={e => setNewName(e.target.value.trim())} disabled={!acts || vm.status !== 'stopped'} data-incus-new-name="" />
+                                    <button onClick={rename} className={btn} data-incus-rename-go=""
+                                        disabled={!acts || saving || vm.status !== 'stopped' || !newName || newName === cfg.name || !incusNameOk(newName)}>
+                                        {t('incusCfgRename')}
+                                    </button>
+                                </div>
+                                {vm.status !== 'stopped' && <p className="text-xs text-gray-500 mt-1" data-incus-rename-stopped="">{t('incusCfgRenameStopped')}</p>}
+                            </div>
+                        </div>
+                        <div className="grid grid-cols-3 gap-3 items-start">
+                            <label className="text-sm text-gray-300 pt-2">{t('description')}</label>
+                            <textarea className={`${field} col-span-2`} rows={3} value={descNow} onChange={e => setDesc(e.target.value)} disabled={!acts} data-incus-desc="" />
+                        </div>
+                        <div className="grid grid-cols-3 gap-3 items-start">
+                            <label className="text-sm text-gray-300">{t('incusProfiles')}</label>
+                            <div className="col-span-2 text-sm text-gray-400 font-mono" data-incus-profiles="">{(inc.profiles || []).join(', ') || '-'}</div>
+                        </div>
+                        {INCUS_CFG_KEYS.general.map(keyRow)}
+                    </div>
+                );
+            } else if (tab === 'resources') {
+                body = (
+                    <div className="space-y-4">
+                        {INCUS_CFG_KEYS.resources.map(keyRow)}
+                        <p className="text-xs text-gray-500">{isQemu ? t('incusCfgResVmNote') : t('incusCfgResCtNote')}</p>
+                    </div>
+                );
+            } else if (tab === 'devices') {
+                body = <IncusDevices cfg={cfg} vm={vm} clusterId={clusterId} acts={acts} base={base} isCorporate={isCorporate}
+                    dialog={dialog} setDialog={setDialog} landed={landed} />;
+            } else if (tab === 'snapshots') {
+                body = (
+                    <div className="space-y-6">
+                        <IncusSnapshotsPanel vm={vm} clusterId={clusterId} acts={acts} corporate={isCorporate} addToast={addToast} />
+                        <div className="space-y-4" data-incus-snap-keys="">
+                            <div className="text-sm font-medium">{t('incusCfgSnapAuto')}</div>
+                            {INCUS_CFG_KEYS.snapshots.map(keyRow)}
+                        </div>
+                    </div>
+                );
+            } else {
+                body = <IncusConfigKeys cfg={cfg} acts={acts} base={base} isCorporate={isCorporate} landed={landed} />;
+            }
+
+            const dirty = changed.length > 0 || descChanged;
+            const savable = ['general', 'resources', 'snapshots'].includes(tab);
+            const title = `${vm.name || vm.vmid} (${vm.vmid})`;
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop bg-black/80'}
+                    data-incus-config={vm.vmid}>
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-4xl max-h-[90vh] bg-proxmox-card border border-proxmox-border rounded-2xl shadow-2xl overflow-hidden flex flex-col'}
+                        style={isCorporate ? { maxWidth: '980px', width: '100%', maxHeight: '90vh' } : undefined}>
+                        <div className={isCorporate ? 'corp-vm-modal-header' : 'flex items-center justify-between px-6 py-4 border-b border-proxmox-border'}>
+                            <div className="flex items-center gap-3 min-w-0">
+                                <Icons.Settings />
+                                <div className="min-w-0">
+                                    <div className={isCorporate ? 'corp-vm-modal-title truncate' : 'font-semibold text-white truncate'}>{title}</div>
+                                    <div className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-400'}>
+                                        {t(isQemu ? 'incusTypeVm' : 'incusTypeContainer')} · {inc.project || vm.project || 'default'} · {vm.node}
+                                    </div>
+                                </div>
+                            </div>
+                            <button onClick={onClose} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'p-2 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-400'} title={t('close')}>
+                                <Icons.X />
+                            </button>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-tabs' : 'flex items-center gap-1 px-6 py-3 border-b border-proxmox-border overflow-x-auto'}>
+                            {tabs.map(id => (
+                                <button key={id} onClick={() => setTab(id)} data-incus-cfg-tab={id}
+                                    className={isCorporate ? `corp-vm-modal-tab${tab === id ? ' active' : ''}`
+                                        : `px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap ${tab === id ? 'bg-proxmox-orange text-white' : 'text-gray-400 hover:text-white hover:bg-proxmox-hover'}`}>
+                                    {tabLabel[id]}
+                                </button>
+                            ))}
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-body' : 'flex-1 overflow-y-auto p-6'}>
+                            {refusal && (
+                                <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-incus-refusal={refusal.code || 'error'}>
+                                    {refusal.code === 'INCUS_CHANGED' ? t('incusCfgChanged') : refusal.error}
+                                </div>
+                            )}
+                            {cfg && read.state === 'error' && (
+                                <div className="mb-4 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-reread-error="">
+                                    {t('incusCfgReadFailed')}: {read.error}
+                                </div>
+                            )}
+                            {body}
+                        </div>
+                        {savable && cfg && acts && (
+                            <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex items-center justify-end gap-3 px-6 py-4 border-t border-proxmox-border bg-proxmox-dark'}>
+                                {dirty && <span className="text-xs text-gray-400 mr-auto" data-incus-dirty={changed.length + (descChanged ? 1 : 0)}>{t('incusCfgUnsaved')}</span>}
+                                <button onClick={() => { setEdits({}); setDesc(null); }} disabled={!dirty || saving} className={btn}>{t('incusCfgDiscard')}</button>
+                                <button onClick={save} disabled={!dirty || saving || problems.length > 0} className={primary} data-incus-cfg-save="">
+                                    {saving ? <Icons.RotateCw className="w-4 h-4 animate-spin inline" /> : null} {t('save')}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        // the devices of an Incus guest: its disks, CD-ROM, NICs and what else it has, each marked as its
+        // own or a profile's. A profile's disk or NIC that is changed gets a local one of its name in its
+        // place; one that is taken away is hidden by a device of type none, which only an admin writes
+        function IncusDevices({ cfg, vm, clusterId, acts, base, isCorporate, dialog, setDialog, landed }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const isQemu = vm.type === 'qemu';
+            const inc = cfg.incus || {};
+            const disks = (Array.isArray(cfg.disks) ? cfg.disks : []).filter(d => d && d.id);
+            const nets = (Array.isArray(cfg.networks) ? cfg.networks : []).filter(n => n && n.id);
+            const known = new Set([...disks.map(d => d.id), ...nets.map(n => n.id)]);
+            const others = Object.entries(inc.expanded_devices || {}).filter(([n, d]) => !known.has(n) && d && typeof d === 'object');
+            const cdrom = disks.find(d => d.media === 'cdrom');
+            const btn = isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
+            const where = (local) => (local
+                ? <span className="px-1.5 py-0.5 rounded text-xs bg-green-500/10 text-green-400" data-incus-dev-from="local">{t('incusDevOwn')}</span>
+                : <span className="px-1.5 py-0.5 rounded text-xs bg-blue-500/10 text-blue-400" data-incus-dev-from="profile">{t('profile')}</span>);
+            const detach = async (d) => {
+                const own = d.local && d.storage && d.volume;
+                const withData = own && window.confirm(t('incusDevDeleteVolumeAsk').replace('{volume}', `${d.storage}/${d.volume}`));
+                if (!withData && !window.confirm(t('incusDevDetachAsk').replace('{name}', d.id))) return;
+                const got = await incusCfgSend(getAuthHeaders, `${base}/disks/${encodeURIComponent(d.id)}${withData ? '?delete_data=true' : ''}`, 'DELETE');
+                landed(got, t('incusDevDetached'));
+            };
+            const dropNic = async (n) => {
+                if (!window.confirm(t('incusDevNicRemoveAsk').replace('{name}', n.id))) return;
+                landed(await incusCfgSend(getAuthHeaders, `${base}/networks/${encodeURIComponent(n.id)}`, 'DELETE'), t('incusDevNicRemoved'));
+            };
+            // the CD-ROM of the row by its device name: a VM may have more than one, and one need not be called cdrom
+            const eject = async (d) => {
+                landed(await incusCfgSend(getAuthHeaders, `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/cdrom`, 'PUT',
+                                          { iso: null, drive: d.id }), t('incusDevEjected'));
+            };
+            const row = (key, kind, detail, local, actions) => (
+                <tr key={key} className="border-t border-proxmox-border" data-incus-dev={key} data-incus-dev-kind={kind}>
+                    <td className="py-2 pr-3 font-mono">{key}</td>
+                    <td className="py-2 pr-3 text-gray-400">{kind}</td>
+                    <td className="py-2 pr-3 text-gray-400 font-mono text-xs">{detail}</td>
+                    <td className="py-2 pr-3">{where(local)}</td>
+                    <td className="py-2 text-right whitespace-nowrap">{acts && actions}</td>
+                </tr>
+            );
+            return (
+                <div className="space-y-4" data-incus-devices="">
+                    {acts && (
+                        <div className="flex flex-wrap gap-2">
+                            <button onClick={() => setDialog({ kind: 'disk' })} className={`${btn} inline-flex items-center gap-1`} data-incus-dev-add="disk"><Icons.Plus className="w-3 h-3" /> {t('addDisk')}</button>
+                            <button onClick={() => setDialog({ kind: 'nic' })} className={`${btn} inline-flex items-center gap-1`} data-incus-dev-add="nic"><Icons.Plus className="w-3 h-3" /> {t('addNetwork')}</button>
+                            {isQemu && <button onClick={() => setDialog({ kind: 'iso' })} className={`${btn} inline-flex items-center gap-1`} data-incus-dev-add="iso"><Icons.Disc className="w-3 h-3" /> {t('mountIso')}</button>}
+                        </div>
+                    )}
+                    <table className="w-full text-sm">
+                        <thead>
+                            <tr className="text-left text-xs text-gray-500">
+                                <th className="pb-2 pr-3 font-medium">{t('incusDevName')}</th>
+                                <th className="pb-2 pr-3 font-medium">{t('type')}</th>
+                                <th className="pb-2 pr-3 font-medium">{t('incusDevDetail')}</th>
+                                <th className="pb-2 pr-3 font-medium">{t('source')}</th>
+                                <th className="pb-2 font-medium"></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {disks.map(d => {
+                                const media = d.media === 'cdrom' ? 'cdrom' : d.root ? 'root' : 'disk';
+                                const what = [d.storage && d.volume ? `${d.storage}/${d.volume}` : d.storage, d.path, d.size].filter(Boolean).join(' · ')
+                                    || (d.host_path ? t('incusDevHostPath') : '');
+                                const grows = media !== 'cdrom' && !d.host_path && (d.root || (d.storage && d.volume));
+                                return row(d.id, media === 'cdrom' ? t('incusDevCdrom') : media === 'root' ? t('incusDevRoot') : t('disk'), what, d.local, (<>
+                                    {grows && <button onClick={() => setDialog({ kind: 'resize', row: d })} className={btn} data-incus-dev-resize={d.id}>{t('resizeDisk')}</button>}
+                                    {media === 'cdrom' && <button onClick={() => eject(d)} className={`${btn} ml-1`} data-incus-dev-eject={d.id}>{t('eject')}</button>}
+                                    {media === 'disk' && <button onClick={() => detach(d)} className={`${btn} ml-1`} data-incus-dev-detach={d.id}>{t('remove')}</button>}
+                                </>));
+                            })}
+                            {nets.map(n => row(n.id, 'nic', [n.network || n.parent, n.hwaddr, n.ipv4, n.ipv6, n.mtu && `mtu ${n.mtu}`, n.limits_max].filter(Boolean).join(' · '), n.local, (<>
+                                <button onClick={() => setDialog({ kind: 'nic', row: n })} className={btn} data-incus-dev-edit={n.id}>{t('edit')}</button>
+                                <button onClick={() => dropNic(n)} className={`${btn} ml-1`} data-incus-dev-nic-remove={n.id}>{t('remove')}</button>
+                            </>)))}
+                            {others.map(([n, d]) => row(n, String(d.type || ''), '', !((inc.from_profiles && inc.from_profiles.devices) || []).includes(n), null))}
+                        </tbody>
+                    </table>
+                    {!cdrom && isQemu && <p className="text-xs text-gray-500">{t('incusDevNoCdrom')}</p>}
+                    {vm.status === 'running' && <p className="text-xs text-yellow-400" data-incus-dev-live="">{isQemu ? t('incusDevLiveVm') : t('incusDevLiveCt')}</p>}
+                    {dialog && dialog.kind === 'resize' && <IncusResizeDialog disk={dialog.row} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
+                    {dialog && dialog.kind === 'disk' && <IncusDiskDialog vm={vm} clusterId={clusterId} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
+                    {dialog && dialog.kind === 'nic' && <IncusNicDialog nic={dialog.row || null} vm={vm} clusterId={clusterId} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
+                    {dialog && dialog.kind === 'iso' && <IncusIsoDialog vm={vm} clusterId={clusterId} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
+                </div>
+            );
+        }
+
+        // the frame of the small device dialogs
+        function IncusDevFrame({ title, isCorporate, onClose, onGo, goLabel, busy, disabled, testId, children }) {
+            const { t } = useTranslation();
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80'} data-incus-dev-dialog={testId}>
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'}
+                        style={isCorporate ? { maxWidth: '520px', width: '100%' } : undefined}>
+                        <div className={isCorporate ? 'corp-vm-modal-header' : 'px-5 py-4 border-b border-proxmox-border font-semibold text-white'}>
+                            <div className={isCorporate ? 'corp-vm-modal-title' : undefined}>{title}</div>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4'}>{children}</div>
+                        <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex justify-end gap-3 px-5 py-4 border-t border-proxmox-border bg-proxmox-dark'}>
+                            <button onClick={onClose} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-4 py-2 text-gray-300 hover:text-white'}>{t('cancel')}</button>
+                            <button onClick={onGo} disabled={disabled || busy} data-incus-dev-go={testId}
+                                className={isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'px-4 py-2 bg-proxmox-orange rounded-lg text-white disabled:opacity-50'}>
+                                {busy ? <Icons.RotateCw className="w-4 h-4 animate-spin inline" /> : null} {goLabel}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // the pools, ISO images or networks of the guest's member, for the pickers; null until read and
+        // when the read did not come (the picker then says so and takes a typed name)
+        function useIncusPick(clusterId, node, what) {
+            const { getAuthHeaders } = useAuth();
+            const [rows, setRows] = useState(undefined);
+            useEffect(() => {
+                let stale = false;
+                setRows(undefined);
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(node)}/${what}`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(body => { if (!stale) setRows(Array.isArray(body) ? body.filter(x => x && typeof x === 'object') : null); })
+                    .catch(() => { if (!stale) setRows(null); });
+                return () => { stale = true; };
+            }, [clusterId, node, what]);
+            return rows;
+        }
+
+        function IncusResizeDialog({ disk, base, isCorporate, landed, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [size, setSize] = useState('+10G');
+            const [busy, setBusy] = useState(false);
+            const ok = /^\+?\d+(\.\d+)?[KMGT]?$/i.test(size.trim());
+            const go = async () => {
+                setBusy(true);
+                const got = await incusCfgSend(getAuthHeaders, `${base}/resize`, 'PUT', { disk: disk.root ? 'root' : disk.id, size: size.trim() });
+                setBusy(false);
+                if (landed(got, t('incusDevResized'))) onClose();
+            };
+            return (
+                <IncusDevFrame title={`${t('resizeDisk')}: ${disk.id}`} isCorporate={isCorporate} onClose={onClose} onGo={go} goLabel={t('resizeDisk')} busy={busy} disabled={!ok} testId="resize">
+                    <p className="text-sm text-gray-400">{t('incusDevSizeNow')}: {disk.size || '-'}</p>
+                    <input className={isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white'} value={size}
+                        onChange={e => setSize(e.target.value)} data-incus-resize-size="" />
+                    <p className="text-xs text-gray-500">{t('incusDevResizeHint')}</p>
+                </IncusDevFrame>
+            );
+        }
+
+        function IncusDiskDialog({ vm, clusterId, base, isCorporate, landed, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const isQemu = vm.type === 'qemu';
+            const pools = useIncusPick(clusterId, vm.node, 'storage');
+            const [mode, setMode] = useState('new');
+            const [pool, setPool] = useState('');
+            const [size, setSize] = useState('10');
+            const [volume, setVolume] = useState('');
+            const [path, setPath] = useState('');
+            const [readonly, setReadonly] = useState(false);
+            const [busy, setBusy] = useState(false);
+            const names = (pools || []).map(p => String(p.storage || p.name || '')).filter(Boolean);
+            useEffect(() => { if (!pool && names.length) setPool(names[0]); }, [pools]);
+            const pathOk = isQemu ? (path === '' || /^\/[^\s]*[^/]$/.test(path)) : /^\/[^\s]*[^/]$/.test(path);
+            const ok = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(pool) && pathOk
+                && (mode === 'new' ? /^\d+(\.\d+)?$/.test(size) && Number(size) > 0 : /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(volume));
+            const go = async () => {
+                setBusy(true);
+                const body = { storage: pool, ...(mode === 'new' ? { size: `${size}G` } : { volume }), ...(path ? { path } : {}), ...(readonly ? { readonly: true } : {}) };
+                const got = await incusCfgSend(getAuthHeaders, `${base}/disks`, 'POST', body);
+                setBusy(false);
+                if (landed(got, t('incusDevAdded'))) onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            return (
+                <IncusDevFrame title={t('addDisk')} isCorporate={isCorporate} onClose={onClose} onGo={go} goLabel={t('add')} busy={busy} disabled={!ok} testId="disk">
+                    <div className="flex gap-2">
+                        {['new', 'existing'].map(m => (
+                            <button key={m} onClick={() => setMode(m)} aria-pressed={mode === m} data-incus-disk-mode={m}
+                                className={`px-3 py-1.5 rounded-lg text-xs ${mode === m ? 'bg-proxmox-orange text-white' : 'bg-proxmox-dark text-gray-300'}`}>
+                                {t(m === 'new' ? 'incusDiskNewVolume' : 'incusDiskExistingVolume')}
+                            </button>
+                        ))}
+                    </div>
+                    <div>
+                        <label className="block text-xs text-gray-400 mb-1">{t('incusPoolLabel')}</label>
+                        {pools === undefined ? <div className="text-xs text-gray-500">{t('loading')}</div> : names.length ? (
+                            <select className={field} value={pool} onChange={e => setPool(e.target.value)} data-incus-disk-pool="">
+                                {names.map(n => <option key={n} value={n}>{n}</option>)}
+                            </select>
+                        ) : (<>
+                            <input className={field} value={pool} onChange={e => setPool(e.target.value.trim())} data-incus-disk-pool="" />
+                            <p className="text-xs text-yellow-400 mt-1">{pools === null ? t('incusPickUnread') : t('incusMemberNoPools')}</p>
+                        </>)}
+                    </div>
+                    {mode === 'new' ? (
+                        <div>
+                            <label className="block text-xs text-gray-400 mb-1">{t('incusDiskSizeGb')}</label>
+                            <input className={field} value={size} onChange={e => setSize(e.target.value.trim())} data-incus-disk-size="" />
+                        </div>
+                    ) : (
+                        <div>
+                            <label className="block text-xs text-gray-400 mb-1">{t('incusDiskVolume')}</label>
+                            <input className={field} value={volume} onChange={e => setVolume(e.target.value.trim())} data-incus-disk-volume="" />
+                        </div>
+                    )}
+                    <div>
+                        <label className="block text-xs text-gray-400 mb-1">{t('mountPoint')}{isQemu ? ` (${t('optional')})` : ''}</label>
+                        <input className={field} value={path} onChange={e => setPath(e.target.value.trim())} placeholder="/data" data-incus-disk-path="" />
+                        {!pathOk && <p className="text-xs text-red-400 mt-1">{t(isQemu ? 'incusDiskPathRule' : 'incusDiskPathNeeded')}</p>}
+                    </div>
+                    <label className="flex items-center gap-2 text-sm text-gray-300">
+                        <input type="checkbox" checked={readonly} onChange={e => setReadonly(e.target.checked)} /> {t('readOnly')}
+                    </label>
+                    <p className="text-xs text-gray-500">{t('incusDiskNote')}</p>
+                </IncusDevFrame>
+            );
+        }
+
+        // a NIC on a managed network, new or changed: what is not filled in Incus decides; on a change an
+        // emptied field goes ('')
+        function IncusNicDialog({ nic, vm, clusterId, base, isCorporate, landed, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const nets = useIncusPick(clusterId, vm.node, 'networks');
+            const start = { network: (nic && nic.network) || '', name: (nic && nic.name) || '', hwaddr: (nic && nic.hwaddr) || '',
+                            'ipv4.address': (nic && nic.ipv4) || '', 'ipv6.address': (nic && nic.ipv6) || '', mtu: (nic && nic.mtu) || '',
+                            'limits.max': (nic && nic.limits_max) || '' };
+            const [form, setForm] = useState(start);
+            const [devName, setDevName] = useState('');
+            const [busy, setBusy] = useState(false);
+            const managed = (nets || []).filter(n => n.managed !== false).map(n => String(n.iface || n.name || '')).filter(Boolean);
+            const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value.trim() }));
+            // LW Dec 2026 - a NIC that is on no managed network (nictype and parent, an admin's) keeps that while one
+            // edits its other fields; a new NIC goes on a managed one
+            const kept = !!nic && !nic.network && !!(nic.nictype || nic.parent) && form.network === '';
+            const ok = (kept || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(form.network)) && (devName === '' || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(devName))
+                && (form.mtu === '' || /^\d{2,5}$/.test(form.mtu)) && (form.hwaddr === '' || /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(form.hwaddr));
+            const go = async () => {
+                setBusy(true);
+                let got;
+                if (nic) {
+                    const body = {};
+                    Object.keys(form).forEach(k => { if (form[k] !== start[k]) body[k] = form[k]; });
+                    got = Object.keys(body).length ? await incusCfgSend(getAuthHeaders, `${base}/networks/${encodeURIComponent(nic.id)}`, 'PUT', body) : { ok: true, body: {} };
+                } else {
+                    const body = { ...Object.fromEntries(Object.entries(form).filter(([, v]) => v !== '')), ...(devName ? { net_id: devName } : {}) };
+                    got = await incusCfgSend(getAuthHeaders, `${base}/networks`, 'POST', body);
+                }
+                setBusy(false);
+                if (landed(got, nic ? t('incusDevNicChanged') : t('incusDevNicAdded'))) onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            const text = (k, label, ph) => (
+                <div key={k}>
+                    <label className="block text-xs text-gray-400 mb-1">{label}</label>
+                    <input className={field} value={form[k]} onChange={set(k)} placeholder={ph || ''} data-incus-nic-field={k} />
+                </div>
+            );
+            return (
+                <IncusDevFrame title={nic ? `${t('edit')}: ${nic.id}` : t('addNetwork')} isCorporate={isCorporate} onClose={onClose} onGo={go}
+                    goLabel={nic ? t('save') : t('add')} busy={busy} disabled={!ok} testId="nic">
+                    <div>
+                        <label className="block text-xs text-gray-400 mb-1">{t('network')}</label>
+                        {managed.length ? (
+                            <select className={field} value={form.network} onChange={set('network')} data-incus-nic-field="network">
+                                <option value="">-</option>
+                                {managed.map(n => <option key={n} value={n}>{n}</option>)}
+                            </select>
+                        ) : (<>
+                            <input className={field} value={form.network} onChange={set('network')} data-incus-nic-field="network" />
+                            {nets !== undefined && <p className="text-xs text-yellow-400 mt-1">{nets === null ? t('incusPickUnread') : t('incusMemberNoNetworks')}</p>}
+                        </>)}
+                    </div>
+                    {!nic && (
+                        <div>
+                            <label className="block text-xs text-gray-400 mb-1">{t('incusDevName')} ({t('optional')})</label>
+                            <input className={field} value={devName} onChange={e => setDevName(e.target.value.trim())} placeholder="eth1" data-incus-nic-device="" />
+                        </div>
+                    )}
+                    {text('name', t('incusNicGuestName'), 'eth0')}
+                    {text('hwaddr', t('macAddress'))}
+                    {text('ipv4.address', t('incusNicIpv4'))}
+                    {text('ipv6.address', t('incusNicIpv6'))}
+                    {text('mtu', 'MTU')}
+                    {text('limits.max', t('incusNicLimit'), '100Mbit')}
+                    <p className="text-xs text-gray-500">{t('incusNicNote')}</p>
+                </IncusDevFrame>
+            );
+        }
+
+        function IncusIsoDialog({ vm, clusterId, isCorporate, landed, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const isos = useIncusPick(clusterId, vm.node, 'isos');
+            const [iso, setIso] = useState('');
+            const [busy, setBusy] = useState(false);
+            // an ISO volume is <pool>/<volume> (the iso of the row), as the CD-ROM route takes it
+            const ids = (isos || []).map(r => String(r.iso || (r.storage && r.name ? `${r.storage}/${r.name}` : '') || '')).filter(Boolean);
+            const ok = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(iso);
+            const go = async () => {
+                setBusy(true);
+                const got = await incusCfgSend(getAuthHeaders, `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/cdrom`, 'PUT', { iso });
+                setBusy(false);
+                if (landed(got, t('incusDevIsoMounted'))) onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            return (
+                <IncusDevFrame title={t('mountIso')} isCorporate={isCorporate} onClose={onClose} onGo={go} goLabel={t('mountIso')} busy={busy} disabled={!ok} testId="iso">
+                    {isos === undefined ? <div className="text-xs text-gray-500">{t('loading')}</div> : ids.length ? (
+                        <select className={field} value={iso} onChange={e => setIso(e.target.value)} data-incus-iso-pick="">
+                            <option value="">-</option>
+                            {ids.map(v => <option key={v} value={v}>{v}</option>)}
+                        </select>
+                    ) : (<>
+                        <input className={field} value={iso} onChange={e => setIso(e.target.value.trim())} placeholder="pool/volume" data-incus-iso-pick="" />
+                        <p className="text-xs text-yellow-400 mt-1">{isos === null ? t('incusPickUnread') : t('incusIsoNone')}</p>
+                    </>)}
+                    <p className="text-xs text-gray-500">{t('incusIsoNote')}</p>
+                </IncusDevFrame>
+            );
+        }
+
+        // the guest's own config keys (as GET .../config masks them) and those its profiles give it; a key
+        // is set or taken away here by its Incus name. Which ones the account may write the server says
+        function IncusConfigKeys({ cfg, acts, base, isCorporate, landed }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const inc = cfg.incus || {};
+            const own = (inc.local && inc.local.config) || inc.config || {};
+            const eff = inc.expanded_config || {};
+            const fromProfiles = ((inc.from_profiles && inc.from_profiles.config) || []).filter(k => typeof k === 'string');
+            const [key, setKey] = useState('');
+            const [value, setValue] = useState('');
+            const [busy, setBusy] = useState(false);
+            const keyOk = /^[a-z][a-z0-9_-]*(\.[A-Za-z0-9_-]+)+$/.test(key) && !key.startsWith('volatile.');
+            const send = async (body, okText) => {
+                setBusy(true);
+                const got = await incusCfgSend(getAuthHeaders, `${base}/config`, 'PUT', body);
+                setBusy(false);
+                return landed(got, okText, { keys: Object.fromEntries(Object.entries(body).map(([k, v]) => [k, String(v)])) });
+            };
+            const add = async () => { if (await send({ [key]: value }, t('incusCfgSaved'))) { setKey(''); setValue(''); } };
+            const drop = (k) => { if (window.confirm(t('incusCfgKeyRemoveAsk').replace('{key}', k))) send({ [k]: '' }, t('incusCfgSaved')); };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
+            const ownKeys = Object.keys(own).filter(k => !k.startsWith('volatile.')).sort();
+            return (
+                <div className="space-y-4" data-incus-cfg-keys="">
+                    <table className="w-full text-sm">
+                        <thead>
+                            <tr className="text-left text-xs text-gray-500">
+                                <th className="pb-2 pr-3 font-medium">{t('incusCfgKey')}</th>
+                                <th className="pb-2 pr-3 font-medium">{t('value')}</th>
+                                <th className="pb-2 pr-3 font-medium">{t('source')}</th>
+                                <th className="pb-2 font-medium"></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {ownKeys.map(k => (
+                                <tr key={k} className="border-t border-proxmox-border" data-incus-cfg-key={k} data-incus-dev-from="local">
+                                    <td className="py-1.5 pr-3 font-mono text-xs">{k}</td>
+                                    <td className="py-1.5 pr-3 font-mono text-xs text-gray-400 break-all">{String(own[k])}</td>
+                                    <td className="py-1.5 pr-3"><span className="px-1.5 py-0.5 rounded text-xs bg-green-500/10 text-green-400">{t('incusDevOwn')}</span></td>
+                                    <td className="py-1.5 text-right">{acts && <button onClick={() => drop(k)} disabled={busy} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300'} data-incus-cfg-key-remove={k}>{t('remove')}</button>}</td>
+                                </tr>
+                            ))}
+                            {fromProfiles.sort().map(k => (
+                                <tr key={`p:${k}`} className="border-t border-proxmox-border" data-incus-cfg-key={k} data-incus-dev-from="profile">
+                                    <td className="py-1.5 pr-3 font-mono text-xs">{k}</td>
+                                    <td className="py-1.5 pr-3 font-mono text-xs text-gray-400 break-all">{eff[k] == null ? '' : String(eff[k])}</td>
+                                    <td className="py-1.5 pr-3"><span className="px-1.5 py-0.5 rounded text-xs bg-blue-500/10 text-blue-400">{t('profile')}</span></td>
+                                    <td></td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                    {acts && (
+                        <div className="grid grid-cols-5 gap-2 items-start" data-incus-cfg-key-add="">
+                            <input className={`${field} col-span-2`} value={key} onChange={e => setKey(e.target.value.trim())} placeholder="user.note" data-incus-cfg-new-key="" />
+                            <input className={`${field} col-span-2`} value={value} onChange={e => setValue(e.target.value)} placeholder={t('value')} data-incus-cfg-new-value="" />
+                            <button onClick={add} disabled={!keyOk || busy} className={isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'px-3 py-2 bg-proxmox-orange rounded-lg text-white text-sm disabled:opacity-50'} data-incus-cfg-key-set="">{t('apply')}</button>
+                        </div>
+                    )}
+                    <p className="text-xs text-gray-500">{t('incusCfgKeysNote')}</p>
+                </div>
+            );
+        }
