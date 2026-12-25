@@ -1304,7 +1304,7 @@ class IncusClient:
         finally:
             resp.close()
 
-    def stream(self, path, *, project=None, target=None, idle=None, total=None):
+    def stream(self, path, *, project=None, target=None, idle=None, total=None, limit=None):
         """GET `path` for a body of a size of its own (the tarball of a backup export) and
         hand it out as it comes: an IncusStream, the head read, the body not. MK Dec 2026 -
         phase 3a.
@@ -1314,7 +1314,9 @@ class IncusClient:
         the whole exchange from now (upload_total() of the length Incus says,
         UPLOAD_TOTAL_MAX without one), and a body that ends before its Content-Length is an
         error, never the whole of it. The bytes go as Incus sent them (Accept-Encoding
-        identity). An answer of 400 and up raises its Incus error, read capped as any other."""
+        identity). An answer of 400 and up raises its Incus error, read capped as any other.
+        `limit`: the bytes taken of a body Incus says no length of (INCUS_TOO_LARGE past it, and
+        its total is that of `limit`); a body with a Content-Length is never taken past that."""
         if not isinstance(path, str) or not _PATH_RE.match(path):
             raise IncusNameError('Invalid Incus API path')
         try:
@@ -1349,8 +1351,8 @@ class IncusClient:
             length = resp.headers.get('Content-Length')
             length = int(length) if length and length.isdigit() else None
             if total is None:
-                total = upload_total(length) if length else UPLOAD_TOTAL_MAX
-            out = IncusStream(self, resp, where, began + max(0.1, float(total)), length)
+                total = upload_total(length or limit) if (length or limit) else UPLOAD_TOTAL_MAX
+            out = IncusStream(self, resp, where, began + max(0.1, float(total)), length, limit)
             resp = None
             return out
         except BaseException as e:
@@ -1427,13 +1429,15 @@ class IncusStream:
     (Content-Length, None without one) are those of the answer; got counts what came.
 
     A piece raises IncusError when the body breaks off or ends short of its length
-    (INCUS_STREAM_SHORT), when the socket was quiet for `idle` or the total ran out
-    (INCUS_TIMEOUT). Nothing is kept. close() ends it at any point and lets the connection
+    (INCUS_STREAM_SHORT), when the socket was quiet for `idle` or the total ran out, also
+    while the piece was read (INCUS_TIMEOUT), and when more came than its length, or than
+    `limit` without one (INCUS_TOO_LARGE). Nothing is kept. close() ends it at any point and lets the connection
     go: the rest is not read, a 32 GB tarball is not drained to reuse a socket. MK Dec 2026"""
 
-    def __init__(self, client, resp, where, deadline, length):
+    def __init__(self, client, resp, where, deadline, length, limit=None):
         self._client, self._resp, self._where = client, resp, where
         self._deadline = deadline
+        self._cap = length if length is not None else limit
         self.status = resp.status_code
         self.headers = {k: v for k, v in resp.headers.items()}
         self.length = length
@@ -1468,6 +1472,14 @@ class IncusStream:
                                           code='INCUS_STREAM_SHORT')
             raise StopIteration
         self.got += len(piece)
+        if self._cap is not None and self.got > self._cap:
+            self.close()
+            raise self._client._error(f'Incus sent more of {self._where} than {self._cap} bytes', code='INCUS_TOO_LARGE')
+        if time.monotonic() > self._deadline:
+            # MK Dec 2026 - read past the total (a read waits up to `idle`): not handed on
+            self.close()
+            raise self._client._error(f'The body of {self._where} took too long ({self.got} bytes came)',
+                                      code='INCUS_TIMEOUT')
         return piece
 
     def close(self):

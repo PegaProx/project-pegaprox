@@ -438,19 +438,17 @@ class IncusSshMixin:
                 raise RuntimeError(self._ssh_apt_failure(node, rc, out, err, {}, plain=True)['error'])
             stale.pop(node, None)
 
+            self._ssh_go_on(node, 'apt-get dist-upgrade')
             task.phase = 'apt_dist_upgrade'
             task.add_output("Running apt-get dist-upgrade...")
             rc, out, err = self._ssh_stream(client, f'{sudo}{APT_ENV}{APT_UPGRADE}', task, UPGRADE_TIMEOUT,
                                             UPGRADE_IDLE)
             if rc != 0:
                 raise RuntimeError(self._ssh_apt_failure(node, rc, out, err, {}, plain=True)['error'])
-            for line in out.splitlines():
-                m = _UPGRADED.match(line.strip())
-                if m:
-                    task.packages_upgraded = int(m.group(1))
             task.add_output(f"[OK] apt-get dist-upgrade ({task.packages_upgraded} packages)")
 
             if task.reboot:
+                self._ssh_go_on(node, 'The reboot')
                 transport = client.get_transport()
                 if transport is None or not transport.is_active():
                     # the upgrade restarted sshd, say: a login of its own for the reboot
@@ -483,6 +481,15 @@ class IncusSshMixin:
                     pass
             if task.status in ('completed', 'failed'):
                 self._ssh_clear_later(node, task)
+
+    def _ssh_go_on(self, node, what):
+        """MK Dec 2026 - between two commands of an update: a command that runs is let end, none
+        goes out after the cluster was paused, re-configured or deleted (its manager stopped)
+        or SSH was switched off meanwhile."""
+        blocked = ssh_blocked_for(self, self.member_node_ip(node))
+        if self.stop_event.is_set() or blocked:
+            why = 'SSH was switched off' if blocked == 'SSH_DISABLED' else 'the cluster was paused or re-configured'
+            raise RuntimeError(f'{what} was not sent to {node}: {why} while it was updated')
 
     def _ssh_boot_id(self, client):
         rc, out, _ = self._ssh_run(client, BOOT_LOOK, LOOK_TIMEOUT)
@@ -627,11 +634,27 @@ class IncusSshMixin:
 
     def _ssh_stream(self, client, cmd, task, total, idle):
         """(rc, out, err) of a long command, its lines into the task as they come. 124 when no
-        line came for `idle` seconds or it did not end within `total`."""
+        line came for `idle` seconds or it did not end within `total`. stderr is read beside it
+        to its end: a channel's window is per stream, and one full of unread stderr stops the
+        member sending stdout too."""
         deadline = time.monotonic() + max(1, total)
         _in, stdout, stderr = client.exec_command(cmd, timeout=idle)
         ch = stdout.channel
         kept = collections.deque(maxlen=STREAM_KEEP)
+        tail, drained = collections.deque(maxlen=16), threading.Event()
+
+        def drain():
+            try:
+                while True:
+                    block = stderr.read(65536)
+                    if not block:
+                        break
+                    tail.append(block)
+            except Exception:
+                pass
+            finally:
+                drained.set()
+        threading.Thread(target=drain, daemon=True, name='incus-ssh-stderr').start()
         try:
             while True:
                 line = stdout.readline(LINE_MAX)
@@ -641,11 +664,16 @@ class IncusSshMixin:
                 if line.strip():
                     kept.append(line)
                     task.add_output(line)
+                    # counted as it comes: the tail kept drops it on a long upgrade
+                    m = _UPGRADED.match(line.strip())
+                    if m:
+                        task.packages_upgraded = int(m.group(1))
                 if time.monotonic() > deadline:
                     return 124, '\n'.join(kept), f'it did not end within {total}s'
         except (socket.timeout, TimeoutError):
             return 124, '\n'.join(kept), f'no output for {idle}s'
-        err = read_capped(stderr, limit=65536)
+        drained.wait(max(0.1, deadline - time.monotonic()))
+        err = b''.join(bytes(b) for b in tail).decode('utf-8', 'replace')[-65536:]
         for line in err.splitlines()[-20:]:
             if line.strip():
                 task.add_output(f"[stderr] {line.strip()[:LINE_MAX]}")

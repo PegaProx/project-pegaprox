@@ -157,8 +157,12 @@ class IncusMaintenanceMixin:
 
     def _mnt_guests(self, client, node):
         """({(project, name): guest}, None) of the guests on the member now, or (None, why).
-        Which guests are there comes from the list as last read, each one is read now with
-        its backups."""
+        Which guests are there comes from the list read now (a guest made or moved there since
+        the last pass would leave unchecked and uncounted), each one is read with its backups."""
+        began = self._mono()
+        if not self.refresh_now('instances') or self._step_ok.get('instances', began - 1) < began:
+            why = self.refresh_errors().get('instances') or 'no answer'
+            return None, f'the guests of the cluster were not read now ({_text(why, 200)})'
         rows = self.get_vm_resources()
         if getattr(rows, 'unavailable', False):
             return None, f'the guests of the cluster were not read ({getattr(rows, "text", "") or "no answer"})'
@@ -264,13 +268,22 @@ class IncusMaintenanceMixin:
         if status not in ('Online', 'Evacuated'):
             return task.refused(f'{node} is {status.lower()}: Incus evacuates a member that is online',
                                 'INCUS_MEMBER_OFFLINE')
-        if skip_evacuation and status == 'Online':
+        if status == 'Evacuated':
+            # evacuated outside PegaProx, or before it restarted: shown as it is, nothing is sent again
+            return self._mnt_found(node, status)
+        if skip_evacuation:
             # a maintenance of PegaProx alone: nothing goes out
             task.skip_evacuation, task.status = True, 'completed'
             task.note = (f'Not evacuated: the guests stay on {node}, and Incus was not asked, it keeps the member '
                          f'online and may place new guests there')
             return self._mnt_register(task, f'without evacuation, by {task.who}')
-        if not any(n != node and s == 'Online' for n, s in members.items()):
+        with self.maintenance_lock:
+            # a member PegaProx evacuates now takes no guest, also while Incus still says Online:
+            # two evacuations at once would leave none
+            leaving = set(self.__dict__.get('_mnt_entering', ())) | {
+                n for n, t in self.nodes_in_maintenance.items()
+                if not getattr(t, 'skip_evacuation', False) and getattr(t, 'status', None) != 'failed'}
+        if not any(n != node and s == 'Online' and n not in leaving for n, s in members.items()):
             return task.refused(f'{node} is the last online member of the cluster: its guests would have nowhere to '
                                 f'go', 'INCUS_LAST_MEMBER')
         guests, why = self._mnt_guests(client, node)
@@ -531,12 +544,19 @@ class IncusMaintenanceMixin:
         return self._mnt_restore(client, task, who, restore_mode, wait)
 
     def _mnt_restore(self, client, task, who, restore_mode, wait):
-        node, before = task.node, task.status
+        node, was = task.node, task.incus_status
         body = {'action': 'restore'}
         if restore_mode:
             body['mode'] = restore_mode
-        task.restore_mode, task.status, task.error = restore_mode, 'restoring', None
-        task._restore_done, task._restore_ok = threading.Event(), None
+        with self.maintenance_lock:
+            done = task._restore_done if task.status == 'restoring' else None
+            if done is None:
+                before = task.status
+                task.restore_mode, task.status, task.error = restore_mode, 'restoring', None
+                task._restore_done, task._restore_ok = threading.Event(), None
+        if done is not None:
+            # another exit sent the restore while this one read the member: it follows that one
+            return self._mnt_wait_restore(task, done) if wait else True
         since = time.time()
         try:
             resp = client.post(member_path(self._target(node) or node, 'state'), body)
@@ -548,10 +568,11 @@ class IncusMaintenanceMixin:
             # no answer: what Incus does now says whether it took it, it is not sent again
             op_id = self._mnt_find_op(client, node, RESTORE_OP, since)
             now, _why = self._mnt_member(client, node)
-            if op_id is None and now != 'Online':
+            # a member that was online before (a failed evacuation) says nothing by being online now
+            if op_id is None and (now != 'Online' or was == 'Online'):
                 task.status = before
-                task.error = (f'Incus did not answer the restore of {node}, and it is {str(now).lower()}: it was not '
-                              f'sent again, try once more')
+                task.error = (f'Incus did not answer the restore of {node}, and it is {str(now).lower()}'
+                              f'{" as before" if was == now else ""}: it was not sent again, try once more')
                 self.logger.warning(f'[MAINT] {task.error}')
                 return False
         except Exception:
@@ -566,11 +587,13 @@ class IncusMaintenanceMixin:
         self._mnt_spawn(task, op_id, restore=True)
         return self._mnt_wait_restore(task) if wait else True
 
-    def _mnt_wait_restore(self, task):
+    def _mnt_wait_restore(self, task, done=None):
         from pegaprox.utils.concurrent import clock_now
+        done = done or task._restore_done
         clock_now()
-        task._restore_done.wait(OP_MAX_S)
-        return task._restore_ok is True
+        done.wait(OP_MAX_S)
+        # a restore after this one goes out only once this one failed
+        return task._restore_done is done and task._restore_ok is True
 
     def _mnt_restored(self, task, op):
         """The restore ended (op None: Incus lost it). Through: the task goes, and a guest the

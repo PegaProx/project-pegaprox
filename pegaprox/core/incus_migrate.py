@@ -47,6 +47,7 @@ RESTART_SHUTDOWN = 120          # seconds Incus has to shut down a guest that mo
 STOP_GRACE = 15.0               # what the wait for that stop adds
 REQUEST_STOP_WAIT = 20.0        # what a request waits for that stop, the rest is a job of its own
 OP_SKEW = 2.0                   # seconds the clocks of PegaProx and Incus may be apart
+RECOVER_WAITS = (5, 10, 20, 30, 60)     # a guest shut down for a move whose answer was lost is read again
 LOST_CODES = ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
 MAINTENANCE_STATES = ('Evacuated', 'Evacuating', 'Restoring')
 OPTION_KEYS = frozenset(('restart', 'with_local_disks', 'targetstorage'))
@@ -193,7 +194,8 @@ class IncusMigrateMixin:
         """The guests of another project with the same name (any case) that run on `target`
         with a NIC on a managed bridge this guest is on too: Incus does not start it there
         while they run ('Instance DNS name "x" already used on network', seen on Incus 7.0.2). Read now;
-        a failure dict when one of them could not be read."""
+        a failure dict when one of them could not be read. MK Dec 2026 - the texts name no
+        guest of the other project: the caller may see none of it."""
         nets = self._mig_networks()
         mine = {d.get('network') or d.get('parent') for d in (inst.get('expanded_devices') or {}).values()
                 if isinstance(d, dict) and d.get('type') == 'nic'}
@@ -208,8 +210,9 @@ class IncusMigrateMixin:
             except IncusError as e:
                 if e.status == 404:
                     continue
-                return dict(_failure(f'{project}/{other}, a guest of the same name, could not be read: {e.message}',
-                                     502), code='INCUS_UNREAD')
+                self.logger.warning(f'{project}/{other} (the name of {ref["name"]}) could not be read: {e.message}')
+                return dict(_failure('A guest of the same name in another project could not be read', 502),
+                            code='INCUS_UNREAD')
             if not isinstance(got, dict):
                 continue
             devs = got.get('expanded_devices') if isinstance(got.get('expanded_devices'), dict) else {}
@@ -322,8 +325,9 @@ class IncusMigrateMixin:
             return clash
         if clash:
             one = len(clash) == 1
-            text = (f'{named(clash)} {"runs" if one else "run"} on {target} under the name of {kind} {vmid} on the '
-                    f'same network: Incus does not start {kind} {vmid} there while {"it runs" if one else "they run"}')
+            text = (f'{"A guest" if one else f"{len(clash)} guests"} of another project {"runs" if one else "run"} on '
+                    f'{target} under the name of {kind} {vmid} on the same network: Incus does not start {kind} {vmid} '
+                    f'there while {"it runs" if one else "they run"}')
             if running:
                 hard.append(_block('INCUS_NAME_ON_TARGET', text))
             else:
@@ -534,6 +538,20 @@ class IncusMigrateMixin:
                     + ('' if stopped is False else f': {stopped}'))
             self.logger.warning(f"Move with restart of {ref['project']}/{ref['name']}: {text}")
             return dict(_failure(text, 409), code='INCUS_STOP_FAILED', task=upid)
+        # MK Dec 2026 - the member was asked before the shutdown, which took a while: asked again, a
+        # move to one that went into maintenance or offline meanwhile is not sent
+        target = look['target_name']
+        m, bad = self._mig_member(client, target)
+        status = _text((m or {}).get('status'), 32)
+        if bad or status != 'Online' or target in self.nodes_in_maintenance:
+            held = status in MAINTENANCE_STATES or target in self.nodes_in_maintenance
+            why = bad['error'] if bad else f'{target} is {"in maintenance" if held else status.lower() or "no member"} now'
+            self.logger.warning(f"Move with restart of {ref['project']}/{ref['name']}: not sent, {why}")
+            self._mig_start_again(ref, user, ip)
+            return dict(_failure(f'Nothing was moved, {kind} {ref["vmid"]} starts again on {look["source"]}: {why}',
+                                 502 if bad else 409),
+                        code='INCUS_UNREAD' if bad else 'INCUS_TARGET_MAINTENANCE' if held else 'INCUS_TARGET_OFFLINE',
+                        task=upid)
         got = self._mig_send(client, ref, look, False, True, warnings, user, ip)
         if upid:
             got['stop_task'] = upid
@@ -559,16 +577,32 @@ class IncusMigrateMixin:
                 return False
             self.stop_event.wait(1.0)
 
-    def _mig_lost(self, client, ref, look, extra, warnings, user, ip, since):
+    def _mig_lost(self, client, ref, look, extra, warnings, user, ip, since, recover=True):
         """The move got no answer: it is not sent again. Where the guest is and what the
-        operation list says tell what happened (since: when it was sent)."""
+        operation list says tell what happened (since: when it was sent). recover: a guest
+        shut down for it whose place cannot be read is read again later (_mig_recover)."""
         what = f"{'VM' if ref['itype'] == 'virtual-machine' else 'CT'} {ref['vmid']}"
         self.logger.warning(f"Move of {ref['project']}/{ref['name']}: Incus did not answer, it is not sent again")
         where = self._mig_where(ref)
         if where is None:
+            later = ''
+            if extra.get('restart') and not recover:
+                self._mig_not_started(ref, user, ip, 'where it is after its move could not be read')
+            elif extra.get('restart'):
+                # it was shut down for this move: a job of its own reads it again and settles it
+                from pegaprox.core import ha
+                threading.Thread(target=ha.as_job(self._mig_recover, f"start of {ref['name']} after its move"),
+                                 args=(ref, look, extra, warnings, user, ip, since), daemon=True).start()
+                later = ', it starts again once it can be read'
             return dict(_failure(f'Incus did not answer the move of {what}, and where it is now cannot be read: it was '
-                                 f'not sent again, look at the guest before you retry', 504), code='INCUS_MOVE_UNKNOWN')
+                                 f'not sent again, look at the guest before you retry{later}', 504),
+                        code='INCUS_MOVE_UNKNOWN')
         op = self._mig_find_op(client, ref, since)
+        if op is not None and int(op.get('status_code') or 0) == 200 and where[0] != extra['to']:
+            # MK Dec 2026 - a move that went through and left the guest elsewhere is the one before this
+            where = self._mig_where(ref) or where
+            if where[0] != extra['to']:
+                op = None
         if op is not None:
             # followed as if the 202 had come: its done-hook reads where it ended
             upid = self._track_op(IncusResponse('async', 202, 103, op, None, op['id']), MIGRATE_ACTION, ref,
@@ -589,6 +623,21 @@ class IncusMigrateMixin:
             self._mig_start_again(ref, user, ip)
         return dict(_failure(f'Incus did not answer the move of {what}, and it is still on {where[0]} with no move '
                              f'under way: it was not sent again, try once more', 504), code='INCUS_MOVE_LOST')
+
+    def _mig_recover(self, ref, look, extra, warnings, user, ip, since):
+        """A move with restart whose answer was lost while the guest could not be read: read
+        again for a while (RECOVER_WAITS), then settled as _mig_lost settles it, never sent
+        again. One that stays unread is logged and audited as not started."""
+        from pegaprox.utils.concurrent import clock_now
+        for pause in RECOVER_WAITS:
+            clock_now()
+            if self.stop_event.wait(pause):
+                break
+            client = self._client
+            if client is not None and self._mig_where(ref) is not None:
+                self._mig_lost(client, ref, look, extra, warnings, user, ip, since, recover=False)
+                return
+        self._mig_not_started(ref, user, ip, 'where it is after its move could not be read')
 
     def _mig_find_op(self, client, ref, since):
         """The operation of a move Incus lists for the guest (a running one first), None. One
@@ -674,8 +723,12 @@ class IncusMigrateMixin:
         Never raises: one that does not start is logged and audited, it stays stopped."""
         what = f"{ref['project']}/{ref['name']} (vmid {ref['vmid']})"
         client, why = self._client, None
+        # MK Dec 2026 - the start goes by name: only while that name still holds this guest (its uuid)
+        where = self._mig_where(ref) if client is not None else None
         if client is None:
             why = 'the cluster is not connected'
+        elif where is None:
+            why = 'it could not be read, or its name holds another guest now'
         else:
             try:
                 resp = client.put(instance_path(ref['name'], 'state'), {'action': 'start'}, project=ref['project'])
@@ -685,10 +738,14 @@ class IncusMigrateMixin:
                 # refused at the exit: what refused the move refuses this too
                 why = _text(f'{type(e).__name__}: {e}', 300)
             else:
-                where = self._mig_where(ref)
-                upid = self._track_op(resp, 'start', ref, where[0] if where else None, user=user, ip=ip)
+                upid = self._track_op(resp, 'start', ref, where[0], user=user, ip=ip)
                 self.logger.info(f'{what} is started again after its move -> operation {upid or "done"}')
                 return upid
+        return self._mig_not_started(ref, user, ip, why)
+
+    def _mig_not_started(self, ref, user, ip, why):
+        """Log and audit a guest shut down for its move that is not started again. None."""
+        what = f"{ref['project']}/{ref['name']} (vmid {ref['vmid']})"
         self.logger.error(f'{what} was shut down for its move and could not be started again: {why}')
         try:
             from pegaprox.utils.audit import log_audit

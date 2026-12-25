@@ -204,6 +204,18 @@ def _facts(inst):
     return name, project, itype, cfg if isinstance(cfg, dict) else {}, devs if isinstance(devs, dict) else {}
 
 
+def _held_import(inst, held):
+    """Whether an instance is one an import made that gets no vmid yet (incus_backups
+    _bk_held: None or '' for any uuid under that name, else that uuid)."""
+    if not isinstance(inst, dict):
+        return False
+    want = held.get((inst.get('project') or 'default', inst.get('name')), 0)
+    if want == 0:
+        return False
+    cfg = inst.get('config') if isinstance(inst.get('config'), dict) else {}
+    return not want or str(cfg.get('volatile.uuid') or '').lower() == want
+
+
 class IncusGuestsMixin:
 
     # -- refresh step --------------------------------------------------------------------
@@ -219,6 +231,10 @@ class IncusGuestsMixin:
         if len(rows) > MAX_INSTANCES:
             raise IncusError(f'Incus lists more than {MAX_INSTANCES} instances', code='INCUS_TOO_LARGE')
         old = self._cache.get('guests') or {}
+        held = self.__dict__.get('_bk_held_imports')
+        if held:
+            # MK Dec 2026 - an import not checked yet, or refused and not deleted: no vmid, so no start
+            rows = [i for i in rows if not _held_import(i, held)]
         rows = self._one_per_uuid(rows, old)
         vmids = self.map_vmids(rows)
         by_name = {(g.project, g.name, g.itype): g.vmid for g in old.values()}

@@ -718,7 +718,12 @@ class IncusTasksMixin:
 
 
 def _public(ent):
-    return {k: ent.get(k) for k in _PUBLIC}
+    row = {k: ent.get(k) for k in _PUBLIC}
+    extra = ent.get('_extra')
+    if ent.get('status') == 'OK' and isinstance(extra, dict) and extra.get('settled') is False:
+        # MK Dec 2026 - an import is done once PegaProx checked what it made, not when Incus unpacked it
+        row.update(status='running', exitstatus=None, endtime=None)
+    return row
 
 
 def _newest_first(row):

@@ -7151,6 +7151,14 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 # disabled through a restart of PegaProx, its list does not
                 exited = not (rolling_in_maintenance(mgr, node_name) if not is_pve
                               else node_name in mgr.nodes_in_maintenance)
+            if not exited and is_incus(mgr):
+                # MK Dec 2026 - an Incus member that was not restored keeps its guests away: the next
+                # one is not evacuated before someone looked (the pause of a failed node below)
+                try:
+                    said = (mgr.get_maintenance_status(node_name) or {}).get('error')
+                except Exception:
+                    said = None
+                raise RuntimeError(f"{node_name} was not restored: {said or 'the restore did not go through'}")
             if exited:
                 _set(node=(node_name, {'in_maintenance': False}))
             else:

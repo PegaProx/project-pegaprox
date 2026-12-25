@@ -3622,11 +3622,20 @@ def _update_incus_config(mgr, data):
                 return jsonify({'error': 'fallback_hosts entries must be host or host:port of an Incus member'}), 400
         fields['fallback_hosts'] = hosts
     moved = 'host' in fields and _host_key(fields['host']) != _host_key(cfg.host)
+    before = {key: getattr(cfg, key, None) for key in fields}
     for key, value in fields.items():
         setattr(cfg, key, value)
+    try:
+        # MK Dec 2026 - the row is written or nothing changed: a key said replaced or removed and
+        # back after a restart is worse than a refusal
+        save_config(only=mgr.id)
+    except Exception as e:
+        for key, value in before.items():
+            setattr(cfg, key, value)
+        logging.error(f"[INCUS] the settings of {_sl(mgr.id)} could not be stored: {type(e).__name__}")
+        return jsonify({'error': 'The settings could not be stored, nothing was changed - check the server logs'}), 500
     if moved:
         mgr.reset_connection()
-    save_config()
     usr = getattr(request, 'session', {}).get('user', 'system')
     if fields:
         log_audit(usr, 'cluster.config_changed', f"Cluster {cfg.name} config updated: {', '.join(sorted(fields))}")

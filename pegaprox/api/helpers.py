@@ -1929,9 +1929,11 @@ def rolling_guests_left_moved(mgr):
     where = None
     if is_incus(mgr):
         # the exit of an Incus member is a restore, which brings them back: where they are is
-        # read now (seen on Incus 7.0.2: alp1 was back on incus-3 and the cancel said it stayed away)
-        rows = mgr.get_vm_resources()
-        if not getattr(rows, 'unavailable', False):
+        # read now (seen on Incus 7.0.2: alp1 was back on incus-3 and the cancel said it stayed away).
+        # Not from a cache of before the restore: without a read the run's own record is said
+        fresh = getattr(mgr, 'refresh_now', None)
+        rows = mgr.get_vm_resources() if callable(fresh) and fresh('instances') else None
+        if rows is not None and not getattr(rows, 'unavailable', False):
             where = {str(r.get('vmid')): r.get('node') for r in rows or ()}
     out = []
     for n, s in sorted((state.get('node_state') or {}).items()):

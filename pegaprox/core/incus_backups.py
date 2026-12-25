@@ -18,8 +18,10 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
   export_backup    the tarball streamed to the page (GET .../backups/<backup>/export, which
                    Incus answers from the member of the guest): IncusClient.stream, never
                    read into memory, with an idle and a total deadline, one export per user
-                   and PEGAPROX_INCUS_EXPORTS_MAX (4) at once. An admin's only: it is the
-                   whole guest, its disks and its secrets
+                   and PEGAPROX_INCUS_EXPORTS_MAX (4) at once, never past the length Incus
+                   says (without one at most what an import takes, PEGAPROX_INCUS_BACKUP_MAX_GB).
+                   An admin's only: it is the whole guest,
+                   its disks and its secrets
   import_backup    a tarball streamed in as a new guest (POST /1.0/instances,
                    application/octet-stream, X-Incus-name and X-Incus-pool) to the member's
                    own address: Incus makes it on the member that gets the body and reads no
@@ -30,7 +32,9 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
                    succeeded the guest is checked by the policy as a create of the caller
                    would be (volatile.* aside, which every backup carries) and for a uuid
                    another guest has. A refused one is deleted before anyone starts it and
-                   gets no vmid
+                   gets no vmid. Until it was checked (and while a refused one could not be
+                   deleted) the refresh gives it no vmid either (_bk_held), and its task
+                   says running
 
 Every write is refused without a Caller (403, fail closed). A write whose answer got lost
 is read back (the backup by its name, the guest by its name, the operation list), never
@@ -108,8 +112,8 @@ def valid_backup_name(name):
 
 
 def import_max_bytes():
-    """The largest tarball an import takes: PEGAPROX_INCUS_BACKUP_MAX_GB (32 GB by default),
-    at most what the app takes as a body. Read at each call."""
+    """The largest tarball an import takes, and an export of one without a length: PEGAPROX_INCUS_BACKUP_MAX_GB
+    (32 GB by default), at most what the app takes as a body. Read at each call."""
     raw = os.environ.get('PEGAPROX_INCUS_BACKUP_MAX_GB', '').strip()
     try:
         gb = float(raw) if raw else IMPORT_MAX_DEFAULT_GB
@@ -537,9 +541,12 @@ class IncusBackupsMixin:
         if busy:
             return busy
         what = f"backup {name} of VM {ref['vmid']} ({ref['project']}/{ref['name']})"
-        stream = None
+        stream, cap = None, import_max_bytes()
         try:
-            stream = self._client.stream(instance_path(ref['name'], 'backups', name, 'export'), project=ref['project'])
+            # MK Dec 2026 - bounded in bytes too: a member that sends without end held a slot for hours.
+            # The length Incus says is the bound; without one, what an import takes
+            stream = self._client.stream(instance_path(ref['name'], 'backups', name, 'export'), project=ref['project'],
+                                         limit=cap)
             first = next(stream)
         except (StopIteration, IncusError) as e:
             if stream is not None:
@@ -709,6 +716,7 @@ class IncusBackupsMixin:
             release(self.id, IMPORT_CLAIM)
             if held.get('upid') is None:
                 self._lc_release(key, held)
+                self._bk_free(key)
 
     def _bk_import(self, client, held, stream, length, name, project, m, pool, caller):
         try:
@@ -730,12 +738,14 @@ class IncusBackupsMixin:
         node = self.node_of(m['api'])
         user, ip = _requester()
         body = PageBody(stream, length)
-        extra = {'caller': caller, 'pool': pool, 'length': length}
+        extra = {'caller': caller, 'pool': pool, 'length': length, 'settled': False}
         out = {'success': True, 'name': name, 'project': project, 'node': node, 'pool': pool,
                'warnings': ['The guest keeps what the backup holds: its uuid, its MAC addresses and its config. One '
                             'whose config the policy refuses, or whose uuid another guest has, is deleted once it is '
                             'imported']}
         self._bk_hooks()
+        # no vmid for what this makes until it was checked: the refresh would hand one out
+        self._bk_held()[(project, name)] = None
         try:
             resp = target.upload(api_path('instances'), body, length=length,
                                  headers={'X-Incus-name': name, 'X-Incus-pool': pool}, project=project)
@@ -801,6 +811,21 @@ class IncusBackupsMixin:
         return dict(out, task=None, data=None,
                     message=f'{name} imported to {out["node"]} (the answer of Incus was lost)')
 
+    def _bk_held(self):
+        """{(project, name): uuid or None} of what an import made that gets no vmid yet: None
+        while it is made and checked, the uuid of a refused one that could not be deleted (''
+        when it was not read).
+        The refresh leaves them out (incus_guests), so nobody starts them through PegaProx.
+        Kept in memory: after a restart the operator checks such a guest (docs/incus.md)."""
+        return self.__dict__.setdefault('_bk_held_imports', {})
+
+    def _bk_free(self, key, refused=False):
+        """The guest of key is no import being checked any more. refused: also one that was
+        refused and could not be deleted."""
+        held = self._bk_held()
+        if key in held and (refused or held.get(key) is None):
+            held.pop(key, None)
+
     def _bk_unpacks(self, upid):
         """upid is the import Incus unpacks now: the next one waits for it (_bk_unpacking)."""
         self.__dict__['_bk_import_upid'] = upid
@@ -829,6 +854,9 @@ class IncusBackupsMixin:
             if task.get('status') == 'OK' and new.get('project') and new.get('name'):
                 self._bk_settle(new['project'], new['name'], (extra or {}).get('caller'), task['upid'],
                                 task.get('pegaprox_user'))
+            elif new.get('project') and new.get('name'):
+                # Incus made nothing of a failed import
+                self._bk_free((new['project'], new['name']))
         finally:
             if isinstance(extra, dict):
                 extra['settled'] = True
@@ -884,28 +912,27 @@ class IncusBackupsMixin:
         return inst, twin
 
     def _bk_twin(self, client, uid, project, name):
-        """Why the uuid `uid` is another guest's, None when it is no other's: the guests of the
-        list and the rows of the vmid map that carry it, each read now."""
-        from pegaprox.core.db import get_db
-        seen = {(g.project, g.name) for g in (self._cache.get('guests') or {}).values() if g.uuid == uid}
+        """Why the uuid `uid` is another guest's, None when it is no other's: the instances of
+        every project, read now. MK Dec 2026 - not the cache: a guest renamed since the last
+        pass is there under its new name. Not read is no "no other" (fail closed)."""
+        from pegaprox.core.incus_guests import LIST_CAP
         try:
-            seen |= {(r['project'], r['name']) for r in get_db().incus_vmid_rows(self.id) if r['uuid'] == uid}
-        except Exception as e:
-            return f'the vmid map could not be read to check its uuid ({type(e).__name__})'
-        seen.discard((project, name))
-        for p, n in sorted(seen):
-            if not valid_project(p) or not valid_instance_name(n):
-                continue
-            try:
-                other = client.get(instance_path(n), project=p)
-            except IncusError as e:
-                if e.status == 404:
-                    continue
-                return f'whether {p}/{n} has its uuid could not be read: {e.message}'
-            ocfg = other.get('config') if isinstance(other, dict) and isinstance(other.get('config'), dict) else {}
-            if str(ocfg.get('volatile.uuid') or '').lower() == uid:
-                return (f'it has the uuid of {p}/{n} ({uid}), which is still there: two guests of one uuid would '
-                        f'share a vmid')
+            if self.restricted:
+                rows, kept = self._instances_per_project(client)
+                if kept:
+                    return f'the guests of {", ".join(sorted(kept))} could not be read to check its uuid'
+            else:
+                rows = client.get(api_path('instances'), all_projects=True, recursion=1, max_bytes=LIST_CAP)
+        except IncusError as e:
+            return f'the guests of the cluster could not be read to check its uuid: {e.message}'
+        if not isinstance(rows, list):
+            return 'Incus answered the guest list with something else: its uuid was not checked'
+        for inst in rows:
+            cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
+            other = (inst.get('project') or 'default', inst.get('name')) if isinstance(inst, dict) else None
+            if other and other != (project, name) and str(cfg.get('volatile.uuid') or '').lower() == uid:
+                return (f'it has the uuid of {_text(other[0], 64)}/{_text(other[1], 64)} ({uid}), which is still '
+                        f'there: two guests of one uuid would share a vmid')
         return None
 
     def _bk_landed(self, project, name, inst, upid):
@@ -929,6 +956,7 @@ class IncusBackupsMixin:
                     if vmid is not None:
                         ent.update(vmid=vmid, id=str(vmid), _ref={'vmid': vmid, 'uuid': uid, 'project': project,
                                                                   'name': name, 'itype': inst['type']})
+        self._bk_free((project, name))
         self.invalidate('instances')
         self.logger.info(f'The imported {project}/{name} was checked and stays' + (f' as VM {vmid}' if vmid else ''))
 
@@ -953,7 +981,11 @@ class IncusBackupsMixin:
         if err is None:
             text = f'{project}/{name} was imported and deleted again: {why}'
             self.logger.warning(text)
+            self._bk_free((project, name), refused=True)
         else:
+            # it stays without a vmid: nobody starts it through PegaProx
+            cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
+            self._bk_held()[(project, name)] = str(cfg.get('volatile.uuid') or '').lower()
             text = (f'{project}/{name} was imported and is refused ({why}), but it could not be deleted: {err}. '
                     f'Delete it before anyone starts it')
             self.logger.error(text)

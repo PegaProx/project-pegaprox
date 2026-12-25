@@ -497,7 +497,7 @@ class IncusCore:
             seen = self._refreshed.get(step)
             if not force and seen is not None and time.monotonic() - seen < self.step_interval(step, every):
                 continue
-            began = time.monotonic()
+            began, read_at = time.monotonic(), self._mono()
             try:
                 fn(client)
             except IncusCertChanged as e:
@@ -511,7 +511,9 @@ class IncusCore:
             if step in self.PACED_STEPS:
                 self._step_cost[step] = time.monotonic() - began
             self._refreshed[step] = time.monotonic()
-            self._step_ok[step] = self._mono()
+            # MK Dec 2026 - as new as the read when it began: an answer sent before a change PegaProx
+            # made is no news of after it (incus_maintenance._mnt_sync)
+            self._step_ok[step] = read_at
             self._step_errors.pop(step, None)
             done.append(step)
             if step not in self.LOCAL_STEPS:

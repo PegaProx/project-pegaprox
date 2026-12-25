@@ -764,7 +764,14 @@ def refresh_node_apt_api(cluster_id, node):
         if not callable(refresh):
             return incus_missing()
         result = refresh(node)
-        if isinstance(result, dict) and result.get('success'):
+        ok = isinstance(result, dict) and result.get('success') is True
+        # an apt-get update ran on the member (or was refused there): who asked is in the audit log
+        said = '' if ok else str(result.get('error') if isinstance(result, dict) else '')[:200]
+        log_audit(getattr(request, 'session', {}).get('user', 'system'), 'node.apt_refresh',
+                  f"Package lists of {node} refreshed" if ok else f"Package lists of {node} not refreshed: {said}",
+                  ip_address=request.remote_addr, cluster=getattr(manager.config, 'name', None) or cluster_id,
+                  cluster_id=cluster_id, severity='info' if ok else 'warning')
+        if ok:
             return jsonify(result)
         return incus_failed(result, 'The package lists could not be refreshed')
     result = manager.refresh_node_apt(node)
