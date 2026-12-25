@@ -3558,8 +3558,37 @@ BOOLEAN_CONFIG_FIELDS = {'proxlb_pins_auto_migrate', 'proxlb_pins_strict'}
 # setting: phase 1 has none of them. A host or fallback host may move without the
 # credential typed again, unlike above: the certificate is pinned and goes to no one that
 # does not present the cluster's, and the key never leaves PegaProx in a TLS handshake.
+# MK Dec 2026 - phase 3a: the stored SSH key too, which the node jobs of a member log in with
+# (core/incus_ssh.py). Set, replaced or removed (ssh_key_remove: true), never read back: the
+# answer, the audit line and the export name the field, not the key.
 INCUS_CONFIG_FIELDS = {'name', 'host', 'fallback_hosts', 'check_interval', 'ssh_user', 'ssh_port',
-                       'ssh_disabled', 'node_ui_suffix'}
+                       'ssh_disabled', 'node_ui_suffix', 'ssh_key'}
+INCUS_SSH_KEY_MAX = 16 * 1024
+_PRIVATE_KEY_RE = re.compile(r'-----BEGIN (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----')
+
+
+def _incus_ssh_key_change(fields, data):
+    """The SSH key of an Incus edit in fields, checked: a private key replaces the stored one,
+    an empty field keeps it (the dialog cannot read it back), ssh_key_remove: true takes it
+    away. None, or the 400."""
+    remove = data.get('ssh_key_remove', False)
+    if not isinstance(remove, bool):
+        return jsonify({'error': 'ssh_key_remove must be a boolean'}), 400
+    if 'ssh_key' in fields:
+        key = fields['ssh_key']
+        if not isinstance(key, str):
+            return jsonify({'error': 'ssh_key must be text'}), 400
+        if not key.strip():
+            del fields['ssh_key']
+        elif len(key) > INCUS_SSH_KEY_MAX or not _PRIVATE_KEY_RE.search(key):
+            # never echoed: a public key pasted by mistake is said to be one, the text is not
+            return jsonify({'error': 'ssh_key must be a private key in PEM or OpenSSH form', 'code': 'INVALID_FIELD',
+                            'field': 'ssh_key'}), 400
+    if remove:
+        if 'ssh_key' in fields:
+            return jsonify({'error': 'ssh_key and ssh_key_remove exclude each other'}), 400
+        fields['ssh_key'] = ''
+    return None
 
 
 def _update_incus_config(mgr, data):
@@ -3567,6 +3596,9 @@ def _update_incus_config(mgr, data):
     INCUS_CONFIG_FIELDS, each checked before any is set; others are left out as above."""
     cfg = mgr.config
     fields = {k: data[k] for k in INCUS_CONFIG_FIELDS if k in data}
+    err = _incus_ssh_key_change(fields, data)
+    if err:
+        return err
     if 'name' in fields:
         err = _incus_name_error(fields['name'])
         if err:

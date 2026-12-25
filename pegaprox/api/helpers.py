@@ -1593,7 +1593,7 @@ PVE_UNREACHABLE = 'PVE_UNREACHABLE'
 PVE_TIMEOUT = 'PVE_TIMEOUT'
 
 
-def pve_read_failed(status, text, what, **extra):
+def pve_read_failed(status, text, what, code=None, **extra):
     """(response, status) for a read Proxmox VE answered with `status` instead of 200.
     text: the body it sent (or a reason of our own when status is 0). 401 and 403 go out
     as UPSTREAM_AUTH (#1142); another 4xx keeps its status, as the passthroughs do; a 5xx
@@ -1602,7 +1602,7 @@ def pve_read_failed(status, text, what, **extra):
     reason = parse_pve_error(text or '', f'HTTP {status}' if status else 'no answer')
     if status in UPSTREAM_AUTH_STATUSES:
         return upstream_failure(status, reason, **extra)
-    body = {**extra, 'error': f'Could not read {what}: {reason}', 'code': PVE_READ_FAILED}
+    body = {**extra, 'error': f'Could not read {what}: {reason}', 'code': code or PVE_READ_FAILED}
     if status:
         body['upstream_status'] = status
     return jsonify(body), status if 400 <= (status or 0) < 500 else 502
@@ -1700,7 +1700,38 @@ def unread_failure(result, what, **extra):
     if getattr(result, 'offline', False):
         return pve_unreachable(what, **extra)
     return pve_read_failed(getattr(result, 'status', 0) or 0, getattr(result, 'text', '') or '',
-                           what, **extra)
+                           what, code=getattr(result, 'code', None), **extra)
+
+
+NOT_A_MEMBER = 'INCUS_NOT_A_MEMBER'
+
+
+def incus_member_refusal(mgr, node, status=404):
+    """None when `node` is a member of this Incus cluster, else the response to send: 503
+    while the cluster is not connected or its members were not read (no answer is no "not
+    a member"), `status` with NOT_A_MEMBER for a name that is none. MK Dec 2026 - phase 3a:
+    the node routes ask this before the manager dials a member over SSH or asks Incus about
+    it, so a URL name that is no member reaches nothing."""
+    from flask import jsonify
+    if not getattr(mgr, 'is_connected', False):
+        return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
+    members = mgr.get_node_status()
+    bad = unread_failure(members, 'the members of this cluster')
+    if bad:
+        return bad
+    if not isinstance(node, str) or node not in (members or {}):
+        return jsonify({'error': f'{str(node)[:64]} is not a member of this cluster',
+                        'code': NOT_A_MEMBER}), status
+    return None
+
+
+def rolling_exit_kwargs(mgr, who):
+    """What a rolling update hands exit_maintenance_mode besides the node. An Incus member
+    is restored by an operation, and the run waits for it (wait=True): the next member is
+    evacuated only once the guests of this one are back. {} for any other manager."""
+    if is_incus(mgr):
+        return {'who': who or 'system', 'wait': True}
+    return {}
 
 
 # MK Oct 2026 (#763, #954) - the two evacuation options of a rolling update. The run started
@@ -1895,9 +1926,22 @@ def rolling_guests_left_moved(mgr):
     moved away. Nothing moves them back (a pinned one goes back with the pin reconciliation)."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
-    return [{'kind': 'guests_stay', 'node': n, 'count': int(s.get('moved_count') or 0)}
-            for n, s in sorted((state.get('node_state') or {}).items())
-            if s.get('result') not in ('done', 'skipped') and int(s.get('moved_count') or 0) > 0]
+    where = None
+    if is_incus(mgr):
+        # the exit of an Incus member is a restore, which brings them back: where they are is
+        # read now (seen on Incus 7.0.2: alp1 was back on incus-3 and the cancel said it stayed away)
+        rows = mgr.get_vm_resources()
+        if not getattr(rows, 'unavailable', False):
+            where = {str(r.get('vmid')): r.get('node') for r in rows or ()}
+    out = []
+    for n, s in sorted((state.get('node_state') or {}).items()):
+        count = int(s.get('moved_count') or 0)
+        listed = s.get('moved') or []
+        if where is not None and count <= len(listed):
+            count = sum(1 for v in listed if where.get(str(v.get('vmid'))) not in (None, n))
+        if s.get('result') not in ('done', 'skipped') and count > 0:
+            out.append({'kind': 'guests_stay', 'node': n, 'count': count})
+    return out
 
 
 def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
@@ -1930,7 +1974,9 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             sleep(settle)
         for nn in stuck:
             try:
-                ok = bool(mgr.exit_maintenance_mode(nn))
+                # MK Dec 2026 - an Incus restore is waited for (rolling_exit_kwargs)
+                ok = bool(mgr.exit_maintenance_mode(nn, **rolling_exit_kwargs(mgr, who)) if is_incus(mgr)
+                          else mgr.exit_maintenance_mode(nn))
             except Exception as e:
                 logging.error(f"[RollingUpdate] exit of the maintenance of {nn} failed: {e}")
                 ok = False
@@ -1946,9 +1992,11 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
                 # is kept: a rejoin that fails later writes only its own job row
                 undone.append({'kind': 'maintenance', 'node': nn, 'pending': True, 'job': job})
             else:
+                # MK Dec 2026 - an Incus member is restored by Incus itself, not by ha-manager
+                how = (f"run `incus cluster restore {nn}` on the cluster" if is_incus(mgr) else
+                       f"run `ha-manager crm-command node-maintenance disable {nn}` manually")
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
-                                    log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "
-                                        f"disable {nn}` manually")
+                                    log=f"✗ {nn} STILL stuck - {how}")
                 undone.append({'kind': 'maintenance', 'node': nn})
     left = rolling_rules_back_on(mgr, who)
     if left:

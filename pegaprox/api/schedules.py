@@ -775,6 +775,10 @@ def execute_scheduled_rolling_update(mgr, cluster_id: str, action: dict):
         
         # Get nodes
         node_status = mgr.get_node_status()
+        if getattr(node_status, 'unavailable', False):
+            # MK Dec 2026 - not read is no cluster without nodes (an Incus one, #542)
+            logging.warning(f"[SCHEDULER] Rolling update not started on {cluster_id}: its nodes could not be read")
+            return
         nodes_to_update = list(node_status.keys()) if node_status else []
         
         if not nodes_to_update:

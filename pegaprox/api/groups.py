@@ -19,6 +19,7 @@ from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, UNRESOLVED_TENANT, acting_te
                                  load_tenants, store_unavailable)
 from pegaprox.api.helpers import (load_server_settings, save_server_settings, check_cluster_access, require_unconfined,
                                   caller_guest_nodes, scope_vm_rows)
+from pegaprox.api.helpers import is_incus, incus_member_refusal, incus_read, incus_missing, incus_failed
 
 bp = Blueprint('groups', __name__)
 
@@ -725,6 +726,14 @@ def get_node_apt_updates_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        # MK Dec 2026 - phase 3a (#542): the packages of a member over SSH, a member only; a list
+        # that was not read is an error, not "up to date"
+        refused = incus_member_refusal(manager, node)
+        if refused:
+            return refused
+        got, bad = incus_read(manager, 'get_node_apt_updates', (node,), f'the updates of {node}')
+        return bad or jsonify(got)
     try:
         return jsonify(manager.get_node_apt_updates(node))
     except Exception as e:
@@ -746,6 +755,18 @@ def refresh_node_apt_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        # MK Dec 2026 - apt-get update on a member over SSH, it is over when this answers (#542)
+        refused = incus_member_refusal(manager, node)
+        if refused:
+            return refused
+        refresh = getattr(manager, 'refresh_node_apt', None)
+        if not callable(refresh):
+            return incus_missing()
+        result = refresh(node)
+        if isinstance(result, dict) and result.get('success'):
+            return jsonify(result)
+        return incus_failed(result, 'The package lists could not be refreshed')
     result = manager.refresh_node_apt(node)
     
     if result['success']:

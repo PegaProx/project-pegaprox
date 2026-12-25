@@ -10,7 +10,8 @@ members, instances, operations and metrics comes in as mixins (incus_nodes, incu
 incus_tasks, incus_metrics) put in front of IncusCore in the bases of IncusManager; they
 implement the refresh steps (_refresh_<step> for each of REFRESH_STEPS) and answer the
 read methods from the cache. Until they do, those answer empty. Phase 2 adds the writes,
-images, snapshots, storage, networks, the console and the events the same way.
+images, snapshots, storage, networks, the console and the events the same way, phase 3a
+the moves, maintenance, the SSH side of a member and backups.
 
 Nothing that acts is defined here before it works. The scheduler and others ask hasattr()
 whether a manager can start or back up a guest, and a stub would turn their honest refusal
@@ -28,6 +29,7 @@ from pegaprox.core import ha
 from pegaprox.core import incus_identity
 from pegaprox.core import incus_metrics
 from pegaprox.core import incus_routes
+from pegaprox.core.incus_backups import IncusBackupsMixin
 from pegaprox.core.incus_catalog import IncusCatalogMixin
 from pegaprox.core.incus_config import IncusConfigMixin
 from pegaprox.core.incus_console import IncusConsoleMixin
@@ -35,11 +37,14 @@ from pegaprox.core.incus_events import IncusEventsMixin
 from pegaprox.core.incus_guests import IncusGuestsMixin
 from pegaprox.core.incus_images import IncusImagesMixin
 from pegaprox.core.incus_lifecycle import IncusLifecycleMixin
+from pegaprox.core.incus_maintenance import IncusMaintenanceMixin
 from pegaprox.core.incus_metrics import IncusMetricsMixin
+from pegaprox.core.incus_migrate import IncusMigrateMixin
 from pegaprox.core.incus_network import IncusNetworkMixin
 from pegaprox.core.incus_nodes import IncusNodesMixin
 from pegaprox.core.incus_schedule import IncusScheduleMixin
 from pegaprox.core.incus_snapshots import IncusSnapshotsMixin
+from pegaprox.core.incus_ssh import IncusSshMixin
 from pegaprox.core.incus_storage import IncusStorageMixin
 from pegaprox.core.incus_tasks import IncusTasksMixin
 from pegaprox.core.incus_client import (
@@ -115,11 +120,16 @@ class IncusCore:
 
     # (step, seconds between two runs), in this order: _refresh_<step>(client) of a mixin,
     # members before instances, the metrics after them (plan 1.5), the operations after the
-    # instances they name. MK Dec 2026 - phase 2: the local images (incus_images)
+    # instances they name. MK Dec 2026 - phase 2: the local images (incus_images); phase 3a:
+    # the maintenance of each member brought in line with the members read (incus_maintenance)
     REFRESH_STEPS = (('members', 8), ('instances', 8), ('metrics', 15), ('member_state', 30),
-                     ('resources', 60), ('storage', 60), ('images', 60), ('operations', 8))
+                     ('resources', 60), ('storage', 60), ('images', 60), ('maintenance', 8),
+                     ('operations', 8))
     # the steps whose answer grows with the cluster and is parsed in one piece on the hub
     PACED_STEPS = ('instances',)
+    # the steps that ask Incus nothing themselves: one that ran says nothing about the
+    # connection, so a pass where only these ran still counts as a failed one
+    LOCAL_STEPS = ('maintenance',)
 
     def __init__(self, cluster_id, config, identity=None):
         self.id = cluster_id
@@ -494,7 +504,8 @@ class IncusCore:
                 self._lost(e)
                 return False
             except Exception as e:
-                last_error = e
+                if step not in self.LOCAL_STEPS:
+                    last_error = e
                 self._step_failed(step, e)
                 continue
             if step in self.PACED_STEPS:
@@ -503,7 +514,8 @@ class IncusCore:
             self._step_ok[step] = self._mono()
             self._step_errors.pop(step, None)
             done.append(step)
-            ran += 1
+            if step not in self.LOCAL_STEPS:
+                ran += 1
         if ran:
             self._consecutive_failures = 0
             try:
@@ -696,8 +708,9 @@ def _worse(problem, e):
 class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetricsMixin,
                    IncusConfigMixin, IncusLifecycleMixin, IncusImagesMixin, IncusCatalogMixin,
                    IncusSnapshotsMixin, IncusStorageMixin, IncusNetworkMixin, IncusConsoleMixin,
-                   IncusEventsMixin, IncusScheduleMixin, IncusCore):
+                   IncusEventsMixin, IncusScheduleMixin, IncusMigrateMixin, IncusMaintenanceMixin,
+                   IncusSshMixin, IncusBackupsMixin, IncusCore):
     """The manager of an Incus cluster. The mixins of the read path and the operations go
-    in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2 come in
-    empty and get a method once it works; no two of them define the same name, so none
+    in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2 and 3a come
+    in empty and get a method once it works; no two of them define the same name, so none
     hides another (tests/test_incus_phase2_skeleton.py)."""

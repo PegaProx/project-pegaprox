@@ -632,6 +632,12 @@ def _migrate(data, session, principal):
     src_label, tgt_label = _site_label(src_id, src_remote), _site_label(tgt_id, tgt_remote)
     if src_mgr is not None:
         _source_gates(src_id, vmid, vm_type, delete_source)
+        # MK Dec 2026 - phase 3a (#542): an Incus guest moves between members only. Refused
+        # before the target site is asked for a token (a local Incus target is refused by
+        # mint_target, which takes a Proxmox VE cluster only)
+        if getattr(src_mgr, 'cluster_type', None) == 'incus':
+            raise fmig.MigrationRefused(400, 'A guest of an Incus cluster does not move to another '
+                                             'cluster in this release', 'NOT_ON_INCUS')
 
     # the target half: the token, made where the target cluster is led
     footprint, guest = _guest_of(src_mgr, src_remote, source_node, vm_type, vmid, principal)

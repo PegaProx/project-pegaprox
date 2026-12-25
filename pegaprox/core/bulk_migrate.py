@@ -58,6 +58,8 @@ class BulkRun:
         self._session = {'api_token': session.get('api_token'), 'role': session.get('role')}
         self.target, self.mode, self.parallel = target, mode, parallel
         self.online, self.with_local_disks = online, with_local_disks
+        # MK Dec 2026 - an Incus run: a running guest that moves cold is stopped, moved, started
+        self.restart = False
         self.rows = rows
         self.state = 'running'          # running, done, cancelled, stopped
         self.reason = ''
@@ -175,8 +177,11 @@ def cancel(run, by):
 
 # --- the worker ----------------------------------------------------------------------------
 
-def task_state(mgr, upid):
-    """('running'|'ok'|'failed', detail) of a migration task, None when it cannot be read"""
+def task_state(mgr, upid, node=None):
+    """('running'|'ok'|'failed', detail) of a migration task, None when it cannot be read.
+
+    node: where the task runs, for a task id that is no UPID (an Incus operation id), which
+    the manager answers through get_task_status in the shape of Proxmox VE (MK Dec 2026)"""
     if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng':
         # PegaProx follows its XAPI tasks itself (core/xcpng.py _active_tasks)
         for t in mgr.get_tasks(limit=500) or []:
@@ -188,8 +193,11 @@ def task_state(mgr, upid):
         return None
     m = _UPID_RE.fullmatch(upid or '')
     if not m:
-        return None
-    data = mgr.get_task_status(m.group('node'), upid)
+        if getattr(mgr, 'cluster_type', 'proxmox') != 'incus' or not upid or not node:
+            return None
+        data = mgr.get_task_status(node, upid)
+    else:
+        data = mgr.get_task_status(m.group('node'), upid)
     if not isinstance(data, dict) or not data.get('status'):
         return None
     if data.get('status') == 'running':
@@ -263,11 +271,33 @@ def _begin(run, mgr, row, where):
         _row_set(row, 'skipped', 'Permission denied: vm.migrate')
         return False
     options = {'with_local_disks': True} if run.with_local_disks and row['type'] == 'qemu' else {}
+    incus = getattr(mgr, 'cluster_type', 'proxmox') == 'incus'
+    if incus and getattr(run, 'restart', False):
+        # MK Dec 2026 - a move with restart shuts a running guest down: vm.stop as well, as the
+        # power route asks for it
+        from pegaprox.utils.rbac import user_can_access_vm
+        if not user_can_access_vm(run._authz, run.cluster_id, row['vmid'], 'vm.stop', row['type']):
+            _row_set(row, 'skipped', 'Permission denied: vm.stop (a move with restart shuts it down)')
+            return False
+    kw = {}
+    if incus:
+        # MK Dec 2026 (#542) - for the starter as _may judged them just now; the manager
+        # refuses a move without a caller
+        from pegaprox.api.helpers import incus_caller
+        options = {'restart': bool(getattr(run, 'restart', False))}
+        kw['caller'] = incus_caller(run._authz, run.cluster_id)
     _row_set(row, MOVING, '', began=int(time.time()))
     try:
-        result = mgr.migrate_vm_manual(row['node'], row['vmid'], row['type'], run.target, run.online, options)
+        result = mgr.migrate_vm_manual(row['node'], row['vmid'], row['type'], run.target, run.online, options, **kw)
     except Exception as e:
         logging.error(f"[BULK-MIGRATE] {run.id}: starting {row['vmid']} failed: {e}")
+        from pegaprox.core.federation import LeaseRefused
+        from pegaprox.core.ha import NoLease
+        if incus and not isinstance(e, (NoLease, LeaseRefused)):
+            # the move may have gone out with its answer lost: never sent again, the task
+            # list says where it went
+            _row_set(row, 'unknown', 'The answer of Incus was lost - see the task list')
+            return False
         result = {'success': False, 'error': 'Migration could not be started'}
     if not isinstance(result, dict) or not result.get('success'):
         err = result.get('error') if isinstance(result, dict) else None
@@ -280,6 +310,17 @@ def _begin(run, mgr, row, where):
         register_task_user(task, run.user, run.cluster_id)
     if run.mode == 'all':
         _row_set(row, 'started', task=task)
+        return False
+    if not task and incus:
+        # answered without a task to follow (it was on the target when its lost answer was
+        # read back): the manager put where it is now into the guest list
+        g = _Guests(mgr).get(row['vmid'])
+        if g is not None and g.get('node') == run.target:
+            _row_set(row, 'done', '', to=run.target, task=None)
+        elif g is not None and g.get('node'):
+            _row_set(row, 'failed', f"It is on {g.get('node')}, not on {run.target}", task=None)
+        else:
+            _row_set(row, 'unknown', 'Incus gave no task to follow - see the task list', task=None)
         return False
     if not task:
         # nothing to follow: the next one would start at once, so say how it went
@@ -297,7 +338,7 @@ def _follow(run, mgr, row, where):
     ha_request = bool(m and m.group('type') == 'hamigrate')
     if row.get('_ok_at') is None:
         try:
-            st = task_state(mgr, upid)
+            st = task_state(mgr, upid, node=row.get('node'))
         except Exception as e:
             logging.debug(f"[BULK-MIGRATE] task status of {row['vmid']} unreadable: {e}")
             st = None

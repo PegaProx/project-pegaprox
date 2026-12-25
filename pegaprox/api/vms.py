@@ -114,6 +114,7 @@ from pegaprox.api.helpers import UPSTREAM_AUTH, UPSTREAM_AUTH_STATUSES, pve_refu
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable, _checkbox
 from pegaprox.api.helpers import (is_incus, incus_caller, incus_method, incus_missing, incus_failed, IncusMissing,
                                   incus_read as _incus_read)
+from pegaprox.api.helpers import incus_member_refusal, unread_failure
 from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
@@ -1964,6 +1965,10 @@ def get_vm_backups(cluster_id, node, vm_type, vmid):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
+    if is_incus(manager):
+        # MK Dec 2026 (#542) - the backups Incus keeps with the guest
+        got, bad = _incus_read(manager, 'get_backups', (node, vmid, vm_type), f'the backups of {vmid}')
+        return bad or jsonify(got)
     
     try:
         host, port = manager.host, manager.api_port
@@ -2055,6 +2060,8 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
         return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
+    if is_incus(manager):
+        return _incus_backup(cluster_id, manager, user, node, vm_type, vmid, request.get_json(silent=True))
     
     data = request.json or {}
     storage = data.get('storage', 'local')
@@ -2092,6 +2099,46 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
     except Exception as e:
         logging.error(f"[BACKUP] Error creating backup: {e}")
         return jsonify({'error': safe_error(e, 'Failed to create backup')}), 500
+
+
+# MK Dec 2026 - Incus support, phase 3a (#542). A backup of an Incus guest is kept by Incus
+# with the guest (POST /1.0/instances/<name>/backups) and expires: after 7 days unless the
+# body says otherwise, a scheduled one after 3 (background/scheduler.py). Its name is Incus'
+# when the body names none. There is no storage to pick, and no restore over the guest.
+INCUS_BACKUP_EXPIRY = 7 * 86400
+INCUS_BACKUP_EXPIRY_MAX = 366 * 86400
+# the name rule of the manager (core/incus_backups.valid_backup_name): what the list shows can be deleted
+from pegaprox.core.incus_backups import BACKUP_NAME_RULE as _INCUS_BACKUP_RULE, valid_backup_name as _incus_backup_name
+
+
+def _incus_backup(cluster_id, manager, user, node, vm_type, vmid, data):
+    """POST .../backups/create of an Incus guest, after the route's checks."""
+    data = data if isinstance(data, dict) else {}
+    name = data.get('name')
+    if name not in (None, '') and not _incus_backup_name(name):
+        return jsonify({'error': _INCUS_BACKUP_RULE, 'code': 'INVALID_FIELD', 'field': 'name'}), 400
+    expires_in = data.get('expires_in', INCUS_BACKUP_EXPIRY)
+    if isinstance(expires_in, bool) or not isinstance(expires_in, int) or not 3600 <= expires_in <= INCUS_BACKUP_EXPIRY_MAX:
+        return jsonify({'error': f'expires_in is whole seconds from 3600 to {INCUS_BACKUP_EXPIRY_MAX}',
+                        'code': 'INVALID_FIELD', 'field': 'expires_in'}), 400
+    flags = {}
+    for field in ('instance_only', 'optimized'):
+        value = data.get(field, False)
+        if not isinstance(value, bool):
+            return jsonify({'error': f'{field} is true or false', 'code': 'INVALID_FIELD', 'field': field}), 400
+        flags[field] = value
+    storage = data.get('storage') if isinstance(data.get('storage'), str) else None
+
+    def ok(result):
+        task = result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)
+        body = {'success': True, 'task': task}
+        # the manager says what it named the backup and that a storage means nothing here
+        body.update({k: result[k] for k in ('name', 'message', 'warning', 'expires_at') if k in result})
+        return body
+    return _incus_write(cluster_id, manager, user, 'backup_vm', (node, vmid, vm_type),
+                        kw=dict(flags, storage=storage, name=name or None, expires_in=expires_in),
+                        what=f'backup of {vm_type} {vmid}',
+                        audit=('backup.created', f"Started backup for {vm_type}/{vmid}"), ok=ok)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/restore', methods=['POST'])
@@ -2611,6 +2658,18 @@ def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
         return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
+    if is_incus(cluster_managers.get(cluster_id)):
+        # MK Dec 2026 (#542) - the name of a backup Incus keeps with the guest of the URL: its
+        # source is that guest, checked above, and no other guest's backup is reached by it
+        if not _incus_backup_name(volid):
+            return jsonify({'error': 'Invalid backup name', 'code': 'INVALID_FIELD', 'field': 'volid'}), 400
+        manager, error = get_connected_manager(cluster_id)
+        if error:
+            return error
+        return _incus_write(cluster_id, manager, user, 'delete_backup', (node, vmid, vm_type, volid),
+                            what=f'delete of backup {volid} of {vm_type} {vmid}',
+                            audit=('backup.deleted', f"Deleted backup {volid} of {vm_type}/{vmid}"),
+                            ok=lambda r: {'success': True, 'task': r.get('task')})
     # sec (private disclosure Sep 2026 — audit): authorize the SOURCE backup, not only the URL vmid —
     # else a scoped backup.delete holder could delete ANOTHER VM's backup by naming its volid (the
     # source vmid is embedded in vzdump-<type>-<vmid>-...). Mirrors restore_vm_backup's source check.
@@ -3799,10 +3858,56 @@ def maintenance_capacity_preview_api(cluster_id, node_name):
     except (TypeError, ValueError):
         threshold = 90.0
     threshold = max(1.0, min(100.0, threshold))
+    if is_incus(mgr):
+        refused = incus_member_refusal(mgr, node_name)
+        return refused or _incus_capacity_preview(mgr, node_name, threshold)
     try:
         return jsonify(mgr.maintenance_capacity_preview(node_name, threshold=threshold))
     except Exception as e:
         return jsonify({'error': safe_error(e, 'Failed to compute maintenance preview')}), 500
+
+
+def _incus_capacity_preview(mgr, node_name, threshold):
+    """The #611 preview of an Incus member, in the shape of PegaProxManager's: its running
+    guests, smallest first, each onto the other online member that is least full after it.
+    MK Dec 2026 - phase 3a (#542). Incus picks the targets of an evacuation itself, so this
+    is the hint it is on Proxmox VE and no more; members or guests that were not read are
+    an error, not an empty cluster."""
+    status = mgr.get_node_status()
+    guests = mgr.get_vm_resources()
+    bad = unread_failure(status, 'the members of this cluster') or unread_failure(guests, 'the guests of this cluster')
+    if bad:
+        return bad
+    out = {'ok': True, 'threshold': threshold, 'guest_count': 0, 'total_guest_mem': 0, 'nodes': [],
+           'over_threshold': [], 'headroom_sufficient': True}
+    source = status.get(node_name) or {}
+    if source.get('status') != 'online':
+        return jsonify(dict(out, reason='node_not_online'))
+    moving = [g for g in guests or () if g.get('node') == node_name and g.get('status') == 'running'
+              and g.get('type') in ('qemu', 'lxc')]
+    total = sum(int(g.get('mem') or 0) for g in moving)
+    out.update(guest_count=len(moving), total_guest_mem=total)
+    sim = {n: {'used': float(d.get('mem_used') or 0), 'total': float(d.get('mem_total') or 0),
+               'pct': float(d.get('mem_percent') or 0)}
+           for n, d in status.items() if n != node_name and isinstance(d, dict)
+           and d.get('status') == 'online' and not d.get('maintenance_mode')}
+    if not sim:
+        # a single member stops its guests (Incus' auto mode), it overfills nothing
+        return jsonify(dict(out, ok=not moving, reason='no_target_nodes', headroom_sufficient=not moving))
+    for g in sorted(moving, key=lambda x: int(x.get('mem') or 0)):
+        mem = float(int(g.get('mem') or 0))
+        best = min(sim, key=lambda n: (sim[n]['used'] + mem) / sim[n]['total'] if sim[n]['total'] > 0 else float('inf'))
+        sim[best]['used'] += mem
+    for n in sorted(sim):
+        t = sim[n]['total']
+        pct = round(sim[n]['used'] / t * 100.0, 1) if t > 0 else 0.0
+        out['nodes'].append({'node': n, 'current_pct': round(sim[n]['pct'], 1), 'projected_pct': pct,
+                             'mem_total': int(t)})
+        if pct > threshold:
+            out['over_threshold'].append(n)
+    out['headroom_sufficient'] = not out['over_threshold']
+    out['ok'] = out['headroom_sufficient']
+    return jsonify(out)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance-plan', methods=['GET'])
@@ -3851,6 +3956,8 @@ def set_maintenance_mode(cluster_id, node_name):
     enable = data.get('enable', True)
     skip_evacuation = data.get('skip_evacuation', False)  # MK: for non-reboot updates
     usr = getattr(request, 'session', {}).get('user', 'system')
+    if is_incus(mgr):
+        return _incus_maintenance(mgr, cluster_id, node_name, data, enable, skip_evacuation, usr)
 
     if enable and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
         # MK Dec 2026 - a node of this cluster only: the name is the URL's, and it is kept
@@ -3923,6 +4030,66 @@ def set_maintenance_mode(cluster_id, node_name):
     else:
         return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
+# MK Dec 2026 - Incus support, phase 3a (#542). A member is evacuated and restored by the
+# member state API of Incus (core/incus_maintenance.py), after the checks above. As on Proxmox
+# VE the manager takes no caller: node.maintenance and require_unconfined decide here. The
+# evacuation modes are the ones of cluster.evacuate, without refresh-migrate (a live move that
+# copies the disk twice); the restore takes skip, which leaves the guests where they are.
+INCUS_EVACUATION_MODES = ('auto', 'migrate', 'live-migrate', 'stop', 'stateful-stop', 'force-stop')
+INCUS_RESTORE_MODES = ('skip',)
+
+
+def _incus_restore_mode(data):
+    """(restore_mode, None) from a body or the query string, or (None, the 400)."""
+    data = data if isinstance(data, dict) else {}
+    mode = data.get('restore_mode', request.args.get('restore_mode'))
+    if mode in (None, ''):
+        return None, None
+    if mode not in INCUS_RESTORE_MODES:
+        return None, (jsonify({'error': 'restore_mode is skip or nothing', 'code': 'INCUS_BAD_MODE'}), 400)
+    return mode, None
+
+
+def _incus_maintenance(mgr, cluster_id, node_name, data, enable, skip_evacuation, usr):
+    """PUT .../maintenance of an Incus member: in with an evacuation mode, or out."""
+    refused = incus_member_refusal(mgr, node_name)
+    if refused:
+        return refused
+    if not isinstance(enable, bool):
+        # "false" is a string that reads as true: it would evacuate a member the client meant to bring back
+        return jsonify({'error': 'enable is true or false', 'code': 'INVALID_FIELD', 'field': 'enable'}), 400
+    if not enable:
+        mode, bad = _incus_restore_mode(data)
+        return bad or _maintenance_exit(mgr, cluster_id, node_name, usr, restore_mode=mode)
+    mode = data.get('mode')
+    if mode is not None and mode not in INCUS_EVACUATION_MODES:
+        return jsonify({'error': f"mode is one of {', '.join(INCUS_EVACUATION_MODES)}",
+                        'code': 'INCUS_BAD_MODE'}), 400
+    if not isinstance(skip_evacuation, bool):
+        return jsonify({'error': 'skip_evacuation is true or false'}), 400
+    try:
+        enter = incus_method(mgr, 'enter_maintenance_mode')
+    except IncusMissing:
+        return incus_missing()
+    task = enter(node_name, skip_evacuation=skip_evacuation, who=usr, mode=mode)
+    if task is None or getattr(task, 'status', None) == 'failed':
+        # refused before anything went out (the last online member, one that is not online)
+        body = {'error': getattr(task, 'error', None) or f'{node_name} was not taken into maintenance',
+                'code': getattr(task, 'code', None) or 'INCUS_MAINTENANCE_REFUSED'}
+        if task is not None:
+            body['task'] = task.to_dict()
+        return jsonify(body), 409
+    said = ' (skip_evacuation=True)' if skip_evacuation else (f' (mode {mode})' if mode else '')
+    log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode{said}",
+              cluster=mgr.config.name)
+    broadcast_action('maintenance_enter', 'node', node_name,
+                     {'status': 'completed', 'skip_evacuation': True} if skip_evacuation else {'status': 'evacuating'},
+                     cluster_id, usr)
+    return jsonify({'message': f'Entering maintenance mode for {node_name}', 'skip_evacuation': skip_evacuation,
+                    'warning': 'VMs not evacuated - they may be affected if update fails!' if skip_evacuation else None,
+                    'task': task.to_dict()})
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_maintenance_status(cluster_id, node_name):
@@ -3938,6 +4105,9 @@ def get_maintenance_status(cluster_id, node_name):
     if _nerr:
         return _nerr
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr) and not all(callable(getattr(mgr, n, None))
+                                 for n in ('refresh_maintenance_status', 'get_maintenance_status')):
+        return incus_missing()
     # NS: force-refresh from PVE so we don't return stale data (#141)
     mgr.refresh_maintenance_status()
     status = mgr.get_maintenance_status(node_name)
@@ -3963,18 +4133,31 @@ def exit_maintenance_mode_api(cluster_id, node_name):
     
     mgr = cluster_managers[cluster_id]
     usr = getattr(request, 'session', {}).get('user', 'system')
+    if is_incus(mgr):
+        # MK Dec 2026 - restore_mode=skip in the body or the query string (#542)
+        mode, bad = _incus_restore_mode(request.get_json(silent=True) if request.is_json else None)
+        return bad or _maintenance_exit(mgr, cluster_id, node_name, usr, restore_mode=mode)
     return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
 
-def _maintenance_exit(mgr, cluster_id, node_name, usr):
+def _maintenance_exit(mgr, cluster_id, node_name, usr, restore_mode=None):
     """The answer of a maintenance exit. MK Dec 2026 - a node of an OCFS2 domain mounts its
     datastores again first: the exit starts that job and answers 202, the job takes the node out
     once it is through; 409 when it could not start or OCFS2 changes are off and a datastore is
-    not mounted."""
+    not mounted. An Incus member is restored by Incus, with restore_mode skip its guests stay."""
     in_maint = node_name in (getattr(mgr, 'nodes_in_maintenance', None) or {})
-    success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
+    if is_incus(mgr):
+        try:
+            leave = incus_method(mgr, 'exit_maintenance_mode')
+        except IncusMissing:
+            return incus_missing()
+        success = leave(node_name, who=usr, restore_mode=restore_mode)
+    else:
+        success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
     if success:
-        log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode", cluster=mgr.config.name)
+        log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode"
+                  + (' (restore skipped, the guests stay where they are)' if restore_mode == 'skip' else ''),
+                  cluster=mgr.config.name)
         broadcast_action('maintenance_exit', 'node', node_name, {}, cluster_id, usr)
         return jsonify({'message': f'Exited maintenance mode for {node_name}'})
     held = (getattr(mgr, '_maint_exit_held', None) or {}).get(node_name) if in_maint else None
@@ -3987,6 +4170,12 @@ def _maintenance_exit(mgr, cluster_id, node_name, usr):
             return jsonify({'message': f'{node_name} mounts its OCFS2 datastores again first and then leaves '
                                        f'maintenance', 'job_id': job, 'code': 'OCFS2_REJOIN_STARTED'}), 202
         return jsonify({'error': held, 'code': 'OCFS2_REJOIN_FAILED'}), 409
+    if in_maint and is_incus(mgr):
+        # MK Dec 2026 - phase 3a: still in maintenance (the evacuation runs, Incus refused the
+        # restore, the member was not read); the manager put why on the task
+        task = (getattr(mgr, 'nodes_in_maintenance', None) or {}).get(node_name)
+        return jsonify({'error': getattr(task, 'error', None) or f'{node_name} was not restored',
+                        'code': 'INCUS_NOT_RESTORED'}), 409
     return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
 
 
@@ -4967,6 +5156,14 @@ def start_node_update(cluster_id, node_name):
                               'node.reboot'):
             return jsonify({'error': 'Rebooting the node needs the node.reboot permission',
                             'code': 'MISSING_PERMISSION', 'required': 'node.reboot'}), 403
+    if is_incus(mgr):
+        # MK Dec 2026 - phase 3a (#542): an Incus member over SSH (core/incus_ssh.py), and only
+        # a member: the name is the URL's and goes to nothing else
+        refused = incus_member_refusal(mgr, node_name)
+        if refused:
+            return refused
+        if not callable(getattr(mgr, 'start_node_update', None)):
+            return incus_missing()
 
     # check maintenance mode (unless force)
     if not force:
@@ -5009,6 +5206,8 @@ def get_update_status(cluster_id, node_name):
     if _nerr:
         return _nerr
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr) and not callable(getattr(mgr, 'get_update_status', None)):
+        return incus_missing()
     status = mgr.get_update_status(node_name)
     
     return jsonify(status if status else {'is_updating': False})
@@ -5059,6 +5258,8 @@ def clear_update_status_api(cluster_id, node_name):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr) and not callable(getattr(mgr, 'clear_update_status', None)):
+        return incus_missing()
     success = mgr.clear_update_status(node_name)
     
     if success:
@@ -14516,6 +14717,8 @@ def migrate_vm_api(cluster_id, node, vm_type, vmid):
         _nerr = require_guest_node(cluster_id, target_node, user=user, max_age=0)
         if _nerr:
             return _nerr
+        if is_incus(manager):
+            return _incus_migrate(cluster_id, manager, user, node, vm_type, vmid, target_node, data)
 
         # NS Mar 2026: xapi.vm.migrate for XCP-ng clusters
         if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
@@ -14572,8 +14775,46 @@ def migrate_vm_api(cluster_id, node, vm_type, vmid):
         else:
             return jsonify(result), 400
     except Exception as e:
+        from pegaprox.core.federation import LeaseRefused
+        from pegaprox.core.ha import NoLease
+        if isinstance(e, (NoLease, LeaseRefused)) and is_incus(cluster_managers.get(cluster_id)):
+            # refused at the exit, nothing went out: answered as every write refused there
+            raise
         logging.error(f"[MIGRATE] Unhandled error migrating {vm_type}/{vmid}: {e}", exc_info=True)
         return jsonify({'error': 'Migration failed'}), 500
+
+
+# MK Dec 2026 - Incus support, phase 3a (#542). An Incus guest moves to another member with
+# POST /1.0/instances/<name>?target= (core/incus_migrate.py): cold, live (a VM with
+# migration.stateful) or, for a running guest asked to move cold, with restart (stopped,
+# moved, started). The affinity rules of PegaProx are the balancer's and are not asked
+# here; Incus refuses what it cannot move itself (a guest with backups among it).
+def _incus_migrate(cluster_id, manager, user, node, vm_type, vmid, target_node, data):
+    """POST .../migrate of an Incus guest, after vm.migrate and the target check."""
+    refused = incus_member_refusal(manager, target_node, status=400)
+    if refused:
+        return refused
+    if data.get('targetstorage') not in (None, ''):
+        return jsonify({'error': 'An Incus guest moves with its storage: targetstorage is not taken',
+                        'code': 'INCUS_NO_TARGETSTORAGE'}), 400
+    online, restart = data.get('online', True), data.get('restart', False)
+    if not isinstance(online, bool) or not isinstance(restart, bool):
+        return jsonify({'error': 'online and restart are true or false'}), 400
+    if restart and not user_can_access_vm(user, cluster_id, vmid, 'vm.stop', vm_type):
+        # a move with restart shuts a running guest down, which the power route gates by vm.stop
+        return jsonify({'error': 'Permission denied: vm.stop (a move with restart shuts the guest down)'}), 403
+
+    def ok(result):
+        task = result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)
+        body = {'success': True, 'task': task, 'data': task}
+        body.update({k: result[k] for k in ('message', 'warnings', 'target') if k in result})
+        return body
+    how = ' (online)' if online else (' (restart)' if restart else '')
+    return _incus_write(cluster_id, manager, user, 'migrate_vm_manual',
+                        (node, vmid, vm_type, target_node, online, {'restart': restart}),
+                        what=f'move of {vm_type} {vmid}',
+                        audit=('vm.migrated', f"{vm_type.upper()} {vmid} migrated from {node} to {target_node}{how}"),
+                        ok=ok)
 
 
 # MK Oct 2026 - what the migrate dialog warns about for a guest with snapshots. Proxmox does
@@ -14583,6 +14824,23 @@ def migrate_vm_api(cluster_id, node, vm_type, vmid):
 # The volume rules live in core/preflight.py, which checks a whole set of guests that way.
 _guest_volumes, _snapshot_family = preflight.guest_volumes, preflight.snapshot_family
 _MIG_SNAPSHOTS_LISTED = 50
+
+
+def _incus_migrate_check(mgr, vmid, vm_type, target, out):
+    """The migrate-check of an Incus guest: live_ok, blocks [{code, text}] and warnings of
+    core/incus_migrate.migration_check, next to the keys of the Proxmox VE answer, which say
+    nothing here. refused is the first block for a target that was asked about."""
+    got, bad = _incus_read(mgr, 'migration_check', (vmid, vm_type, target), f'the move check of {vmid}')
+    if bad:
+        return bad
+    got = got if isinstance(got, dict) else {}
+    blocks = [{'code': str(b.get('code') or ''), 'text': str(b.get('text') or '')}
+              for b in got.get('blocks') or () if isinstance(b, dict)]
+    warnings = [w if isinstance(w, dict) else str(w) for w in got.get('warnings') or ()]
+    body = dict(out, live_ok=got.get('live_ok') is True, blocks=blocks, warnings=warnings)
+    if target is not None:
+        body['refused'] = blocks[0]['text'] if blocks else None
+    return jsonify(body)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate-check', methods=['GET'])
@@ -14616,6 +14874,8 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
            'refused_targets': {}}
     if target is not None:
         out['refused'] = None
+    if is_incus(mgr):
+        return _incus_migrate_check(mgr, vmid, vm_type, target, out)
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return jsonify(dict(out, supported=False))
     if not mgr.is_connected:
@@ -14914,6 +15174,13 @@ def bulk_migrate_api(cluster_id):
     _nerr = require_guest_node(cluster_id, target_node, max_age=0)
     if _nerr:
         return _nerr
+    if is_incus(mgr):
+        # MK Dec 2026 (#542) - a member of the cluster, before anything moves
+        refused = incus_member_refusal(mgr, target_node, status=400)
+        if refused:
+            return refused
+        if not callable(getattr(mgr, 'migrate_vm_manual', None)):
+            return incus_missing()
 
     # by type: 1 == True passed "true or false" here and `is True` below read it as false,
     # so a dry run asked for as 1 migrated the guests
@@ -14977,7 +15244,17 @@ def bulk_migrate_api(cluster_id):
             results.append({'vmid': vmid, 'success': False, 'task': None, 'error': preflight.block_note(pv)})
             continue
 
-        result = mgr.migrate_vm_manual(vm['node'], vmid, vm['type'], target_node, online)
+        if is_incus(mgr):
+            restart = data.get('restart') is True
+            if restart and not user_can_access_vm(_authz_user, cluster_id, vmid, 'vm.stop', vm.get('type', 'qemu')):
+                results.append({'vmid': vmid, 'success': False, 'task': None,
+                                'error': 'Permission denied: vm.stop (a move with restart shuts it down)'})
+                continue
+            # each move for the caller checked above; the manager refuses one without (#542)
+            result = mgr.migrate_vm_manual(vm['node'], vmid, vm['type'], target_node, online is not False,
+                                           {'restart': restart}, caller=incus_caller(_authz_user, cluster_id))
+        else:
+            result = mgr.migrate_vm_manual(vm['node'], vmid, vm['type'], target_node, online)
 
         # NS: Register PegaProx user for each migration task
         if result.get('task') or result.get('upid'):
@@ -15073,7 +15350,15 @@ def _start_bulk_run(cluster_id, mgr, data):
     target = data.get('target')
     if not isinstance(target, str) or not validate_hostname(target):
         return jsonify({'error': 'Target node is required'}), 400
-    if getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+    restart = data.get('restart', False)
+    if is_incus(mgr):
+        # MK Dec 2026 (#542) - an Incus guest takes its disks along anyway; restart moves a
+        # running guest cold (stopped, moved, started) where online is false
+        if local:
+            return jsonify({'error': 'An Incus guest moves with its storage: with_local_disks is not taken'}), 400
+        if not isinstance(restart, bool):
+            return jsonify({'error': 'restart is true or false'}), 400
+    if getattr(mgr, 'cluster_type', 'proxmox') in ('proxmox', 'incus'):
         nodes = mgr.get_node_status() or {}
         if target not in nodes:
             return jsonify({'error': f'{target} is no node of this cluster'}), 400
@@ -15130,6 +15415,7 @@ def _start_bulk_run(cluster_id, mgr, data):
     from pegaprox.utils.audit import get_client_ip
     run = bulk.BulkRun(cluster_id, mgr.config.name, usr, request.session, get_client_ip(), target, mode,
                        parallel, online, local, rows)
+    run.restart = is_incus(mgr) and restart is True
     try:
         bulk.register(run)
     except bulk.TooMany as e:
@@ -15429,6 +15715,20 @@ def _cross_preflight_for(data, src_id, tgt_id, vmids, vm_type, target_node, stor
     return pf, None
 
 
+def _incus_cross_refusal(source_id, target_id):
+    """400 NOT_ON_INCUS when either cluster of a cross-cluster move is an Incus one, None
+    otherwise. MK Dec 2026 (#542) - these routes are no /api/clusters/<id> routes, so the gate
+    of core/incus_routes.py never saw them, and they would send a Proxmox VE remote migration
+    to or from an Incus cluster. A move between clusters is not in this release. Asked after
+    the access checks, so a caller learns nothing of a cluster out of their reach."""
+    from pegaprox.core.incus_routes import NOT_ON_INCUS
+    for cid in (source_id, target_id):
+        if is_incus(cluster_managers.get(cid)):
+            return jsonify(dict(NOT_ON_INCUS, error='A guest of an Incus cluster does not move to another '
+                                                    'cluster in this release')), 400
+    return None
+
+
 @bp.route('/api/cross-cluster-migrate/preflight', methods=['POST'])
 @require_auth(perms=['vm.migrate'])
 def cross_cluster_preflight_api():
@@ -15482,6 +15782,9 @@ def cross_cluster_preflight_api():
     ok, err = check_cluster_access(tgt_id)
     if not ok:
         return err
+    refused = _incus_cross_refusal(src_id, tgt_id)
+    if refused:
+        return refused
     user = build_authz_user(request.session.get('user', ''), request.session)
     src_rows = cluster_managers[src_id].get_vm_resources(max_age=2)
     kinds = {}
@@ -15605,6 +15908,9 @@ def cross_cluster_migrate_api():
     ok, err = check_cluster_access(target_cluster_id)
     if not ok:
         return err
+    refused = _incus_cross_refusal(source_cluster_id, target_cluster_id)
+    if refused:
+        return refused
 
     # NS Aug 2026 (audit re-verify) — object-level authz on the SOURCE VM. Cross-cluster migrate
     # relocates and (delete_source defaults True) DELETES the source guest, yet only had the two

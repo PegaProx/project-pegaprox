@@ -15,7 +15,9 @@ MK Dec 2026 - Incus support, phase 1 (#542). What the rest of the Incus code rel
     only after a probe showed the server still presents exactly the pinned certificate.
     There is no way to switch verification off.
   * Redirects are refused, every body read is capped, names and projects go into the
-    path quoted and checked, nothing secret ends up in an error text (scrub()).
+    path quoted and checked, nothing secret ends up in an error text (scrub()). The one
+    body that is not read whole is the one stream() hands out piece by piece, with its
+    own deadlines (MK Dec 2026, phase 3a: the export of a backup).
 """
 
 import base64
@@ -89,6 +91,11 @@ UPLOAD_RATE = 2 << 20
 UPLOAD_TOTAL_MIN = 300.0
 UPLOAD_TOTAL_MAX = 6 * 3600.0
 UPLOAD_IDLE = 60.0
+# MK Dec 2026 - phase 3a: a body that comes in pieces (the export of a backup, stream()).
+# STREAM_IDLE bounds one read of the socket; the whole takes what upload_total() gives its
+# length, UPLOAD_TOTAL_MAX when Incus says none. A piece is at most one read (STREAM_PIECE)
+STREAM_IDLE = 60.0
+STREAM_PIECE = 1 << 20
 # the upgrade of a websocket (console, exec, events): connect, TLS and the 101 in this long
 WS_OPEN_TIMEOUT = 5.0
 _EVENT_TYPES = frozenset(('lifecycle', 'operation', 'logging', 'network-acl'))
@@ -1002,6 +1009,24 @@ class IncusClient:
             timer.close()
 
     def _exchange(self, method, url, kwargs, cap, deadline, where, text):
+        resp = self._open(method, url, kwargs, where)
+        try:
+            status = resp.status_code
+            if 300 <= status < 400:
+                raise self._error(f'Incus answered {where} with a redirect (HTTP {status}), which '
+                                  f'PegaProx does not follow', status=status, code='INCUS_REDIRECT')
+            raw = self._read_capped(resp, cap, deadline, where)
+        finally:
+            resp.close()
+        if text:
+            if status >= 400:
+                self._raise_for(status, raw, where)
+            return raw.decode('utf-8', errors='replace')
+        return self._envelope(resp, status, raw, where)
+
+    def _open(self, method, url, kwargs, where):
+        """The response of one request with its head read, the body not yet (stream=True);
+        a refused pin, TLS and the connection as IncusError."""
         resp = None
         for attempt in (1, 2):
             try:
@@ -1032,19 +1057,7 @@ class IncusClient:
             except requests.exceptions.RequestException as e:
                 raise self._error(f'Incus call failed: {_plain_reason(e)}',
                                   code='INCUS_UNREACHABLE') from None
-        try:
-            status = resp.status_code
-            if 300 <= status < 400:
-                raise self._error(f'Incus answered {where} with a redirect (HTTP {status}), which '
-                                  f'PegaProx does not follow', status=status, code='INCUS_REDIRECT')
-            raw = self._read_capped(resp, cap, deadline, where)
-        finally:
-            resp.close()
-        if text:
-            if status >= 400:
-                self._raise_for(status, raw, where)
-            return raw.decode('utf-8', errors='replace')
-        return self._envelope(resp, status, raw, where)
+        return resp
 
     def _read_capped(self, resp, cap, deadline, where):
         length = resp.headers.get('Content-Length')
@@ -1291,6 +1304,65 @@ class IncusClient:
         finally:
             resp.close()
 
+    def stream(self, path, *, project=None, target=None, idle=None, total=None):
+        """GET `path` for a body of a size of its own (the tarball of a backup export) and
+        hand it out as it comes: an IncusStream, the head read, the body not. MK Dec 2026 -
+        phase 3a.
+
+        Not through request(), which reads a body whole and caps it at BODY_CAP. Here no
+        piece is kept: `idle` seconds for one read of the socket (STREAM_IDLE), `total` for
+        the whole exchange from now (upload_total() of the length Incus says,
+        UPLOAD_TOTAL_MAX without one), and a body that ends before its Content-Length is an
+        error, never the whole of it. The bytes go as Incus sent them (Accept-Encoding
+        identity). An answer of 400 and up raises its Incus error, read capped as any other."""
+        if not isinstance(path, str) or not _PATH_RE.match(path):
+            raise IncusNameError('Invalid Incus API path')
+        try:
+            idle = max(0.1, float(STREAM_IDLE if idle is None else idle))
+        except (TypeError, ValueError):
+            idle = STREAM_IDLE
+        began = time.monotonic()
+        head_deadline = began + CONNECT_TIMEOUT + idle
+        kwargs = {'params': self._params(None, project, False, target, None),
+                  'headers': {'Accept': 'application/octet-stream', 'Accept-Encoding': 'identity'},
+                  'timeout': (CONNECT_TIMEOUT, idle), 'stream': True, 'allow_redirects': False}
+        url = self.base_url + path
+        where = f'GET {path}'
+        timer = None
+        if _sockets_yield():
+            # connect, TLS and the head: one deadline, as a request has its total, timed from
+            # now and not from when the loop last read its clock
+            import gevent
+            from pegaprox.utils.concurrent import clock_now
+            clock_now()
+            timer = gevent.Timeout(head_deadline - began)
+            timer.start()
+        resp = None
+        try:
+            resp = self._open('GET', url, kwargs, where)
+            status = resp.status_code
+            if 300 <= status < 400:
+                raise self._error(f'Incus answered {where} with a redirect (HTTP {status}), which '
+                                  f'PegaProx does not follow', status=status, code='INCUS_REDIRECT')
+            if status >= 400:
+                self._raise_for(status, self._read_capped(resp, BODY_CAP, head_deadline, where), where)
+            length = resp.headers.get('Content-Length')
+            length = int(length) if length and length.isdigit() else None
+            if total is None:
+                total = upload_total(length) if length else UPLOAD_TOTAL_MAX
+            out = IncusStream(self, resp, where, began + max(0.1, float(total)), length)
+            resp = None
+            return out
+        except BaseException as e:
+            if timer is not None and e is timer:
+                raise self._error(f'Incus did not answer {where} in time', code='INCUS_TIMEOUT') from None
+            raise
+        finally:
+            if timer is not None:
+                timer.close()
+            if resp is not None:
+                resp.close()
+
     def server(self, **kw):
         """GET /1.0: auth ('trusted' or 'untrusted'), api_extensions, environment."""
         info = self.get(API, **kw)
@@ -1347,6 +1419,71 @@ class _Answer:
 
     def __init__(self, headers):
         self.headers = headers
+
+
+class IncusStream:
+    """The body of IncusClient.stream as it comes: iterate it once for its pieces (bytes,
+    each at most one read of the socket, STREAM_PIECE). status, headers and length
+    (Content-Length, None without one) are those of the answer; got counts what came.
+
+    A piece raises IncusError when the body breaks off or ends short of its length
+    (INCUS_STREAM_SHORT), when the socket was quiet for `idle` or the total ran out
+    (INCUS_TIMEOUT). Nothing is kept. close() ends it at any point and lets the connection
+    go: the rest is not read, a 32 GB tarball is not drained to reuse a socket. MK Dec 2026"""
+
+    def __init__(self, client, resp, where, deadline, length):
+        self._client, self._resp, self._where = client, resp, where
+        self._deadline = deadline
+        self.status = resp.status_code
+        self.headers = {k: v for k, v in resp.headers.items()}
+        self.length = length
+        self.got = 0
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.closed:
+            raise StopIteration
+        if time.monotonic() > self._deadline:
+            self.close()
+            raise self._client._error(f'The body of {self._where} took too long ({self.got} bytes came)',
+                                      code='INCUS_TIMEOUT')
+        try:
+            piece = self._resp.raw.read1(STREAM_PIECE, decode_content=False)
+        except Exception as e:
+            self.close()
+            if 'timed out' in str(e).lower() or isinstance(e, (socket.timeout, urllib3.exceptions.ReadTimeoutError)):
+                raise self._client._error(f'Incus sent nothing of {self._where} for a while ({self.got} bytes '
+                                          f'came)', code='INCUS_TIMEOUT') from None
+            # urllib3 tells a body that ends short of its Content-Length this way too
+            raise self._client._error(f'The connection to Incus broke while reading {self._where} after '
+                                      f'{self.got} bytes: {_plain_reason(e)}',
+                                      code='INCUS_STREAM_SHORT' if self.length else 'INCUS_UNREACHABLE') from None
+        if not piece:
+            self.close()
+            if self.length is not None and self.got < self.length:
+                raise self._client._error(f'The body of {self._where} ended after {self.got} of {self.length} bytes',
+                                          code='INCUS_STREAM_SHORT')
+            raise StopIteration
+        self.got += len(piece)
+        return piece
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 class _RefuseAdapter(HTTPAdapter):
