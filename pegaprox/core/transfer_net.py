@@ -32,6 +32,7 @@ import time
 from urllib.parse import quote
 
 from pegaprox.core import bulk_migrate
+from pegaprox.models.tasks import endpoint_port
 
 log = logging.getLogger(__name__)
 
@@ -312,11 +313,9 @@ def endpoint(token, host, fingerprint, port=None):
     proxy, get_cluster_fingerprint names it), else none, as before. MK Dec 2026"""
     out = (f"apitoken=PVEAPIToken={token['token_id']}={token['token_value']},"
            f"host={host},fingerprint={fingerprint}")
-    try:
-        port = int(port) if port not in (None, '') else None
-    except (TypeError, ValueError):
-        port = None
-    if port and port != PVE_PORT and 1 <= port <= 65535:
+    # a port as node_endpoints takes one: True is no port 1, nor 443.9 a 443
+    port = endpoint_port(port)
+    if port and port != PVE_PORT:
         out += f",port={port}"
     return out
 

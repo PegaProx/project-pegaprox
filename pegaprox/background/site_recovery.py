@@ -3042,6 +3042,7 @@ _cooldowns = {}  # plan_id -> cooldown_until_timestamp
 _missing_source_logged = set()  # plan_ids we've already warned about, so the loop doesn't spam
 _held_logged = set()  # plan_ids held for a federation lease, said once as well
 _paused_logged = set()  # plan_ids held while their source cluster is paused, said once
+_proxy_logged = set()  # plan_ids held while their source is behind a reverse proxy, said once
 
 
 # a replication run that ended this long before the heartbeat saw the source away can have
@@ -3196,6 +3197,19 @@ def _heartbeat_check():
                             f"cluster is paused")
             continue
         _paused_logged.discard(plan_id)
+        if getattr(getattr(src_mgr, 'config', None), 'via_proxy', False) is True:
+            # MK Dec 2026 - behind a reverse proxy the proxy is the source's only door
+            # (via_proxy): a proxy that is away looks like a site that is down while its
+            # guests run on, and no node is asked past it to tell the two apart. Nothing is
+            # started on that; an emergency failover by hand stays
+            _last_fail_times.pop(plan_id, None)
+            if plan_id not in _proxy_logged:
+                _proxy_logged.add(plan_id)
+                logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' held: its source "
+                               f"cluster is reached through a reverse proxy, whose outage is no "
+                               f"sign that the site is down")
+            continue
+        _proxy_logged.discard(plan_id)
         src_reachable = answers(plan['source_cluster'])
 
         if src_reachable:

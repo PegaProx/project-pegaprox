@@ -3356,6 +3356,9 @@ class PegaProxManager:
                 self.is_connected = False
                 return False
 
+            # MK Dec 2026 - the reverse proxy as this login found it (_proxy_moved_mid_login)
+            proxy_at = self._proxy_door()
+
             # NS: clear stale IPs/disk so reconnect doesn't serve old data
             with self._ip_cache_lock:
                 self._ip_cache.clear()
@@ -3428,8 +3431,8 @@ class PegaProxManager:
 
             for host in hosts_to_try:
                 # MK Dec 2026 - a pause can land while the login before this one waits for its
-                # answer: no further host is asked after it
-                if self._paused_mid_login():
+                # answer: no further host is asked after it. Nor after a switch of the proxy
+                if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                     return False
                 login_password = None
                 if not self._using_api_token:
@@ -3465,7 +3468,7 @@ class PegaProxManager:
 
                         if resp.status_code == 200:
                             # nor is an answer that came after it taken as a connection
-                            if self._paused_mid_login():
+                            if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                                 return False
                             # resolve hostname → IP to avoid repeated DNS lookups (#279)
                             # but only when ssl_verify is off — with ssl on, cert CN needs the hostname
@@ -3562,7 +3565,7 @@ class PegaProxManager:
                                 self.connection_error = msg
                                 self.connection_error_code = 'NEEDS_2FA'   # #683 — frontend maps this to a localized message
                                 return False
-                            if self._paused_mid_login():
+                            if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                                 return False
                             self._ticket = data['ticket']
                             self._csrf_token = data['CSRFPreventionToken']
@@ -3669,6 +3672,23 @@ class PegaProxManager:
         """True when the cluster was paused while connect_to_proxmox was on its way, which
         then leaves it unconnected and drops what a login brought back so far."""
         if getattr(getattr(self, 'config', None), 'paused', False) is not True:
+            return False
+        self._ticket = self._csrf_token = None
+        self.is_connected = False
+        return True
+
+    def _proxy_door(self):
+        """(via_proxy, configured host): what a login has to find unchanged at its end."""
+        return (_behind_proxy(self), getattr(getattr(self, 'config', None), 'host', None))
+
+    def _proxy_moved_mid_login(self, started):
+        """MK Dec 2026 - True when via_proxy was switched, or the proxy moved, while
+        connect_to_proxmox was on its way (`started` is _proxy_door then). The answer it
+        waited for came from an address that is no door now, a node past the proxy or the
+        old proxy: nothing of it is kept and the next call logs in afresh. A cluster that
+        was and is without the proxy goes on as before."""
+        now = self._proxy_door()
+        if now == started or not (now[0] or started[0]):
             return False
         self._ticket = self._csrf_token = None
         self.is_connected = False
@@ -16006,9 +16026,12 @@ echo "AGENT_INSTALLED_OK"
         if bool(getattr(self.config, 'ssh_disabled', False)):
             return 'SSH_DISABLED'
         # MK Dec 2026 - behind a reverse proxy the API host is the proxy and no node: no
-        # fallback that names it sends the cluster's SSH login there. An address an admin
-        # gave a node in node_endpoints is that node's, wherever it points
-        if host is not None and _behind_proxy(self) and same_host(host, self.config.host) \
+        # fallback that names it sends the cluster's SSH login there, nor to the host the
+        # API is connected to (the proxy too, an old one after a move). An address an admin
+        # gave a node in node_endpoints is that node's, wherever it points. The address a
+        # node reports for itself is that node's as well, also where it runs the proxy
+        if host is not None and _behind_proxy(self) \
+                and any(same_host(host, h) for h in (self.config.host, getattr(self, 'current_host', None)) if h) \
                 and not is_endpoint_host(self.config, host):
             return 'SSH_PROXY_HOST'
         if getattr(self.config, 'ssh_key', ''):

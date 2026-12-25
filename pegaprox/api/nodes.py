@@ -289,7 +289,8 @@ def get_cluster_qdevice_api(cluster_id):
     view = qdevice.view(cluster_id, mgr)
     if view is None:
         return jsonify({'error': 'The cluster did not answer'}), 503
-    if not view['present'] and not any(r['answered'] for r in view['nodes']):
+    # behind a reverse proxy no node answers as itself, the proxy does (qdevice._read_through_proxy)
+    if not view['present'] and not view.get('proxy_answered') and not any(r['answered'] for r in view['nodes']):
         return jsonify({'error': 'No node answered',
                         'nodes': [{'node': r['node'], 'error': r['error']} for r in view['nodes'] if r['asked']]}), 503
     return jsonify(qdevice.public(view))

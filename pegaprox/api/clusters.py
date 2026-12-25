@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request
 
@@ -405,13 +406,49 @@ def _proxy_warnings(cfg):
 
 
 def _after_proxy_switch(mgr):
-    """A manager whose via_proxy was switched logs in afresh: behind the proxy by name, the
-    IP pinned before goes; without it as before."""
+    """A manager whose via_proxy was switched, or whose proxy moved, logs in afresh: behind
+    the proxy by name at the proxy it names now, the IP pinned before goes; without it as
+    before."""
     for attr in ('_ticket', '_csrf_token', '_original_host'):
         if hasattr(mgr, attr):
             setattr(mgr, attr, None)
     mgr.current_host = None
     mgr.is_connected = False
+
+
+def _proxy_moved(before, cfg):
+    """Whether `cfg` is reached otherwise than `before` (_proxy_state) where a reverse proxy
+    is in it: switched on or off, or the proxy at another host or port while on. What
+    _audit_proxy writes an entry for; a cluster without the switch before and after never."""
+    on, host, port = _proxy_state(cfg)
+    if on != before[0]:
+        return True
+    return on and (not same_host(host, before[1]) or port != before[2])
+
+
+def _touches_proxy(cfg, data):
+    """Whether a checked edit body (PUT, PATCH: via_proxy a bool or left out, host trimmed)
+    switches via_proxy or moves the host of a cluster behind the proxy. The API port is no
+    field of an edit."""
+    on = via_proxy_of(cfg)
+    if 'via_proxy' in data and data['via_proxy'] is not on:
+        return True
+    return on and 'host' in data and not same_host(data['host'], getattr(cfg, 'host', ''))
+
+
+def _store_proxy_edit(cluster_id, mgr, kept):
+    """The row of an edit of the reverse proxy, written and checked (save_cluster_row): a
+    switch the next start does not know of is none, and its audit entry would say what is
+    not stored. One that cannot be stored puts the config as it was before the edit (`kept`)
+    back. The error answer, or None."""
+    try:
+        save_cluster_row(cluster_id)
+    except Exception as e:
+        vars(mgr.config).update(kept)
+        logging.error(f"Could not store the reverse proxy edit of cluster {_sl(cluster_id)}: {e}")
+        return jsonify({'error': 'The change could not be stored, so nothing was changed - check the '
+                                 'server logs'}), 500
+    return None
 
 
 @bp.route('/api/clusters', methods=['POST'])
@@ -1404,7 +1441,10 @@ def reconfigure_cluster(cluster_id):
     # and a pause take as well, against the manager as it is now
     with _adding:
         now = cluster_managers.get(cluster_id)
-        if now is not old_mgr or cluster_paused(old_mgr):
+        # MK Dec 2026 - and the reverse proxy as it was checked and copied above: an edit that
+        # switched it or moved the proxy meanwhile is not undone by a copy from before it
+        # (PUT and PATCH make that edit under this lock). Without the switch as before
+        if now is not old_mgr or cluster_paused(old_mgr) or _proxy_moved(proxy_before, old_mgr.config):
             _drop_candidate(new_mgr)
             if now is None:
                 return jsonify({'error': 'Cluster not found'}), 404
@@ -4069,24 +4109,37 @@ def update_cluster_config(cluster_id):
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
-    if rebind:
-        _rebind(mgr, rebind, cluster_id)
-    ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
-        cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
+    # MK Dec 2026 - an edit of the reverse proxy goes under the lock a re-configure checks the
+    # switch and swaps the manager under, on the manager as it is now, and is stored before
+    # it is answered or audited (_store_proxy_edit). Any other edit as before
+    proxy_edit = _touches_proxy(mgr.config, data)
+    with _adding if proxy_edit else nullcontext():
+        if proxy_edit and cluster_managers.get(cluster_id) is not mgr:
+            return _changed_meanwhile()
+        kept = dict(vars(mgr.config)) if proxy_edit else None
+        if rebind:
+            _rebind(mgr, rebind, cluster_id)
+        ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
+            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
 
-    # update config - only allowed fields
-    updated = []
-    old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
-    proxy_before = _proxy_state(mgr.config)
-    for key, value in data.items():
-        if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
-            old = getattr(mgr.config, key)
-            setattr(mgr.config, key, value)
-            updated.append(key)
-    if 'node_endpoints' in updated:
-        _leave_a_dropped_endpoint(mgr, old_eps)
+        # update config - only allowed fields
+        updated = []
+        old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
+        proxy_before = _proxy_state(mgr.config)
+        for key, value in data.items():
+            if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
+                old = getattr(mgr.config, key)
+                setattr(mgr.config, key, value)
+                updated.append(key)
+        if 'node_endpoints' in updated:
+            _leave_a_dropped_endpoint(mgr, old_eps)
 
-    save_config()
+        if proxy_edit:
+            _serr = _store_proxy_edit(cluster_id, mgr, kept)
+            if _serr:
+                return _serr
+        else:
+            save_config()
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     if rebind:
@@ -4098,12 +4151,18 @@ def update_cluster_config(cluster_id):
         {'message': 'Configuration updated successfully', 'updated_fields': updated}, rebind, ep_cleared)))
 
 
+def _changed_meanwhile():
+    return jsonify({'error': 'The cluster was re-configured meanwhile - nothing was changed',
+                    'code': 'CLUSTER_CHANGED'}), 409
+
+
 def _proxy_edit_done(mgr, cluster_id, before, data, body):
     """After PUT /api/clusters/<id> or PATCH .../config: the audit entry of the reverse
-    proxy (_audit_proxy), a fresh login where via_proxy was switched, and the warning in
-    the answer when the edit touched it, the host or the certificate check."""
+    proxy (_audit_proxy), a fresh login where via_proxy was switched or the proxy moved,
+    and the warning in the answer when the edit touched it, the host or the certificate
+    check."""
     _audit_proxy(getattr(request, 'session', {}).get('user', 'system'), cluster_id, mgr.config, before)
-    if via_proxy_of(mgr.config) != before[0]:
+    if _proxy_moved(before, mgr.config):
         _after_proxy_switch(mgr)
     if {'via_proxy', 'host', 'ssl_verification'} & set(data):
         warnings = _proxy_warnings(mgr.config)
@@ -4154,22 +4213,33 @@ def update_cluster_config_live(cluster_id):
     _err, rebind = _config_edit_checks(mgr, data)
     if _err:
         return _err
-    if rebind:
-        _rebind(mgr, rebind, cluster_id)
-    ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
-        cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
+    # as on PUT: an edit of the reverse proxy under the lock, stored before it is answered
+    proxy_edit = _touches_proxy(mgr.config, data)
+    with _adding if proxy_edit else nullcontext():
+        if proxy_edit and cluster_managers.get(cluster_id) is not mgr:
+            return _changed_meanwhile()
+        kept = dict(vars(mgr.config)) if proxy_edit else None
+        if rebind:
+            _rebind(mgr, rebind, cluster_id)
+        ep_cleared = [] if rebind or 'node_endpoints' not in data else _drop_moved_node_passwords(
+            cluster_id, mgr.config.name, getattr(mgr.config, 'node_endpoints', None) or {}, data['node_endpoints'])
 
-    updated = []
-    old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
-    proxy_before = _proxy_state(mgr.config)
-    for key, value in data.items():
-        if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
-            setattr(mgr.config, key, value)
-            updated.append(key)
-    if 'node_endpoints' in updated:
-        _leave_a_dropped_endpoint(mgr, old_eps)
+        updated = []
+        old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
+        proxy_before = _proxy_state(mgr.config)
+        for key, value in data.items():
+            if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
+                setattr(mgr.config, key, value)
+                updated.append(key)
+        if 'node_endpoints' in updated:
+            _leave_a_dropped_endpoint(mgr, old_eps)
 
-    save_config()
+        if proxy_edit:
+            _serr = _store_proxy_edit(cluster_id, mgr, kept)
+            if _serr:
+                return _serr
+        else:
+            save_config()
     usr = getattr(request, 'session', {}).get('user', 'system')
     if rebind:
         log_audit(usr, 'cluster.endpoint_changed',

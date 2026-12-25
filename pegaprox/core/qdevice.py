@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from pegaprox.core import conncheck
-from pegaprox.models.tasks import failover_hosts_of
+from pegaprox.models.tasks import failover_hosts_of, via_proxy_of
 from pegaprox.utils.concurrent import run_per_node
 
 log = logging.getLogger(__name__)
@@ -45,6 +45,8 @@ CONNECTED = 'Connected'
 # what the daemon prints -> our keys
 FIELDS = {'Algorithm': 'algorithm', 'Echo reply': 'echo_reply', 'Last poll call': 'last_poll',
           'Model': 'model', 'QNetd host': 'qnetd_host', 'State': 'state', 'Tie-breaker': 'tie_breaker'}
+# what the daemon of the node that answered says of itself; the rest is corosync.conf's
+NODE_FIELDS = ('echo_reply', 'last_poll', 'state')
 
 _views = {}       # cid -> (epoch, view or None)
 _places = {}      # cid -> (epoch, key, {host: node or None})
@@ -150,6 +152,8 @@ def read(cid, mgr, now=None):
     nodes = _status_nodes(mgr)
     if nodes is None:
         return None
+    if via_proxy_of(getattr(mgr, 'config', None)):
+        return _read_through_proxy(cid, mgr, nodes, now)
     by_name = {n['name']: n for n in nodes}
     placed = _place(cid, mgr, nodes, now)
     api_node = next((n['name'] for n in nodes if n.get('local')), None)
@@ -197,6 +201,28 @@ def read(cid, mgr, now=None):
             'read_at': datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')}
     for ours in FIELDS.values():
         view[ours] = src.get(ours) if src else None
+    return view
+
+
+def _read_through_proxy(cid, mgr, nodes, now):
+    """MK Dec 2026 - behind a reverse proxy (via_proxy) every read goes to the proxy, and it
+    may hand each one to another node: no answer is a node's. One read through it says
+    whether there is a QDevice and how it is set up; what a node's own daemon says of itself
+    (NODE_FIELDS) is left out, and no node counts as asked or answered, so nothing per node
+    is published, alerted on or counted as a vote. proxy_answered: the read went through."""
+    status, data, _e = _get(mgr, None, '/cluster/config/qdevice')
+    fields = parse(data) if status == 200 else {}
+    if fields:
+        _seen.add(cid)
+    by_name = {n['name']: n for n in nodes}
+    rows = [{'node': name, 'online': bool(by_name[name].get('online')), 'api_host': False, 'asked': False,
+             'answered': False, 'present': None, 'connected': None, 'state': None, 'last_poll': None,
+             'echo_reply': None, 'error': None} for name in sorted(by_name)]
+    view = {'present': bool(fields), 'answered_by': None, 'api_node': None, 'nodes': rows, 'removed': False,
+            'seen': cid in _seen, 'at': now, 'proxy_answered': status == 200,
+            'read_at': datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')}
+    for ours in FIELDS.values():
+        view[ours] = None if ours in NODE_FIELDS else fields.get(ours)
     return view
 
 
