@@ -291,6 +291,29 @@ def test_a_rolling_update_of_incus_members_asks_what_their_maintenance_asks(api,
     assert _over(cluster), _state(cluster).get('logs')
 
 
+def test_a_cancel_of_an_incus_run_asks_what_its_restores_ask(api, seed, db, root):
+    """A run no worker follows here is wound down by the cancel itself, which restores the members
+    it evacuated: without node.maintenance that is a 403 and nothing is restored, with it the
+    member comes out."""
+    cluster = _Incus()
+    api.set_manager(CID, cluster)
+    task = MaintenanceTask('incus-1')
+    task.status = 'completed'
+    cluster.nodes_in_maintenance['incus-1'] = task
+    rolling_runs.begin(cluster, CID, {'status': 'paused', 'paused_reason': 'node_failure', 'nodes': list(MEMBERS),
+                                      'logs': []}, 'root')
+    rolling_runs.change(cluster, node=('incus-1', {'in_maintenance': True}))
+    upd = api.as_user(seed.user('upd', role='viewer', permissions=['node.view', 'node.update']))
+    r = upd.delete(f'/api/clusters/{CID}/updates/rolling')
+    assert r.status_code == 403 and r.get_json()['required'] == 'node.maintenance', r.data
+    assert not [c for c in cluster.calls if c[0] == 'exit'], cluster.calls
+    assert _state(cluster)['status'] == 'paused' and 'incus-1' in cluster.nodes_in_maintenance
+    ops = api.as_user(seed.user('ops', role='viewer', permissions=['node.view', 'node.update', 'node.maintenance']))
+    r = ops.delete(f'/api/clusters/{CID}/updates/rolling')
+    assert r.status_code == 200, r.data
+    assert ('exit', 'incus-1', 'ops', None, True) in cluster.calls and _state(cluster)['status'] == 'cancelled'
+
+
 def test_a_run_over_members_that_were_not_read_does_not_start(api, seed, db, root, monkeypatch):
     cluster = _Incus()
     monkeypatch.setattr(cluster, 'get_node_status', lambda: UnreadDict('the members were not read yet'))

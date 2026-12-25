@@ -501,6 +501,39 @@ def test_a_listed_guest_whose_uuid_cannot_be_read_is_no_proof_of_none(own, lab):
     assert wait_for(lambda: ('default', 'imp2') not in lab.instances)
 
 
+def test_an_offline_guest_whose_name_the_map_has_for_another_is_no_proof_either(own, lab):
+    """PegaProx mapped g1 and g2 on incus-3. Outside of it g1 was deleted and g2 renamed to g1, then
+    incus-3 stopped answering: the list shows g1 without its config, and the uuid the map has for
+    g1 is the one of the guest that is gone. The copy of g2's backup is refused: its uuid was not
+    checked against the guest under g1 now. MK Dec 2026"""
+    lab.add_instance('g1', location='incus-3')
+    lab.add_instance('g2', location='incus-3')
+    assert own.refresh_cache(force=True)
+    uid = lab.instance('g2')['config']['volatile.uuid']
+    lab.delete_instance('g1')
+    lab.rename_instance('g2', 'g1')
+    lab.set_member('incus-3', status='Offline')
+    r, _src = _import(own, _tarball('g2', config={'volatile.uuid': uid}), name='g2-copy')
+    task = _done(own, r)
+    assert 'default/g1' in task['exitstatus'] and 'could not be read' in task['exitstatus'], task
+    assert wait_for(lambda: ('default', 'g2-copy') not in lab.instances)
+
+
+@pytest.mark.parametrize('metadata', [[], {'running': {'id': 'x'}}, 'none'])
+def test_an_operation_list_of_another_shape_sends_no_import(own, lab, metadata):
+    """The operations of the cluster come as something else than a map of lists: whether Incus
+    unpacks an import was not read, nothing is sent and no byte of the body is read. MK Dec 2026"""
+    import json
+    lab.fail('/1.0/operations', kind='raw', method='GET', exact=True, times=None,
+             raw=(200, {'Content-Type': 'application/json'},
+                  json.dumps({'type': 'sync', 'status': 'Success', 'status_code': 200,
+                              'metadata': metadata}).encode()))
+    sent = len(_uploads(lab))
+    r, src = _import(own, _tarball())
+    assert (r['success'], r.get('code')) == (False, 'INCUS_UNREAD'), r
+    assert len(_uploads(lab)) == sent and src.pos == 0
+
+
 def test_a_refused_one_never_read_is_held_until_its_name_is_gone(own, lab):
     """Neither read nor deleted: held by its name alone. Once a whole list no longer has that name
     (someone deleted it), a guest made under it later is listed as any other."""
@@ -520,6 +553,99 @@ def test_a_refused_one_never_read_is_held_until_its_name_is_gone(own, lab):
     lab.add_instance('imp1', status='Stopped', location='incus-2')
     assert own.refresh_cache(force=True)
     assert any(row['name'] == 'imp1' for row in own.get_vm_resources())
+
+
+def test_a_list_asked_for_before_a_hold_came_does_not_drop_it(own, lab, monkeypatch):
+    """The refresh asked Incus for its guests before an import made imp1; meanwhile that import was
+    refused and could not be deleted (held without its uuid). The answer of before has no imp1:
+    it is no news of that hold, which stays, and imp1 gets no vmid at the next pass. MK Dec 2026"""
+    real, done = own._client.get, []
+
+    def get(path, **kw):
+        out = real(path, **kw)
+        if path == '/1.0/instances' and not done:
+            done.append(path)
+            lab.add_instance('imp1', status='Stopped', location='incus-2')
+            own._bk_hold(('default', 'imp1'), '')
+        return out
+    monkeypatch.setattr(own._client, 'get', get)
+    assert own.refresh_cache(force=True) and done
+    assert own._bk_held().get(('default', 'imp1')) == ''
+    assert own.refresh_cache(force=True)
+    assert not any(row['name'] == 'imp1' for row in own.get_vm_resources())
+
+
+def test_the_holds_are_stored_and_read_back(db):
+    """incus_import_holds as the manager writes it: names, the uuid and who imported, nothing
+    secret. A write goes over the hold of that name, a drop only while it is the hold asked for
+    (None: the one being checked). MK Dec 2026"""
+    db.incus_hold_import('c1', 'default', 'imp1', None, by_user='root')
+    db.incus_hold_import('c1', 'tenant-a', 'imp1', 'ABC-1', by_user='root')
+    db.incus_hold_import('c2', 'default', 'imp1', '')
+    got = db.incus_import_holds('c1')
+    assert {k: v['uuid'] for k, v in got.items()} == {('default', 'imp1'): None, ('tenant-a', 'imp1'): 'abc-1'}
+    assert got[('default', 'imp1')]['by_user'] == 'root' and got[('default', 'imp1')]['held_at']
+    assert db.incus_release_import('c1', 'tenant-a', 'imp1', 'other') == 0
+    db.incus_hold_import('c1', 'default', 'imp1', '', by_user='root')
+    assert db.incus_release_import('c1', 'default', 'imp1', None) == 0
+    assert db.incus_release_import('c1', 'default', 'imp1', '') == 1
+    assert set(db.incus_import_holds('c1')) == {('tenant-a', 'imp1')}
+    assert db.incus_import_holds('c2')[('default', 'imp1')]['uuid'] == ''
+    cols = {r[1] for r in db.conn.execute('PRAGMA table_info(incus_import_holds)')}
+    assert cols == {'cluster_id', 'project', 'name', 'uuid', 'by_user', 'held_at'}
+
+
+def _after(lab, own, restart):
+    """The manager that sent the import stops (a re-configure, a pause): its check never runs. With
+    restart the process starts anew as well, what it held in memory is gone."""
+    from _incus_backup_env import manager
+    from pegaprox.core import incus_backups
+    own.stop()
+    if restart:
+        incus_backups.forget_holds()
+    return manager(lab)
+
+
+@pytest.mark.parametrize('restart', [True, False], ids=['restart', 'manager-swap'])
+def test_an_unchecked_import_is_held_by_the_manager_after_this_one(own, lab, seed, restart):
+    """The one after it holds the guest as well: no vmid while Incus unpacks it, then it is checked.
+    Refused (raw.lxc) it stays without a vmid and is not deleted, and the audit log says so. MK Dec 2026"""
+    lab.plan_operation(hold=True)
+    r, _src = _import(own, _tarball(config={'raw.lxc': 'lxc.apparmor.profile=unconfined'}))
+    assert r['success'] and r['task'], r
+    nxt = _after(lab, own, restart)
+    try:
+        assert nxt.refresh_cache(force=True)
+        lab.finish_operation(r['task'])
+        assert ('default', 'imp1') in lab.instances
+        for _ in range(3):
+            assert nxt.refresh_cache(force=True)
+            assert not any(row['name'] == 'imp1' for row in nxt.get_vm_resources())
+        uid = lab.instance('imp1')['config']['volatile.uuid'].lower()
+        assert nxt._bk_held().get(('default', 'imp1')) == uid
+        assert ('default', 'imp1') in lab.instances
+        assert not [c for c in lab.calls if c.method == 'DELETE' and c.path == '/1.0/instances/imp1']
+        rows = seed.db.conn.execute("SELECT details FROM audit_log WHERE action = 'backup.import_refused'").fetchall()
+        assert len(rows) == 1 and 'raw.lxc' in rows[0][0] and 'delete it' in rows[0][0], rows
+        lab.delete_instance('imp1')
+        assert nxt.refresh_cache(force=True)
+        assert ('default', 'imp1') not in nxt._bk_held()
+    finally:
+        nxt.stop()
+
+
+def test_an_unchecked_import_that_passes_its_check_gets_its_vmid_after_a_restart(own, lab):
+    lab.plan_operation(hold=True)
+    r, _src = _import(own, _tarball())
+    assert r['success'] and r['task'], r
+    nxt = _after(lab, own, True)
+    try:
+        lab.finish_operation(r['task'])
+        assert wait_for(lambda: nxt.refresh_cache(force=True)
+                        and any(row['name'] == 'imp1' for row in nxt.get_vm_resources()), timeout=10)
+        assert ('default', 'imp1') not in nxt._bk_held()
+    finally:
+        nxt.stop()
 
 
 def test_a_project_answered_with_no_list_is_no_project_without_guests(own, lab):

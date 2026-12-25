@@ -401,6 +401,20 @@ def _tunnel_versions_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _incus_import_holds_forgotten():
+    """What core/incus_backups.py read and wrote of the import holds is kept per cluster id as
+    long as the process, and the next test's cluster of that id has another database. Not
+    imported here: a test that never touched it has nothing to forget."""
+    def forget():
+        mod = sys.modules.get('pegaprox.core.incus_backups')
+        if mod is not None:
+            mod.forget_holds()
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
 def _history_reports_forgotten():
     """The power, cost and right-sizing reports are kept per cluster id for minutes
     (helpers.history_report), and the next test's cluster_1 has another history."""

@@ -129,6 +129,108 @@ def test_no_command_goes_out_after_a_pause_during_the_step_before_it(lab, monkey
     assert not [r for r in runs if r.ran('systemctl', 'reboot')]
     if during == 'command -v apt-get':
         assert not [r for r in runs if r.ran('apt-get', '-q', '-o', 'APT::Update::Error-Mode=any', 'update')]
+    # MK Dec 2026 - and nothing at all after it: not the look at the boot id either
+    assert runs and during in runs[-1].command, [r.command for r in runs[-3:]]
+
+
+def test_no_command_goes_out_after_a_pause_during_the_login_for_the_reboot(lab, monkeypatch):
+    """The upgrade restarted sshd (its login is gone): the reboot gets a login of its own, and the
+    pause comes while it logs in. Neither the look whether a reboot is due nor the reboot goes out."""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    real_open, real_stream, opened = mgr._ssh_open, mgr._ssh_stream, []
+
+    def stream(client, cmd, task, total, idle, seen=None):
+        got = real_stream(client, cmd, task, total, idle, seen=seen)
+        if 'dist-upgrade' in cmd and ' -s ' not in cmd:
+            client.get_transport().close()          # what a restart of sshd does to the login
+        return got
+
+    def ssh_open(node, **kw):
+        got = real_open(node, **kw)
+        opened.append(node)
+        if len(opened) == 2:
+            mgr.stop_event.set()                    # the pause, while the second login is made
+        return got
+    monkeypatch.setattr(mgr, '_ssh_stream', stream)
+    monkeypatch.setattr(mgr, '_ssh_open', ssh_open)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=True, force=True))
+    assert task.status == 'failed' and 'was not sent' in task.error, task.error
+    runs = ssh.runs_on('incus-2')
+    assert len(opened) == 2, opened
+    assert not [r for r in runs if 'reboot-required' in r.command or r.ran('systemctl', 'reboot')]
+    assert 'dist-upgrade' in runs[-1].command, [r.command for r in runs[-3:]]
+
+
+def _evacuated(fake, mgr, node='incus-2'):
+    task = mgr.enter_maintenance_mode(node, who='root')
+    assert wait_for(lambda: task.status in ('completed', 'completed_with_errors'), timeout=15), task.to_dict()
+    return task
+
+
+def _restores(fake, node='incus-2'):
+    return [c for c in fake.calls if c.method == 'POST' and c.path == f'/1.0/cluster/members/{node}/state'
+            and (c.json or {}).get('action') == 'restore']
+
+
+def test_a_manual_exit_is_refused_while_the_member_is_updated(lab):
+    """While its update runs the member stays in maintenance: a manual exit restores nothing and
+    says why; once the update ended it goes through. MK Dec 2026"""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    ssh.members['incus-2'].upgrade_takes = 1.5
+    maint = _evacuated(fake, mgr)
+    task = mgr.start_node_update('incus-2', reboot=False)
+    assert wait_for(lambda: task.phase == 'apt_dist_upgrade'), task.to_dict()
+    fake.clear_calls()
+    assert mgr.exit_maintenance_mode('incus-2', who='root') is False
+    assert 'being updated' in (maint.error or '') and not _restores(fake), maint.error
+    assert getattr(task, '_halt', None) is None
+    assert wait_task(task).status == 'completed', task.error
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is True
+    assert len(_restores(fake)) == 1
+
+
+def test_a_rolling_exit_lets_the_upgrade_end_and_restores_once_the_update_ended(lab, monkeypatch):
+    """A rolling run gave up on the update of incus-2 (its timeout, a cancel) and takes the member
+    out: the upgrade that runs is let end, neither the look for a reboot nor the reboot goes out
+    after it, and Incus restores the member only once the update ended. MK Dec 2026"""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    ssh.members['incus-2'].upgrade_takes = 1.5
+    _evacuated(fake, mgr)
+    task = mgr.start_node_update('incus-2', reboot=True)
+    assert wait_for(lambda: task.phase == 'apt_dist_upgrade'), task.to_dict()
+    seen, real = [], mgr._mnt_restore
+
+    def restore(client, t, who, mode, wait):
+        seen.append(task.status)
+        return real(client, t, who, mode, wait)
+    monkeypatch.setattr(mgr, '_mnt_restore', restore)
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is True
+    assert seen == ['failed'] and 'the maintenance of incus-2 ends' in task.error, (seen, task.error)
+    runs = ssh.runs_on('incus-2')
+    assert [r for r in runs if 'dist-upgrade' in r.command and ' -s ' not in r.command and r.rc == 0]
+    assert not [r for r in runs if 'reboot-required' in r.command or r.ran('systemctl', 'reboot')]
+    assert 'incus-2' not in mgr.nodes_in_maintenance
+
+
+def test_an_exit_in_a_request_does_not_wait_for_the_update(lab):
+    """The cancel of a run no worker follows winds it down in its request: the update is told to
+    send nothing more, and the exit is refused instead of holding the request. MK Dec 2026"""
+    import flask
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    ssh.members['incus-2'].upgrade_takes = 1.5
+    maint = _evacuated(fake, mgr)
+    task = mgr.start_node_update('incus-2', reboot=True)
+    assert wait_for(lambda: task.phase == 'apt_dist_upgrade'), task.to_dict()
+    fake.clear_calls()
+    with flask.Flask('incus-exit').test_request_context():
+        assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is False
+    assert getattr(task, '_halt', None) and 'being updated' in maint.error and not _restores(fake)
+    assert wait_task(task).status == 'failed' and 'the maintenance of incus-2 ends' in task.error, task.error
+    assert not [r for r in ssh.runs_on('incus-2') if r.ran('systemctl', 'reboot')]
 
 
 def test_a_failed_upgrade_counts_no_package_as_upgraded(lab, monkeypatch):

@@ -160,9 +160,17 @@ def test_a_bulk_row_whose_move_answered_without_a_task_is_read_back(served, seed
     assert fake.instance('web1')['location'] == 'incus-2'
 
 
+def _says_of_another_guest(text):
+    """Whether a text tells there is a guest of that name elsewhere (another project's)."""
+    low = text.lower()
+    return any(w in low for w in ('tenant-a', 'another guest', 'of this name', 'same name', 'another project',
+                                  'namesake', 'web1'))
+
+
 def test_the_name_on_the_target_names_no_guest_of_another_project(served, seed, fake):
     """Through the route, for a caller who may move the guest: the block, the warning and the failure
-    of a read of a namesake on the target name no project and count no guests."""
+    of a read of a namesake on the target say nothing of a guest of that name, nor of its project:
+    the caller may see none of it (MK Dec 2026, also the read that failed and the block's code)."""
     import json
     api, m, ids = served
     web = ids[('default', 'web1')]
@@ -171,15 +179,16 @@ def test_the_name_on_the_target_names_no_guest_of_another_project(served, seed, 
     _set_status(fake.instance('web1'), 'Running', fake.now())
     _set_status(fake.instance('web1', 'tenant-a'), 'Running', fake.now())
     body = c.get(url).get_json()
-    blocks = [b for b in body.get('blocks') or () if b['code'] == 'INCUS_NAME_ON_TARGET']
+    blocks = [b for b in body.get('blocks') or () if b['code'] == 'INCUS_NETWORK_CONFLICT']
     assert len(blocks) == 1, body
-    block = blocks[0]
-    assert block['text'].startswith('Another guest of this name') and 'tenant-a' not in json.dumps(body), body
+    assert not _says_of_another_guest(json.dumps(body)), body
+    assert 'NAME' not in json.dumps([b['code'] for b in body['blocks']]), body
     _set_status(fake.instance('web1'), 'Stopped', fake.now())
     body = c.get(url).get_json()
-    assert [w for w in body['warnings'] if w.startswith('Another guest of this name')], body
-    assert 'tenant-a' not in json.dumps(body), body
+    assert [w for w in body['warnings'] if w == blocks[0]['text']], body
+    assert not _says_of_another_guest(json.dumps(body)), body
     fake.fail('/1.0/instances/web1', status=500, message='database is locked', method='GET', exact=True,
               project='tenant-a', times=None)
     r = c.get(url)
-    assert r.status_code >= 500 and 'tenant-a' not in r.get_data(as_text=True), r.data
+    assert r.status_code >= 500 and 'could not be read' in r.get_json()['error'], r.data
+    assert not _says_of_another_guest(r.get_data(as_text=True)), r.data

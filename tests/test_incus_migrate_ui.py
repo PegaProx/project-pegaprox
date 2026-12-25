@@ -13,6 +13,8 @@ own dialog (counterproof).
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui3a.py. LW Dec 2026
 """
+import pytest
+
 from _incus_ui3a import BACKUPS_BLOCK, NOT_STATEFUL, open_app, say3a, seen, writes  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
 from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait
@@ -250,6 +252,38 @@ def test_runtime_a_move_offers_the_members_of_the_tree_when_their_list_may_not_b
     dlg = _dialog(page, 100)
     opts = dlg.locator('[data-incus-mig-target] option')
     assert _wait(page, lambda: opts.all_inner_texts()[1:] == ['incus-2', 'incus-3']), opts.all_inner_texts()
+    assert dlg.locator('[data-incus-mig-members-unread]').count() == 0
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_a_move_reads_the_members_when_the_metrics_of_the_cluster_name_none(open_app, layout):
+    """A role may move guests and read the nodes (vm.migrate, node.view) without cluster.view: the
+    metrics of the selected cluster are refused and name no node. The dialog (of the guest list, of
+    the tree menu) reads the members from nodes-status then, it offers no empty list. LW Dec 2026"""
+    import re
+    app = open_app(layout=layout)
+    page = app.page
+    page.route(re.compile(r'.*/api/clusters/i1/metrics(\?.*)?$'), lambda route: route.fulfill(
+        status=403, body='{"error": "Permission denied"}', headers={'Content-Type': 'application/json'}))
+    if layout == 'modern':
+        page.get_by_text('Lab', exact=True).first.click()
+        page.locator('button', has_text='Resources').first.click()
+        page.locator('button[title="List View"]').first.click()
+        page.get_by_text('vm1', exact=True).first.wait_for(timeout=8000)
+        _row_migrate(page, 'vm1')
+        dlg, want = _dialog(page, 102), ['incus-1', 'incus-3']
+    else:
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('.corp-tree-child', has_text='web1').first.click(button='right')
+        menu = page.locator('.corp-context-menu').first
+        menu.wait_for(timeout=3000)
+        menu.locator('.corp-ctx-item', has_text='Migrate').first.click()
+        dlg, want = _dialog(page, 100), ['incus-2', 'incus-3']
+    opts = dlg.locator('[data-incus-mig-target] option')
+    assert _wait(page, lambda: [o for o in opts.all_inner_texts() if o.startswith('incus-')] == want), \
+        opts.all_inner_texts()
+    assert ('GET', '/api/clusters/i1/nodes-status') in app.server.calls
     assert dlg.locator('[data-incus-mig-members-unread]').count() == 0
     assert not app.errors, app.errors
 

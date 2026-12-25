@@ -339,15 +339,16 @@ def test_a_guest_does_not_move_to_where_one_of_its_name_runs_on_its_network(mgr,
     web = _vmid(mgr, 'web1')
     fake.clear_calls()
     got = mgr.migrate_vm_manual('incus-1', web, 'lxc', 'incus-2', options={'restart': True}, caller=ADMIN)
-    assert (got['http_status'], got['code']) == (409, 'INCUS_NAME_ON_TARGET'), got
-    # the other project's guest is not named: the caller may see none of it
-    assert 'Another guest of this name' in got['error'] and 'tenant-a' not in got['error'] and _writes(fake) == []
-    assert [b['code'] for b in mgr.migration_check(web, 'lxc', 'incus-2')['blocks']] == ['INCUS_NAME_ON_TARGET',
+    assert (got['http_status'], got['code']) == (409, 'INCUS_NETWORK_CONFLICT'), got
+    # the other project's guest is not named, nor that there is one: the caller may see none of it
+    assert 'conflict' in got['error'] and 'tenant-a' not in got['error'] and _writes(fake) == []
+    assert 'another guest' not in got['error'].lower() and 'name' not in got['error'].lower()
+    assert [b['code'] for b in mgr.migration_check(web, 'lxc', 'incus-2')['blocks']] == ['INCUS_NETWORK_CONFLICT',
                                                                                          'INCUS_RUNNING']
     assert [b['code'] for b in mgr.migration_check(web, 'lxc', 'incus-3')['blocks']] == ['INCUS_RUNNING']
     _stopped(fake, 'web1')
     got = mgr.migration_check(web, 'lxc', 'incus-2')
-    assert got['blocks'] == [] and any('Another guest of this name' in w for w in got['warnings']), got
+    assert got['blocks'] == [] and any('has a conflict there' in w for w in got['warnings']), got
     assert not any('tenant-a' in w for w in got['warnings']), got
     _stopped(fake, 'web1', 'tenant-a')
     assert mgr.migration_check(web, 'lxc', 'incus-2') == {'live_ok': False, 'blocks': [], 'warnings': []}

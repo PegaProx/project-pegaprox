@@ -359,3 +359,30 @@ def test_runtime_a_delete_is_said_once_its_task_ended_and_how(open_app):
     assert say3a('deleteFailed') in page.get_by_text('backup0 is in use').first.inner_text()
     assert page.get_by_text(say3a('incusBackupDeleted')).count() == 0
     assert not app.errors, app.errors
+
+
+def test_runtime_a_delete_whose_task_may_not_be_read_says_so_at_once(open_app):
+    """A role that deletes backups (vm.backup, backup.delete) need not read the nodes, and the task
+    status wants node.view: its refusal is not asked again for minutes. The panel says the outcome
+    was not read, reads the list and takes the next delete. LW Dec 2026"""
+    import re
+    upid = 'c4d2e1f0-7a3b-4d9c-8e62-1f4a3b7c0d22'
+    app = open_app(layout='corporate-redesigned',
+                   answers={('DELETE', r'/backups/backup0$'): (200, {'message': 'Delete started', 'task': upid})})
+    page, panel = _cr_backups(app)
+    assert _wait(page, lambda: panel.get_attribute('data-incus-read-state') == 'ok')
+    asked = []
+
+    def refuse(route):
+        asked.append(route.request.url)
+        route.fulfill(status=403, body='{"error": "Permission denied"}', headers={'Content-Type': 'application/json'})
+    page.route(re.compile(r'.*/tasks/[^/]+/status$'), refuse)
+    reads = len([c for c in app.server.calls if c[0] == 'GET' and c[1].endswith(GUEST)])
+    panel.locator('[data-incus-backup-delete="backup0"]').click()
+    assert _wait(page, lambda: page.get_by_text(say3a('incusBackupDeleteUnseen')).count() > 0, timeout=5)
+    page.wait_for_timeout(2000)
+    assert len(asked) == 1, asked
+    assert len([c for c in app.server.calls if c[0] == 'GET' and c[1].endswith(GUEST)]) > reads
+    assert not panel.locator('[data-incus-backup-delete]').first.is_disabled()
+    assert page.get_by_text(say3a('incusBackupDeleted')).count() == 0
+    assert not app.errors, app.errors
