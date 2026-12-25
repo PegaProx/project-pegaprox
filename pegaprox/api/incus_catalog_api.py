@@ -15,7 +15,8 @@ that is no Incus cluster gets 400 ONLY_ON_INCUS):
 
 The pull and the list of pulls are for callers not confined to part of the cluster: the
 image lands in the image store of the whole cluster, as a template download on Proxmox VE
-does (#1109). The route gate of core/incus_routes.py refuses these on an Incus cluster until
+does (#1109). MK Dec 2026 - phase 3b: or for one confined to the projects of its grants
+with vm.create or pool.admin, into such a project with images of its own. The route gate of core/incus_routes.py refuses these on an Incus cluster until
 they are listed there.
 
 The remotes themselves are one list for the installation (the server setting
@@ -116,9 +117,13 @@ def pull_catalog_image(cluster_id):
 
     Body: remote (a configured remote name), alias (as the catalogue lists it), type
     (container or virtual-machine), target (optional, the member that pulls it, one that
-    reaches the internet). The Incus server pulls it; the answer carries the operation as
-    task and the member as node. One pull per alias at a time: 409 INCUS_PULL_RUNNING names
-    the task in flight. Not for a caller confined to part of the cluster.
+    reaches the internet), project (optional, the one the create of the guest takes; the
+    default project of a create without it). The Incus server pulls it; the answer carries
+    the operation as task and the member as node. One pull per alias and project at a time:
+    409 INCUS_PULL_RUNNING names the task in flight. A project the create could not use is
+    refused before anything is pulled. A caller confined to part of the cluster pulls only
+    into a project it holds a grant on with vm.create or pool.admin and that has images of
+    its own (403 INCUS_PROJECT_NOT_GRANTED, INCUS_PROJECT_SHARED_IMAGES).
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -128,7 +133,10 @@ def pull_catalog_image(cluster_id):
         return err
     username, user = _caller_user()
     refused = require_unconfined(cluster_id, user)
-    if refused:
+    # MK Dec 2026 - phase 3b (B2): a caller confined here pulls into a project of its create
+    # grants, which the manager holds it to (core/incus_projects.py project_for)
+    caller = caller_of(user, cluster_id)
+    if refused and not (caller is not None and caller.confined and caller.projects):
         return refused
     _, err = get_connected_manager(cluster_id)
     if err:
@@ -145,8 +153,11 @@ def pull_catalog_image(cluster_id):
         return _refused('type is container or virtual-machine', 'INCUS_BAD_TYPE', 400)
     if target is not None and not isinstance(target, str):
         return _refused('target is a member name', 'INCUS_BAD_MEMBER', 400)
-    result = mgr.pull_image(remote, alias, itype, target or None, caller=caller_of(user, cluster_id),
-                            user=username, ip=get_client_ip())
+    project = data.get('project')
+    if project is not None and not isinstance(project, str):
+        return _refused('project is the name of a project', 'INCUS_BAD_REQUEST', 400)
+    result = mgr.pull_image(remote, alias, itype, target or None, caller=caller,
+                            user=username, ip=get_client_ip(), project=project or None)
     if not result.get('success'):
         body = {'error': result.get('error') or 'The pull failed', 'code': result.get('code')}
         if result.get('task'):
@@ -162,7 +173,7 @@ def pull_catalog_image(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/incus/catalog/pulls', methods=['GET'])
 @require_auth(perms=['vm.create'])
 def get_catalog_pulls(cluster_id):
-    """The image pulls of the cluster in flight and of the last hour: state, and the fingerprint of the local image once one succeeded"""
+    """The image pulls of the cluster in flight and of the last hour: state, and the fingerprint of the local image once one succeeded; a caller confined to part of the cluster gets those into the projects it may pull into"""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -172,7 +183,11 @@ def get_catalog_pulls(cluster_id):
     _username, user = _caller_user()
     refused = require_unconfined(cluster_id, user)
     if refused:
-        return refused
+        # MK Dec 2026 - phase 3b (B2): the pulls into its projects, as it may pull there
+        caller = caller_of(user, cluster_id)
+        if not (caller is not None and caller.confined and caller.projects):
+            return refused
+        return jsonify({'pulls': mgr.catalog_pulls(projects=caller.projects)})
     return jsonify({'pulls': mgr.catalog_pulls()})
 
 

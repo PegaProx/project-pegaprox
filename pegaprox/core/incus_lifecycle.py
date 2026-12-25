@@ -12,9 +12,12 @@ MK Dec 2026 - Incus support, phase 2 (#542). Mixed into IncusManager:
             description, cores, memory (MB), disk_size (GB, the root disk), storage (its
             pool), network (a managed one, 'none' for none), placement ('auto' or a member,
             the node of the route without it), cloudinit_user_data and
-            cloudinit_network_config, start, secureboot (a VM); project and profiles are an
-            admin's (incus_policy.check_create). A key of the Proxmox VE create is taken
-            only empty
+            cloudinit_network_config, start, secureboot (a VM), project, profiles (an
+            admin's, incus_policy.check_create). A key of the Proxmox VE create is taken
+            only empty. MK Dec 2026 - phase 3b: the project is checked against the
+            caller's grants and the certificate before anything is read
+            (incus_projects.project_for: a confined caller one of its grants with vm.create
+            or pool.admin); a limit of the project Incus refuses is INCUS_PROJECT_LIMIT
   clone_vm  a copy of a guest in its project (source copy, its snapshots left out) with
             the architecture of the source, on its member or target_node, target_storage
             the pool of its root disk, as on Proxmox VE
@@ -367,12 +370,14 @@ class IncusLifecycleMixin:
         """A new container, as create_vm."""
         return self._lc_create(node, ct_config, 'container', dry_run, caller)
 
-    def create_footprint(self, node, cfg, itype):
+    def create_footprint(self, node, cfg, itype, *, caller=None):
         """(cores, memory GiB, disk GiB) the tenant quota counts for a create of `cfg` on
         `node`: the body's limits and root size, else those of its profiles, else what Incus
         gives the guest, as guest_footprint counts it once it exists (a container without a
         limit has its member's, the largest member's with placement auto). None for a body
-        the create refuses, or profiles that were not read. MK Dec 2026"""
+        the create refuses, or profiles that were not read. MK Dec 2026 - phase 3b: with the
+        caller, the profiles of the project the create goes to (project_for), none read for
+        a project it refuses; without one, those of the project of the body"""
         try:
             spec = create_spec(cfg, itype)
         except _Bad:
@@ -380,8 +385,12 @@ class IncusLifecycleMixin:
         client = self._client
         if client is None:
             return None
-        got = self._lc_profiles(client, spec['project'] or 'default',
-                                spec['profiles'] if spec['profiles'] is not None else ['default'])
+        project = spec['project'] or self.default_project()
+        if caller is not None:
+            project, refused = self.project_for(caller, spec['project'])
+            if refused:
+                return None
+        got = self._lc_profiles(client, project, spec['profiles'] if spec['profiles'] is not None else ['default'])
         if isinstance(got, dict):
             return None
         eff, devs = got
@@ -406,7 +415,9 @@ class IncusLifecycleMixin:
         why = pol.caller_refusal(caller, self.id)
         if why:
             return why.result()
-        if caller.confined:
+        # MK Dec 2026 - phase 3b: a confined caller makes guests in a project of its grants
+        # (incus_projects.project_for), one without such a grant none, as before
+        if caller.confined and not caller.projects:
             return dict(_failure('A new guest is one outside of the ones you were given: not for a caller limited to '
                                  'some guests here', 403), code='INCUS_CONFINED')
         try:
@@ -416,13 +427,11 @@ class IncusLifecycleMixin:
         client = self._client
         if client is None or not self.is_connected:
             return _failure('The Incus cluster is not connected', 503)
-        project = spec['project'] or 'default'
-        if self.restricted and project not in self.projects:
-            # MK Dec 2026 - lab, Incus 7.0.2: a restricted certificate lists the images of another
-            # project as none (200 []), so the create would end in "no local image"; the POST is a 403
-            return dict(_failure(f"The certificate of this cluster is restricted to the project"
-                                 f"{'s' if len(self.projects) != 1 else ''} {', '.join(self.projects) or '(none)'}: "
-                                 f"it creates nothing in project {project}", 403), code='INCUS_RESTRICTED')
+        # the project checked against the grants and the certificate, before anything is read
+        project, refused = self.project_for(caller, spec['project'])
+        if refused:
+            return refused
+        granted = caller.projects if caller.confined else None
         profiles = spec['profiles'] if spec['profiles'] is not None else ['default']
         post = {'name': spec['name'], 'type': itype, 'source': {'type': 'none'}, 'config': {}, 'devices': {},
                 'profiles': profiles, 'start': spec['start']}
@@ -437,7 +446,7 @@ class IncusLifecycleMixin:
             config['security.secureboot'] = 'true' if spec['secureboot'] else 'false'
         post['config'] = config
         # who may ask for this at all (project, profiles, cloud-init), before anything is read
-        refused = pol.check_create(caller, post, project=project)
+        refused = pol.check_create(caller, post, project=project, granted=granted)
         if refused:
             return refused.result()
         place = spec['placement'] or node
@@ -480,7 +489,8 @@ class IncusLifecycleMixin:
         post['devices'] = devices
         try:
             volume, network = policy_lookups(client, project, target)
-            refused = pol.check_create(caller, post, project=project, volume=volume, network=network)
+            refused = pol.check_create(caller, post, project=project, granted=granted, volume=volume,
+                                       network=network)
         except IncusError as e:
             return _failure(f'Could not check the create: {e.message}', 403 if e.status == 403 else 502)
         if refused:
@@ -583,7 +593,9 @@ class IncusLifecycleMixin:
                                      extra)
             self._lc_release(key, claim)
             self.logger.warning(f'{action} of {project}/{name} refused: {e.message}')
-            return _fail(e)
+            # MK Dec 2026 - phase 3b: past a limit of the project (a 500 of Incus) is the caller's
+            from pegaprox.core.incus_projects import mark_limit
+            return mark_limit(_fail(e))
         except BaseException:
             # refused at the exit (no HA or federation lease) or worse: nothing to follow
             self._lc_release(key, claim)

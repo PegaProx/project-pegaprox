@@ -41,7 +41,8 @@ def test_runtime_modern_the_settings_have_the_update_manager_of_the_members(open
     assert sec.get_attribute('data-update-kind') == 'incus'
     # balancing and SMBIOS stay out, and the note no longer names the update manager
     note = page.locator('[data-incus-settings-na]')
-    assert note.inner_text().strip() == say3a('incusSettingsNaUpd')
+    # LW Dec 2026 (phase 3b, B5) - nor the balancer, which an Incus cluster has since 3b (test_incus_ha_balancer_ui.py)
+    assert note.inner_text().strip() == say3a('incusSettingsNaBal')
     assert page.locator('[data-incus-updates-note]').count() == 1
     # no cached check: the section checks once on its own
     assert _wait(page, lambda: writes(app, 'POST', '/updates/check'))

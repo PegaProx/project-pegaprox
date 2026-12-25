@@ -16,6 +16,12 @@ backups. The cluster row of the walk has no SSH key: nothing is dialled, and a d
 fail the walk. The rolling run is the one route that starts something with an empty body:
 it is walked on its own, its worker waited for and cancelled.
 
+Phase 3b lists the projects as pools with their grants and limits, the healing status and
+its threshold, the balancer with its excluded members and guests, and the SPICE console.
+The excluded members are a column of the cluster's own row: walked with the entry. Balance
+Now runs a check on the walk's one member, which finds nothing to move; the SPICE socket
+refuses the walk's session id before Incus is asked.
+
 MK Dec 2026 (#542)
 """
 import contextlib
@@ -228,6 +234,13 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     # MK Dec 2026 - phase 3a: the member's SSH side answers that no key is stored, and dials nothing
     assert statuses['groups.refresh_node_apt_api'] == 409 and statuses['vms.start_node_update'] == 400
     assert no_dial == []
+    # MK Dec 2026 - phase 3b: the projects, the healing status and the balancer answer from what
+    # was read; the walk's empty bodies and its project x1 are refused before anything is written
+    read = ('users.get_cluster_pools', 'incus_projects.get_create_projects', 'clusters.get_ha_status_detailed',
+            'nodes.get_pool_ha_api', 'clusters.trigger_balance_now', 'history.get_balance_history')
+    assert {e: statuses[e] for e in read} == dict.fromkeys(read, 200)
+    assert statuses['incus_cluster.set_healing'] == 400 and statuses['users.add_pool_permission_api'] == 400
+    assert statuses['users.get_pool_details'] == 404 and statuses['incus_projects.get_project_limits'] == 404
 
     # the rolling run starts with the walk's empty body: its worker pauses at the member it
     # cannot evacuate (the last one) and is cancelled, and nothing but reads went to Incus
@@ -307,6 +320,43 @@ def test_the_routes_of_phase_3a_are_listed_and_what_it_leaves_out_is_not(gate):
     assert _RUNS <= PHASE3A
 
 
+# MK Dec 2026 - phase 3b: the projects as pools (their grants, the limits read only, where a
+# create may go), the healing of Incus, the balancer and the graphical console
+PHASE3B = frozenset((
+    'users.get_cluster_pools', 'users.get_pool_details', 'users.get_pool_permissions_api',
+    'users.add_pool_permission_api', 'users.delete_pool_permission_api', 'users.get_all_pool_permissions_api',
+    'users.refresh_pool_cache_api', 'incus_projects.get_project_limits', 'incus_projects.get_create_projects',
+    'clusters.get_ha_status', 'clusters.get_ha_status_detailed', 'nodes.get_pool_ha_api', 'incus_cluster.set_healing',
+    'clusters.trigger_balance_now', 'clusters.get_excluded_nodes', 'clusters.set_excluded_nodes',
+    'clusters.add_excluded_node', 'clusters.remove_excluded_node', 'clusters.get_excluded_vms',
+    'clusters.add_excluded_vm', 'clusters.remove_excluded_vm', 'history.get_balance_history',
+    'clusters.get_migration_log',
+    'incus_spice.open_session', '__flask_sock.incus_spice_channel',
+))
+# what 3b leaves out: the HA of Proxmox VE (Incus heals by itself), a project made, changed
+# or removed (phase 4) and a pool's members set by hand, the pools the balancer skips (a
+# pool is a project here) and the scores of the predictive balancer and the ProxLB pins
+NOT_IN_3B = frozenset((
+    'clusters.enable_ha', 'clusters.disable_ha', 'clusters.update_ha_config', 'clusters.set_ha_status',
+    'nodes.enable_pool_ha_api', 'nodes.disable_pool_ha_api', 'vms.get_ha_manager_status',
+    'users.create_pool_api', 'users.update_pool_api', 'users.rm_pool', 'static_files.create_pool',
+    'static_files.add_pool_member', 'static_files.remove_pool_member',
+    'clusters.get_excluded_pools', 'clusters.exclude_pool', 'clusters.include_pool',
+    'clusters.get_proxlb_pin_violations', 'clusters.reconcile_proxlb_pins_api', PLANTED,
+))
+
+
+def test_the_routes_of_phase_3b_are_listed_and_what_it_leaves_out_is_not(gate):
+    api, _admin_client, _mgr = gate
+    assert not PHASE3B - incus_routes.INCUS_ENDPOINTS, sorted(PHASE3B - incus_routes.INCUS_ENDPOINTS)
+    endpoints = {r[2] for r in _routes(api.app)}
+    assert PHASE3B <= endpoints, sorted(PHASE3B - endpoints)
+    assert NOT_IN_3B <= endpoints, sorted(NOT_IN_3B - endpoints)
+    assert not NOT_IN_3B & incus_routes.INCUS_ENDPOINTS, sorted(NOT_IN_3B & incus_routes.INCUS_ENDPOINTS)
+    # the two rules of GET .../ha answer alike, so neither is let through without the other
+    assert {'clusters.get_ha_status', 'nodes.get_pool_ha_api'} <= incus_routes.INCUS_ENDPOINTS
+
+
 def _until(cond, timeout=20.0):
     end = time.monotonic() + timeout
     while not cond():
@@ -316,9 +366,11 @@ def _until(cond, timeout=20.0):
 
 # what starts a run with the walk's empty body, walked on its own after the other listed ones
 _RUNS = {'settings.start_rolling_update'}
-# what changes the entry of the cluster, walked after the rest
+# what changes the entry of the cluster, walked after the rest. MK Dec 2026 - phase 3b: the
+# members the balancer leaves out are a column of that row (clusters.excluded_nodes)
 _ENTRY_WRITES = {'clusters.update_cluster_config', 'clusters.update_cluster_config_live', 'clusters.reconfigure_cluster',
-                 'clusters.pause_cluster', 'clusters.resume_cluster', 'clusters.delete_cluster'}
+                 'clusters.pause_cluster', 'clusters.resume_cluster', 'clusters.delete_cluster',
+                 'clusters.set_excluded_nodes', 'clusters.add_excluded_node', 'clusters.remove_excluded_node'}
 # one image of the remote's catalogue, as incus_catalog.parse_products keeps it
 _IMAGE = {'alias': 'debian/13', 'aliases': ['debian/13'], 'os': 'Debian', 'release': '13', 'variant': 'default',
           'arch': 'amd64', 'architecture': 'x86_64', 'version': '20261220_05:24', 'type': 'container', 'size': 1}
@@ -337,6 +389,21 @@ def test_the_terminal_socket_is_walked_to_the_relay(gate, fake):
     assert [json.loads(s) for s in page['sent']] == [{'status': 'error', 'message': 'VM 100 is no qemu guest'}], page
     assert page['closed'][0] == 1008, page
     assert [c for c in fake.calls if c.method != 'GET'] == []
+
+
+def test_the_spice_socket_is_walked_to_the_relay_and_refuses_a_session_it_never_made(gate, fake):
+    """MK Dec 2026 - phase 3b: the walk of the SPICE socket goes past flask-sock into the relay,
+    which refuses a session id it did not hand out (the walk's x1) with 1008, before it reads
+    a byte of the page and before anything goes to Incus."""
+    api, admin, _mgr = gate
+    [route] = [r for r in _routes(api.app) if r[2] == '__flask_sock.incus_spice_channel']
+    assert route[3], 'a WebSocket route'
+    fake.clear_calls()
+    status, page = _hit(admin, *route[:2], websocket=True)
+    assert status == 200, status
+    assert page['sent'] == [] and page['closed'][0] == 1008, page
+    assert 'unknown' in page['closed'][1], page
+    assert fake.calls == []
 
 
 def test_the_node_shell_socket_asks_for_the_login_at_the_members_address_and_dials_nothing(gate, fake, no_dial):

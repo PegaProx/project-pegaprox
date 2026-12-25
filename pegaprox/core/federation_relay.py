@@ -126,7 +126,10 @@ _EXCLUDED = {
     'transport': frozenset({
         ('POST', '/vms/<node>/<vm_type>/<int:vmid>/vnc-poll'),
         ('GET', '/vms/<node>/<vm_type>/<int:vmid>/vncwebsocket'),
-        ('GET', '/nodes/<node>/shellws')}),
+        ('GET', '/nodes/<node>/shellws'),
+        # MK Dec 2026 - the graphical console of an Incus VM: its session and the socket of its
+        # channels live at the site that holds the cluster, and no tunnel carries SPICE yet
+        ('POST', '/incus/vms/<int:vmid>/spice-session')}),
     # PegaProx's own HA of the cluster, set and acted on at the site that leads it
     'ha': frozenset({
         ('PUT', '/ha'), ('PUT', '/ha/config'), ('POST', '/ha/enable'),

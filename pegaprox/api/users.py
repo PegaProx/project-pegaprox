@@ -2632,6 +2632,47 @@ POOL_PERMISSIONS = [
 ]
 
 
+def _pool_permissions_of(cluster_id):
+    """What a pool grant of this cluster may carry: POOL_PERMISSIONS, and on an Incus cluster
+    (where a project is the pool) vm.create besides, the making of guests in that project
+    (core/incus_projects.py). MK Dec 2026 - phase 3b"""
+    from pegaprox.api.helpers import is_incus
+    if is_incus(cluster_managers.get(cluster_id)):
+        from pegaprox.core.incus_projects import POOL_PERMISSIONS_EXTRA
+        return POOL_PERMISSIONS + [p for p in POOL_PERMISSIONS_EXTRA if p not in POOL_PERMISSIONS]
+    return POOL_PERMISSIONS
+
+
+def _incus_project_refusal(mgr, pool_id):
+    """None when `pool_id` is a project the Incus cluster's certificate sees, else the
+    response: 503 while the projects were not read, 404 for one there is not."""
+    from pegaprox.api.helpers import unread_failure
+    from pegaprox.core.incus_client import valid_project
+    if not valid_project(pool_id):
+        return jsonify({'error': 'Invalid project', 'code': 'INCUS_BAD_REQUEST'}), 400
+    pools = mgr.get_pools()
+    bad = unread_failure(pools, 'the projects of this cluster')
+    if bad:
+        return bad
+    if pool_id not in {p.get('poolid') for p in pools if isinstance(p, dict)}:
+        return jsonify({'error': f'This cluster has no project {pool_id}', 'code': 'INCUS_NO_PROJECT'}), 404
+    return None
+
+
+def _incus_pool_details(mgr, pool_id):
+    """The Incus arm of get_pool_details: the guests of a project, 503 while they cannot
+    be told (no answer is no empty pool), 404 for no project of that name."""
+    from pegaprox.core.incus_projects import ProjectUnread
+    try:
+        got = mgr.get_pool_members(pool_id)
+    except ProjectUnread as e:
+        return jsonify({'error': f'The guests of project {_sl(pool_id)[:64]} cannot be told now: {e}',
+                        'code': 'INCUS_UNREAD'}), 503
+    if not got:
+        return jsonify({'error': 'Pool not found'}), 404
+    return jsonify(got)
+
+
 def _pool_visibility(cluster_id):
     """sec (private disclosure Sep 2026 — audit H3): pool list/detail were gated only by
     check_cluster_access (cluster reach), whose #555 pool fallback admits a pool-scoped user to the
@@ -2670,6 +2711,13 @@ def get_cluster_pools(cluster_id):
 
     mgr = cluster_managers[cluster_id]
     pools = mgr.get_pools()
+    # MK Dec 2026 - Incus phase 3b: the projects are the pools; a list not read is no "no pools"
+    from pegaprox.api.helpers import is_incus, unread_failure
+    _incus = is_incus(mgr)
+    if _incus:
+        _bad = unread_failure(pools, 'the projects of this cluster')
+        if _bad:
+            return _bad
 
     _confined, _granted = _pool_visibility(cluster_id)
     if _confined:
@@ -2690,11 +2738,16 @@ def get_cluster_pools(cluster_id):
             pool['member_count'] = len(members)
             pool['vms'] = len([m for m in members if m.get('type') in ('qemu', 'lxc')])
             pool['storage'] = len([m for m in members if m.get('type') == 'storage'])
+            if _incus and details.get('refused'):
+                pool['refused'] = True      # Incus refuses the certificate this project's list
         except:
             pool['members'] = []
             pool['member_count'] = 0
             pool['vms'] = 0
             pool['storage'] = 0
+            if _incus:
+                # its guests cannot be told now: no empty project
+                pool['members_unread'] = True
     
     # NS: Prevent caching to ensure fresh data after pool modifications
     response = jsonify(pools)
@@ -2721,6 +2774,9 @@ def get_pool_details(cluster_id, pool_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     mgr = cluster_managers[cluster_id]
+    from pegaprox.api.helpers import is_incus
+    if is_incus(mgr):
+        return _incus_pool_details(mgr, pool_id)
     pool_data = mgr.get_pool_members(pool_id)
     
     if not pool_data:
@@ -2749,7 +2805,7 @@ def get_pool_permissions_api(cluster_id, pool_id):
     return jsonify({
         'pool_id': pool_id,
         'permissions': perms,
-        'available_permissions': POOL_PERMISSIONS
+        'available_permissions': _pool_permissions_of(cluster_id)
     })
 
 
@@ -2772,7 +2828,7 @@ def add_pool_permission_api(cluster_id, pool_id):
         return jsonify({'error': 'subject_type must be "user" or "group"'}), 400
     
     # Validate permissions
-    invalid_perms = [p for p in permissions if p not in POOL_PERMISSIONS]
+    invalid_perms = [p for p in permissions if p not in _pool_permissions_of(cluster_id)]
     if invalid_perms:
         return jsonify({'error': f'Invalid permissions: {invalid_perms}'}), 400
 
@@ -2792,6 +2848,12 @@ def add_pool_permission_api(cluster_id, pool_id):
     _confined, _granted = _pool_visibility(cluster_id)
     if _confined and pool_id not in _granted:
         return jsonify({'error': 'Access denied to this pool'}), 403
+    # MK Dec 2026 - Incus phase 3b: a grant on a project the cluster has (D10)
+    from pegaprox.api.helpers import is_incus
+    if is_incus(cluster_managers.get(cluster_id)):
+        _bad = _incus_project_refusal(cluster_managers[cluster_id], pool_id)
+        if _bad:
+            return _bad
 
     db = get_db()
     success = db.save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
@@ -2861,7 +2923,7 @@ def get_all_pool_permissions_api(cluster_id):
     
     return jsonify({
         'permissions': by_pool,
-        'available_permissions': POOL_PERMISSIONS
+        'available_permissions': _pool_permissions_of(cluster_id)
     })
 
 
@@ -2877,6 +2939,12 @@ def refresh_pool_cache_api(cluster_id):
     _perr = _authz_object_write(cluster_id)
     if _perr:
         return _perr
+    # MK Dec 2026 - Incus phase 3b: projects that were not read are no pools without guests
+    from pegaprox.api.helpers import is_incus, unread_failure
+    if is_incus(cluster_managers.get(cluster_id)):
+        _bad = unread_failure(cluster_managers[cluster_id].get_pools(), 'the projects of this cluster')
+        if _bad:
+            return _bad
     
     # Invalidate and refresh
     invalidate_pool_cache(cluster_id)

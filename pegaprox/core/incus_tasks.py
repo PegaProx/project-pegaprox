@@ -586,6 +586,19 @@ class IncusTasksMixin:
                 return False, None
             return True, ent.get('pegaprox_user') or None
 
+    def new_task_starter(self, upid):
+        """The PegaProx account that started an operation of ours that makes a new guest
+        (_track_new_op), also once it has its vmid, for as long as it is kept; None for any
+        other. MK Dec 2026 - phase 3b: the receipt of a create, which its starter reads to its
+        end while the guest is not in its pool yet (api/nodes.py, the task status)."""
+        if not valid_operation_id(upid):
+            return None
+        with self._task_lock:
+            ent = self._ops.get(upid)
+            if ent is None or ent.get('_new') is None:
+                return None
+            return ent.get('pegaprox_user') or None
+
     def task_vmid(self, upid):
         """The vmid of the guest an operation acts on, None when it names none (or none
         PegaProx knows): what the task routes gate a confined caller by."""

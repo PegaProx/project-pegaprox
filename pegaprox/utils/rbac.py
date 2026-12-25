@@ -881,8 +881,12 @@ def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
     VM, every mount point of a container, detached ones too), from the storage content
     lists: one call per shared storage and one per node for a local one, run 8 at a time,
     kept max_age seconds. None for a cluster that is not Proxmox VE, or whose lists did not
-    answer (then maxdisk is all there is, as before)."""
-    if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+    answer (then maxdisk is all there is, as before).
+    MK Dec 2026 - Incus phase 3b: an Incus cluster answers its own (IncusProjectsMixin.
+    disk_allocations: one volume list per pool, a guest's custom volumes counted with it)."""
+    ctype = getattr(mgr, 'cluster_type', 'proxmox')
+    incus = ctype == 'incus' and callable(getattr(mgr, 'disk_allocations', None))
+    if ctype != 'proxmox' and not incus:
         return None
     key = (cluster_id, id(mgr))
     hit = _disk_alloc_cache.get(key)
@@ -891,7 +895,7 @@ def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
         return hit[1]
     lower = {}
     try:
-        got = _read_disk_allocations(mgr, lower)
+        got = mgr.disk_allocations(lower) if incus else _read_disk_allocations(mgr, lower)
     except Exception as e:
         logging.debug(f"[quota] storage contents of {cluster_id} unreadable: {e}")
         got = None
@@ -1563,6 +1567,9 @@ _pool_membership_cache = {}
 # refuses to publish if it changed meanwhile — otherwise a revocation that lands during the
 # seconds a rebuild spends on the network gets overwritten by the pre-revocation snapshot.
 _pool_cache_generation = 0
+# MK Dec 2026 - Incus phase 3b: and per cluster, bumped by drop_pool_cache. A rebuild of a
+# cluster refuses to publish when either moved; nothing but drop_pool_cache moves this one
+_pool_cache_cluster_gen = {}
 POOL_CACHE_TTL = 300  # 5 minutes - pools rarely change
 POOL_CACHE_STALE_TTL = 30  # Return stale data for 30s while refreshing
 _pool_cache_lock = threading.Lock()
@@ -1574,13 +1581,26 @@ _pool_cache_lock = threading.Lock()
 POOL_CACHE_EMPTY_TTL = 25
 
 
-def _stamp_pool_cache(cluster_id, pools, membership, had_error):
+def _stamp_pool_cache(cluster_id, pools, membership, had_error, mgr=None):
     """Return the timestamp to cache a freshly-built membership map under. A build
     that saw pools but resolved zero members (or hit a fetch error) is suspect —
     don't pin it as fresh; date it so it expires in POOL_CACHE_EMPTY_TTL and warn."""
     import time as _t
     now = _t.time()
-    suspect = bool(pools) and (not membership or had_error)
+    # MK Dec 2026 - Incus phase 3b: the projects of an Incus cluster are its pools. A list of them
+    # that was not read (an UnreadList) is no cluster without pools, and a project without guests
+    # is empty as read: its guest list answered (incus_projects.get_pool_members raises when not)
+    unread = getattr(pools, 'unavailable', False) is True
+    empty_read = getattr(mgr, 'cluster_type', None) == 'incus' and not had_error
+    suspect = bool(pools) and ((not membership and not empty_read) or had_error)
+    if unread:
+        logging.warning(f"[POOL-CACHE] cluster {cluster_id}: the pools were not read "
+                        f"({str(getattr(pools, 'text', '') or 'no answer')[:200]}), retrying soon")
+        return now - (POOL_CACHE_TTL - POOL_CACHE_EMPTY_TTL)
+    if suspect and getattr(mgr, 'cluster_type', None) == 'incus':
+        logging.warning(f"[POOL-CACHE] cluster {cluster_id}: the guests of a project could not be told "
+                        f"(its list keeps failing), retrying soon")
+        return now - (POOL_CACHE_TTL - POOL_CACHE_EMPTY_TTL)
     if suspect:
         logging.warning(
             f"[POOL-CACHE] cluster {cluster_id}: {len(pools)} pool(s) but {len(membership)} "
@@ -1598,7 +1618,7 @@ def _refresh_pool_cache_async(cluster_id: str):
     global _pool_membership_cache
 
     with _pool_cache_lock:
-        _gen = _pool_cache_generation
+        _gen = (_pool_cache_generation, _pool_cache_cluster_gen.get(cluster_id, 0))
 
     try:
         if cluster_id not in cluster_managers:
@@ -1629,14 +1649,14 @@ def _refresh_pool_cache_async(cluster_id: str):
                 continue
 
         with _pool_cache_lock:
-            if _pool_cache_generation != _gen:
+            if (_pool_cache_generation, _pool_cache_cluster_gen.get(cluster_id, 0)) != _gen:
                 # someone revoked a grant while we were reading — our snapshot predates it
                 _pool_membership_cache.pop(cluster_id, None)
                 logging.info(f"[POOL-CACHE] Discarded refresh for {cluster_id} — invalidated mid-read")
                 return
             _pool_membership_cache[cluster_id] = {
                 'data': membership,
-                'timestamp': _stamp_pool_cache(cluster_id, pools, membership, had_error),
+                'timestamp': _stamp_pool_cache(cluster_id, pools, membership, had_error, mgr),
                 'refreshing': False
             }
 
@@ -1685,7 +1705,7 @@ def get_pool_membership_cache(cluster_id: str) -> dict:
         return cache_entry.get('data', {}) if cache_entry else {}
     
     with _pool_cache_lock:
-        _gen = _pool_cache_generation
+        _gen = (_pool_cache_generation, _pool_cache_cluster_gen.get(cluster_id, 0))
 
     try:
         mgr = cluster_managers[cluster_id]
@@ -1712,13 +1732,13 @@ def get_pool_membership_cache(cluster_id: str) -> dict:
                 continue
 
         with _pool_cache_lock:
-            if _pool_cache_generation != _gen:
+            if (_pool_cache_generation, _pool_cache_cluster_gen.get(cluster_id, 0)) != _gen:
                 _pool_membership_cache.pop(cluster_id, None)
                 logging.info(f"[POOL-CACHE] Discarded initial build for {cluster_id} — invalidated mid-read")
                 return membership          # answer THIS caller, but publish nothing
             _pool_membership_cache[cluster_id] = {
                 'data': membership,
-                'timestamp': _stamp_pool_cache(cluster_id, pools, membership, had_error),
+                'timestamp': _stamp_pool_cache(cluster_id, pools, membership, had_error, mgr),
                 'refreshing': False
             }
 
@@ -1743,6 +1763,17 @@ def invalidate_pool_cache(cluster_id: str = None):
             _pool_membership_cache.pop(cluster_id, None)
         else:
             _pool_membership_cache = {}
+
+def drop_pool_cache(cluster_id: str):
+    """invalidate_pool_cache of one cluster that leaves the rebuilds of the others be: its
+    entry goes, and a rebuild of it that started before refuses to publish. MK Dec 2026 -
+    Incus phase 3b: a guest list of an Incus cluster that changed (a guest came, went or is in
+    another project) calls this every few seconds where guests churn, and the global
+    generation would throw away the rebuilds of every other cluster, each its own reads of PVE"""
+    with _pool_cache_lock:
+        _pool_cache_cluster_gen[cluster_id] = _pool_cache_cluster_gen.get(cluster_id, 0) + 1
+        _pool_membership_cache.pop(cluster_id, None)
+
 
 def get_vm_pool_cached(cluster_id: str, vmid: int, vm_type: str = None) -> str:
     """Get pool for a VM using cache

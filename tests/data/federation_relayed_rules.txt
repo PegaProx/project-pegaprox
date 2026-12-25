@@ -170,6 +170,8 @@ GET /incus/catalog
 POST /incus/catalog/pull
 GET /incus/catalog/pulls
 GET /incus/catalog/remotes
+GET /incus/projects
+GET /incus/projects/<project>/limits
 POST /incus/networks
 DELETE /incus/networks/<network>
 POST /incus/storage-pools

@@ -3804,6 +3804,12 @@ BOOLEAN_CONFIG_FIELDS = {'proxlb_pins_auto_migrate', 'proxlb_pins_strict'}
 # answer, the audit line and the export name the field, not the key.
 INCUS_CONFIG_FIELDS = {'name', 'host', 'fallback_hosts', 'check_interval', 'ssh_user', 'ssh_port',
                        'ssh_disabled', 'node_ui_suffix', 'ssh_key'}
+# MK Dec 2026 - phase 3b: the balancer of an Incus cluster (core/incus_balancer.py). Live moves
+# of stateful VMs only, so balance_containers stays out (D12), and Incus copies a local disk of
+# such a VM anyway (balance_local_disks); no predictive or weighted scores either
+INCUS_BALANCER_FIELDS = {'enabled', 'auto_migrate', 'dry_run', 'migration_threshold', 'migration_tolerance',
+                         'migration_cooldown', 'excluded_nodes'}
+INCUS_CONFIG_FIELDS |= INCUS_BALANCER_FIELDS
 INCUS_SSH_KEY_MAX = 16 * 1024
 _PRIVATE_KEY_RE = re.compile(r'-----BEGIN (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----')
 
@@ -3859,7 +3865,7 @@ def _incus_config_edit(mgr, data):
         if err:
             return err
         fields['name'] = fields['name'].strip()
-    err = _incus_settings_error(fields)
+    err = _incus_settings_error(fields) or _incus_balancer_error(fields)
     if err:
         return err
     if 'host' in fields:
@@ -3906,6 +3912,26 @@ def _check_interval_error(data):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 86400:
         return jsonify({'error': "'check_interval' must be seconds from 1 to 86400"}), 400
     return None
+
+
+def _incus_balancer_error(data):
+    """The balancer settings of an Incus edit, each checked before any is set (#542): the
+    switches true or false (a stored "false" would read back as on), the threshold and the
+    tolerance a number of score points, the cooldown and the excluded members as elsewhere."""
+    for key in ('enabled', 'auto_migrate', 'dry_run'):
+        if key in data and type(data[key]) is not bool:
+            return jsonify({'error': f"'{key}' must be a boolean", 'code': 'INVALID_FIELD', 'field': key}), 400
+    for key, low in (('migration_threshold', 1), ('migration_tolerance', 0)):
+        value = data.get(key)
+        if key in data and (isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= 100):
+            return jsonify({'error': f"'{key}' must be a number from {low} to 100", 'code': 'INVALID_FIELD',
+                            'field': key}), 400
+    if 'excluded_nodes' in data:
+        nodes, lerr = bounded_list(data['excluded_nodes'], max_items=512, max_length=253, name='excluded_nodes')
+        if lerr:
+            return jsonify({'error': lerr}), 400
+        data['excluded_nodes'] = nodes
+    return _cooldown_error(data)
 
 
 def _cooldown_error(data):
@@ -4967,8 +4993,19 @@ def get_cluster_tasks(cluster_id):
                 continue
         return None
 
+    # MK Dec 2026 - an Incus create, clone, pull or import of the caller's own that has no vmid
+    # yet stays in its list too, as its status and log routes answer it (api/nodes.py)
+    owner = getattr(mgr, 'new_task_owner', None) if getattr(mgr, 'cluster_type', None) == 'incus' else None
+    me = request.session.get('user')
+
+    def _own_new(t):
+        if not callable(owner) or not me:
+            return False
+        new, starter = owner(t.get('upid'))
+        return bool(new) and starter == me
+
     out = [t for t in tasks
-           if (_v := _task_vmid(t)) is not None and may_view(_v)]
+           if ((_v := _task_vmid(t)) is not None and may_view(_v)) or (_v is None and _own_new(t))]
     return jsonify(out)
 
 
@@ -6267,6 +6304,12 @@ def ha_status_answer(cluster_id, mgr):
         logging.error(f"[HA] cannot read the caller's guests on {_sl(cluster_id)}: {e}")
         return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
     status = mgr.get_ha_status()
+    # MK Dec 2026 - phase 3b: the healing of an Incus cluster (core/incus_ha.py) that was not
+    # read is an error, never the {} of "nothing set" (#542)
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        bad = unread_failure(status, 'the healing status of this cluster')
+        if bad:
+            return bad
     if mine is None or not isinstance(status, dict):
         return jsonify(status)
     out = {k: status[k] for k in HA_STATUS_FOR_CONFINED if k in status}
@@ -6277,7 +6320,40 @@ def ha_status_answer(cluster_id, mgr):
         out['recovery_in_progress'] = [n for n in status['recovery_in_progress'] if n in mine]
     if isinstance(status.get('protected_vms'), list):
         out['protected_vms'] = scope_vm_rows(cluster_id, status['protected_vms'])
+    elif getattr(mgr, 'cluster_type', None) == 'incus' and status.get('protected_error'):
+        # MK Dec 2026 - unread stays unread for a confined caller too, with a reason of no pool or
+        # project name (the manager's text names those of the whole cluster)
+        out['protected_vms'] = None
+        out['protected_error'] = 'The guests on the remote pools could not be read'
+    if getattr(mgr, 'cluster_type', None) == 'incus' and isinstance(out.get('nodes'), dict):
+        out['nodes'] = _incus_ha_nodes_of_caller(cluster_id, mgr, out['nodes'], out.get('protected_vms'))
     return jsonify(out)
+
+
+def _incus_ha_nodes_of_caller(cluster_id, mgr, nodes, protected):
+    """The members of an Incus HA status for a confined caller. MK Dec 2026 - phase 3b: guests
+    and protected of a member count every guest on it, other tenants' as well; here they
+    count the caller's own (the guest rows of the cache, scoped once), None where those were
+    not read (#542)."""
+    rows = mgr.get_vm_resources(max_age=1)
+    own = None if getattr(rows, 'unavailable', False) else \
+        scope_vm_rows(cluster_id, [r for r in rows if isinstance(r, dict)])
+    counts, held = {}, {}
+    for r in own or ():
+        counts[r.get('node')] = counts.get(r.get('node'), 0) + 1
+    for r in protected if isinstance(protected, list) else ():
+        held[r.get('node')] = held.get(r.get('node'), 0) + 1
+    out = {}
+    for name, row in nodes.items():
+        if isinstance(row, dict):
+            row = dict(row)
+            if 'guests' in row:
+                row['guests'] = counts.get(name, 0) if own is not None and row['guests'] is not None else None
+            if 'protected' in row:
+                row['protected'] = held.get(name, 0) if isinstance(protected, list) and row['protected'] is not None \
+                    else None
+        out[name] = row
+    return out
 
 
 @bp.route('/api/clusters/<cluster_id>/ha/enable', methods=['POST'])
@@ -7387,6 +7463,17 @@ def trigger_balance_now(cluster_id):
         return jsonify({'error': 'Cluster not found'}), 404
     if not mgr.is_connected:
         return jsonify({'error': 'Cluster not connected'}), 503
+    # MK Dec 2026 - phase 3b: an Incus cluster says before the check why it is not balanced at
+    # all (Incus balances it itself, a restricted certificate, a standalone server), the
+    # check would only log it (core/incus_balancer.py, #542)
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        from pegaprox.api.helpers import IncusMissing, incus_failed, incus_method, incus_missing
+        try:
+            why = incus_method(mgr, 'balance_refusal')()
+        except IncusMissing:
+            return incus_missing()
+        if why:
+            return incus_failed(why)
 
     import gevent
     gevent.spawn(mgr.run_balance_check, force=True)

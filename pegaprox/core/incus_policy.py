@@ -52,8 +52,14 @@ nictype, parent or security.*, proxy, unix-*, gpu, usb, pci, infiniband nor none
 of a guest on one managed network are refused for everyone: Incus starts no such guest.
 
 Profiles (check_profiles): changing the list is an admin's. A create (check_create) names
-no image server (server, protocol, secret, certificate), a non-admin's goes to the project
-default with the profile default and nothing else.
+no image server (server, protocol, secret, certificate), a non-admin's gets the profile
+default and nothing else.
+
+MK Dec 2026 - phase 3b: a project is a pool of PegaProx (core/incus_projects.py). Where a
+guest is made: an admin and a user in any project the certificate allows, a confined
+caller only in one it holds a grant on that carries pool.admin or vm.create
+(Caller.projects, read once by caller_of). Which project that is the manager decides
+before anything is asked of Incus (IncusProjectsMixin.project_for).
 """
 
 import re
@@ -71,6 +77,9 @@ ADMIN_ONLY = 'INCUS_ADMIN_ONLY'
 FOREIGN_VOLUME = 'INCUS_FOREIGN_VOLUME'
 BAD_REQUEST = 'INCUS_BAD_REQUEST'
 NIC_TWICE = 'INCUS_NIC_SAME_NETWORK'
+NOT_GRANTED = 'INCUS_PROJECT_NOT_GRANTED'
+# what a grant on a project needs to carry for a confined caller to make a guest there
+CREATE_GRANTS = ('pool.admin', 'vm.create')
 
 # what each config key is, see the module docstring
 NEVER, EVERYONE, QUOTA, CLOUD_INIT, ADMIN_KEY = 'never', 'everyone', 'quota', 'cloud-init', 'admin'
@@ -146,6 +155,10 @@ class Caller:
     username: str
     cluster_id: str
     tenant_id: str = 'default'
+    # MK Dec 2026 - phase 3b: the projects a confined caller may make guests in (its grants
+    # with pool.admin or vm.create); None for the other kinds, and read as none for a
+    # confined one
+    projects: frozenset = None
 
     @property
     def is_admin(self):
@@ -179,7 +192,21 @@ def caller_of(user, cluster_id):
         kind = CONFINED
     else:
         kind = USER
-    return Caller(kind, name, cluster_id, str(user.get('tenant_id') or 'default'))
+    projects = create_grants(user, cluster_id) if kind == CONFINED else None
+    return Caller(kind, name, cluster_id, str(user.get('tenant_id') or 'default'), projects)
+
+
+def create_grants(user, cluster_id):
+    """The projects (pool keys of pool_permissions, its own and its directory groups')
+    where `user` holds a grant with pool.admin or vm.create. Empty when the grants cannot
+    be read: fail closed."""
+    from pegaprox.utils.rbac import _pool_perms_for
+    try:
+        held = _pool_perms_for(cluster_id, user.get('username', ''), user.get('groups', [])) or {}
+    except Exception:
+        return frozenset()
+    return frozenset(p for p, perms in held.items() if isinstance(p, str) and _NAME_RE.match(p)
+                     and isinstance(perms, (list, tuple, set, frozenset)) and any(g in perms for g in CREATE_GRANTS))
 
 
 def caller_refusal(caller, cluster_id=None):
@@ -490,13 +517,15 @@ def check_profiles(caller, old, new):
     return None
 
 
-def check_create(caller, post, *, project='default', volume=None, network=None):
+def check_create(caller, post, *, project='default', granted=None, volume=None, network=None):
     """Refusal or None for POST /1.0/instances?project=<project> with the body `post`, as it
     goes out: name, type, source, config, devices, profiles, description, start, ephemeral.
     The source is a local image (alias or fingerprint), none, or a copy of an instance of
-    the same project; no image server for anyone. A non-admin's create goes to the project
-    default with the profiles ['default'], given, and is checked as a write of the empty
-    config and devices to these."""
+    the same project; no image server for anyone. A non-admin's create has the profiles
+    ['default'], given, and is checked as a write of the empty config and devices to these.
+    granted: the projects a confined caller may make guests in (Caller.projects), a
+    confined caller with none or outside of them makes nothing; the other kinds go by what
+    the certificate allows, which the manager checks (IncusProjectsMixin.project_for)."""
     why = caller_refusal(caller)
     if why:
         return why
@@ -542,8 +571,10 @@ def check_create(caller, post, *, project='default', volume=None, network=None):
                                      and all(isinstance(p, str) and _NAME_RE.match(p) for p in profiles)):
         return _bad('Profiles are a list of profile names')
     if not caller.is_admin:
-        if project != 'default':
-            return Refusal('Only an admin makes a guest in another project than default', ADMIN_ONLY)
+        # MK Dec 2026 - phase 3b: a confined caller in a project of its grants only
+        if caller.confined and (not isinstance(granted, (set, frozenset)) or project not in granted):
+            return Refusal(f'You make guests only in a project you hold a grant on with vm.create or pool.admin, '
+                           f'not in {project}', NOT_GRANTED)
         if profiles != ['default']:
             return Refusal('Only an admin picks the profiles of a new guest', ADMIN_ONLY)
         if post.get('ephemeral'):

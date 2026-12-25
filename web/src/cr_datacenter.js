@@ -69,6 +69,32 @@
             return { state: 'unknown' };
         }
 
+        // the line of the healing of an Incus cluster (GET .../ha/status, core/incus_ha.py): on after how long, off,
+        // healing a member now, or not read, never "off" for a status that did not come
+        function crDcHealLine(r, t) {
+            if (!r) return <CrDcLine id="healing">{`${t('incusHealTitle')}: ${t('crDcNotReadYet')}`}</CrDcLine>;
+            const b = r.state === 'ok' ? r.body : null;
+            if (!b) return <CrDcLine id="healing" tone="warning">{`${t('incusHealTitle')}: ${t('crDcNotRead')} (${crDcWhy(r, t)})`}</CrDcLine>;
+            const s = Number(b.healing_threshold);
+            // LW Dec 2026 - the wait Incus keeps (effective_threshold, at least cluster.offline_threshold); remote pools a
+            // confined caller is not told of are unknown, not none
+            const eff = typeof b.effective_threshold === 'number' && Number.isFinite(b.effective_threshold) ? b.effective_threshold : s;
+            const busy = Array.isArray(b.recovery_in_progress) ? b.recovery_in_progress.filter(x => typeof x === 'string') : [];
+            const noRemote = Array.isArray(b.remote_pools) && !b.remote_pools.length;
+            const on = Number.isFinite(s) ? s > 0 : !!b.enabled;
+            return (
+                <>
+                    <CrDcLine id="healing" tone={on && noRemote ? 'warning' : undefined}>
+                        {`${t('incusHealTitle')}: ${on && Number.isFinite(s) ? crFill(t('incusHealOn'), { s: eff }) : t(on ? 'enabled' : 'incusHealOff')}`}
+                        {on && noRemote ? ` - ${t('incusHealNoRemote')}` : ''}
+                    </CrDcLine>
+                    {(busy.length > 0 || b.recovery_in_progress === true) && (
+                        <CrDcLine id="healing-now" tone="warning">{`${t('incusHealRecovering')}: ${busy.join(', ') || t('yes')}`}</CrDcLine>
+                    )}
+                </>
+            );
+        }
+
         // the QDevice of the cluster as the dashboard last read it (null: no corosync to have one)
         function crDcQdevice(q, x) {
             const c = x.cluster || {};
@@ -356,6 +382,9 @@
             const inc = incHeld ? { ...incHeld.res, at: incHeld.at } : null;
             const [score, setScore] = useState(null);
             const [own, setOwn] = useState(null);
+            // LW Dec 2026 - phase 3b: the healing an Incus cluster does itself, beside the quorum it has none of (#542)
+            const [heal, setHeal] = useState(null);
+            const healOn = kind === 'incus' && incusCan(c, 'healing');
             const [busy, setBusy] = useState(false);
             const run = useRef({ gen: 0, busy: false });
             const load = async (withStatus) => {
@@ -368,6 +397,7 @@
                 const jobs = [];
                 if (live && kind === 'proxmox' && canNode) jobs.push(crDcGet(authFetch, `${base}/hardware/health`).then(mine(setHw)));
                 if (live) jobs.push(crAlertsRead(authFetch, clusterId, withStatus));
+                if (live && healOn) jobs.push(crDcGet(authFetch, `${base}/ha/status`).then(mine(setHeal)));
                 if (live && canStatus) {
                     jobs.push(readClusterHealth(clusterId, authFetch, API_URL, (user && user.username) || '')
                         .then(mine(d => setScore({ body: d, at: Date.now() })), mine(() => setScore({ body: null, at: Date.now() }))));
@@ -488,6 +518,7 @@
                     {q.state === 'quorate' && data.nodes.offline > 0 && (
                         <CrDcLine id="q-held" tone="warning">{crFill(t('crDcQuorumHeld'), { n: data.nodes.offline })}</CrDcLine>
                     )}
+                    {healOn && crDcHealLine(heal, t)}
                     {qd && (
                         <CrDcLine id="qdevice" tone={qdTone} title={qd.at ? `${t('qdeviceReadAt')} ${clock(new Date(qd.at).getTime())}` : undefined}>
                             {`${t('qdeviceTitle')}: ${qdText}`}

@@ -115,9 +115,16 @@ def test_a_clone_is_refused_what_proxmox_ve_has_and_incus_has_not(mgr, fake):
 
 
 def test_a_user_does_not_clone_into_another_project(mgr, fake):
+    # MK Dec 2026 - phase 3b (B2): a user makes guests in any project the certificate allows (the
+    # owner's decision for 3b), so a clone of a tenant-a guest stays in tenant-a; what stays an
+    # admin's is the profiles, which a clone takes from its source
+    fake.instance('web1', 'tenant-a')['profiles'] = ['default', 'extra-nic']
     got = mgr.clone_vm('incus-2', _vmid(mgr, 'tenant-a', 'web1'), 'lxc', None, name='x1', caller=USER)
     assert got['http_status'] == 403 and got['code'] == pol.ADMIN_ONLY, got
     assert _writes(fake) == []
+    fake.instance('web1', 'tenant-a')['profiles'] = ['default']
+    got = mgr.clone_vm('incus-2', _vmid(mgr, 'tenant-a', 'web1'), 'lxc', None, name='x1', caller=USER)
+    assert got['success'] and got['project'] == 'tenant-a', got
 
 
 # -- rename -------------------------------------------------------------------------------------

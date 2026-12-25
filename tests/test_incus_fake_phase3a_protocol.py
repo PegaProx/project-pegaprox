@@ -590,7 +590,9 @@ def test_a_member_that_goes_down_and_comes_back_after_a_reboot(lab):
     fake.member_down('incus-2')
     rows = {i['name']: i for i in c.get(api_path('instances'), project='tenant-a', recursion=1)}
     assert rows['web1']['status'] == 'Error'
-    assert _err(lambda: c.get(api_path('cluster', 'members', 'incus-2', 'state')))[0] == 500
+    # MK Dec 2026 - seen on Incus 7.0.2: 503, not the 500 this guessed before
+    assert _err(lambda: c.get(api_path('cluster', 'members', 'incus-2', 'state'))) == \
+        (503, 'Cluster member "incus-2" is offline')
     fake.member_up('incus-2')
     assert c.get(api_path('cluster', 'members', 'incus-2'))['status'] == 'Online'
     assert c.get(api_path('cluster', 'members', 'incus-2', 'state'))['sysinfo']['uptime'] <= 1

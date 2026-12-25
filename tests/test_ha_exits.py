@@ -986,8 +986,9 @@ AUTOMATIONS = {
     ('pegaprox/core/vmware.py', 'load_vmware_servers'): (1, 'read'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start'): (1, 'confirm'),
     # the loop of an Incus manager: GETs of members, instances, metrics, and the vmid map
-    # in our own database; nothing it runs changes a cluster in phase 1 (#542)
-    ('pegaprox/core/incus.py', 'IncusCore.start'): (1, 'read'),
+    # in our own database (#542). MK Dec 2026 - phase 3b: its balancer round moves a guest,
+    # after a confirmed step (IncusBalancerMixin._bal_move in CONFIRM_SITES)
+    ('pegaprox/core/incus.py', 'IncusCore.start'): (1, 'confirm'),
     # and the follower of an operation a user started: /wait on it, a GET of its guest, the
     # audit line of one that failed. The write itself went out in the request
     ('pegaprox/core/incus_tasks.py', 'IncusTasksMixin._spawn_follower'): (1, 'read'),
@@ -1009,6 +1010,15 @@ AUTOMATIONS = {
     # MK Dec 2026 - phase 3a: a move with restart whose shutdown outlasts the request goes on
     # as a job (ha.as_job): it waits for the stop, then moves and starts the guest
     ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_restart'): (1, 'job'),
+    # MK Dec 2026 - phase 3b: the SPICE console of a VM, the watcher of its control socket and
+    # the Incus-to-page side of each channel's relay, a console the guarded POST started
+    ('pegaprox/api/incus_spice_api.py', '_pump'): (1, 'console'),
+    ('pegaprox/core/incus_spice.py', 'SpiceConsole.__init__'): (1, 'console'),
+    # the DELETE of a vga operation whose control socket did not connect, so it frees the
+    # console lock at once (a job, ha.as_job); and the check of a balancer round, in a
+    # greenlet beside the loop, whose one move is confirmed in _bal_move (CONFIRM_SITES)
+    ('pegaprox/core/incus_spice.py', 'IncusSpiceMixin._spice_drop'): (1, 'job'),
+    ('pegaprox/core/incus_balancer.py', 'IncusBalancerMixin._balance_tick'): (1, 'confirm'),
     # and one whose answer was lost while the guest could not be read: a job reads it again and
     # starts it where it is (the move is never sent again)
     ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_lost'): (1, 'job'),
@@ -1189,6 +1199,8 @@ CONFIRM_SITES = [
     ('pegaprox/core/manager.py', 'PegaProxManager.restore_suspended_ha_rules', ['_api_put']),
     ('pegaprox/core/manager.py', 'PegaProxManager.get_efficient_snapshots', ['_node_ssh_exec']),
     ('pegaprox/core/xcpng.py', 'XcpngManager.run_balance_check', ['_do_balance_migrate']),
+    # MK Dec 2026 - phase 3b: the live move the Incus balancer makes from the check of a round
+    ('pegaprox/core/incus_balancer.py', 'IncusBalancerMixin._bal_move', ['migrate_vm_manual']),
     ('pegaprox/api/storage.py', 'run_auto_storage_balance', ['post']),
     ('pegaprox/background/scheduler.py', 'run_scheduled_tasks', ['execute_scheduled_task']),
     ('pegaprox/background/restore_tests.py', '_run_slot', ['run_verification']),

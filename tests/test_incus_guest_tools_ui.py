@@ -18,7 +18,8 @@ TOOL_TITLES = {'Console', 'Open Console', 'SPICE Console', 'Configuration', 'Mig
                'Clone', 'Delete', 'Open in Proxmox'}
 # LW Dec 2026 (phase 2, S8) - of those an Incus guest has its console, configuration, clone and delete now
 # (incusCan, web/src/constants.js), since phase 3a (A6) its move to another member; the rest stays Proxmox VE's
-INCUS_TITLES = {'Console', 'Open Console', 'Configuration', 'Clone', 'Delete', 'Migrate'}
+# LW Dec 2026 (phase 3b, B5) - and the SPICE button of a VM, which opens its graphical console in the page
+INCUS_TITLES = {'Console', 'Open Console', 'Configuration', 'Clone', 'Delete', 'Migrate', 'SPICE Console'}
 
 
 @pytest.fixture
@@ -233,7 +234,8 @@ def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
     note.wait_for(timeout=5000)
     # LW Dec 2026 (phase 3a, A6) - the update manager is there now (test_incus_updates_ui.py)
     from _incus_ui3a import say3a
-    assert note.inner_text().strip() == say3a('incusSettingsNaUpd')
+    # LW Dec 2026 (phase 3b, B5) - and the healing and the balancer (test_incus_ha_balancer_ui.py)
+    assert note.inner_text().strip() == say3a('incusSettingsNaBal')
     body = page.locator('body').inner_text()
     assert 'Balancing Configuration' not in body and 'Auto Migrate' not in body
 
@@ -307,7 +309,8 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     if kind == 'incus':
         # LW Dec 2026 (phase 2, S8) - its console, settings, clone, snapshot and delete; no SPICE or PVE shell.
         # Phase 3a (A6): its move to another member
-        assert not items & {'SPICE Console', 'Shell'}, items & tools
+        # Phase 3b (B5): SPICE opens the graphical console of a VM in the page (test_incus_spice_ui.py)
+        assert not items & {'Shell'}, items & tools
         assert {'Console', 'Edit', 'Clone', 'Delete', 'Migrate'} <= items, items
     else:
         assert {'Console', 'Edit', 'Migrate', 'Clone', 'Delete'} <= items, items

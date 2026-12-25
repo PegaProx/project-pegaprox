@@ -216,6 +216,16 @@ class StoreMixin:
             if not rest:
                 return _sync([])
             raise _Reply(404, 'Image alias not found' if rest[0] == 'aliases' else f'Image "{rest[0]}" not found')
+        if not rest and call.method == 'GET':
+            # a list: of all projects a restricted certificate gets its own and default's (phase 3b)
+            asked, seen = self._list_scope(call, caller, inherit=True)
+            store = None if asked is None else self._image_project(asked)
+            with self.lock:
+                rows = [i for (p, _), i in self.images.items() if (p in seen if store is None else p == store and seen)]
+                if _recursion(call) == 0:
+                    return _sync([f'/1.0/images/{i["fingerprint"]}' + (
+                        f'?project={i["project"]}' if i['project'] != 'default' else '') for i in rows])
+                return _sync([self._image_json(i) for i in rows])
         project = self._project(call, caller)
         store = None if project is None else self._image_project(project)
         if rest and rest[0] == 'aliases':
@@ -225,15 +235,7 @@ class StoreMixin:
                 if everywhere:
                     raise _Reply(400, 'all-projects is only for listing')
                 return self._image_post(call, caller, project, store)
-            if call.method != 'GET':
-                raise _Reply(405, 'method not allowed')
-            with self.lock:
-                rows = [i for (p, _), i in self.images.items()
-                        if (store is None and p in self._visible(caller, None)) or p == store]
-                if _recursion(call) == 0:
-                    return _sync([f'/1.0/images/{i["fingerprint"]}' + (
-                        f'?project={i["project"]}' if i['project'] != 'default' else '') for i in rows])
-                return _sync([self._image_json(i) for i in rows])
+            raise _Reply(405, 'method not allowed')
         if store is None:
             raise _Reply(400, 'all-projects is only for listing')
         prefix = rest[0]
@@ -396,7 +398,7 @@ class StoreMixin:
 
     def _peer_down(self):
         for name, m in self.members.items():
-            if m['status'] == 'Offline':
+            if self._is_down(m):
                 addr = (m.get('url') or '').split('://', 1)[-1] or f'{self.host}:{self.port}'
                 return f'peer node {addr} is down'
         return None
@@ -584,6 +586,10 @@ class StoreMixin:
         return hits[0]
 
     def _volumes(self, call, caller, pool_name, rest):
+        if len(rest) <= 1 and call.method == 'GET':
+            # a list: GetPermissionChecker, as the instances (phase 3b)
+            asked, seen = self._list_scope(call, caller, inherit=True)
+            return self._volume_list(call, pool_name, rest[0] if rest else None, asked, seen)
         project = self._project(call, caller)
         target = call.query.get('target') or None
         with self.lock:
@@ -598,20 +604,7 @@ class StoreMixin:
                 if project is None:
                     raise _Reply(400, 'all-projects is only for listing')
                 return self._volume_post(call, pool, self._volume_project(project), vtype)
-            if call.method != 'GET':
-                raise _Reply(405, 'method not allowed')
-            with self.lock:
-                stores = None if project is None else self._volume_project(project)
-                rows = [self._volume_json(v) for (p, proj, _, _), v in self.volumes.items()
-                        if p == pool_name and (stores is None and proj in self._visible(caller, None) or proj == stores)]
-                rows += [v for v in self._instance_volumes(pool_name)
-                         if project is None and v['project'] in self._visible(caller, None) or v['project'] == project]
-                if vtype:
-                    rows = [v for v in rows if v['type'] == vtype]
-                if _recursion(call) == 0:
-                    return _sync([f'/1.0/storage-pools/{pool_name}/volumes/{v["type"]}/{v["name"]}' +
-                                  (f'?project={v["project"]}' if v['project'] != 'default' else '') for v in rows])
-                return _sync(rows)
+            raise _Reply(405, 'method not allowed')
         if project is None:
             raise _Reply(400, 'all-projects is only for listing')
         store = self._volume_project(project)
@@ -658,6 +651,27 @@ class StoreMixin:
                 return _sync({})
         raise _Reply(405, 'method not allowed')
 
+    def _volume_list(self, call, pool_name, vtype, asked, seen):
+        with self.lock:
+            if pool_name not in self.pools:
+                raise _Reply(404, 'Storage pool not found')
+        if vtype is not None and vtype not in ('custom', 'container', 'virtual-machine', 'image'):
+            raise _Reply(400, f'Invalid storage volume type "{vtype}"')
+        if not seen:
+            return _sync([])
+        with self.lock:
+            stores = None if asked is None else self._volume_project(asked)
+            rows = [self._volume_json(v) for (p, proj, _, _), v in self.volumes.items()
+                    if p == pool_name and (proj in seen if stores is None else proj == stores)]
+            rows += [v for v in self._instance_volumes(pool_name)
+                     if (v['project'] in seen if asked is None else v['project'] == asked)]
+            if vtype:
+                rows = [v for v in rows if v['type'] == vtype]
+            if _recursion(call) == 0:
+                return _sync([f'/1.0/storage-pools/{pool_name}/volumes/{v["type"]}/{v["name"]}' +
+                              (f'?project={v["project"]}' if v['project'] != 'default' else '') for v in rows])
+            return _sync(rows)
+
     def _volume_post(self, call, pool, store, vtype):
         body = _body(call)
         name = str(body.get('name') or '')
@@ -675,6 +689,12 @@ class StoreMixin:
             if any(p == pool['name'] and proj == store and n == name and l == loc
                    for (p, proj, n, l) in self.volumes):
                 raise _Reply(409, 'Volume by that name already exists')
+            # AllowVolumeCreation: the limits of the project the volume lands in (phase 3b)
+            limit = self._limit_problem(store, 'volume creation', volume={
+                'name': name, '_pool': pool['name'], 'project': store,
+                'config': {str(k): str(v) for k, v in (body.get('config') or {}).items()}})
+            if limit:
+                raise _Reply(500, limit)
             self.add_volume(pool['name'], name, project=store, content_type=ctype,
                             config={str(k): str(v) for k, v in (body.get('config') or {}).items()},
                             location=loc, description=str(body.get('description') or ''))
@@ -922,7 +942,7 @@ class StoreMixin:
         m = self.members.get(target) if target else None
         if self.clustered and m is None:
             raise _Reply(404, 'Cluster member not found')
-        if m is not None and m['status'] == 'Offline':
+        if self._is_down(m):
             raise _Reply(500, f'Failed to connect to cluster member "{target}"')
         cpus = m['_cpus'] if m else 8
         mem = m['_memory'] if m else 32 * GIB

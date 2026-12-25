@@ -321,8 +321,10 @@ def _create(**kw):
     return post
 
 
-def _make(caller, post, project='default', volume=None):
-    return pol.check_create(caller, post, project=project, volume=volume, network=NETWORKS.get)
+def _make(caller, post, project='default', volume=None, granted=frozenset({'default'})):
+    # MK Dec 2026 - phase 3b (B2): a confined caller creates in a project of its grants only,
+    # here it holds one on default (Caller.projects, as the manager hands it on)
+    return pol.check_create(caller, post, project=project, granted=granted, volume=volume, network=NETWORKS.get)
 
 
 def test_a_create_from_a_local_image_is_everyones():
@@ -341,7 +343,11 @@ def test_no_create_names_an_image_server_not_even_an_admins(extra):
 
 
 def test_a_non_admins_create_goes_to_default_with_the_default_profile():
-    assert _who(lambda c: _make(c, _create(), project='tenant-a')) == {'admin'}
+    # MK Dec 2026 - phase 3b (B2): any project the certificate allows for a user, a project of
+    # its grants for a confined caller (the owner's decision for 3b)
+    assert _who(lambda c: _make(c, _create(), project='tenant-a')) == {'admin', 'user'}
+    assert _make(CONFINED, _create(), project='tenant-a').code == pol.NOT_GRANTED
+    assert _make(CONFINED, _create(), granted=None).code == pol.NOT_GRANTED
     assert _who(lambda c: _make(c, _create(profiles=['default', 'gpu']))) == {'admin'}
     assert _who(lambda c: _make(c, _create(profiles=[]))) == {'admin'}
     # given, not left to Incus: no profiles key means the default one there, [] none
@@ -349,7 +355,7 @@ def test_a_non_admins_create_goes_to_default_with_the_default_profile():
     del post['profiles']
     assert _who(lambda c: _make(c, post)) == {'admin'}
     assert _who(lambda c: _make(c, _create(ephemeral=True))) == {'admin'}
-    assert _make(USER, _create(), project='tenant-a').code == pol.ADMIN_ONLY
+    assert _make(USER, _create(profiles=['default', 'gpu']), project='tenant-a').code == pol.ADMIN_ONLY
 
 
 def test_a_create_is_checked_as_a_write_of_its_config_and_devices():

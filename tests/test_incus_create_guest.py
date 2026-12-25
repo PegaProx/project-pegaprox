@@ -132,7 +132,9 @@ def test_no_caller_sends_and_reads_nothing(mgr, fake):
 
 def test_what_only_an_admin_asks_for_is_refused_before_anything_is_read(mgr, fake):
     fake.clear_calls()
-    for body in ({'project': 'tenant-a'}, {'profiles': ['default', 'extra-nic']}, {'profiles': []}):
+    # MK Dec 2026 - phase 3b (B2): a project is no longer an admin's (any one the certificate
+    # allows, tests/test_incus_confined_create_project.py), the profiles still are
+    for body in ({'profiles': ['default', 'extra-nic']}, {'profiles': []}):
         got = mgr.create_container('incus-1', dict({'name': 'ct9', 'image': 'debian/13'}, **body), caller=USER)
         assert got['http_status'] == 403 and got['code'] == pol.ADMIN_ONLY, (body, got)
     assert fake.calls == []
@@ -386,16 +388,20 @@ def test_the_create_routes_hand_the_caller_on(env, seed, fake, db):
     assert body['success'] and body['task'] and body['vmid'] is None and body['project'] == 'tenant-a'
     assert _ended(m, body['task'])
     assert ('tenant-a', 'ct9') in fake.instances
-    # a user of the cluster creates in default only
+    # MK Dec 2026 - phase 3b (B2): a user of the cluster creates in any project the certificate
+    # allows (the owner's decision for 3b), with the profile default only
     user = api.as_user(seed.user('alice', role='user', permissions=['vm.create']))
     fake.clear_calls()
     r = user.post(f'/api/clusters/{CID}/nodes/incus-1/lxc', json={'name': 'ct8', 'image': 'debian/13',
-                                                                  'project': 'tenant-a'})
+                                                                  'project': 'tenant-a', 'profiles': ['extra-nic']})
     assert r.status_code == 403 and r.get_json()['code'] == pol.ADMIN_ONLY, r.data
+    r = user.post(f'/api/clusters/{CID}/nodes/incus-1/lxc', json={'name': 'ct8', 'image': 'debian/13',
+                                                                  'project': 'tenant-a'})
+    assert r.status_code == 200 and r.get_json()['project'] == 'tenant-a', r.data
     r = user.post(f'/api/clusters/{CID}/nodes/incus-1/qemu', json={'name': 'vm8', 'image': 'alpine/3.22',
                                                                    'memory': 512})
     assert r.status_code == 200 and r.get_json()['task'], r.data
-    assert len(_posts(fake)) == 1
+    assert len(_posts(fake)) == 2
     # the clone of the guest the admin made, by its vmid
     assert _ended(m, r.get_json()['task'])
     ct9 = db.incus_get_vmid(CID, fake.instance('ct9', 'tenant-a')['config']['volatile.uuid'], 'tenant-a', 'ct9',
@@ -423,12 +429,14 @@ def test_a_restricted_certificate_creates_nothing_outside_its_projects(db, fake)
         got = m.create_container('incus-2', {'name': 'ct9', 'image': 'debian/13', 'project': 'default'}, caller=ADMIN)
         assert got['http_status'] == 403 and got['code'] == 'INCUS_RESTRICTED', got
         assert 'restricted to the project tenant-a' in got['error'] and 'project default' in got['error']
-        # a caller who is no admin creates in default, which this certificate has not
-        assert m.create_container('incus-2', {'name': 'ct9', 'image': 'debian/13'}, caller=USER)['code'] == \
-            'INCUS_RESTRICTED'
         assert fake.calls == []
         got = m.create_container('incus-2', {'name': 'ct9', 'image': 'debian/13', 'project': 'tenant-a'}, caller=ADMIN)
         assert got['success'] and got['project'] == 'tenant-a', got
         assert _posts(fake)[0].query.get('project') == 'tenant-a'
+        # MK Dec 2026 - phase 3b (B2): one that names no project goes where this certificate pulls,
+        # its first project (the review of PR 1464), whoever asks
+        got = m.create_container('incus-2', {'name': 'ct7', 'image': 'debian/13'}, caller=USER)
+        assert got['success'] and got['project'] == 'tenant-a', got
+        assert _posts(fake)[1].query.get('project') == 'tenant-a'
     finally:
         m.stop()

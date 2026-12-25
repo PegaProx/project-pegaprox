@@ -20,10 +20,14 @@ BROUGHT = {
     'de': {'incusGuestPreview': ('Konsole', 'Konfiguration', 'Snapshots', 'Klonen', 'Löschen', 'Migration', 'Backups'),
            'incusNodePreview': ('Netzwerk', 'Datenträger', 'Updates', 'Shell', 'Wartung')},
 }
+# LW Dec 2026 - phase 3b brought the graphical console (SPICE) of a VM and the healing Incus does itself: what is
+# left is the HA of PegaProx, which does not run on Incus
 STILL_MISSING = {
-    'en': {'incusGuestPreview': ('SPICE', 'HA'), 'incusNodePreview': ('HA',)},
-    'de': {'incusGuestPreview': ('SPICE', 'HA'), 'incusNodePreview': ('HA',)},
+    'en': {'incusGuestPreview': ('HA',), 'incusNodePreview': ('HA',)},
+    'de': {'incusGuestPreview': ('HA',), 'incusNodePreview': ('HA',)},
 }
+BROUGHT['en']['incusGuestPreview'] += ('SPICE',)
+BROUGHT['de']['incusGuestPreview'] += ('SPICE',)
 FIRST = {
     'en': {'incusGuestPreview': 'Tech Preview: power actions, load and history of this instance.',
            'incusNodePreview': 'Tech Preview: summary, load, tasks and timeline of this member.'},
@@ -66,6 +70,22 @@ def test_the_note_of_the_add_dialog_names_what_phase_2_brought():
         block = src[start:min([p for p in starts.values() if p > start] or [len(src)])]
         note = re.search(r"^ {16}incusTechPreviewNote: '(.*)',$", block, re.M).group(1)
         assert gone not in note and all(w in note for w in said), (lang, note)
-        # phase 3a: migration, backups, updates and maintenance are there, HA and SPICE are not yet
-        missing = note.split('.', 1)[1]
-        assert 'HA' in missing and 'SPICE' in missing and 'igration' not in missing, (lang, note)
+        # phase 3a: migration, backups, updates and maintenance are there; phase 3b: the graphical console (SPICE) of a
+        # VM too, and only the HA of PegaProx is not
+        offered, missing = note.split('.', 1)
+        assert 'HA' in missing and 'SPICE' not in missing and 'igration' not in missing, (lang, note)
+        assert 'SPICE' in offered, (lang, note)
+
+
+def test_no_note_says_the_graphical_console_is_missing_in_any_language():
+    with open(os.path.join(ROOT, 'web', 'src', 'translations.js'), encoding='utf-8') as fh:
+        src = fh.read()
+    starts = sorted((m.start(), m.group(1)) for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M))
+    assert len(starts) == 10
+    for n, (start, lang) in enumerate(starts):
+        block = src[start:starts[n + 1][0] if n + 1 < len(starts) else len(src)]
+        for key in ('incusTechPreviewNote', 'incusGuestPreview', 'incusNodePreview'):
+            note = re.search(rf"^ {{16}}{key}: '(.*)',$", block, re.M).group(1)
+            # the first sentence says what there is, the rest what is not (zh ends a sentence with 。)
+            missing = re.split(r'[.\u3002]', note, maxsplit=1)[1]
+            assert 'SPICE' not in missing and 'HA' in missing, (lang, key, note)

@@ -180,11 +180,15 @@ def test_403_per_project_and_the_restricted_certificate(fake, ident):
     fake.trust(ident.cert_pem, restricted=True, projects=['tenant-a'])
     with IncusClient(fake.host, fake.port, ident.cert_pem, ident.key_pem, fake.cert_pem) as c:
         assert [r['name'] for r in c.get(api_path('instances'), project='tenant-a', recursion=1)] == ['web1']
+        # MK Dec 2026 - phase 3b fake: a list of another project is 200 and empty, all-projects
+        # the certificate's own (Incus 7.0.2, the lab); one object is the 403
+        assert c.get(api_path('instances'), project='tenant-b') == []
+        assert [r['name'] for r in c.get(api_path('instances'), all_projects=True, recursion=1)] == ['web1']
         with pytest.raises(IncusError) as e:
-            c.get(api_path('instances'), project='tenant-b')
+            c.get(api_path('instances', 'web1'), project='tenant-b')
         assert e.value.status == 403 and 'tenant-b' in e.value.message
         with pytest.raises(IncusError) as e:
-            c.get(api_path('instances'), all_projects=True)
+            c.get(api_path('instances', 'web1'), all_projects=True)
         assert e.value.status == 403 and e.value.message == 'Certificate is restricted'
         assert [p['name'] for p in c.get(api_path('projects'), recursion=1)] == ['tenant-a']
         fake.deny_project('tenant-a')

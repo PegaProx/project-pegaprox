@@ -2481,6 +2481,354 @@
             );
         }
 
+        // LW Dec 2026 (#542, phase 3b) - what an Incus cluster does when a member is gone, and the balancer of
+        // PegaProx on it. Healing is Incus' own: once a member has been offline for cluster.healing_threshold
+        // seconds Incus evacuates it, and only the guests whose disks another member reaches (a remote pool)
+        // come back. Read from GET .../ha/status (core/incus_ha.py get_ha_status); the threshold is an
+        // administrator's (PUT .../incus/healing), refused without a remote pool unless accept_local. The HA of
+        // PegaProx (fencing, quorum, self-fence) stays Proxmox VE's
+        // a week, as the route takes it (api/incus_cluster_api.py)
+        const INCUS_HEAL_MAX = 604800;
+        // a list of names as the status gives it: strings, or rows with a name
+        const incusNames = (v) => (Array.isArray(v) ? v : [])
+            .map(x => (typeof x === 'string' ? x : x && typeof x === 'object' ? String(x.name || x.node || x.pool || '') : ''))
+            .filter(Boolean);
+        // the members of the status, a map of member: {status} or a list of rows
+        function incusHaMembers(nodes) {
+            if (Array.isArray(nodes)) {
+                return nodes.filter(n => n && typeof n === 'object' && (n.name || n.node))
+                    .map(n => ({ name: String(n.name || n.node), status: String(n.status || '') }));
+            }
+            if (nodes && typeof nodes === 'object') {
+                return Object.keys(nodes).sort().map(k => ({ name: k, status: String((nodes[k] && nodes[k].status) || '') }));
+            }
+            return [];
+        }
+
+        // one read below /api as the views keep it: loading, ok with data, unread (the server could not read it) or
+        // error (refused), each with the reason. A status that was not read is never shown as "off"
+        function useIncusRead(path, pick) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', data: null, why: '' });
+            const tok = useRef(0);
+            const load = () => {
+                const my = ++tok.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                incusApi(getAuthHeaders, 'GET', path).then(r => {
+                    if (tok.current !== my) return;
+                    const data = r.ok ? pick(r.data) : null;
+                    if (r.ok && data !== null) { setRead({ state: 'ok', data, why: '' }); return; }
+                    setRead({ state: r.ok || INCUS_UNREAD_STATUS.includes(r.status) || !r.status ? 'unread' : 'error', data: null,
+                              why: r.ok ? t('incusNotRead') : (r.error || (r.status ? `HTTP ${r.status}` : t('connectionError'))) });
+                });
+            };
+            useEffect(() => { load(); return () => { tok.current++; }; }, [path]);
+            return { ...read, load };
+        }
+
+        function IncusReadFailed({ read, id }) {
+            const { t } = useTranslation();
+            return (
+                <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400"
+                    data-incus-read-error={id}>
+                    <span><span className="font-mono mr-2">-</span>{read.why || t('incusNotRead')}</span>
+                    <button type="button" onClick={read.load} className="underline flex-shrink-0">{t('retry')}</button>
+                </div>
+            );
+        }
+
+        function IncusHealingCard({ clusterId }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { getAuthHeaders, isAdmin, haReadOnly } = useAuth();
+            const obj = (d) => (d && typeof d === 'object' && !Array.isArray(d) ? d : null);
+            const st = useIncusRead(`/clusters/${encodeURIComponent(clusterId)}/ha/status`, obj);
+            const [draft, setDraft] = useState(null);
+            const [acceptLocal, setAcceptLocal] = useState(false);
+            const [save, setSave] = useState({ state: 'idle', why: '' });
+            useEffect(() => { setDraft(null); setAcceptLocal(false); setSave({ state: 'idle', why: '' }); }, [clusterId]);
+            const d = st.data || {};
+            const num = (v) => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+            const threshold = num(d.healing_threshold);
+            const offline = num(d.offline_threshold);
+            // LW Dec 2026 - the wait Incus keeps, at least cluster.offline_threshold (effective_threshold)
+            const effective = num(d.effective_threshold);
+            const remote = incusNames(d.remote_pools);
+            const healing = Array.isArray(d.recovery_in_progress) ? incusNames(d.recovery_in_progress) : d.recovery_in_progress ? [t('yes')] : [];
+            // null while the volumes or the guests were not read (protected_error says why): no 0
+            const guests = Array.isArray(d.protected_vms) ? d.protected_vms.filter(g => g && (typeof g === 'object' || typeof g === 'number')) : null;
+            const warned = Array.isArray(d.warnings) ? d.warnings.filter(w => typeof w === 'string' && w) : [];
+            const members = incusHaMembers(d.nodes);
+            const on = threshold !== null ? threshold > 0 : !!d.enabled;
+            // the threshold: an administrator's, on the active instance (#625)
+            const mayEdit = !!isAdmin && !haReadOnly;
+            const typed = draft === null ? (threshold === null ? '' : String(threshold)) : draft;
+            const valid = /^[0-9]+$/.test(typed.trim()) && Number(typed) <= INCUS_HEAL_MAX;
+            const value = valid ? Number(typed) : null;
+            // the remote pools a confined caller is not told of are unknown, not none (no warning)
+            const noRemote = st.state === 'ok' && Array.isArray(d.remote_pools) && !remote.length;
+            const changed = value !== null && value !== threshold;
+            const submit = async () => {
+                if (!changed || save.state === 'running') return;
+                setSave({ state: 'running', why: '' });
+                const body = { healing_threshold: value };
+                if (value > 0 && noRemote && acceptLocal) body.accept_local = true;
+                const r = await incusApi(getAuthHeaders, 'PUT', `/clusters/${encodeURIComponent(clusterId)}/incus/healing`, body);
+                if (r.ok) {
+                    setSave({ state: 'ok', why: '' });
+                    setDraft(null);
+                    setAcceptLocal(false);
+                    st.load();
+                    return;
+                }
+                setSave({ state: 'error', why: PegaProxApiErrors.coded(r.data, t, r.status ? t('saveError') : t('connectionError')) });
+            };
+            const box = isCorporate ? 'border border-proxmox-border p-4 space-y-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6 space-y-4';
+            const row = (k, label, value) => (
+                <div className="flex justify-between gap-3 text-sm" data-incus-heal-fact={k}>
+                    <span className="text-gray-500">{label}</span>
+                    <span className="text-white text-right" style={{ overflowWrap: 'anywhere' }}>{value}</span>
+                </div>
+            );
+            return (
+                <div className={box} data-incus-heal={clusterId} data-incus-heal-state={st.state}>
+                    <div className="flex items-center justify-between gap-3">
+                        <h3 className={isCorporate ? 'font-semibold text-sm' : 'font-semibold'}>{t('incusHealTitle')}</h3>
+                        <button type="button" onClick={st.load} className="p-1.5 rounded-lg text-gray-400 hover:text-white" title={t('refresh')}>
+                            <Icons.RefreshCw className="w-4 h-4" />
+                        </button>
+                    </div>
+                    <p className="text-xs text-gray-500">{t('incusHealDesc')}</p>
+                    {st.state === 'loading' && !st.data && <p className="text-sm text-gray-400">{t('loading')}</p>}
+                    {(st.state === 'unread' || st.state === 'error') && <IncusReadFailed read={st} id="ha-status" />}
+                    {st.data && (
+                        <div className="space-y-2">
+                            {row('state', t('incusHealState'), (
+                                <span data-incus-heal-on={on ? '1' : '0'} className={on ? 'text-green-400' : 'text-gray-400'}>
+                                    {on && threshold !== null ? incusT(t, 'incusHealOn', { s: effective !== null ? effective : threshold }) : t(on ? 'enabled' : 'incusHealOff')}
+                                </span>
+                            ))}
+                            {row('offline', t('incusHealOffline'), offline === null ? '-' : `${offline} s`)}
+                            {row('remote', t('incusHealRemotePools'), remote.length ? remote.join(', ') : '-')}
+                            {row('members', t('incusMember'), members.length
+                                ? members.map(m => `${m.name}${m.status ? ` (${m.status})` : ''}`).join(', ') : '-')}
+                            {row('guests', t('incusHealGuests'), guests === null
+                                ? <span title={typeof d.protected_error === 'string' ? d.protected_error : undefined}>-</span> : String(guests.length))}
+                            {noRemote && (
+                                <div className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-incus-heal-noremote="">
+                                    {t('incusHealNoRemote')}
+                                </div>
+                            )}
+                            {warned.length > 0 && (
+                                <div className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400 space-y-1" data-incus-heal-warnings="">
+                                    {warned.map((w, i) => <p key={i}>{w}</p>)}
+                                </div>
+                            )}
+                            {healing.length > 0 && (
+                                <div className="p-3 rounded-lg bg-orange-500/10 border border-orange-500/30 text-sm text-orange-300" data-incus-heal-recovering="">
+                                    {t('incusHealRecovering')}: {healing.join(', ')}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                    {st.data && mayEdit && (
+                        <div className="pt-4 border-t border-proxmox-border space-y-3" data-incus-heal-form="">
+                            <div className="flex items-end gap-3">
+                                <div className="flex-1">
+                                    <label className="block text-sm text-gray-300 mb-1" htmlFor={`incus-heal-${clusterId}`}>{t('incusHealThreshold')}</label>
+                                    <input id={`incus-heal-${clusterId}`} value={typed} inputMode="numeric" data-incus-heal-input=""
+                                        onChange={e => { setDraft(e.target.value); setSave({ state: 'idle', why: '' }); }}
+                                        className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white text-sm ${valid ? 'border-proxmox-border' : 'border-red-500'}`} />
+                                </div>
+                                <button type="button" onClick={submit} data-incus-heal-save=""
+                                    disabled={!changed || save.state === 'running' || (value > 0 && noRemote && !acceptLocal)}
+                                    className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm text-white disabled:opacity-50 disabled:cursor-not-allowed">
+                                    {t('save')}
+                                </button>
+                            </div>
+                            {!valid && <p className="text-xs text-red-400" data-incus-heal-bad="">{t('incusHealBad')}</p>}
+                            {valid && value > 0 && offline !== null && value < offline && (
+                                <p className="text-xs text-gray-500" data-incus-heal-min="">{incusT(t, 'incusHealMin', { s: offline })}</p>
+                            )}
+                            {value > 0 && noRemote && (
+                                <label className="flex items-start gap-2 text-sm text-gray-300">
+                                    <input type="checkbox" className="mt-0.5" checked={acceptLocal} data-incus-heal-local=""
+                                        onChange={e => setAcceptLocal(e.target.checked)} />
+                                    <span>{t('incusHealAcceptLocal')}<span className="block text-xs text-gray-500">{t('incusHealAcceptLocalHint')}</span></span>
+                                </label>
+                            )}
+                            {save.state === 'ok' && <p className="text-xs text-green-400" data-incus-heal-said="ok">{t('incusHealSaved')}</p>}
+                            {save.state === 'error' && <p className="text-xs text-red-400" data-incus-heal-said="error" style={{ overflowWrap: 'anywhere' }}>{save.why}</p>}
+                        </div>
+                    )}
+                    {st.data && !mayEdit && <p className="text-xs text-gray-500" data-incus-heal-admin-only="">{t('incusHealAdminOnly')}</p>}
+                </div>
+            );
+        }
+
+        // the balancer of PegaProx on an Incus cluster: running VMs with migration.stateful move live, never a
+        // container (D12), and dry run until an administrator switches it off. A setting goes out on its own and
+        // counts as saved only where the server says it kept it (updated_fields): the edit route of an Incus
+        // cluster leaves out a field it does not take, and the switch would only look as if it did something
+        function IncusBalancerCard({ cluster, members, canEdit, onPatch, addToast }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { getAuthHeaders, haReadOnly } = useAuth();
+            const cid = cluster.id;
+            const base = `/clusters/${encodeURIComponent(cid)}`;
+            const may = !!canEdit && !haReadOnly;
+            const pick = (d) => (d && Array.isArray(d.excluded_nodes) ? d.excluded_nodes.filter(n => typeof n === 'string') : null);
+            const excl = useIncusRead(`${base}/excluded-nodes`, pick);
+            const [now, setNow] = useState({ state: 'idle', text: '' });
+            const [addNode, setAddNode] = useState('');
+            useEffect(() => { setNow({ state: 'idle', text: '' }); setAddNode(''); }, [cid]);
+            // the fields of one save go out together after a short pause, so a slider sends its last value only; what
+            // is still waiting goes out at once when the card goes away
+            const pending = useRef({});
+            const timer = useRef(null);
+            // LW Dec 2026 - per field the value the server last kept, its edits so far and its saves still out: a save
+            // that failed puts back the kept value only where no newer edit came since (two saves may overlap), and
+            // Balance now waits for every save that is still out
+            const saved = useRef({});
+            const edits = useRef({});
+            const out = useRef({});
+            const flights = useRef(new Set());
+            const flush = () => {
+                timer.current = null;
+                const body = pending.current;
+                pending.current = {};
+                const keys = Object.keys(body);
+                if (!keys.length) return Promise.resolve(true);
+                const seq = {};
+                keys.forEach(k => { seq[k] = edits.current[k]; out.current[k] = (out.current[k] || 0) + 1; });
+                const go = (async () => {
+                    const r = await incusApi(getAuthHeaders, 'PATCH', `${base}/config`, body);
+                    keys.forEach(k => { out.current[k] -= 1; });
+                    const kept = r.ok && r.data && Array.isArray(r.data.updated_fields) ? r.data.updated_fields : [];
+                    keys.filter(k => kept.includes(k)).forEach(k => { saved.current[k] = body[k]; });
+                    const lost = keys.filter(k => !kept.includes(k));
+                    lost.filter(k => edits.current[k] === seq[k]).forEach(k => onPatch(k, saved.current[k]));
+                    if (!lost.length) addToast(t('settingsSaved') || 'Settings saved');
+                    else addToast(r.ok ? incusT(t, 'incusBalNotKept', { fields: lost.join(', ') })
+                        : PegaProxApiErrors.coded(r.data, t, t('saveError') || 'Error saving'), 'error');
+                    return !lost.length;
+                })().catch(() => false);
+                flights.current.add(go);
+                go.finally(() => flights.current.delete(go));
+                return go;
+            };
+            const flushRef = useRef(flush);
+            flushRef.current = flush;
+            useEffect(() => () => { if (timer.current) { clearTimeout(timer.current); flushRef.current(); } }, []);
+            const put = (key, value) => {
+                if (!may) return;
+                // the value the card was given is the kept one while no save of the field is waiting or out
+                if (!(key in pending.current) && !(out.current[key] > 0)) saved.current[key] = cluster[key];
+                edits.current[key] = (edits.current[key] || 0) + 1;
+                pending.current[key] = value;
+                onPatch(key, value);
+                if (timer.current) clearTimeout(timer.current);
+                timer.current = setTimeout(flush, 500);
+            };
+            const balanceNow = async () => {
+                if (!may || now.state === 'running') return;
+                setNow({ state: 'running', text: '' });
+                // LW Dec 2026 - the settings first: a dry run switched on just now is saved before the check starts, and
+                // no check starts while a setting the card shows was not kept
+                if (timer.current) { clearTimeout(timer.current); flush(); }
+                const saves = await Promise.all([...flights.current]);
+                if (saves.some(ok => !ok)) {
+                    setNow({ state: 'error', text: t('incusBalNowUnsaved') });
+                    return;
+                }
+                const r = await incusApi(getAuthHeaders, 'POST', `${base}/balance-now`, {});
+                const said = r.data && typeof r.data === 'object' ? (r.data.message || r.error) : r.error;
+                setNow({ state: r.ok ? 'ok' : 'error', text: said || (r.ok ? t('balanceNowStarted') : t('connectionError')) });
+            };
+            const exclude = async (node, on) => {
+                if (!may || !node) return;
+                const r = await incusApi(getAuthHeaders, on ? 'POST' : 'DELETE', `${base}/excluded-nodes/${encodeURIComponent(node)}`);
+                if (!r.ok) addToast(PegaProxApiErrors.coded(r.data, t, t('saveError') || 'Error saving'), 'error');
+                setAddNode('');
+                excl.load();
+            };
+            const box = isCorporate ? 'border border-proxmox-border p-4 space-y-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6 space-y-5';
+            const toggle = (key, label) => (
+                <div data-incus-bal-toggle={key} data-on={cluster[key] ? '1' : '0'} className={may ? '' : 'opacity-50 pointer-events-none'} aria-disabled={!may}>
+                    <Toggle checked={!!cluster[key]} onChange={v => put(key, v)} label={label} />
+                </div>
+            );
+            const excluded = excl.data || [];
+            return (
+                <div className={box} data-incus-bal={cid}>
+                    <h3 className={isCorporate ? 'font-semibold text-sm' : 'font-semibold'}>{t('incusBalTitle')}</h3>
+                    <p className="text-xs text-gray-400" data-incus-bal-live-only="">{t('incusBalLiveOnly')}</p>
+                    {cluster.dry_run && (
+                        <div className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-incus-bal-dry="">
+                            {t('incusBalDryRun')}
+                        </div>
+                    )}
+                    <div className="space-y-3">
+                        {toggle('enabled', t('balancingEnabled'))}
+                        {toggle('auto_migrate', t('autoMigrate'))}
+                        {toggle('dry_run', t('dryRun'))}
+                    </div>
+                    <fieldset disabled={!may} className="min-w-0 space-y-4">
+                        <Slider label={t('migrationThreshold')} description={t('migrationThresholdDesc')}
+                            value={Number(cluster.migration_threshold) || 30} onChange={v => put('migration_threshold', v)} min={5} max={100} />
+                        <Slider label={t('checkInterval')} description={t('intervalBetweenChecks')}
+                            value={Number(cluster.check_interval) || 300} onChange={v => put('check_interval', v)} min={60} max={3600} step={60} unit="s" />
+                    </fieldset>
+                    {may && (
+                        <div className="flex items-center gap-3">
+                            <button type="button" onClick={balanceNow} disabled={now.state === 'running' || !cluster.connected} data-incus-bal-now=""
+                                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-proxmox-orange/20 text-proxmox-orange hover:bg-proxmox-orange/30 disabled:opacity-40 disabled:cursor-not-allowed">
+                                <Icons.RefreshCw className="w-3.5 h-3.5" /> {t('balanceNow') || 'Balance Now'}
+                            </button>
+                            {now.text && (
+                                <span className={`text-xs ${now.state === 'error' ? 'text-red-400' : 'text-gray-400'}`} data-incus-bal-now-said={now.state}
+                                    style={{ overflowWrap: 'anywhere' }}>{now.text}</span>
+                            )}
+                        </div>
+                    )}
+                    <div className="pt-4 border-t border-proxmox-border" data-incus-bal-excluded="">
+                        <h4 className="text-sm font-medium text-gray-400 mb-2">{t('excludedNodes') || 'Excluded Nodes'}</h4>
+                        <p className="text-xs text-gray-500 mb-3">{t('excludedNodesDesc')}</p>
+                        {(excl.state === 'unread' || excl.state === 'error') && <IncusReadFailed read={excl} id="excluded-nodes" />}
+                        {excl.state === 'ok' && (excluded.length ? (
+                            <div className="space-y-2 mb-3">
+                                {excluded.map(n => (
+                                    <div key={n} className="flex items-center justify-between bg-proxmox-dark rounded-lg p-2" data-incus-bal-excluded-node={n}>
+                                        <span className="text-sm">{n}</span>
+                                        {may && <button type="button" onClick={() => exclude(n, false)} className="text-xs text-green-400 hover:text-green-300">{t('include') || 'Include'}</button>}
+                                    </div>
+                                ))}
+                            </div>
+                        ) : <div className="text-xs text-gray-600 mb-3 p-2 bg-proxmox-dark rounded-lg">{t('noExcludedNodes') || 'No nodes excluded'}</div>)}
+                        {may && excl.state === 'ok' && (
+                            <div className="flex gap-2">
+                                <select value={addNode} onChange={e => setAddNode(e.target.value)} data-incus-bal-exclude-pick=""
+                                    className="flex-1 bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2 text-sm" aria-label={t('selectNodeToExclude')}>
+                                    <option value="">{t('selectNodeToExclude') || 'Select node to exclude...'}</option>
+                                    {(members || []).filter(n => !excluded.includes(n)).map(n => <option key={n} value={n}>{n}</option>)}
+                                </select>
+                                <button type="button" onClick={() => exclude(addNode, true)} disabled={!addNode} data-incus-bal-exclude=""
+                                    className="px-3 py-2 bg-red-500/20 text-red-400 rounded-lg hover:bg-red-500/30 text-sm disabled:opacity-50">
+                                    {t('exclude') || 'Exclude'}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                    <div className="pt-4 border-t border-proxmox-border">
+                        <h4 className="text-sm font-medium text-gray-400 mb-2">{t('excludedVMs') || 'Excluded VMs'}</h4>
+                        <p className="text-xs text-gray-500 mb-3">{t('excludedVMsDesc')}</p>
+                        <ExcludedVMsList clusterId={cid} clusterMetrics={null} addToast={addToast} getAuthHeaders={getAuthHeaders} />
+                    </div>
+                </div>
+            );
+        }
+
         // LW Oct 2026 - ESXi bulk migration: the settings every guest shares, a NIC and disk
         // row per guest, a review that is a dry run of exactly the request Start sends, and the
         // run with a line per guest. The run lives on the server (core/esxi_bulk.py), closing
@@ -23525,6 +23873,12 @@
                 const cId = resource._clusterId || selectedCluster?.id;
                 if (!cId) return;
                 if (haConsolesElsewhere) { haRefusedRef.current?.(false, 'console'); return; }  // consoles only on the active (#625)
+                // LW Dec 2026 - an Incus VM has no .vv file: its console window opens on the graphical console (#542, 3b)
+                const spiceOn = allClusters.find(c => c.id === cId) || selectedCluster;
+                if (clusterKind(spiceOn) === 'incus') {
+                    if (incusCan(spiceOn, 'spice')) handleOpenConsole({ ...resource, _consoleMode: 'vga' });
+                    return;
+                }
                 try {
                     const r = await authFetch(`${API_URL}/clusters/${cId}/vms/${resource.node}/${resource.type}/${resource.vmid}/spice`);
                     if (!r.ok) {
@@ -23555,13 +23909,18 @@
                     node: resource.node,
                     type: resource.type,
                     host: cluster?.host,
-                    // LW Dec 2026 - an Incus guest opens its text console and shell (IncusConsoleModal, #542)
+                    // LW Dec 2026 - an Incus guest opens its text console and shell (IncusConsoleModal, #542), and a VM
+                    // from its SPICE entry (handleOpenSpice) opens on the graphical console (mode 'vga', phase 3b)
                     incus: clusterKind(cluster) === 'incus',
+                    mode: resource._consoleMode === 'vga' ? 'vga' : undefined,
                 };
                 const id = `${cId}:${resource.type}:${resource.vmid}:${resource.node}`;
+                // LW Dec 2026 - the SPICE entry of an Incus VM whose window is open turns it to the graphical console
+                // (vgaAsk), it does not only bring the text console forward
+                const toVga = (c) => (c.id === id ? { ...c, info: { ...c.info, mode: 'vga', vgaAsk: (c.info.vgaAsk || 0) + 1 } } : c);
                 setConsoleStack(prev => prev.some(c => c.id === id)
-                    ? prev  // re-activate existing tab
-                    : [...prev, { id, vm: { ...resource, _clusterId: cId }, info }]);
+                    ? (info.incus && info.mode === 'vga' ? prev.map(toVga) : prev)  // re-activate existing tab
+                    : [...prev, { id, vm: { ...resource, _clusterId: cId, _consoleMode: undefined }, info }]);
                 setActiveConsoleId(id);
             };
 
@@ -24110,8 +24469,10 @@
                 // snapshot and delete as far as the gate lets them through (incusCan, phase 2); phase 3a its
                 // move to another member, one or several, and a member its maintenance and its update
                 if (selectedCluster && !clusterHasTools(selectedCluster)) {
+                    // phase 3b: SPICE opens the graphical console of a VM
                     const keep = { openConsole: 'console', openConfig: 'config', clone: 'clone', del: 'delete', snapshot: 'snapshots',
-                                   migrate: 'migrate', bulkMigrate: 'migrate', maintenanceToggle: 'maintenance', startUpdate: 'updates' };
+                                   migrate: 'migrate', bulkMigrate: 'migrate', maintenanceToggle: 'maintenance', startUpdate: 'updates',
+                                   openSpice: 'spice' };
                     ['openConsole', 'openSpice', 'openLxcShell', 'openConfig', 'migrate', 'clone', 'del', 'crossMigrate',
                      'snapshot', 'bulkMigrate', 'nodeAction', 'maintenanceToggle', 'startUpdate']
                         .filter(k => !(keep[k] && incusCan(selectedCluster, keep[k])))
@@ -24192,7 +24553,7 @@
                         )}
                         {consoleStack.map(c => (
                             !c.info ? null : c.info.incus ? (
-                                <IncusConsoleModal key={c.id} vm={c.vm} clusterId={c.vm._clusterId || selectedCluster?.id} onClose={() => handleCloseConsole(c.id)} hidden={c.id !== activeConsoleId} />
+                                <IncusConsoleModal key={c.id} vm={c.vm} clusterId={c.vm._clusterId || selectedCluster?.id} onClose={() => handleCloseConsole(c.id)} hidden={c.id !== activeConsoleId} initialMode={c.info.mode} vgaAsk={c.info.vgaAsk} />
                             ) : (
                                 <ConsoleModal key={c.id} vm={c.vm} consoleInfo={c.info} clusterId={c.vm._clusterId || selectedCluster?.id} onClose={() => handleCloseConsole(c.id)} hidden={c.id !== activeConsoleId} />
                             )
@@ -29494,9 +29855,22 @@
                                                     here would only look as if it did something */}
                                                 {!clusterHasTools(selectedCluster) && (
                                                     <div className={`lg:col-span-2 ${isCorporate ? 'border border-proxmox-border p-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}`} data-incus-settings-na>
-                                                        <p className="text-sm text-gray-400">{t(incusCan(selectedCluster, 'updates') ? 'incusSettingsNaUpd' : 'incusSettingsNa')}</p>
+                                                        <p className="text-sm text-gray-400">{t(incusCan(selectedCluster, 'balancer') ? 'incusSettingsNaBal'
+                                                            : incusCan(selectedCluster, 'updates') ? 'incusSettingsNaUpd' : 'incusSettingsNa')}</p>
                                                     </div>
                                                 )}
+                                                {/* LW Dec 2026 - phase 3b: the healing Incus does itself and the balancer of PegaProx on it (#542) */}
+                                                {!clusterHasTools(selectedCluster) && incusCan(selectedCluster, 'healing') && (
+                                                    <IncusHealingCard key={`heal-${selectedCluster.id}`} clusterId={selectedCluster.id} />
+                                                )}
+                                                {!clusterHasTools(selectedCluster) && incusCan(selectedCluster, 'balancer') && (() => {
+                                                    const balId = selectedCluster.id;
+                                                    return (
+                                                        <IncusBalancerCard key={`bal-${balId}`} cluster={selectedCluster} members={Object.keys(clusterMetrics || {})}
+                                                            canEdit={can('cluster.config')} addToast={addToast}
+                                                            onPatch={(k, v) => setSelectedCluster(prev => (prev && prev.id === balId ? { ...prev, [k]: v } : prev))} />
+                                                    );
+                                                })()}
                                                 {/* LW Dec 2026 - phase 3a: the update manager of an Incus cluster, its members over SSH (#542) */}
                                                 {!clusterHasTools(selectedCluster) && incusCan(selectedCluster, 'updates') && (
                                                     <div className="lg:col-span-2" data-update-manager data-incus-updates="">
@@ -35118,6 +35492,8 @@
                                 clusterId={c.vm._clusterId || selectedCluster?.id}
                                 onClose={() => handleCloseConsole(c.id)}
                                 hidden={c.id !== activeConsoleId}
+                                initialMode={c.info.mode}
+                                vgaAsk={c.info.vgaAsk}
                             />
                         ) : (
                             <ConsoleModal

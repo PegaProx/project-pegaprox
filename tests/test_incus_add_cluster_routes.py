@@ -386,11 +386,12 @@ def test_an_edit_takes_the_incus_settings_and_nothing_else(incus_api, seed, fake
     cid = _added(admin, fake)
     mgr = ppglobals.cluster_managers[cid]
     # MK Dec 2026 - phase 3a: the SSH key is one of them now (test_incus_ssh_key_setting.py)
-    r = admin.put(f'/api/clusters/{cid}', json={'name': 'renamed', 'check_interval': 60, 'auto_migrate': True,
+    # MK Dec 2026 - phase 3b: and the balancer's (test_incus_balancer_routes.py); containers never move (D12)
+    r = admin.put(f'/api/clusters/{cid}', json={'name': 'renamed', 'check_interval': 60, 'balance_containers': True,
                                                 'api_token_user': 'root@pam!t'})
     assert r.status_code == 200, r.data
     assert r.get_json()['updated_fields'] == ['check_interval', 'name']
-    assert (mgr.config.name, mgr.config.check_interval, mgr.config.auto_migrate) == ('renamed', 60, False)
+    assert (mgr.config.name, mgr.config.check_interval, mgr.config.balance_containers) == ('renamed', 60, False)
     assert mgr.config.api_token_user == ''
 
     r = admin.patch(f'/api/clusters/{cid}/config', json={'fallback_hosts': ['10.0.0.2', '[2001:db8::2]:8443']})

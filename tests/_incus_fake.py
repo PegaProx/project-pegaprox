@@ -85,8 +85,10 @@ What it speaks, checked against lxc/incus main and stable-6.0 (MK Dec 2026):
     labels name, project, type
   * cluster member state: sysinfo (uptime, load_averages, total_ram, free_ram,
     shared_ram, buffered_ram, total_swap, free_swap, processes) and storage_pools
-Not verified against Incus, so kept as knobs: the answer of /1.0/cluster/members on a
-standalone server (standalone_members_error) and the error of an offline member's state.
+Not verified against Incus, so kept as a knob: the answer of /1.0/cluster/members on a
+standalone server (standalone_members_error). The state of a member that is down (Offline, or
+Evacuated by the healing while still down) is 503 "Cluster member "<m>" is offline" (Incus
+7.0.2, 25.12.2026).
 
 Phase 2 (MK Dec 2026, against lxc/incus main and stable-7.0 and probed on the lab, Incus
 7.0.2, 23.12.2026). Images, pools, volumes, the ISO import and networks are in
@@ -146,6 +148,65 @@ without project ("" - the member state) shows in every project's list, recursion
 the backups, a member's uptime counts from its last boot once member_up set one, and
 listen_as(member) gives a member a port of its own (its url): what comes in there is
 answered as that member, as at the member's own address.
+
+Phase 3b (MK Dec 2026, read in lxc/incus v7.0.2: internal/server/auth/driver_tls.go,
+internal/server/project/permissions.go and state.go, cmd/incusd/api_1.0.go,
+api_cluster_evacuation.go, api_cluster_rebalance.go, internal/server/cluster/config):
+  * restricted certificates (driver_tls.go): a list (instances, operations, images, profiles,
+    volumes) goes through GetPermissionChecker: of another project it answers 200 with
+    nothing in it, all-projects the certificate's own projects only (and default for what a
+    project inherits: images, profiles, volumes), an operation without project never; one
+    object or a write of another project is CheckPermission: 403 'User does not have
+    permission for project "x"' (all-projects on one 403 "Certificate is restricted").
+    deny_project stays the knob for a 403 on every call of a project
+  * projects: GET /1.0/projects/<p>/state {resources: {cpu, disk, memory, networks,
+    processes, instances, containers, virtual-machines, disk.<pool>}: {Limit, Usage}} (limit
+    -1 when unset; usage of what has the key set, state.go GetCurrentAllocations). 7.0.2
+    sends ProjectStateResource untagged, so its keys are Limit and Usage; later releases tag
+    them limit and usage (project_state_tagged). project_state(name) is the same for a test,
+    as {limit, usage}. used_by carries the instances, images, profiles and custom volumes of
+    the project
+  * limits.* (AllowInstanceCreation, allowInstanceUpdate, AllowVolumeCreation): checked on
+    create, copy and import, on PATCH and PUT of an instance, on the create of a custom
+    volume, all a 500 before any operation. limits.instances, limits.containers and
+    limits.virtual-machines count: 'Reached maximum number of instances in project "p"',
+    'Reached maximum number of instances of type "container" in project "p"'. The aggregate
+    ones (limits.cpu, limits.memory, limits.processes, limits.disk, limits.disk.pool.<pool>)
+    sum the expanded config of every instance (a VM's root counts size + size.state, 500MiB
+    unset) and the size of the custom volumes of the project itself: 'Failed checking if
+    instance creation allowed: Reached maximum aggregate value "2GiB" for "limits.memory" in
+    project "p"' (update, volume creation alike); an instance without the key fails 'Failed
+    checking if instance creation allowed: Failed getting usage of project entities:
+    Instance "x" in project "p" has no "limits.memory" config, either directly or via a
+    profile', a volume without size 'Custom volume "v" in project "p" has no "size" config
+    set'
+  * restricted.cluster.target (block unless the project says allow, once restricted=true): a
+    ?target of a restricted certificate on a create or a move is 403 "This project doesn't
+    allow cluster member targeting"; an unrestricted one may (lab, 3a)
+  * GET /1.0 config = the cluster keys (server_config, only what is set) and the member
+    keys of the member asked (core.https_address, cluster.https_address); its ETag (clustered,
+    no target) is the sha256 of the JSON of server_config, with ?target of the whole render;
+    a restricted certificate gets no config and no ETag. PUT replaces (a key left out is
+    unset; cluster.https_address left out or changed 500 "Changing cluster.https_address is
+    currently not supported"), PATCH merges; If-Match 412; a bad value 400 "cannot set
+    'cluster.offline_threshold' to '5': Value must be greater than '10'", an unknown key
+    "...: unknown key", more than one " (and N more errors)"; restricted 403 "Certificate is
+    restricted"; config-updated follows
+  * healing (autoHealClusterTask): every heal_every seconds (60) the leader looks for members
+    down for cluster.healing_threshold (at least cluster.offline_threshold; 0 = off) that are
+    not Evacuated and do not answer a ping (member_down(name, pingable=False)); an operation
+    "Healing cluster" (project "") sets them Evacuating, moves each guest that would migrate
+    (live counts as migrate, stop ones stay) and whose root is on a remote pool, cold, to the
+    member with the fewest guests, starts what autostarts; guests on a local pool stay where
+    they are (volatile.evacuate.origin is set on them all the same). The member ends Evacuated (shown so while
+    still down, its guests listed as Error), cluster-member-healed follows; a failure sets it
+    back. plan_heal(...) is plan_operation for that operation
+  * rebalance (autoRebalanceClusterTask): with cluster.rebalance.interval > 0, at each whole
+    multiple of it in minutes, members are scored ((memory used / total + load1 / cpus) / 2
+    in percent, (fake) from the member state), and when the busiest is cluster.rebalance.
+    threshold percent above the least busy, up to cluster.rebalance.batch running guests that
+    would move live and are not within cluster.rebalance.cooldown of
+    volatile.rebalance.last_move move live to the least busy (the target choice is (fake))
 """
 import base64
 import datetime
@@ -171,7 +232,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import SSL
 
-from _incus_fake_ops import MAINTENANCE, OpsMixin
+from _incus_fake_ops import MAINTENANCE, OpsMixin, is_true
 from _incus_fake_store import REMOTE_DRIVERS, StoreMixin
 from _incus_fake_ws import (GIB, WsMixin, _async, _body, _byte_size, _bytes, _error, _inst_url, _int,
                             _public, _recursion, _Reply, _rfc3339, _sync, is_upgrade)
@@ -193,6 +254,53 @@ STATUS_CODES = {'Running': 103, 'Stopped': 102, 'Frozen': 110, 'Error': 112, 'Re
 BODY_MAX = 8 << 20
 CREATE_BODY_MAX = 1 << 20
 IDMAP_KEYS = ('volatile.idmap.base', 'volatile.idmap.current', 'volatile.idmap.next', 'volatile.last_state.idmap')
+AGGREGATE_LIMITS = ('limits.cpu', 'limits.disk', 'limits.memory', 'limits.processes')
+LIMIT_DISK_POOL = 'limits.disk.pool.'
+VM_STATE_DEFAULT = '500MiB'     # deviceconfig.DefaultVMBlockFilesystemSize
+BOOLEANS = ('true', 'false', '1', '0', 'yes', 'no', 'on', 'off')
+
+
+def _v_offline(value):
+    return "Value must be greater than '10'" if int(value) <= 10 else None
+
+
+def _v_replica(value):
+    return 'Invalid value for image replica count' if int(value) < 1 and int(value) != -1 else None
+
+
+def _v_rebalance_threshold(value):
+    return 'Value must be between 10 and 100' if not 10 <= int(value) <= 100 else None
+
+
+def _v_expiry(value):
+    # instance.GetExpiry: "<n><S|M|H|d|w|m|y>" fields, each unit once
+    seen = set()
+    for part in value.strip().split(' '):
+        mt = re.match(r'^(\d+)([SMHdwmy])$', part)
+        if not mt or mt.group(2) in seen:
+            return 'Invalid expiry expression'
+        seen.add(mt.group(2))
+    return None
+
+
+# the keys of PUT /1.0 the fake knows (cluster/config/config.go, v7.0.2): (type, check)
+SERVER_KEYS = {
+    'cluster.offline_threshold': ('int', _v_offline), 'cluster.healing_threshold': ('int', None),
+    'cluster.images_minimal_replica': ('int', _v_replica), 'cluster.join_token_expiry': ('string', _v_expiry),
+    'cluster.rebalance.batch': ('int', None), 'cluster.rebalance.cooldown': ('string', _v_expiry),
+    'cluster.rebalance.interval': ('int', None), 'cluster.rebalance.threshold': ('int', _v_rebalance_threshold),
+    'core.metrics_authentication': ('bool', None), 'core.proxy_http': ('string', None),
+    'core.proxy_https': ('string', None), 'core.proxy_ignore_hosts': ('string', None),
+    'images.auto_update_cached': ('bool', None), 'images.auto_update_interval': ('int', None),
+    'images.compression_algorithm': ('string', None), 'images.remote_cache_expiry': ('int', None),
+}
+SERVER_DEFAULTS = {'cluster.offline_threshold': '20', 'cluster.healing_threshold': '0',
+                   'cluster.rebalance.batch': '1', 'cluster.rebalance.cooldown': '6H',
+                   'cluster.rebalance.interval': '0', 'cluster.rebalance.threshold': '20'}
+# the member keys (node/config.go): PUT /1.0 hands them to the member's own config
+NODE_KEYS = ('core.https_address', 'cluster.https_address', 'core.bgp_address', 'core.debug_address',
+             'core.dns_address', 'core.metrics_address', 'core.storage_buckets_address', 'core.syslog_socket',
+             'storage.backups_volume', 'storage.images_volume', 'storage.logs_volume')
 _IDMAP = '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},' \
          '{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
 
@@ -633,6 +741,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
         self.op_linger = 5.0
         self.idle_timeout = 30.0
         self.ignore_body_certificate = False
+        self.project_state_tagged = False       # True: the {limit, usage} of a release after 7.0.2
         self.standalone_members_error = (500, 'Node is not clustered')
         self.lock = threading.RLock()
         self.calls = []
@@ -649,6 +758,8 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
         self.operations = {}
         self.op_plans = []
         self._create_plans = []
+        self.server_config = {}     # the cluster keys of GET /1.0 that are set (incus config set)
+        self._standalone_node = None
         self._self_member = None
         self._here = threading.local()      # the member a listen_as port answers as, per request
         self._member_servers = []
@@ -1113,6 +1224,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                     op.finish(op.plan.outcome, op.plan.err)
                 if op.ended is not None and now - op.ended > self.op_linger:
                     self.operations.pop(op.id, None)
+        self._cluster_tasks()       # healing and rebalance, when due (phase 3b)
 
     # -- answers -------------------------------------------------------------
 
@@ -1153,11 +1265,26 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                                                                   and p not in caller['projects']):
             raise _Reply(403, f'User does not have permission for project "{p}"')
 
-    def _visible(self, caller, project):
-        """The projects a call covers: one, or all for all-projects."""
-        if project is not None:
-            return [project]
-        return [p for p in self.projects if not caller['restricted'] or p in caller['projects']]
+    def _list_scope(self, call, caller, inherit=False):
+        """(asked, seen) of a list, as GetPermissionChecker filters it (MK Dec 2026, phase 3b):
+        asked is the project of ?project= (None for all-projects), seen the projects whose
+        objects the caller gets. A restricted certificate gets nothing of a project not its
+        own (200, no 403: the lab, 24.12.2026) and of all-projects its own only, with default
+        for what a project inherits (inherit: images, profiles, volumes)."""
+        if call.query.get('all-projects') in ('true', '1'):
+            if not caller['restricted']:
+                return None, set(self.projects)
+            own = set(caller['projects']) | ({'default'} if inherit else set())
+            return None, {p for p in self.projects if p in own}
+        p = call.query.get('project') or 'default'
+        if p not in self.projects:
+            raise _Reply(404, 'Project not found')
+        denied = self.denied.get(p, set())
+        if None in denied or caller['fingerprint'] in denied:
+            raise _Reply(403, f'User does not have permission for project "{p}"')
+        if caller['restricted'] and p not in caller['projects']:
+            return p, set()
+        return p, {p}
 
     def _route(self, call):
         m, path = call.method, call.raw_path
@@ -1170,9 +1297,11 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             raise _Reply(404, 'not found')
         rest = segs[1:]
         if not rest:
-            if m != 'GET':
-                raise _Reply(405, 'method not allowed')
-            return self._server_info(call)
+            if m == 'GET':
+                return self._server_info(call)
+            if m in ('PUT', 'PATCH'):
+                return self._server_put(call)
+            raise _Reply(405, 'method not allowed')
         head = rest[0]
         if head == 'certificates':
             return self._certificates(call, rest[1:])
@@ -1188,16 +1317,114 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             raise _Reply(404, 'not found')
         return handler(call, caller, rest[1:])
 
+    # -- the server config (GET/PUT/PATCH /1.0, MK Dec 2026 - phase 3b) -----------------------
+
+    def _node_config(self, member=None):
+        """The member keys of `member` (the one asked): its address, as Incus has it."""
+        m = self.members.get(member or self.self_member) if self.clustered else None
+        if m is None:
+            return dict(self._standalone_node or {'core.https_address': f'{self.host}:{self.port}'})
+        if '_node' not in m:
+            addr = (m.get('url') or '').split('://', 1)[-1] or f'{self.host}:{self.port}'
+            m['_node'] = {'core.https_address': addr, 'cluster.https_address': addr}
+        return dict(m['_node'])
+
+    def server_value(self, key):
+        """A cluster key as Incus reads it: what is set, else its default."""
+        with self.lock:
+            return self.server_config.get(key, SERVER_DEFAULTS.get(key, ''))
+
+    def server_etag(self, target=None):
+        """daemonConfigETag: the cluster keys (clustered, no target), else the whole render."""
+        with self.lock:
+            doc = dict(self.server_config) if self.clustered and not target else dict(
+                self.server_config, **self._node_config(target))
+        return hashlib.sha256((_go_json(doc) + '\n').encode()).hexdigest()
+
+    def _server_put(self, call):
+        """PUT (replace) and PATCH (merge) of /1.0: api10Put, doAPI10Update."""
+        caller = self._need_trust(call)
+        if caller['restricted']:
+            raise _Reply(403, 'Certificate is restricted')
+        target = call.query.get('target') or None
+        if target and target not in self.members:
+            raise _Reply(404, 'Cluster member not found')
+        if call.body and not isinstance(call.json, dict):
+            raise _Reply(400, 'invalid character in the JSON body')
+        body = _body(call)
+        patch = call.method == 'PATCH'
+        match = (call.headers.get('If-Match') or '').strip('"')
+        current = self.server_etag(target)
+        if match and match != current:
+            raise _Reply(412, f'ETag doesn\'t match: {current} vs {match}')
+        if not isinstance(body.get('config'), dict):
+            if patch:
+                return _sync({})
+            body['config'] = {}
+        sent = {str(k): v for k, v in body['config'].items()}
+        with self.lock:
+            node_now = self._node_config(target)
+            node_new = dict(node_now) if patch else {}
+            for k in NODE_KEYS:
+                if k in sent:
+                    value = sent.pop(k)
+                    if value in ('', None):
+                        node_new.pop(k, None)
+                    else:
+                        node_new[k] = str(value)
+            if self.clustered and node_new.get('cluster.https_address', '') != node_now.get('cluster.https_address', ''):
+                raise _Reply(500, 'Changing cluster.https_address is currently not supported')
+            new, problems = (dict(self.server_config) if patch else {}), []
+            for k, value in sorted(sent.items()):
+                if not isinstance(value, str):
+                    problems.append((k, None, f'invalid type {type(value).__name__}'))
+                    continue
+                spec = ('string', None) if k.startswith('user.') else SERVER_KEYS.get(k)
+                if spec is None:
+                    problems.append((k, value, 'unknown key'))
+                    continue
+                if value == '':
+                    new.pop(k, None)        # unset: the default takes over
+                    continue
+                problem = _value_problem(spec, value)
+                if problem:
+                    problems.append((k, value, problem))
+                    continue
+                new[k] = value
+            if problems:
+                k, value, why = problems[0]
+                text = f"cannot set '{k}'" + (f" to '{value}'" if value is not None else '') + f': {why}'
+                if len(problems) > 1:
+                    text += f' (and {len(problems) - 1} more errors)'
+                raise _Reply(400, text)
+            self.server_config = new
+            if self.clustered:
+                self.members[target or self.self_member]['_node'] = node_new
+            else:
+                self._standalone_node = node_new
+        self.lifecycle('config-updated', '/1.0', caller_fp=call.fingerprint)
+        return _sync({})
+
     def _server_info(self, call):
         caller = self._caller(call)
         if caller is None:
             return _sync({'api_extensions': None, 'api_status': 'stable', 'api_version': '1.0',
                           'auth': 'untrusted', 'public': False, 'auth_methods': ['tls'], 'config': {}})
+        target = call.query.get('target') or None
+        if target and self.clustered and target not in self.members:
+            raise _Reply(404, 'Cluster member not found')
+        headers = None
+        if caller['restricted']:
+            config = {}         # CanViewSensitive: no config and no ETag
+        else:
+            with self.lock:
+                config = dict(self.server_config, **self._node_config(target))
+            headers = {'ETag': f'"{self.server_etag(target)}"'}
         return _sync({
             'api_extensions': list(self.api_extensions), 'api_status': 'stable', 'api_version': '1.0',
             'auth': 'trusted', 'public': False, 'auth_methods': ['tls'],
             'auth_user_name': call.fingerprint, 'auth_user_method': 'tls',
-            'config': {'core.https_address': f'{self.host}:{self.port}'},
+            'config': config,
             'environment': {
                 'addresses': [f'{self.host}:{self.port}'], 'architectures': ['x86_64', 'i686'],
                 'certificate': self.cert_pem, 'certificate_fingerprint': self.fingerprint,
@@ -1208,7 +1435,8 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                 'server_name': self.server_name, 'server_pid': 4242, 'server_version': self.version,
                 'server_lts': True, 'storage': 'btrfs', 'storage_version': '6.14',
                 'storage_supported_drivers': [{'Name': 'btrfs', 'Version': '6.14', 'Remote': False},
-                                              {'Name': 'dir', 'Version': '1', 'Remote': False}]}})
+                                              {'Name': 'dir', 'Version': '1', 'Remote': False}]}},
+            headers=headers)
 
     # certificates ------------------------------------------------------------
 
@@ -1353,7 +1581,9 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
 
     def _projects(self, call, caller, rest):
         if call.method != 'GET':
-            raise _Reply(405, 'method not allowed')
+            if caller['restricted']:
+                raise _Reply(403, 'Certificate is restricted')
+            raise _Reply(405, 'the fake does not speak project writes (phase 4)')
         with self.lock:
             names = [p for p in self.projects if not caller['restricted'] or p in caller['projects']]
             if rest:
@@ -1361,6 +1591,16 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                     raise _Reply(404 if rest[0] not in self.projects else 403,
                                  'Project not found' if rest[0] not in self.projects
                                  else f'User does not have permission for project "{rest[0]}"')
+                if rest[1:] == ['state']:
+                    try:
+                        state = self.project_state(rest[0])
+                        if not self.project_state_tagged:
+                            state = {k: {'Limit': v['limit'], 'Usage': v['usage']} for k, v in state.items()}
+                        return _sync({'resources': state})
+                    except ValueError as e:
+                        raise _Reply(500, str(e))
+                if len(rest) > 1:
+                    raise _Reply(404, 'not found')
                 return _sync(self._project_json(rest[0]))
             if _recursion(call) == 0:
                 return _sync([f'/1.0/projects/{quote(p, safe="")}' for p in names])
@@ -1368,8 +1608,144 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
 
     def _project_json(self, name):
         p = dict(self.projects[name])
-        p['used_by'] = [_inst_url(i) for i in self.instances.values() if i['project'] == name]
+        q = '' if name == 'default' else f'?project={quote(name, safe="")}'
+        used = [_inst_url(i) for i in self.instances.values() if i['project'] == name]
+        used += [f'/1.0/images/{fp}{q}' for (proj, fp) in self.images if proj == name]
+        used += [f'/1.0/storage-pools/{v["_pool"]}/volumes/custom/{quote(v["name"], safe="")}{q}'
+                 for v in self.volumes.values() if v['project'] == name]
+        used += [f'/1.0/profiles/{quote(pn, safe="")}{q}' for (proj, pn) in self.profiles if proj == name]
+        p['used_by'] = used
         return p
+
+    # -- project limits (MK Dec 2026 - phase 3b; project/permissions.go and state.go) ---------
+
+    def _instance_limit(self, inst, key, cfg, devs, skip_unset):
+        """getInstanceLimits for one key: the value, None when skipped; ValueError with
+        Incus' text when the key is missing and not skipped."""
+        name, project = inst['name'], inst['project']
+        if key == 'limits.disk' or key.startswith(LIMIT_DISK_POOL):
+            pool = key[len(LIMIT_DISK_POOL):] if key.startswith(LIMIT_DISK_POOL) else ''
+            root = next((d for d in devs.values() if d.get('type') == 'disk' and d.get('path') == '/'), None)
+            if root is None:
+                raise ValueError(f'Failed getting root disk device for instance "{name}" in project "{project}": '
+                                 f'No root device could be found')
+            if pool and root.get('pool') != pool:
+                return None
+            if not root.get('size'):
+                if skip_unset:
+                    return None
+                raise ValueError(f'Instance "{name}" in project "{project}" has no "size" config set on the root '
+                                 f'device either directly or via a profile')
+            total = _bytes(root['size'])
+            if inst['type'] == 'virtual-machine':
+                total += _bytes(root.get('size.state') or VM_STATE_DEFAULT)
+            return total
+        if key == 'limits.processes' and inst['type'] == 'virtual-machine':
+            return None
+        value = cfg.get(key) or ''
+        if not value:
+            if skip_unset:
+                return None
+            raise ValueError(f'Instance "{name}" in project "{project}" has no "{key}" config, either directly or '
+                             f'via a profile')
+        try:
+            return _limit_value(key, value, strict=True)
+        except ValueError:
+            if skip_unset:
+                return None
+            raise ValueError(f'Failed parsing "{key}" for instance "{name}" in project "{project}"')
+
+    def target_refusal(self, caller, project, target):
+        """CheckClusterTargetRestriction: (403, text) for a ?target a restricted certificate
+        sends into a project that blocks it, None otherwise."""
+        cfg = (self.projects.get(project) or {}).get('config') or {}
+        if target and caller is not None and caller['restricted'] and is_true(cfg.get('restricted')) \
+                and cfg.get('restricted.cluster.target', 'block') == 'block':
+            return 403, "This project doesn't allow cluster member targeting"
+        return None
+
+    def _project_totals(self, project, keys, instances, volumes, skip_unset):
+        totals = {k: 0 for k in keys}
+        for k in keys:
+            if k == 'limits.disk' or k.startswith(LIMIT_DISK_POOL):
+                pool = k[len(LIMIT_DISK_POOL):] if k.startswith(LIMIT_DISK_POOL) else ''
+                for v in volumes:
+                    if pool and v['_pool'] != pool:
+                        continue
+                    if not (v.get('config') or {}).get('size'):
+                        if skip_unset:
+                            continue
+                        raise ValueError(f'Custom volume "{v["name"]}" in project "{project}" has no "size" config set')
+                    totals[k] += _bytes(v['config']['size'])
+        for inst in instances:
+            cfg, devs = self._expanded(inst)
+            for k in keys:
+                got = self._instance_limit(inst, k, cfg, devs, skip_unset)
+                if got is not None:
+                    totals[k] += got
+        return totals
+
+    def _limit_problem(self, project, what='instance creation', new=None, update=None, volume=None):
+        """The text Incus refuses a write with for the limits of `project`, None when it
+        passes. new: the instance being created (counted first); update: the instance as it
+        would be; volume: a custom volume being created."""
+        cfg = self.projects[project]['config']
+        if not any(k.startswith('limits.') for k in cfg) and not is_true(cfg.get('restricted')):
+            return None
+        instances = [i for i in self.instances.values() if i['project'] == project
+                     and not (update is not None and i is update.get('_of'))]
+        volumes = [v for v in self.volumes.values() if v['project'] == project]
+        if new is not None:
+            key = 'limits.containers' if new['type'] == 'container' else 'limits.virtual-machines'
+            if key in cfg:
+                if not re.match(r'^\d+$', cfg[key]):
+                    return f'Unexpected "{key}" value: "{cfg[key]}"'
+                if sum(1 for i in instances if i['type'] == new['type']) >= int(cfg[key]):
+                    return f'Reached maximum number of instances of type "{new["type"]}" in project "{project}"'
+            if 'limits.instances' in cfg and len(instances) >= _int(cfg['limits.instances'], 0):
+                return f'Reached maximum number of instances in project "{project}"'
+            instances.append(new)
+        if update is not None:
+            instances.append(update)
+        if volume is not None:
+            volumes.append(volume)
+        keys = [k for k in cfg if k in AGGREGATE_LIMITS or k.startswith(LIMIT_DISK_POOL)]
+        if not keys:
+            return None
+        try:
+            totals = self._project_totals(project, keys, instances, volumes, skip_unset=False)
+        except ValueError as e:
+            return f'Failed checking if {what} allowed: Failed getting usage of project entities: {e}'
+        for k in sorted(keys):
+            if totals[k] > _limit_value('limits.disk' if k.startswith(LIMIT_DISK_POOL) else k, cfg[k]):
+                return f'Failed checking if {what} allowed: Reached maximum aggregate value "{cfg[k]}" for "{k}" ' \
+                       f'in project "{project}"'
+        return None
+
+    def project_state(self, name):
+        """GET /1.0/projects/<name>/state resources (GetCurrentAllocations)."""
+        with self.lock:
+            cfg = self.projects[name]['config']
+            instances = [i for i in self.instances.values() if i['project'] == name]
+            volumes = [v for v in self.volumes.values() if v['project'] == name]
+            pools = [k for k in cfg if k.startswith(LIMIT_DISK_POOL)]
+            keys = list(AGGREGATE_LIMITS) + pools
+            totals = self._project_totals(name, keys, instances, volumes, skip_unset=True)
+
+            def limit(key, parse_as=None):
+                return _limit_value(parse_as or key, cfg[key]) if cfg.get(key) else -1
+            out = {k.split('.', 1)[1]: {'limit': limit(k), 'usage': totals[k]} for k in AGGREGATE_LIMITS}
+            for k in pools:
+                if limit(k, 'limits.disk') > 0:
+                    out['disk.' + k[len(LIMIT_DISK_POOL):]] = {'limit': limit(k, 'limits.disk'), 'usage': totals[k]}
+            out['instances'] = {'limit': _int(cfg.get('limits.instances'), -1), 'usage': len(instances)}
+            for itype, key in (('container', 'limits.containers'), ('virtual-machine', 'limits.virtual-machines')):
+                out[key.split('.', 1)[1]] = {'limit': _int(cfg.get(key), -1),
+                                             'usage': sum(1 for i in instances if i['type'] == itype)}
+            nets = [n for n in self.networks.values() if n['managed'] and n['status'] == 'Created'] \
+                if name == 'default' else []
+            out['networks'] = {'limit': _int(cfg.get('limits.networks'), -1), 'usage': len(nets)}
+            return out
 
     def _cluster(self, call, caller, rest):
         if call.method == 'POST' and len(rest) == 3 and rest[0] == 'members' and rest[2] == 'state':
@@ -1396,8 +1772,10 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             if len(rest) == 2:
                 return _sync(_public(m))
             if rest[2] == 'state' and len(rest) == 3:
-                if m['status'] == 'Offline':
-                    raise _Reply(500, f'Failed to connect to cluster member "{m["server_name"]}"')
+                if self._is_down(m):
+                    # MK Dec 2026 - seen on Incus 7.0.2: a member without heartbeat, Offline or healed
+                    # (Evacuated) while it is still down
+                    raise _Reply(503, f'Cluster member "{m["server_name"]}" is offline')
                 return _sync(self._member_state(m))
         raise _Reply(404, 'not found')
 
@@ -1427,9 +1805,9 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                 return self._create(call, caller, project)
             if call.method != 'GET':
                 raise _Reply(405, 'method not allowed')
-            project = self._project(call, caller)
+            _, seen = self._list_scope(call, caller)
             with self.lock:
-                rows = [i for i in self.instances.values() if i['project'] in self._visible(caller, project)]
+                rows = [i for i in self.instances.values() if i['project'] in seen]
                 rec = _recursion(call)
                 if rec == 0:
                     return _sync([_inst_url(i) for i in rows])
@@ -1473,7 +1851,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
 
     def _on_offline_member(self, inst):
         m = self.members.get(inst['location'])
-        return self.clustered and m is not None and m['status'] == 'Offline'
+        return self.clustered and self._is_down(m)
 
     def _instance(self, call, inst):
         if call.method == 'GET':
@@ -1499,6 +1877,9 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                     problem = self._update_problem(inst, new)
                     if problem:
                         raise _Reply(*problem)
+                    limit = self._limit_problem(inst['project'], 'instance update', update=dict(inst, **new, _of=inst))
+                    if limit:
+                        raise _Reply(500, limit)
                     _defer_root_quota(inst, new, self._root_total(inst))
                     _apply(inst, new)
                 self.lifecycle('instance-updated', _inst_url(inst), inst['project'], inst['name'],
@@ -1506,6 +1887,11 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                 return _sync({})
             if body.get('restore'):
                 return self._restore(call, inst, str(body['restore']))
+            with self.lock:
+                limit = self._limit_problem(inst['project'], 'instance update',
+                                            update=dict(inst, **_replaced(inst, body), _of=inst))
+            if limit:
+                raise _Reply(500, limit)
 
             def put():
                 with self.lock:
@@ -1656,6 +2042,9 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
         target = call.query.get('target') or ''
         if target and not self.clustered:
             raise _Reply(400, 'Target only allowed when clustered')
+        refused = self.target_refusal(caller, project, target)
+        if refused:
+            raise _Reply(*refused)
         if target and target not in self.members:
             raise _Reply(404, f'Cluster member "{target}" not found')
         src = body.get('source') if isinstance(body.get('source'), dict) else {}
@@ -1709,7 +2098,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             m = self.members.get(member) if self.clustered else None
             if m is not None and m['status'] in MAINTENANCE:
                 raise _Reply(403, 'Cluster member is evacuated')
-            if m is not None and m['status'] == 'Offline':
+            if self._is_down(m):
                 raise _Reply(500, f'Failed to connect to cluster member "{member}"')
             if any(v is None for v in (body.get('devices') or {}).values()):
                 raise _Reply(400, 'type <nil> is not supported in *api.DevicesMap')
@@ -1722,6 +2111,10 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                 devices = dict({k: dict(v) for k, v in base['devices'].items()}, **devices)
             elif image is not None:
                 config = dict(self._image_config(image), **config)
+            limit = self._limit_problem(project, new={'name': name, 'project': project, 'type': itype,
+                                                      'config': config, 'devices': devices, 'profiles': profiles})
+            if limit:
+                raise _Reply(500, limit)
             inst = self.add_instance(name, project=project, itype=itype, status='Stopped', location=member,
                                      config=config, devices=devices, profiles=profiles,
                                      description=str(body.get('description') or ''),
@@ -2139,12 +2532,12 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
         if not rest:
             if call.method != 'GET':
                 raise _Reply(405, 'method not allowed')
-            project = self._project(call, caller)
-            # an operation without project (the member state) is in every project's list
-            bare = not caller['restricted'] or 'default' in caller['projects']
+            _, seen = self._list_scope(call, caller)
+            # an operation without project (the member state) is in every project's list; not
+            # for a restricted certificate: "" is none of its projects (operationsGet)
+            bare = not caller['restricted']
             with self.lock:
-                ops = [o for o in self.operations.values() if o.project in self._visible(caller, project)
-                       or (o.project == '' and bare)]
+                ops = [o for o in self.operations.values() if o.project in seen or (o.project == '' and bare)]
                 out = {}
                 for o in ops:
                     out.setdefault(o.status.lower(), []).append(
@@ -2165,7 +2558,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                     if not op.may_cancel:
                         raise _Reply(400, "This operation can't be cancelled")
                 if op.ws is not None:
-                    op.ws.end('cancelled')
+                    op.ws.deleted()
                 else:
                     with self.lock:
                         op.finish('cancelled')
@@ -2199,7 +2592,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             m = self.members.get(target)
             if m is None:
                 raise _Reply(404, 'Cluster member not found')
-            if m['status'] == 'Offline':
+            if self._is_down(m):
                 raise _Reply(500, f'Failed to connect to cluster member "{target}"')
         with self.lock:
             rows = [i for i in self.instances.values()
@@ -2257,9 +2650,15 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
     def _profiles(self, call, caller, rest):
         if call.method != 'GET':
             raise _Reply(405, 'method not allowed')
-        project = self._project(call, caller) or 'default'
+        if not rest:
+            asked, seen = self._list_scope(call, caller, inherit=True)
+            if not seen:
+                return _sync([])
+            project = None if asked is None and caller['restricted'] else (asked or 'default')
+        else:
+            project = self._project(call, caller) or 'default'
         with self.lock:
-            rows = [p for (pr, _), p in self.profiles.items() if pr == project]
+            rows = [p for (pr, _), p in self.profiles.items() if (pr == project if project else pr in seen)]
             if not rest:
                 if _recursion(call) == 0:
                     return _sync([f'/1.0/profiles/{quote(p["name"], safe="")}' for p in rows])
@@ -2361,6 +2760,51 @@ def _expiry(text):
             raise _Reply(400, f'Invalid expiry: {text}')
         total += int(mt.group(1)) * _EXPIRY_UNITS[mt.group(2)]
     return _rfc3339(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total))
+
+
+def _limit_value(key, value, strict=False):
+    """aggregateLimitConfigValueParsers: the number a limit value stands for; ValueError
+    with Incus' text otherwise. strict (the value of an instance): a size that does not
+    parse is a ValueError (units.ParseByteSizeString), not 0. A project's own limits are
+    checked where they are written."""
+    value = str(value)
+    size = _strict_bytes if strict else _bytes
+    if key == 'limits.memory':
+        if value.endswith('%'):
+            raise ValueError("Value can't be a percentage")
+        return size(value)
+    if key == 'limits.cpu':
+        if ',' in value or '-' in value:
+            raise ValueError("CPUs can't be pinned if project limits are used")
+        return int(value)
+    if key == 'limits.processes':
+        return int(value)
+    return size(value)
+
+
+def _strict_bytes(value):
+    if not re.match(r'^\s*\d+(?:\.\d+)?\s*([KMGTP]i?B|B)?\s*$', str(value)):
+        raise ValueError(f'Invalid value: {value}')
+    return _bytes(value)
+
+
+def _value_problem(spec, value):
+    kind, check = spec
+    if kind == 'int':
+        try:
+            int(value, 10)
+        except ValueError:
+            return 'invalid integer'
+    if kind == 'bool' and value.lower() not in BOOLEANS:
+        return 'invalid boolean'
+    return check(value) if check else None
+
+
+def _go_json(doc):
+    # encoding/json of a map[string]string: sorted keys, no spaces, <>& escaped
+    text = json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return text.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026') \
+        .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
 
 
 def _norm_pem(pem):

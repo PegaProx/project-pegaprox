@@ -314,9 +314,10 @@ def test_the_federation_lists_it_with_its_counts(cluster, fake):
 
 
 def test_the_pool_grants_of_the_rbac_cache(cluster, fake, seed):
-    """An Incus cluster has no resource pools of Proxmox VE: the cache of pool memberships
-    builds empty and keeps that, at the warm-up of a start and for every check of a user who
-    holds a pool grant, without an error each time."""
+    """MK Dec 2026 - phase 3b (B2): the pools of an Incus cluster are its projects
+    (tests/test_incus_projects_as_pools.py). The cache of pool memberships builds from the
+    guest list and keeps that, at the warm-up of a start and for every check of a user who
+    holds a pool grant, without an error each time and without asking Incus."""
     from pegaprox.utils import rbac
     _api, _admin_client, mgr, logs = cluster
     vmid = _vmid(mgr, 'default', 'web1')
@@ -324,10 +325,11 @@ def test_the_pool_grants_of_the_rbac_cache(cluster, fake, seed):
     bob = seed.user('bob', role='viewer')
     rbac.invalidate_pool_cache(CID)
     fake.clear_calls()
-    assert rbac.get_pool_membership_cache(CID) == {}
+    assert rbac.get_pool_membership_cache(CID) == {f'{_vmid(mgr, p, n)}:{t}': p for p, n, t in (
+        ('default', 'web1', 'lxc'), ('tenant-a', 'web1', 'lxc'), ('tenant-a', 'vm1', 'qemu'), ('default', 'off1', 'lxc'))}
     entry = rbac._pool_membership_cache[CID]
     assert entry['timestamp'] > 0 and entry['refreshing'] is False
-    assert rbac.get_vm_pool_cached(CID, vmid) is None
+    assert rbac.get_vm_pool_cached(CID, vmid) == 'default'
     for _ in range(3):
         rbac.user_can_access_vm(dict(bob, username='bob'), CID, vmid, 'vm.start')
     assert rbac._pool_membership_cache[CID]['timestamp'] == entry['timestamp'], 'read once, then from the cache'

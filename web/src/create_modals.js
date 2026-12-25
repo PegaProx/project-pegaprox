@@ -5597,7 +5597,7 @@
         const INCUS_CW_FIELD_STEP = { image: 'source', iso: 'source', install: 'source', name: 'resources', placement: 'resources',
                                       cores: 'resources', memory: 'resources', disk_size: 'resources', storage: 'resources',
                                       network: 'resources', cloudinit_user_data: 'options', cloudinit_network_config: 'options',
-                                      start: 'options' };
+                                      start: 'options', project: 'source' };
         const INCUS_CW_POLL_MS = 1500;
         // how often the row of an ended pull is read for its fingerprint
         const INCUS_CW_PULL_READS = 4;
@@ -5819,6 +5819,50 @@
             const online = members.rows.filter(m => m.status === 'online');
             const readNode = f.placement !== 'auto' ? f.placement : ((online[0] || members.rows[0] || {}).node || '');
 
+            // LW Dec 2026 - phase 3b: the project the guest goes to. GET .../incus/projects lists those the caller may
+            // make guests in (core/incus_projects.py create_projects: a caller confined to projects the ones it holds a
+            // grant on), whose images each takes and whether the caller may pull into it, and the server checks the
+            // project of the pull and of the create against the same grants. A picker only where there is more than
+            // one; the local images listed are those the project takes, and the pull and the create go to it. A list
+            // that was not read is said, and then no project is sent and the server takes its default, as before 3b
+            const projectsOn = incusCan(incus, 'projects');
+            const [projects, setProjects] = useState({ state: projectsOn ? 'loading' : 'off', rows: [], why: '', dflt: null });
+            const readProjects = () => {
+                if (!projectsOn) return;
+                setProjects(p => ({ ...p, state: 'loading' }));
+                incusApi(getAuthHeaders, 'GET', `${cbase}/incus/projects`).then(r => {
+                    if (!alive.current) return;
+                    const rows = r.ok && r.data && Array.isArray(r.data.projects) ? incusCwProjects(r.data.projects) : null;
+                    const dflt = r.ok && r.data && typeof r.data.default === 'string' ? r.data.default : null;
+                    setProjects(r.ok && !rows ? { state: 'unread', rows: [], why: t('incusNotRead'), dflt: null }
+                        : { ...incusReadState(r, t, rows || undefined), dflt });
+                });
+            };
+            useEffect(readProjects, [clusterId]);
+            const project = projects.state === 'ok' ? (f.project || '') : '';
+            // an image of one project is none of another's: a local pick goes with the project it was of, and a
+            // catalogue pick where the caller may not pull into the new one. LW Dec 2026 - an ISO volume is a
+            // project's as well (its pool/name is looked up in the project of the create), so it goes too
+            const setProject = (p) => setF(o => {
+                if (o.project === p) return o;
+                const row = projects.rows.find(x => x.name === p);
+                const keep = o.pick && o.pick.src === 'catalog' && (!row || row.pull);
+                return { ...o, project: p, pick: keep ? o.pick : null, src: o.src === 'catalog' && row && !row.pull ? 'local' : o.src };
+            });
+            useEffect(() => {
+                if (projects.state !== 'ok') return;
+                const names = projects.rows.map(p => p.name);
+                // the one the server names, the only one there is, else the caller picks. LW Dec 2026 - with the rules
+                // of a pick above: the catalogue opened while the list was read is no source in a project without a pull
+                if (!names.includes(f.project)) setProject(names.includes(projects.dflt) ? projects.dflt : names.length === 1 ? names[0] : '');
+            }, [projects]);
+            const projectRow = projects.rows.find(p => p.name === project);
+            // the project whose images a guest of the project is made from (default where it has no images of its own)
+            const imageProject = project ? ((projectRow && projectRow.images) || project) : 'default';
+            // a caller confined to projects pulls only into one with images of its own: an image of another lands in
+            // the images of default, which the whole cluster shares
+            const pullHere = !projectRow || projectRow.pull;
+
             // what the member says: the local images, the pools, the networks and (a VM) the ISO volumes
             const [rd, setRd] = useState({});
             const rdTok = useRef(0);
@@ -5843,7 +5887,8 @@
             useEffect(readNodeLists, [readNode, f.kind]);
 
             // the catalogue: the remotes once, the images of one remote for the search typed
-            const catalogOn = incusCan(incus, 'catalog') && holds('vm.create');
+            const catalogAll = incusCan(incus, 'catalog') && holds('vm.create');
+            const catalogOn = catalogAll && pullHere;
             const [remotes, setRemotes] = useState({ state: 'idle', rows: [], why: '' });
             const readRemotes = () => {
                 setRemotes({ state: 'loading', rows: [], why: '' });
@@ -5878,12 +5923,18 @@
             // LW Dec 2026 - what another remote answered is not offered while the one picked now is read
             const catalogShown = catalog.state === 'idle' || catalog.remote === remote ? catalog
                 : { state: 'loading', rows: [], why: '', answer: null, remote };
-            const images = incusLocalImages(rd.images && rd.images.rows, f.kind);
+            // none before a project is picked where the caller has to pick one
+            const images = projects.state === 'ok' && !project ? [] : incusProjectImages(rd.images && rd.images.rows, f.kind, imageProject);
             const storages = ((rd.storages && rd.storages.rows) || []).filter(s => s && typeof s.storage === 'string');
             // a guest of anyone but an administrator joins a managed network only (core/incus_policy.py)
             const networks = ((rd.networks && rd.networks.rows) || []).filter(n => n && typeof (n.name || n.iface) === 'string'
                 && n.managed !== false && (isAdmin || n.user_may_join !== false));
-            const isos = ((rd.isos && rd.isos.rows) || []).filter(s => s && typeof s.volid === 'string');
+            // LW Dec 2026 - the ISO volumes the project of the guest takes: its own where it holds some (a project with
+            // features.storage.volumes), else those of default; none before a project is picked where one has to be
+            const isoRows = ((rd.isos && rd.isos.rows) || []).filter(s => s && typeof s.volid === 'string');
+            const isoOf = (s) => (typeof s.project === 'string' && s.project) || 'default';
+            const isoProject = isoRows.some(s => isoOf(s) === project) ? project : 'default';
+            const isos = projects.state !== 'ok' ? isoRows : !project ? [] : isoRows.filter(s => isoOf(s) === isoProject);
             const srcs = [{ id: 'local', on: true }, { id: 'catalog', on: catalogOn },
                           { id: 'iso', on: f.kind === 'qemu' && incusCan(incus, 'iso') }].filter(s => s.on).map(s => s.id);
 
@@ -5898,7 +5949,15 @@
             const pickIso = (volid) => setMany({ pick: volid ? { src: 'iso', volid, type: 'virtual-machine', label: volid } : null });
 
             const x = { members: members.rows };
-            const errsOf = (step) => incusCwCheck(step, f, x);
+            const errsOf = (step) => {
+                const bad = incusCwCheck(step, f, x);
+                // no create while the projects are being read, nor in none where the list came and is empty
+                if (step === 'source' && projects.state === 'loading') bad.unshift({ field: 'project', key: 'incusCwProjectsLoading' });
+                if (step === 'source' && projects.state === 'ok' && !project) {
+                    bad.unshift({ field: 'project', key: projects.rows.length ? 'incusCwPickProject' : 'incusCwNoProject' });
+                }
+                return bad;
+            };
 
             // the run: the pull first where the image is a remote's, then the create, each a task
             const [run, setRun] = useState(null);
@@ -5917,7 +5976,8 @@
                          create: { state: 'waiting', progress: '', task: '' } });
                 let image = pick.src === 'local' ? pick.fingerprint : '';
                 if (pick.src === 'catalog') {
-                    const r = await incusApi(getAuthHeaders, 'POST', `${cbase}/incus/catalog/pull`, { remote: pick.remote, alias: pick.alias, type: pick.type });
+                    const r = await incusApi(getAuthHeaders, 'POST', `${cbase}/incus/catalog/pull`,
+                        { remote: pick.remote, alias: pick.alias, type: pick.type, ...(project ? { project } : {}) });
                     if (!alive.current) return;
                     // one pull of an alias at a time: the one on its way is followed instead
                     const running = !r.ok && r.code === 'INCUS_PULL_RUNNING' && r.data && typeof r.data.task === 'string';
@@ -5983,6 +6043,7 @@
                 }
                 patchRun('create', { state: 'running' });
                 const body = incusCwBody(f, image);
+                if (project) body.project = project;
                 const c = await incusApi(getAuthHeaders, 'POST', `${cbase}/nodes/${encodeURIComponent(urlNode)}/${f.kind}`, body);
                 if (!alive.current) return;
                 if (!c.ok) {
@@ -6027,7 +6088,80 @@
 
             return { t, f, set, setMany, setKind, setSrc, pickLocal, pickCatalog, pickIso, members, online, readNode, readMembers,
                      rd, readNodeLists, images, storages, networks, isos, srcs, catalogOn, remotes, readRemotes, remote, catalog: catalogShown,
-                     readCatalog, errsOf, run, go, edit, srvErr, setSrvErr, canStart: holds('vm.start'), isAdmin: !!isAdmin };
+                     readCatalog, errsOf, run, go, edit, srvErr, setSrvErr, canStart: holds('vm.start'), isAdmin: !!isAdmin,
+                     projects, readProjects, project, setProject, pullHere, catalogAll };
+        }
+
+        // LW Dec 2026 - phase 3b: the projects of a GET .../incus/projects answer (name; images, the project whose local
+        // images a create there takes; pull, whether this caller may pull into it), sorted, default first
+        function incusCwProjects(rows) {
+            const out = [];
+            (Array.isArray(rows) ? rows : []).forEach(r => {
+                const name = r && typeof r === 'object' && typeof r.name === 'string' ? r.name : '';
+                if (!name || out.some(p => p.name === name)) return;
+                out.push({ name, images: typeof r.images === 'string' && r.images ? r.images : name, pull: r.pull !== false });
+            });
+            return out.sort((a, b) => (a.name === 'default' ? -1 : b.name === 'default' ? 1 : a.name.localeCompare(b.name, undefined, { numeric: true })));
+        }
+
+        // the local images a guest of `project` is made from. incusLocalImages keeps those of default, so the rows of
+        // the project's image store go through it as such
+        function incusProjectImages(rows, kind, project) {
+            const own = (Array.isArray(rows) ? rows : []).filter(r => r && typeof r === 'object'
+                && (typeof r.project === 'string' && r.project ? r.project : 'default') === project);
+            return incusLocalImages(own.map(r => ({ ...r, project: 'default' })), kind);
+        }
+
+        // the project of the guest in the Source step, the same in every layout (kit: Corporate Redesigned)
+        function IncusCwProject({ w, kit = false }) {
+            const { t, projects } = w;
+            if (projects.state === 'off') return null;
+            if (projects.state === 'unread' || projects.state === 'error') {
+                const read = { why: `${t('incusCwProjectsUnread')}: ${projects.why || t('incusNotRead')}` };
+                if (kit) return <CrIncusUnread id="projects" read={read} onRetry={w.readProjects} />;
+                return (
+                    <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-sm text-yellow-400" data-incus-cw-unread="projects">
+                        <span className="font-mono mr-2">-</span>{read.why}
+                        <button type="button" onClick={w.readProjects} className="ml-3 underline" data-incus-cw-retry="projects">{t('retry')}</button>
+                    </div>
+                );
+            }
+            if (projects.state === 'loading') {
+                return <p className={kit ? 'cr-vc-hint' : 'text-sm text-gray-400'} data-incus-cw-loading="projects">{t('loading')}</p>;
+            }
+            if (!projects.rows.length) {
+                return <p className={kit ? 'cr-vc-error' : 'text-sm text-red-400'} role="alert" data-incus-cw-error="project">{t('incusCwNoProject')}</p>;
+            }
+            if (projects.rows.length === 1) {
+                return (
+                    <div>
+                        <p className={kit ? 'cr-vc-hint' : 'text-xs text-gray-400'} data-incus-cw-project-one={w.project}>{incusT(t, 'incusCwInProject', { project: w.project })}</p>
+                        {w.catalogAll && !w.pullHere && <p className={kit ? 'cr-vc-hint' : 'mt-1 text-xs text-gray-400'} data-incus-cw-no-pull={w.project}>{t('incusCwNoPullHere')}</p>}
+                    </div>
+                );
+            }
+            const options = [...(w.project ? [] : [<option key="" value="">{t('incusCwPickProject')}</option>]),
+                             ...projects.rows.map(p => <option key={p.name} value={p.name}>{p.name}</option>)];
+            const noPull = w.catalogAll && !w.pullHere
+                ? <p className={kit ? 'cr-vc-hint' : 'mt-1 text-xs text-gray-400'} data-incus-cw-no-pull={w.project}>{t('incusCwNoPullHere')}</p> : null;
+            if (kit) {
+                return (
+                    <CrVcField label={t('incusProject')} htmlFor="incus-cw-project" hint={t('incusCwProjectHint')}>
+                        <select className="cr-select cr-vc-input" value={w.project} onChange={e => w.setProject(e.target.value)}
+                            data-incus-cw-project="" id="incus-cw-project">{options}</select>
+                        {noPull}
+                    </CrVcField>
+                );
+            }
+            return (
+                <div>
+                    <label className="block text-sm text-gray-300 mb-1" htmlFor="incus-cw-project">{t('incusProject')}</label>
+                    <select value={w.project} onChange={e => w.setProject(e.target.value)} id="incus-cw-project" data-incus-cw-project=""
+                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm">{options}</select>
+                    <p className="mt-1 text-xs text-gray-500">{t('incusCwProjectHint')}</p>
+                    {noPull}
+                </div>
+            );
         }
 
         // the lines of the Confirm step, the same in every layout: [k, label, value]
@@ -6038,6 +6172,8 @@
                 : p.src === 'iso' ? incusT(t, 'incusCwFromIso', { iso: p.volid }) : (p.label || '-');
             return [
                 ['type', t('type'), t(f.kind === 'qemu' ? 'incusTypeVm' : 'incusTypeContainer')],
+                // LW Dec 2026 - phase 3b: the project, where the list was read
+                ...(w.project ? [['project', t('incusProject'), w.project]] : []),
                 ['image', t('incusCwImage'), image],
                 ['name', t('name'), String(f.name || '').trim() || '-'],
                 ['placement', t('incusCwPlacement'), f.placement === 'auto' ? t('incusCwPlacementAuto') : f.placement],
@@ -6054,7 +6190,7 @@
         // what the Confirm step says, as values (its data-value): the image as remote:alias, iso:volume or the fingerprint
         function incusCwFacts(f) {
             const p = f.pick || {};
-            return { type: f.kind, image: p.src === 'catalog' ? `${p.remote}:${p.alias}` : p.src === 'iso' ? `iso:${p.volid}` : (p.fingerprint || ''),
+            return { type: f.kind, project: f.project || '', image: p.src === 'catalog' ? `${p.remote}:${p.alias}` : p.src === 'iso' ? `iso:${p.volid}` : (p.fingerprint || ''),
                      name: String(f.name || '').trim(), placement: f.placement, cores: f.cores, memory: f.memory, disk: f.disk,
                      storage: f.storage, network: f.network, cloudinit: f.userData.trim() || f.netConfig.trim() ? '1' : '0', start: f.start ? '1' : '0' };
         }
@@ -6127,6 +6263,7 @@
                 const ans = cat.answer || {};
                 return (
                     <div className="space-y-4">
+                        <IncusCwProject w={w} />
                         <div className="flex gap-2" role="radiogroup" aria-label={t('type')}>
                             {['lxc', 'qemu'].map(k => (
                                 <button key={k} type="button" role="radio" aria-checked={f.kind === k} data-incus-cw-kind={k} onClick={() => w.setKind(k)}
@@ -6225,6 +6362,7 @@
                         })()}
                         <Err field="image" />
                         <Err field="iso" />
+                        {w.projects.rows.length > 0 && <Err field="project" />}
                     </div>
                 );
             };

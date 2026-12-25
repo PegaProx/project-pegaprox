@@ -2479,10 +2479,11 @@
                             )}
                             {/* NS May 2026 — VNC↔Term toggle moved inside Console modal. */}
                             {/* MK Aug 2026 — SPICE (virt-viewer .vv) sits next to the web console; QEMU only */}
-                            {consoles && isQemu && !incus && onOpenSpice && (
+                            {/* LW Dec 2026 - Incus phase 3b: an Incus VM where the gate serves SPICE opens its graphical console in the page */}
+                            {consoles && isQemu && offers('spice') && (!incus || vm.status === 'running') && onOpenSpice && (
                                 <button
                                     onClick={() => onOpenSpice(vm)}
-                                    title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}
+                                    title={incus ? t('incusSpiceTitle') : (t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)')}
                                     className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all"
                                 >
                                     <Icons.ExternalLink />
@@ -3240,8 +3241,9 @@
                         </button>
                     )}
                     {!consoles && isRunning && offers('console') && <HaOnActiveLink vm={vm} clusterId={clusterId} button iconClass="w-3 h-3" />}
-                    {consoles && isQemu && isRunning && !incus && onOpenSpice && (
-                        <button onClick={() => onOpenSpice(vm)} title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}>
+                    {/* LW Dec 2026 - Incus phase 3b: the graphical console of an Incus VM, in the page */}
+                    {consoles && isQemu && isRunning && offers('spice') && onOpenSpice && (
+                        <button onClick={() => onOpenSpice(vm)} title={incus ? t('incusSpiceTitle') : (t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)')}>
                             <Icons.ExternalLink className="w-3 h-3" /> {t('spiceConsole') || 'SPICE'}
                         </button>
                     )}
@@ -3509,8 +3511,9 @@
                                             className="w-full mt-1.5 py-1.5 text-[12px] font-medium uppercase tracking-wider flex items-center justify-center gap-1.5"
                                             style={{background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)', color: 'var(--corp-accent)'}} />
                                     )}
-                                    {consoles && isRunning && isQemu && onOpenSpice && (
-                                        <button onClick={() => onOpenSpice(vm)} title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'} className="w-full mt-1.5 py-1.5 text-[12px] font-medium uppercase tracking-wider flex items-center justify-center gap-1.5" style={{background: 'var(--corp-surface-1)', border: '1px solid var(--corp-border-medium)', color: 'var(--corp-text-secondary)'}}>
+                                    {/* LW Dec 2026 - Incus phase 3b: offered as the gate serves it, an Incus VM's opens in the page */}
+                                    {consoles && isRunning && isQemu && offers('spice') && onOpenSpice && (
+                                        <button onClick={() => onOpenSpice(vm)} title={incus ? t('incusSpiceTitle') : (t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)')} className="w-full mt-1.5 py-1.5 text-[12px] font-medium uppercase tracking-wider flex items-center justify-center gap-1.5" style={{background: 'var(--corp-surface-1)', border: '1px solid var(--corp-border-medium)', color: 'var(--corp-text-secondary)'}}>
                                             <Icons.ExternalLink className="w-3.5 h-3.5" />
                                             {t('spiceConsole') || 'SPICE'}
                                         </button>

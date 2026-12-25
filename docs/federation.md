@@ -367,7 +367,8 @@ site's own console server with it, over TLS checked against the site's pins, and
 bytes on. The leading site checks the token, the cluster and the guest or node as for its own
 users. Its consoles are reached at the same address as the rest of it, so nothing beyond that
 address has to be reachable between the sites. SPICE gives you the `.vv` file of that site, which
-works where your network reaches that site's Proxmox VE.
+works where your network reaches that site's Proxmox VE. The graphical console of an Incus VM
+opens only at the site that holds its cluster.
 
 **When a site gives you nothing,** its section says why: it does not answer (a reverse proxy
 in front of it that answers 502, 503 or 504 counts as no answer), the federation

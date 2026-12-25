@@ -179,6 +179,20 @@ class IncusNodesMixin:
         return [m for m in self._cache.get('members') or () if m['status'] != 'Offline']
 
     def _refresh_member_state(self, client):
+        # MK Dec 2026 - a member the list shows Offline is not asked, and what was kept of it does
+        # not stand for it: once Incus heals it, the list says Evacuated while it is still down,
+        # and a state from before it went down read it as online for up to STATE_MAX_AGE (seen on
+        # Incus 7.0.2)
+        down = [m['name'] for m in self._cache.get('members') or () if m['status'] == 'Offline']
+        if down:
+            with self._cache_lock:
+                states = dict(self._cache.get('member_state') or {})
+                errors = dict(self._cache.get('member_errors') or {})
+                for name in down:
+                    states.pop(name, None)
+                    errors[name] = 'the member is offline'
+                self._cache['member_state'] = states
+                self._cache['member_errors'] = errors
         members = self._reachable_members()
         if not members:
             return
@@ -196,6 +210,9 @@ class IncusNodesMixin:
                 raise res
             if isinstance(res, Exception) or res is None:
                 errors[m['name']] = res.message if isinstance(res, IncusError) else 'no answer'
+                # Incus itself says the member is down (503 "... is offline"): nothing kept of it stands
+                if isinstance(res, IncusError) and res.status == 503 and 'is offline' in (res.message or ''):
+                    states.pop(m['name'], None)
                 continue
             res['at'] = now
             states[m['name']] = res

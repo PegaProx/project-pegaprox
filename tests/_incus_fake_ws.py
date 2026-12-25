@@ -22,7 +22,8 @@ Checked against lxc/incus main, stable-7.0 and stable-6.0 and probed on the lab 
     leak_op_secrets=True puts them back everywhere, as a server that leaks them would
   * every required fd connects within ws_connect_timeout (10 s in Incus), else the
     operation fails "Timed out waiting for websockets to connect"
-  * console: fds 0 and control, 0 is required; a second socket for 0 replaces the first
+  * console (type console): fds 0 and control, 0 is required; a second socket for 0 replaces the
+    first. The vga console is below (phase 3b)
   * exec interactive: fds 0 and control, both required; not interactive: 0, 1, 2 and control,
     control not required; a second socket for a connected fd is refused after the 101
   * exec and console data are binary messages, control messages JSON text ({"command":
@@ -41,6 +42,33 @@ Knobs: ws_connect_timeout, ws_ping_interval, leak_op_secrets, exec_env_in_metada
 7.0.2 puts the exec environment into the operation, newer ones do not), exec_handler,
 events_pause()/events_resume(), events_drop(), events_burst(n), events_garbage(), emit().
 Records: issued_secrets (every websocket and token secret handed out), event_log, sessions.
+
+Phase 3b, the vga console (MK Dec 2026, instance_console.go connectVGA/doVGA of v7.0.2 and the
+S0 spike on the lab, Incus 7.0.2, 24.12.2026), a VgaSession:
+  * fds 0 and control. Every websocket to fd 0 is a SPICE channel of its own (a new
+    connection to the SPICE socket of QEMU), before control or after it; closing one leaves
+    the others and the operation alone. Only control is waited for: 10 s, then the operation
+    fails "Timed out waiting for control websocket to connect". Closing control (or DELETE
+    of the operation: it ends as Success, lab) ends the operation and drops every channel
+    without a close frame (gorilla's Close); fd 0 then answers 500 "Only running operations
+    can be connected". No ping from Incus, no idle limit. instance-console {type: vga} once
+    control is in
+  * the console lock is shared with the text console (the 500 of _console_post); force
+    cancels the holder: Cancelled, its sockets dropped
+  * a channel speaks the SPICE link as QEMU (disable-ticketing=on): the client's
+    SpiceLinkHeader ("REDQ", 2.2) and SpiceLinkMess, the SpiceLinkReply (186 bytes: error, a
+    1024-bit RSA public key, common caps auth selection, auth spice and mini header), the
+    132-byte ticket (any), the link result 0; then mini-header messages. The main channel
+    gets SPICE_MSG_MAIN_INIT and answers ATTACH_CHANNELS with the 9 channels the lab's vm1
+    lists (SPICE_CHANNELS), so spice-html5 links 10 in all. Frames to the client are 32 KiB
+    at most. A wrong magic gets the link error INVALID_MAGIC, a channel with a connection id
+    no main channel of the session gave BAD_CONNECTION_ID (fake), then the socket goes
+Knobs: spice_supported (False: every fd 0 socket is upgraded and dropped at once, the text
+"SPICE is not supported by the host" goes to vga_refusals, as Incus logs it), spice_handler
+(channel, msg_type, payload) -> bytes to send or None, for a message after the link;
+vga_raw(channel, payload) -> bytes or None takes every fd 0 message instead of the SPICE
+model (a plain relay test). Records: VgaSession.channels (VgaChannel: type, id, link_error,
+linked, up, down, frames_in, frames_out, messages, closed_by), vga_refusals.
 """
 import base64
 import datetime
@@ -63,6 +91,24 @@ EVENT_TYPES = ('logging', 'operation', 'lifecycle', 'network-acl')
 PRIVILEGED_EVENT_TYPES = ('logging', 'network-acl')
 CONNECT_SECRET_KEYS = ('control', 'fs', 'criu', 'fds')
 EVENT_BACKLOG = 1000
+
+# SPICE (spice-protocol enums.h, spice-html5 enums.js; what QEMU answered in the S0 spike)
+SPICE_MAGIC = b'REDQ'
+SPICE_LINK_HEADER = struct.Struct('<4sIII')           # magic, major, minor, size
+SPICE_LINK_MESS = struct.Struct('<IBBIII')            # connection_id, type, id, common caps, channel caps, offset
+SPICE_MINI_HEADER = struct.Struct('<HI')              # type, size
+SPICE_PUBKEY_BYTES = 162
+SPICE_TICKET_BYTES = 132                              # auth mechanism u32 + 128 bytes RSA
+SPICE_LINK_ERR_OK, SPICE_LINK_ERR_INVALID_MAGIC, SPICE_LINK_ERR_VERSION_MISMATCH = 0, 2, 4
+SPICE_LINK_ERR_BAD_CONNECTION_ID = 8
+SPICE_COMMON_CAPS = (1 << 0) | (1 << 1) | (1 << 3)    # auth selection, auth spice, mini header
+SPICE_MSG_MAIN_INIT, SPICE_MSG_MAIN_CHANNELS_LIST, SPICE_MSGC_MAIN_ATTACH_CHANNELS = 103, 104, 104
+SPICE_CHANNEL_NAMES = {1: 'main', 2: 'display', 3: 'inputs', 4: 'cursor', 5: 'playback', 6: 'record',
+                       9: 'usbredir', 10: 'port', 11: 'webdav'}
+# what QEMU listed to the main channel of the lab's vm1, in that order (S0): with main, 10
+SPICE_CHANNELS = ((2, 0), (4, 0), (6, 0), (5, 0), (9, 2), (9, 1), (9, 0), (11, 0), (3, 0))
+VGA_FRAME_MAX = 32 << 10
+_SPICE_KEY = []
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +563,240 @@ class OpSession:
         for c in conns:
             c.close()
 
+    def deleted(self):
+        """DELETE of the operation."""
+        self.end('cancelled')
+
+
+def _spice_pubkey():
+    # one RSA key per process: QEMU sends its public key in every link reply
+    if not _SPICE_KEY:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        key = rsa.generate_private_key(65537, 1024)
+        _SPICE_KEY.append(key.public_key().public_bytes(serialization.Encoding.DER,
+                                                        serialization.PublicFormat.SubjectPublicKeyInfo))
+    return _SPICE_KEY[0]
+
+
+def spice_link(channel_type, channel_id=0, connection_id=0):
+    """The bytes a SPICE client sends first: SpiceLinkHeader and SpiceLinkMess with the common
+    caps of spice-html5 (auth selection, mini header) and no channel caps."""
+    caps = struct.pack('<I', (1 << 0) | (1 << 3))
+    mess = SPICE_LINK_MESS.pack(connection_id, channel_type, channel_id, 1, 0, SPICE_LINK_MESS.size) + caps
+    return SPICE_LINK_HEADER.pack(SPICE_MAGIC, 2, 2, len(mess)) + mess
+
+
+def spice_message(msg_type, payload=b''):
+    """One message after the link, with the mini header."""
+    return SPICE_MINI_HEADER.pack(msg_type, len(payload)) + bytes(payload)
+
+
+class VgaChannel:
+    """One websocket to fd 0 of a vga console: one SPICE channel (see the module docstring)."""
+
+    def __init__(self, session, conn, index):
+        self.session = session
+        self.conn = conn
+        self.index = index
+        self.type = None
+        self.id = None
+        self.connection_id = None
+        self.session_id = None            # what MAIN_INIT gave, on the main channel
+        self.link_error = None
+        self.linked = False               # the link result 0 went out
+        self.state = 'header'
+        self.up = 0                       # bytes from the client
+        self.down = 0                     # bytes to the client
+        self.frames_in = []
+        self.frames_out = []
+        self.messages = []                # (type, size) of each message after the link
+        self.closed_by = None             # 'client' or 'incus'
+        self._buf = bytearray()
+        self._need = SPICE_LINK_HEADER.size
+
+    @property
+    def name(self):
+        return SPICE_CHANNEL_NAMES.get(self.type, str(self.type))
+
+    def push(self, data):
+        """Bytes to the client, in frames of VGA_FRAME_MAX at most. False once gone."""
+        data = bytes(data)
+        for i in range(0, len(data), VGA_FRAME_MAX):
+            piece = data[i:i + VGA_FRAME_MAX]
+            if not self.conn.send(piece):
+                return False
+            self.down += len(piece)
+            self.frames_out.append(len(piece))
+        return True
+
+    def send_message(self, msg_type, payload=b''):
+        return self.push(spice_message(msg_type, payload))
+
+    def run(self):
+        while True:
+            msg = self.conn.recv()
+            if msg is None:
+                break
+            payload = msg[1]
+            self.up += len(payload)
+            self.frames_in.append(len(payload))
+            raw = self.session.fake.vga_raw
+            if callable(raw):
+                out = raw(self, payload)
+                if out:
+                    self.push(out)
+                continue
+            if not self._feed(payload):
+                self.closed_by = 'incus'
+                self.conn.drop()
+                break
+        if self.closed_by is None:
+            self.closed_by = 'incus' if self.session.ended else 'client'
+        if self.type == 1 and self.closed_by == 'client' and self.session_id is not None:
+            # spice-server drops the client with its main channel: every channel of that session
+            for c in self.session.channels:
+                if c is not self and c.connection_id == self.session_id and c.closed_by is None:
+                    c.closed_by = 'incus'
+                    c.conn.drop()
+
+    def _feed(self, data):
+        """Parse what came; False when the channel goes (a link error)."""
+        self._buf.extend(data)
+        while len(self._buf) >= self._need:
+            chunk = bytes(self._buf[:self._need])
+            del self._buf[:self._need]
+            if not self._step(chunk):
+                return False
+        return True
+
+    def _link_reply(self, error):
+        caps = struct.pack('<II', SPICE_COMMON_CAPS, 0)
+        body = struct.pack('<I', error) + _spice_pubkey() + struct.pack('<III', 1, 1, 4 + SPICE_PUBKEY_BYTES + 12) + caps
+        self.push(SPICE_LINK_HEADER.pack(SPICE_MAGIC, 2, 2, len(body)) + body)
+
+    def _step(self, chunk):
+        if self.state == 'header':
+            magic, major, _minor, size = SPICE_LINK_HEADER.unpack(chunk)
+            if magic != SPICE_MAGIC or major != 2:
+                self.link_error = SPICE_LINK_ERR_INVALID_MAGIC if magic != SPICE_MAGIC else SPICE_LINK_ERR_VERSION_MISMATCH
+                self._link_reply(self.link_error)
+                return False
+            self.state, self._need = 'link', max(SPICE_LINK_MESS.size, size)
+            return True
+        if self.state == 'link':
+            self.connection_id, self.type, self.id = SPICE_LINK_MESS.unpack(chunk[:SPICE_LINK_MESS.size])[:3]
+            self.link_error = SPICE_LINK_ERR_OK
+            self._link_reply(SPICE_LINK_ERR_OK)
+            self.state, self._need = 'ticket', SPICE_TICKET_BYTES
+            return True
+        if self.state == 'ticket':
+            # disable-ticketing=on: any ticket goes; another channel needs a live main one (fake)
+            known = {c.session_id for c in self.session.channels if c.session_id is not None and c.closed_by is None}
+            if self.type != 1 and self.connection_id not in known:
+                self.link_error = SPICE_LINK_ERR_BAD_CONNECTION_ID
+                self.push(struct.pack('<I', SPICE_LINK_ERR_BAD_CONNECTION_ID))
+                return False
+            self.push(struct.pack('<I', SPICE_LINK_ERR_OK))
+            self.linked = True
+            self.state, self._need = 'head', SPICE_MINI_HEADER.size
+            if self.type == 1:
+                self.session_id = _secrets.randbits(31) + 1
+                # session_id, display channels hint, mouse modes (server|client), current (server),
+                # agent connected, agent tokens, multi media time, ram hint
+                self.send_message(SPICE_MSG_MAIN_INIT, struct.pack('<8I', self.session_id, 1, 3, 1, 0, 0, 0, 0))
+            return True
+        if self.state == 'head':
+            self._type, size = SPICE_MINI_HEADER.unpack(chunk)
+            if size:
+                self.state, self._need = 'body', size
+                return True
+            chunk = b''
+        self.state, self._need = 'head', SPICE_MINI_HEADER.size
+        msg_type = self._type
+        self.messages.append((msg_type, len(chunk)))
+        handler = self.session.fake.spice_handler
+        out = handler(self, msg_type, chunk) if callable(handler) else None
+        if out:
+            self.push(out)
+        elif self.type == 1 and msg_type == SPICE_MSGC_MAIN_ATTACH_CHANNELS:
+            listed = struct.pack('<I', len(SPICE_CHANNELS)) + b''.join(struct.pack('<BB', t, i) for t, i in SPICE_CHANNELS)
+            self.send_message(SPICE_MSG_MAIN_CHANNELS_LIST, listed)
+        return True
+
+
+class VgaSession(OpSession):
+    """The vga console of a VM (see the module docstring): fd 0 takes any number of sockets,
+    each its own SPICE channel; control alone is waited for and ends them all."""
+
+    def __init__(self, fake, op, inst):
+        super().__init__(fake, op, 'console', inst, fds=('0', 'control'), required=('control',))
+        self.channels = []
+        self.controls = []
+
+    def _connect_timeout(self):
+        with self.lock:
+            if self.started or self.ended:
+                return
+        self.end('failure', 'Timed out waiting for control websocket to connect')
+
+    def attach(self, fd, conn):
+        first = False
+        with self.lock:
+            if self.ended:
+                return False
+            if fd == 'control':
+                self.controls.append(conn)
+                if self.conns['control'] is None:
+                    self.conns['control'] = conn
+                    self.started = first = True
+            else:
+                self.channels.append(VgaChannel(self, conn, len(self.channels)))
+        if first:
+            self.fake.lifecycle('instance-console', _inst_url(self.inst), self.inst['project'], self.inst['name'],
+                                context={'type': 'vga'}, caller_fp=conn.peer_fp, location=self.inst['location'])
+        return True
+
+    def serve(self, fd, conn):
+        if fd == 'control':
+            while conn.recv() is not None:
+                pass        # control carries nothing
+            if conn is self.conns.get('control'):
+                self.end('success')
+            return
+        with self.lock:
+            ch = next(c for c in self.channels if c.conn is conn)
+        if not self.fake.spice_supported:
+            self.fake.vga_refusals.append('SPICE is not supported by the host')
+            ch.closed_by = 'incus'
+            conn.drop()
+            return
+        ch.run()
+
+    def end(self, outcome, err='', metadata=None):
+        with self.lock:
+            if self.ended:
+                return
+            self.ended = True
+            conns = list(self.controls) + [c.conn for c in self.channels]
+            for c in self.channels:
+                if c.closed_by is None:
+                    c.closed_by = 'incus'
+        self.timer.cancel()
+        with self.fake.lock:
+            self.op.finish(outcome, err)
+        for c in conns:
+            c.drop()
+
+    def deleted(self):
+        # lab (S0): a DELETE ends doVGA as control closing does, the operation is a Success
+        self.end('success')
+
+    def linked(self):
+        """The channels that finished their link, in the order they came."""
+        with self.lock:
+            return [c for c in self.channels if c.linked]
+
 
 # ---------------------------------------------------------------------------
 # event listeners
@@ -580,10 +860,14 @@ class WsMixin:
     ws_ping_interval = 10.0
     leak_op_secrets = False
     exec_env_in_metadata = True
+    spice_supported = True
+    spice_handler = None
+    vga_raw = None
 
     def _ws_init(self):
         self.issued_secrets = []
         self.sessions = []
+        self.vga_refusals = []
         self.listeners = []
         self.event_log = deque(maxlen=5000)
         self._events_paused = False
@@ -760,13 +1044,12 @@ class WsMixin:
             raise _Reply(500, 'This console is already connected. Force is required to take it over.')
         for o in running:
             o.ws.end('cancelled')
-        if ctype == 'vga':
-            fds, required = ('0', 'control'), ('control',)
-        else:
-            fds, required = ('0', 'control'), ('0',)
         op = self._ws_op(inst, 'Showing console', call)
-        op.ws = OpSession(self, op, 'console', inst, width=body.get('width'), height=body.get('height'),
-                          fds=fds, required=required)
+        if ctype == 'vga':
+            op.ws = VgaSession(self, op, inst)
+        else:
+            op.ws = OpSession(self, op, 'console', inst, width=body.get('width'), height=body.get('height'),
+                              fds=('0', 'control'), required=('0',))
         op.metadata = {'fds': op.ws.fds_metadata()}
         self.sessions.append(op.ws)
         self._op_event(op, ('Pending', 105))

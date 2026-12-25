@@ -607,6 +607,8 @@ LOCAL_ANSWER = {
     '/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/termproxy': 404,
     '/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/vnc-poll': 404,
     '/api/vmware/<vmware_id>/vms/<vm_id>/console': 404,
+    # MK Dec 2026 - Incus phase 3b, the SPICE session of a VM
+    '/api/clusters/<cluster_id>/incus/vms/<int:vmid>/spice-session': 404,
 }
 
 

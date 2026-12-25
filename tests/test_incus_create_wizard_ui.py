@@ -287,7 +287,10 @@ def _run(page, app):
 
 def _clean(app):
     assert not app.server.ungated, '\n'.join(sorted({str(x) for x in app.server.ungated}))
-    assert not [(m, p) for m, p in app.server.refused if p[len('/api/clusters/i1/'):] not in DASHBOARD_READS], app.server.refused
+    # LW Dec 2026 - phase 3b: the projects of a create (GET .../incus/projects) are not answered here, so the wizard
+    # sends none, as before; test_incus_create_project_ui.py answers them
+    assert not [(m, p) for m, p in app.server.refused if p[len('/api/clusters/i1/'):] not in DASHBOARD_READS | {'incus/projects'}], \
+        app.server.refused
     assert not app.errors, app.errors
 
 
@@ -729,7 +732,8 @@ def test_runtime_an_empty_list_says_none_counterproof(open_app):
     app = open_app(layout='modern', images=[])
     page = _open_wizard(app, 'modern')
     _q(page, '[data-incus-cw-empty="images"]').wait_for(timeout=8000)
-    assert _all(page, '[data-incus-cw-unread]').count() == 0
+    # LW Dec 2026 - phase 3b: the projects, which this fake does not answer, are said as not read (see _clean)
+    assert _all(page, '[data-incus-cw-unread]:not([data-incus-cw-unread="projects"])').count() == 0
     _clean(app)
 
 

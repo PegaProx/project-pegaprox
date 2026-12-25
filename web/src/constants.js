@@ -78,6 +78,20 @@
             nodeShell: ['__flask_sock.node_shell_websocket_proxy', 'nodes.get_node_ip_api'],
             // the journal of a member over SSH
             syslog: ['nodes.get_node_syslog_api'],
+            // LW Dec 2026 - phase 3b: the projects of the cluster as its pools, the grants on them, the limits Incus
+            // keeps per project (read only) and those a create may go to. A project is neither made nor removed here
+            projects: ['users.get_cluster_pools', 'users.get_pool_details', 'users.get_pool_permissions_api',
+                       'users.add_pool_permission_api', 'users.delete_pool_permission_api',
+                       'users.get_all_pool_permissions_api', 'users.refresh_pool_cache_api',
+                       'incus_projects.get_project_limits', 'incus_projects.get_create_projects'],
+            // the healing Incus does itself when a member is gone, and the threshold an administrator sets
+            healing: ['clusters.get_ha_status', 'clusters.get_ha_status_detailed', 'incus_cluster.set_healing'],
+            // the balancer of PegaProx: running VMs that move live, never a container; dry run until it is switched off
+            balancer: ['clusters.trigger_balance_now', 'clusters.get_excluded_nodes', 'clusters.set_excluded_nodes',
+                       'clusters.add_excluded_node', 'clusters.remove_excluded_node', 'clusters.get_excluded_vms',
+                       'clusters.add_excluded_vm', 'clusters.remove_excluded_vm'],
+            // the graphical console of a VM: SPICE, one socket a channel through the relay of the server
+            spice: ['incus_spice.open_session', '__flask_sock.incus_spice_channel'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served
@@ -85,7 +99,8 @@
         // and the kinds that do more with a guest or a node than read it and switch it on and off:
         // console, settings, migrate, clone, delete, snapshots, tags, maintenance, updates, reboot.
         // An Incus cluster is none of them: what it has of these is asked one by one with incusCan()
-        // (since phase 3a its moves, maintenance, updates, backups, member shell and journal too)
+        // (since phase 3a its moves, maintenance, updates, backups, member shell and journal too, since 3b its
+        // projects, its healing, the balancer and the graphical console)
         const clusterHasTools = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
 
         // LW Nov 2026 (#1228) - a drag that starts in a dialog (selecting what was typed in a

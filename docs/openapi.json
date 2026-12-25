@@ -869,7 +869,7 @@
           }
         },
         "summary": "Pull an image of a configured remote into the cluster",
-        "description": "Body: remote (a configured remote name), alias (as the catalogue lists it), type\n(container or virtual-machine), target (optional, the member that pulls it, one that\nreaches the internet). The Incus server pulls it; the answer carries the operation as\ntask and the member as node. One pull per alias at a time: 409 INCUS_PULL_RUNNING names\nthe task in flight. Not for a caller confined to part of the cluster.",
+        "description": "Body: remote (a configured remote name), alias (as the catalogue lists it), type\n(container or virtual-machine), target (optional, the member that pulls it, one that\nreaches the internet), project (optional, the one the create of the guest takes; the\ndefault project of a create without it). The Incus server pulls it; the answer carries\nthe operation as task and the member as node. One pull per alias and project at a time:\n409 INCUS_PULL_RUNNING names the task in flight. A project the create could not use is\nrefused before anything is pulled. A caller confined to part of the cluster pulls only\ninto a project it holds a grant on with vm.create or pool.admin and that has images of\nits own (403 INCUS_PROJECT_NOT_GRANTED, INCUS_PROJECT_SHARED_IMAGES).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -924,7 +924,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "The image pulls of the cluster in flight and of the last hour: state, and the fingerprint of the local image once one succeeded",
+        "summary": "The image pulls of the cluster in flight and of the last hour: state, and the fingerprint of the local image once one succeeded; a caller confined to part of the cluster gets those into the projects it may pull into",
         "parameters": [
           {
             "name": "cluster_id",
@@ -1211,6 +1211,271 @@
         ],
         "x-pegaprox-roles": [
           "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/projects": {
+      "get": {
+        "operationId": "incus_projects.get_create_projects_get",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The projects of an Incus cluster the caller may make guests in",
+        "description": "Answers projects, a list of {name, images, pull}: images is the project whose local\nimages a create there takes (default for a project without images of its own), pull\nwhether the caller may pull a catalogue image into it. default is the project a create\nor a pull takes when the body names none, null when the caller has to name one. A caller\nconfined to part of the cluster gets the projects it holds a grant on with vm.create or\npool.admin (403 INCUS_CONFINED without one) and pulls only into a project with images of\nits own. 503 while the projects were not read.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/projects/{project}/limits": {
+      "get": {
+        "operationId": "incus_projects.get_project_limits_get",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The limits of an Incus project and what its guests use of them, read only",
+        "description": "Answers project, limits ({resource: number, null for no limit}) and usage ({resource:\nnumber}), as Incus counts them: cpu, memory and disk in bytes, processes, instances,\ncontainers, virtual-machines, networks and disk.<pool>. A caller confined to part of the\ncluster reads the projects it holds a grant on only (403 otherwise). 404 for a project\nthe cluster has not, 403 for one its certificate may not read, 502 when Incus did not\nanswer. Editing a limit is not in this release.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/healing": {
+      "put": {
+        "operationId": "incus_cluster.set_healing_put",
+        "tags": [
+          "incus_cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Set how long a member of an Incus cluster is down before Incus heals it",
+        "description": "Admin only, with ha.config, and not for a caller confined to some guests. Body:\n{\"healing_threshold\": seconds (0 switches healing off, at most 604800), \"accept_local\":\nfalse}. Incus raises a threshold below cluster.offline_threshold to it, the answer says\nso. Refused with 409 INCUS_NO_REMOTE_POOL when no storage pool is remote (Incus would\nevacuate a member that stays down and bring none of its guests back) unless\naccept_local is true, 409 INCUS_CHANGED when the cluster settings changed twice while\nit was sent, 403 INCUS_RESTRICTED for a certificate restricted to projects, 400\nINCUS_NOT_CLUSTERED on a standalone server.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "ha.config"
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/vms/{vmid}/spice-session": {
+      "post": {
+        "operationId": "incus_spice.open_session_post",
+        "tags": [
+          "incus_spice"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Open the graphical (SPICE) console of an Incus VM: the session its channels connect to",
+        "description": "Body (optional): {\"force\": true} takes over the console another client holds, the\ntext console included; an admin's only (403 INCUS_ADMIN_ONLY). Asked before anything\nis opened: vm.console on the VM (403), a VM that runs (409 INCUS_NOT_RUNNING; 400 for a\ncontainer), room for one SPICE console among the relays of this instance (503\nINCUS_RELAYS_FULL: one takes PEGAPROX_INCUS_SPICE_CHANNELS of\nPEGAPROX_INCUS_RELAYS_MAX), at most 8 sessions waiting or open per account (429). 409\nHA_STANDBY on a standby that serves no users.\n\nThe answer: {\"session\": the session id, \"path\": the socket of its channels\n(/api/clusters/<id>/incus/spice/<session>/ws, subprotocol binary), \"expires_in\": the\nseconds within which the first (main) channel has to connect, \"channels\": how many\nchannels it takes}. The console itself opens on Incus once the main channel connects;\na console another client holds closes that channel with 4409.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vmid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/spice/{sid}/ws": {
+      "get": {
+        "operationId": "__flask_sock.incus_spice_channel_get",
+        "tags": [
+          "__flask_sock"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "One SPICE channel of the console of an Incus VM, relayed to Incus",
+        "description": "The socket of a session open_session made (its \"path\"), subprotocol binary, one per\nchannel: the main one first, then those its server lists. Binary messages only. The\nclose code says why it ended: 1000 ended, 1003 not SPICE, 1008 refused, 1009 a message\nover 1 MiB, 1011 Incus failed, 1013 no room on this instance, 4408 idle, 4409 another\nclient holds the console, 4429 the account holds too many consoles.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "inline",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
         ]
       }
     },
@@ -17312,7 +17577,7 @@
           }
         },
         "summary": "Get list of nodes with status info - LW: alternative endpoint with more details",
-        "description": "Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null\nunknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).",
+        "description": "Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null\nunknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).\nA member of an Incus cluster a tenant sees only because it may create guests there (none\nof its guests runs on it) is node and status alone.",
         "parameters": [
           {
             "name": "cluster_id",

@@ -946,3 +946,18 @@ def test_the_portal_case_at_scale_asks_its_guests_once_per_window(api, seed, mgr
         assert portal.get(f'{BASE}{path}').status_code == 200, path
     assert calls == [], len(calls)
     assert time.monotonic() - t0 < 2
+
+
+def test_a_confined_caller_that_may_create_on_proxmox_ve_gets_the_nodes_of_its_guests_whole(api, who, mgr, seed):
+    """MK Dec 2026 - the members an Incus tenant sees for a create, names and state only, are
+    no arm of a Proxmox VE cluster: a confined caller with vm.create, also in its pool grant,
+    gets the nodes of its guests with every figure, and no other node."""
+    maker = api.as_user(seed.user('pooled', role='user', tenant_id='t_pool', permissions=['vm.create']))
+    seed.db.save_pool_permission(CID, 'pool1', 'user', 'pooled', ['vm.view', 'vm.migrate', 'vm.create'])
+    rbac.invalidate_pool_cache(CID)
+    _pool_member({'100:qemu': 'pool1', '101:qemu': 'pool1'})
+    r = maker.get(f'{BASE}/nodes-status')
+    assert r.status_code == 200, r.get_json()
+    rows = r.get_json()
+    assert {n['node'] for n in rows} == THEIRS
+    assert all({'cpu_percent', 'mem_percent', 'mem_total', 'cpus', 'arch'} <= set(n) for n in rows), rows

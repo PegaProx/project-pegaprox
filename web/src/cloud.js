@@ -719,28 +719,36 @@
         }
 
         // ── instances list (VMs / Containers) ──────────────────────
-        function CloudInstanceList({ rows, kind, clusterId, act, onOpen, onCreate, onBlueprints, t }) {
+        // LW Dec 2026 - phase 3b: incus, the list of an Incus cluster, whose guests are in projects (two may each have
+        // a web1): a Project column and a filter of the projects it lists
+        function CloudInstanceList({ rows, kind, clusterId, act, onOpen, onCreate, onBlueprints, incus = false, t }) {
             const safe = Array.isArray(rows) ? rows : [];
             const [query, setQuery] = React.useState('');
             const [statusFilter, setStatusFilter] = React.useState('all');
+            // LW Dec 2026 - '' is all projects: 'all' is a name Incus takes for a project, an empty name it does not
+            const [projectFilter, setProjectFilter] = React.useState('');
+            const projectOf = (r) => (r && typeof r.project === 'string' && r.project) || 'default';
+            const projects = incus ? Array.from(new Set(safe.map(projectOf))).sort() : [];
             const [checked, setChecked] = React.useState({});
             const [page, setPage] = React.useState(0);
             const [sort, setSort] = React.useState({ key: 'vmid', dir: 'asc' });
 
             // reset transient state when the list identity changes — kind OR cluster.
             // (without clusterId here a same-VMID guest in another cluster would inherit the selection)
-            React.useEffect(() => { setChecked({}); setPage(0); }, [kind, clusterId]);
+            React.useEffect(() => { setChecked({}); setPage(0); setProjectFilter(''); }, [kind, clusterId]);
 
             const title = kind === 'lxc' ? (t('cloud.containers') || 'Containers') : (t('cloud.vms') || 'Virtual Machines');
             const RowIcon = kind === 'lxc' ? (Icons.Box || Icons.Container) : Icons.Server;
 
             const q = query.trim().toLowerCase();
-            let view = safe.filter(r => r && (statusFilter === 'all' || (statusFilter === 'running' ? r.status === 'running' : r.status !== 'running')));
+            let view = safe.filter(r => r && (statusFilter === 'all' || (statusFilter === 'running' ? r.status === 'running' : r.status !== 'running'))
+                && (!incus || projectFilter === '' || projectOf(r) === projectFilter));
             if (q) view = view.filter(r => (r.name || '').toLowerCase().includes(q) || String(r.vmid != null ? r.vmid : '').includes(q) || (r.node || '').toLowerCase().includes(q));
             view = view.slice().sort((a, b) => {
                 const k = sort.key; let av = a[k], bv = b[k];
                 if (k === 'cpu') { av = cloudCpuPct(a); bv = cloudCpuPct(b); }
                 if (k === 'mem') { av = cloudMemPct(a); bv = cloudMemPct(b); }
+                if (k === 'project') { av = projectOf(a); bv = projectOf(b); }
                 if (typeof av === 'string') { av = av.toLowerCase(); bv = (bv || '').toLowerCase(); }
                 if (av == null) av = 0; if (bv == null) bv = 0;
                 const r = av < bv ? -1 : av > bv ? 1 : 0;
@@ -829,6 +837,13 @@
                                                 </button>
                                             ))}
                                         </div>
+                                        {projects.length > 1 && (
+                                            <select className="cloud-input" style={{ width: 'auto' }} value={projectFilter} data-incus-project-filter="" aria-label={t('incusProject')}
+                                                onChange={(e) => { setProjectFilter(e.target.value); setPage(0); }}>
+                                                <option value="">{t('incusAllProjects')}</option>
+                                                {projects.map(p => <option key={p} value={p}>{p}</option>)}
+                                            </select>
+                                        )}
                                     </>
                                 )}
                             </div>
@@ -837,8 +852,14 @@
                             </div>
                         </div>
 
-                        {(q || statusFilter !== 'all') && (
+                        {(q || statusFilter !== 'all' || projectFilter !== '') && (
                             <div className="cloud-filterchips">
+                                {projectFilter !== '' && (
+                                    <span className="cloud-filterchip">
+                                        {t('incusProject')}: {projectFilter}
+                                        <button type="button" onClick={() => { setProjectFilter(''); setPage(0); }} aria-label={t('cloud.removeFilter') || 'Remove filter'}><Icons.X /></button>
+                                    </span>
+                                )}
                                 {statusFilter !== 'all' && (
                                     <span className="cloud-filterchip">
                                         {(t('cloud.colStatus') || 'Status')}: {statusFilter === 'running' ? (t('cloud.running') || 'Running') : (t('cloud.stopped') || 'Stopped')}
@@ -851,7 +872,7 @@
                                         <button type="button" onClick={() => { setQuery(''); setPage(0); }} aria-label={t('cloud.removeFilter') || 'Remove filter'}><Icons.X /></button>
                                     </span>
                                 )}
-                                <button type="button" className="cloud-clearfilters" onClick={() => { setStatusFilter('all'); setQuery(''); setPage(0); }}>{t('cloud.clearFilters') || 'Clear all filters'}</button>
+                                <button type="button" className="cloud-clearfilters" onClick={() => { setStatusFilter('all'); setQuery(''); setProjectFilter(''); setPage(0); }}>{t('cloud.clearFilters') || 'Clear all filters'}</button>
                             </div>
                         )}
 
@@ -874,6 +895,7 @@
                                             <th className="cloud-th-check"><input type="checkbox" checked={pageAllOn} onChange={toggleAllPage} aria-label={t('cloud.selectPage') || 'Select page'} /></th>
                                             <SortTh k="name">{t('cloud.colName') || 'Name'}</SortTh>
                                             <SortTh k="vmid">{t('cloud.colId') || 'ID'}</SortTh>
+                                            {incus && <SortTh k="project">{t('incusProject')}</SortTh>}
                                             <SortTh k="status">{t('cloud.colStatus') || 'Status'}</SortTh>
                                             <SortTh k="node">{t('cloud.colNode') || 'Host'}</SortTh>
                                             <SortTh k="cpu">{t('cloud.colCpu') || 'CPU'}</SortTh>
@@ -899,6 +921,7 @@
                                                         </span>
                                                     </td>
                                                     <td className="cloud-table-mono">{r.vmid != null ? r.vmid : '—'}</td>
+                                                    {incus && <td data-col="project">{projectOf(r)}</td>}
                                                     <td><CloudStatusChip status={r.status} /></td>
                                                     <td>{r.node || '—'}</td>
                                                     <td><CloudMiniMeter pct={cloudCpuPct(r)} color="var(--cloud-accent)" /></td>
@@ -930,7 +953,7 @@
         }
 
         // ── instance detail (full view with tabs) ──────────────────
-        function CloudInstanceDetail({ resource, act, onBack, t }) {
+        function CloudInstanceDetail({ resource, act, onBack, incus = false, t }) {
             const [tab, setTab] = React.useState('info');
             React.useEffect(() => { setTab('info'); }, [resource && resource.vmid, resource && resource._clusterId]);
             if (!resource) return null;
@@ -979,7 +1002,8 @@
                                 <button type="button" className="cloud-btn" onClick={() => act.openConsole(r)}><Icons.Monitor /> {t('console') || 'Console'}</button>
                             )}
                             {act.has('openSpice') && r.status === 'running' && r.type === 'qemu' && (
-                                <button type="button" className="cloud-btn" onClick={() => act.openSpice(r)} title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}><Icons.ExternalLink /> {t('spiceConsole') || 'SPICE'}</button>
+                                <button type="button" className="cloud-btn" onClick={() => act.openSpice(r)}
+                                    title={incus ? t('incusSpiceTitle') : (t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)')}><Icons.ExternalLink /> {t('spiceConsole') || 'SPICE'}</button>
                             )}
                             {act.consoleOnActive && <HaOnActiveLink vm={r} className="cloud-btn" />}
                             <CloudActionMenu items={cloudVmActionItems(r, act, t)} triggerLabel={t('cloud.actions') || 'Actions'} label="Actions" />
@@ -2799,24 +2823,27 @@
             const incusPages = incusHere ? [...(incusCan(selectedCluster, 'storage') ? ['datastores', 'storage'] : []),
                                             ...(incusCan(selectedCluster, 'networks') ? ['networks'] : []),
                                             // LW Dec 2026 - phase 3a (A6): the update manager of its members (#542)
-                                            ...(incusCan(selectedCluster, 'updates') ? ['updates'] : [])] : [];
+                                            ...(incusCan(selectedCluster, 'updates') ? ['updates'] : []),
+                                            // phase 3b: the healing Incus does itself
+                                            ...(incusCan(selectedCluster, 'healing') ? ['ha'] : [])] : [];
             const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)) : null;
             let body;
             if (hiddenPages && hiddenPages.includes(section)) {
                 // picked on another cluster, then this one was selected
                 body = <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
             } else if (detailRes && (section === 'vms' || section === 'containers')) {
-                body = <CloudInstanceDetail resource={stamp(detailRes)} act={act} onBack={() => setDetailRes(null)} t={T} />;
+                // LW Dec 2026 - an Incus VM opens its graphical console in the page, no virt-viewer file (phase 3b)
+                body = <CloudInstanceDetail resource={stamp(detailRes)} act={act} onBack={() => setDetailRes(null)} incus={incusHere} t={T} />;
             } else {
                 switch (section) {
                     case 'overview':
                         body = <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
                         break;
                     case 'vms':
-                        body = <CloudInstanceList rows={vms} kind="qemu" clusterId={cid} act={act} onOpen={openDetail} onCreate={act.createVm} onBlueprints={toBlueprints} t={T} />;
+                        body = <CloudInstanceList rows={vms} kind="qemu" clusterId={cid} act={act} onOpen={openDetail} onCreate={act.createVm} onBlueprints={toBlueprints} incus={incusHere} t={T} />;
                         break;
                     case 'containers':
-                        body = <CloudInstanceList rows={cts} kind="lxc" clusterId={cid} act={act} onOpen={openDetail} onCreate={act.createVm} t={T} />;
+                        body = <CloudInstanceList rows={cts} kind="lxc" clusterId={cid} act={act} onOpen={openDetail} onCreate={act.createVm} incus={incusHere} t={T} />;
                         break;
                     case 'apps':
                         // raw t: every string of the tab is translated, and it fills {placeholders} in
@@ -2839,7 +2866,8 @@
                         body = <CloudNodes metrics={clusterMetrics} act={act} isAdmin={isAdmin} t={T} />;
                         break;
                     case 'ha':
-                        body = <div className="cloud-mounted"><CloudHaNodeNotes clusterId={cid} t={t} authFetch={authFetch} /><ProxmoxHaSection clusterId={cid} /></div>;
+                        body = incusHere ? <div className="cloud-mounted"><IncusHealingCard key={cid} clusterId={cid} /></div>
+                            : <div className="cloud-mounted"><CloudHaNodeNotes clusterId={cid} t={t} authFetch={authFetch} /><ProxmoxHaSection clusterId={cid} /></div>;
                         break;
                     case 'storage':
                         body = incusHere ? <div className="cloud-mounted"><IncusPoolsPanel key={cid} clusterId={cid} addToast={addToast} /></div>

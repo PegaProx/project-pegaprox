@@ -1426,6 +1426,30 @@ def _task_guest(manager, upid):
     return int(_p[6]) if len(_p) > 6 and _p[6].isdigit() else None
 
 
+def _scoped_task_denied(manager, cluster_id, upid, user, receipt=False):
+    """True when a confined caller may not read this task: one of a guest without vm.view on
+    that guest, or one of no guest. MK Dec 2026 - except an Incus create, clone, pull or import
+    of ours that has no vmid yet: the account that started it follows it, as it may cancel it
+    (clusters.py). A tenant making a guest in its granted project lost its own create in the
+    wizard, refused from the first poll on (seen on Incus 7.0.2). receipt (the status route):
+    its starter reads how it ended once it has its vmid too, before the guest is in the pool
+    its grant reaches; the log is the guest's from then on."""
+    from pegaprox.utils.rbac import user_can_access_vm
+    vmid = _task_guest(manager, upid)
+    incus = getattr(manager, 'cluster_type', None) == 'incus'
+    me = request.session.get('user')
+    if vmid is not None:
+        if user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
+            return False
+        starter = manager.new_task_starter(upid) if receipt and incus \
+            and callable(getattr(manager, 'new_task_starter', None)) else None
+        return not (isinstance(starter, str) and starter and starter == me)
+    if not incus or not callable(getattr(manager, 'new_task_owner', None)):
+        return True
+    new, starter = manager.new_task_owner(upid)
+    return not (new and isinstance(starter, str) and starter and starter == me)
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/tasks/<path:upid>/log', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_node_task_log_api(cluster_id, node, upid):
@@ -1448,12 +1472,9 @@ def get_node_task_log_api(cluster_id, node, upid):
     # caller must not read the task log of a VM outside their grant — the DELETE/cancel sibling
     # already gates on exactly this. Non-guest (node-level) logs are not for a scoped caller.
     from pegaprox.utils.auth import build_authz_user as _bau
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     _au = _bau(request.session.get('user', ''), request.session)
-    if caller_is_scoped(_au, cluster_id):
-        _tvmid = _task_guest(manager, upid)
-        if _tvmid is None or not _ucav(_au, cluster_id, _tvmid, 'vm.view'):
-            return jsonify({'error': 'Access denied to this task'}), 403
+    if caller_is_scoped(_au, cluster_id) and _scoped_task_denied(manager, cluster_id, upid, _au):
+        return jsonify({'error': 'Access denied to this task'}), 403
 
     start = request.args.get('start', 0, type=int)
     limit = bounded_limit(request.args.get('limit'), 500, 5000)
@@ -1487,12 +1508,9 @@ def get_node_task_status_api(cluster_id, node, upid):
         return jsonify({'error': 'Invalid node or task id'}), 400
 
     from pegaprox.utils.auth import build_authz_user as _bau
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     _au = _bau(request.session.get('user', ''), request.session)
-    if caller_is_scoped(_au, cluster_id):
-        _tvmid = _task_guest(manager, upid)
-        if _tvmid is None or not _ucav(_au, cluster_id, _tvmid, 'vm.view'):
-            return jsonify({'error': 'Access denied to this task'}), 403
+    if caller_is_scoped(_au, cluster_id) and _scoped_task_denied(manager, cluster_id, upid, _au, receipt=True):
+        return jsonify({'error': 'Access denied to this task'}), 403
 
     read = getattr(manager, 'get_task_status', None)
     status = read(node, upid) if callable(read) else None

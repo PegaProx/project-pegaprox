@@ -85,6 +85,9 @@ def _problems(features, gate, routes):
 
 def test_every_route_a_feature_needs_is_one_the_gate_lets_through(features, routes):
     assert {'create', 'catalog', 'storage', 'pools', 'networks', 'config', 'console'} <= set(features)
+    # LW Dec 2026 - phase 3a and 3b, each with the routes it needs listed in the gate
+    assert {'migrate', 'maintenance', 'updates', 'backups', 'nodeShell', 'syslog'} <= set(features)
+    assert {'projects', 'healing', 'balancer', 'spice'} <= set(features)
     assert not _problems(features, _gate(), routes)
 
 
@@ -97,6 +100,9 @@ def test_a_feature_with_a_route_the_gate_refuses_fails_the_check(features, route
     # and a route of the wizard the gate stops listing
     gate = _gate() - {'incus_catalog.pull_catalog_image'}
     assert ('catalog', 'incus_catalog.pull_catalog_image', 'refused by the gate') in _problems(features, gate, routes)
+    # and one of 3b: the graphical console without its socket
+    gate = _gate() - {'__flask_sock.incus_spice_channel'}
+    assert ('spice', '__flask_sock.incus_spice_channel', 'refused by the gate') in _problems(features, gate, routes)
 
 
 def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
@@ -108,6 +114,7 @@ def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
         for m in re.finditer(r"incusCan\([^,()]+(?:\([^()]*\))?,\s*'([A-Za-z]+)'\)", text):
             asked.setdefault(m.group(1), set()).add(name)
     assert {'create', 'catalog', 'iso', 'storage', 'pools', 'networks'} <= set(asked), asked
+    assert {'projects', 'healing', 'balancer', 'spice'} <= set(asked), asked
     assert not set(asked) - set(features), {k: sorted(v) for k, v in asked.items() if k not in features}
 
 

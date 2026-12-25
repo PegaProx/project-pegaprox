@@ -176,6 +176,41 @@ INCUS_ENDPOINTS = frozenset((
     'vms.delete_vm_backup',
     'incus_backups.export_backup',
     'incus_backups.import_backup',
+
+    # MK Dec 2026 - phase 3b. A project is the pool of a grant (core/incus_projects.py); the
+    # pools are read from the guest cache, and one not read is a 503, never an empty pool.
+    # Making, changing and removing a project (the pool CRUD) is not here
+    'users.get_cluster_pools',
+    'users.get_pool_details',
+    'users.get_pool_permissions_api',
+    'users.add_pool_permission_api',            # the project has to exist (404 INCUS_NO_PROJECT)
+    'users.delete_pool_permission_api',
+    'users.get_all_pool_permissions_api',
+    'users.refresh_pool_cache_api',
+    # the limits Incus keeps per project (read only), and where a create may go
+    'incus_projects.get_project_limits',
+    'incus_projects.get_create_projects',
+    # the healing of Incus: the status read from /1.0 and the volume lists, the threshold an
+    # admin sets (PATCH /1.0 with If-Match). PVE HA (enable, disable, its config) stays out
+    'clusters.get_ha_status',
+    'clusters.get_ha_status_detailed',
+    'nodes.get_pool_ha_api',                    # the same rule as clusters.get_ha_status, shadowed by it
+    'incus_cluster.set_healing',
+    # the balancer: live moves of stateful VMs, dry run until it is switched off; the excluded
+    # members and guests are rows of our own database, the history and the log are too
+    'clusters.trigger_balance_now',
+    'clusters.get_excluded_nodes',
+    'clusters.set_excluded_nodes',
+    'clusters.add_excluded_node',
+    'clusters.remove_excluded_node',
+    'clusters.get_excluded_vms',
+    'clusters.add_excluded_vm',
+    'clusters.remove_excluded_vm',
+    'history.get_balance_history',
+    'clusters.get_migration_log',
+    # the graphical console of a VM: a session id of our own, then one relayed socket a channel
+    'incus_spice.open_session',
+    '__flask_sock.incus_spice_channel',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the
