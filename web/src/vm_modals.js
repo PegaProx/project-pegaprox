@@ -459,7 +459,7 @@
         // a running guest: a paused one is refused with INCUS_RUNNING too, and restart does not lift that
         const INCUS_MIG_SOFT = ['INCUS_NOT_STATEFUL', 'INCUS_RUNNING'];
         const incusMigText = (w) => (typeof w === 'string' ? w : (w && typeof w === 'object' && (w.text || w.message || w.code)) || '');
-        function IncusMigrateModal({ vm, nodes, clusterId, onMigrate, onClose }) {
+        function IncusMigrateModal({ vm, nodes, clusterId, onMigrate, onClose, fallback }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
             const { getAuthHeaders } = useAuth();
@@ -472,18 +472,27 @@
             const [again, setAgain] = useState(0);
             const [busy, setBusy] = useState(false);
             // LW Dec 2026 - nodes null: the guest is of another cluster than the one selected, its members are read
-            // from its own (GET .../nodes-status), as IncusCloneModal does
+            // from its own (GET .../nodes-status, which wants node.view), else the nodes the tree has of it (fallback);
+            // none of both is said, never an empty list without a word
             const [listed, setListed] = useState(Array.isArray(nodes) ? nodes : []);
+            const [membersUnread, setMembersUnread] = useState(false);
             useEffect(() => {
+                setMembersUnread(false);
                 if (Array.isArray(nodes)) { setListed(nodes); return undefined; }
                 let stale = false;
                 setListed([]);
+                const side = Array.isArray(fallback) ? fallback : [];
+                const instead = () => { if (side.length) setListed(side); else setMembersUnread(true); };
                 fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes-status`, { credentials: 'include', headers: getAuthHeaders() })
                     .then(r => (r && r.ok ? r.json() : null))
-                    .then(rows => { if (!stale && Array.isArray(rows)) setListed(rows.map(r => (r && typeof r.node === 'string' ? r.node : '')).filter(Boolean)); })
-                    .catch(() => {});
+                    .then(rows => {
+                        if (stale) return;
+                        if (Array.isArray(rows)) setListed(rows.map(r => (r && typeof r.node === 'string' ? r.node : '')).filter(Boolean));
+                        else instead();
+                    })
+                    .catch(() => { if (!stale) instead(); });
                 return () => { stale = true; };
-            }, [clusterId, Array.isArray(nodes) ? nodes.join('|') : null]);
+            }, [clusterId, Array.isArray(nodes) ? nodes.join('|') : null, Array.isArray(fallback) ? fallback.join('|') : null]);
             const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/migrate-check`;
             useEffect(() => {
                 let stale = false;
@@ -545,6 +554,7 @@
                                     <option value="">{t('selectNode')}</option>
                                     {members.map(n => <option key={n} value={n}>{n}</option>)}
                                 </select>
+                                {membersUnread && <p className="text-xs text-yellow-400 mt-1" data-incus-mig-members-unread="">{t('incusMigMembersUnread')}</p>}
                             </div>
                             {running && isQemu && (
                                 <label className="flex items-start gap-2 text-sm text-gray-300">
@@ -650,7 +660,21 @@
                 load();
                 return () => { gen.current++; seq.current++; clearTimeout(later.current); };
             }, [clusterId, vm.vmid, vm.node, vm.type]);
-            const write = async (what, u, opts, okText) => {
+            // LW Dec 2026 - the task a write answers with, followed until Incus ended it: '' for OK, the failure, or null
+            // for one not seen ending (the list says what is there)
+            const ended = async (upid) => {
+                const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(vm.node)}/tasks/${encodeURIComponent(upid)}/status`;
+                for (let i = 0; i < 120; i++) {
+                    try {
+                        const r = await ask(url);
+                        const s = r.ok ? await r.json().catch(() => null) : null;
+                        if (s && s.status === 'stopped') return s.exitstatus === 'OK' ? '' : String(s.exitstatus || t('taskFailed'));
+                    } catch (e) { /* asked again */ }
+                    await new Promise(res => setTimeout(res, 1500));
+                }
+                return null;
+            };
+            const write = async (what, u, opts, okText, follow = false) => {
                 const mine = gen.current;
                 setBusy(what);
                 try {
@@ -658,7 +682,12 @@
                     const body = await r.json().catch(() => null);
                     if (r.ok) {
                         const said = body && typeof body.message === 'string' && body.message ? ` - ${body.message}` : '';
-                        if (addToast) addToast(`${okText}${said}`);
+                        const failed = follow && body && typeof body.task === 'string' && body.task ? await ended(body.task) : '';
+                        if (failed) {
+                            if (addToast) addToast(`${t('deleteFailed')}: ${failed}`, 'error');
+                        } else if (failed === '' && addToast) {
+                            addToast(`${okText}${said}`);
+                        }
                         if (mine !== gen.current) return false;
                         load();
                         clearTimeout(later.current);
@@ -683,7 +712,7 @@
             };
             const drop = (b) => {
                 if (!window.confirm(t('incusBackupDeleteAsk').replace('{name}', b.name))) return;
-                write(`delete:${b.name}`, `${base}/${encodeURIComponent(b.name)}`, { method: 'DELETE' }, t('incusBackupDeleted'));
+                write(`delete:${b.name}`, `${base}/${encodeURIComponent(b.name)}`, { method: 'DELETE' }, t('incusBackupDeleted'), true);
             };
             // the whole guest: an admin's, and not on a standby that leaves the consoles to the leader
             const mayExport = !!isAdmin && !haConsolesElsewhere;

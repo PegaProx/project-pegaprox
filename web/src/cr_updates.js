@@ -596,6 +596,8 @@
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
+                // LW Dec 2026 - an Incus member is restored: where its guests are now was not read (#542)
+                if (item.kind === 'guests_unknown') return t('rollRunUndoneGuestsUnread').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
                 return t('rollRunUndoneError');
             };
             const active = CR_UPD_ACTIVE.includes(r.status);

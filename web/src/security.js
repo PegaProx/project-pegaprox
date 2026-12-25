@@ -3215,6 +3215,8 @@
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
+                // LW Dec 2026 - an Incus member is restored: where its guests are now was not read (#542)
+                if (item.kind === 'guests_unknown') return t('rollRunUndoneGuestsUnread').replace('{count}', item.count || 0).replace('{node}', item.node || '-');
                 return t('rollRunUndoneError');
             };
             // why a run waits for its quorum, from the votes the server counted
@@ -3291,8 +3293,9 @@
                     try {
                         const data = JSON.parse(cached);
                         // LW Dec 2026 - an Incus cluster shows only a check this account ran, as crUpdBrowserCopy:
-                        // the next account of this browser does not get the hosts and packages of the one before
-                        const mine = !incus || (!!data.user && data.user === (user?.username || ''));
+                        // the next account of this browser does not get the hosts and packages of the one before,
+                        // nor this one once it may no longer read them (node.view, what the check route asks)
+                        const mine = !incus || (!!data.user && data.user === (user?.username || '') && hasPerm('node.view'));
                         // Show cached data immediately
                         if (data.summary && mine) {
                             setUpdateStatus({ summary: data.summary, nodes: data.nodes || {} });

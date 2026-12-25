@@ -14429,6 +14429,8 @@
                 incusSyslogNote: 'Per SSH mit dem für diesen Cluster hinterlegten Schlüssel gelesen, die neueste Zeile zuerst.',
                 incusSyslogReadFailed: 'Das Journal konnte nicht gelesen werden',
                 incusUpdatesNote: 'Die Mitglieder werden per SSH mit apt aktualisiert, mit dem für diesen Cluster hinterlegten Schlüssel.',
+                incusMigMembersUnread: 'Die Mitglieder dieses Clusters konnten nicht gelesen werden: es gibt kein Ziel zur Auswahl.',
+                rollRunUndoneGuestsUnread: '{count} Gast/Gäste wurden von {node} verschoben: wo sie jetzt sind, konnte nicht gelesen werden, prüfen Sie sie, bevor Sie weitermachen',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -29446,6 +29448,8 @@
                 incusSyslogNote: 'Read over SSH with the key stored for this cluster, the newest line first.',
                 incusSyslogReadFailed: 'The journal could not be read',
                 incusUpdatesNote: 'Members are updated over SSH with apt, with the key stored for this cluster.',
+                incusMigMembersUnread: 'The members of this cluster could not be read: there is no target to pick.',
+                rollRunUndoneGuestsUnread: '{count} guest(s) moved off {node}: where they are now could not be read, look at them before you go on',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
@@ -44236,6 +44240,8 @@
                 incusSyslogNote: '通过 SSH 使用为该集群保存的密钥读取,最新的行在最前。',
                 incusSyslogReadFailed: '无法读取日志',
                 incusUpdatesNote: '成员通过 SSH 使用 apt 更新,使用为该集群保存的密钥。',
+                incusMigMembersUnread: '无法读取此集群的成员:没有可选择的目标。',
+                rollRunUndoneGuestsUnread: '从 {node} 迁出的 {count} 个虚拟机:无法读取它们现在的位置,继续之前请检查它们',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "目标为准，{cluster} 上的副本已隔离 ({n}/{total})",
                 srFenceWaiting: "等待 {cluster}：{n} 个待隔离",
@@ -59023,6 +59029,8 @@
                 incusSyslogNote: 'Odczytano przez SSH kluczem zapisanym dla tego klastra, najnowszy wiersz na początku.',
                 incusSyslogReadFailed: 'Nie udało się odczytać dziennika',
                 incusUpdatesNote: 'Członkowie są aktualizowani przez SSH za pomocą apt, kluczem zapisanym dla tego klastra.',
+                incusMigMembersUnread: 'Nie udało się odczytać członków tego klastra: nie ma celu do wyboru.',
+                rollRunUndoneGuestsUnread: '{count} gości przeniesionych z {node}: nie udało się odczytać, gdzie są teraz, sprawdź je przed kontynuacją',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Cel jest wiodący, kopie na {cluster} odcięte ({n}/{total})",
                 srFenceWaiting: "Oczekiwanie na {cluster}: {n} do odcięcia",
@@ -74007,6 +74015,8 @@
                 incusSyslogNote: 'Lu via SSH avec la clé enregistrée pour ce cluster, la ligne la plus récente en premier.',
                 incusSyslogReadFailed: 'Le journal n\'a pas pu être lu',
                 incusUpdatesNote: 'Les membres sont mis à jour via SSH avec apt, avec la clé enregistrée pour ce cluster.',
+                incusMigMembersUnread: 'Les membres de ce cluster n\'ont pas pu être lus : aucune cible à choisir.',
+                rollRunUndoneGuestsUnread: '{count} invité(s) déplacé(s) de {node} : leur emplacement actuel n\'a pas pu être lu, vérifiez-les avant de continuer',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La cible fait foi, copies sur {cluster} isolées ({n}/{total})",
                 srFenceWaiting: "En attente de {cluster} : {n} à isoler",
@@ -89017,6 +89027,8 @@
                 incusSyslogNote: 'Leído por SSH con la clave guardada para este clúster, la línea más reciente primero.',
                 incusSyslogReadFailed: 'No se pudo leer el diario',
                 incusUpdatesNote: 'Los miembros se actualizan por SSH con apt, con la clave guardada para este clúster.',
+                incusMigMembersUnread: 'No se pudieron leer los miembros de este clúster: no hay ningún destino que elegir.',
+                rollRunUndoneGuestsUnread: '{count} invitado(s) movidos fuera de {node}: no se pudo leer dónde están ahora, revíselos antes de continuar',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "El destino manda, copias en {cluster} aisladas ({n}/{total})",
                 srFenceWaiting: "Esperando a {cluster}: {n} por aislar",
@@ -104006,6 +104018,8 @@
                 incusSyslogNote: 'Lido por SSH com a chave guardada para este cluster, a linha mais recente primeiro.',
                 incusSyslogReadFailed: 'Não foi possível ler o diário',
                 incusUpdatesNote: 'Os membros são atualizados por SSH com apt, com a chave guardada para este cluster.',
+                incusMigMembersUnread: 'Não foi possível ler os membros deste cluster: não há destino para escolher.',
+                rollRunUndoneGuestsUnread: '{count} convidado(s) movido(s) de {node}: não foi possível ler onde estão agora, verifique-os antes de continuar',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "O destino vale, cópias em {cluster} isoladas ({n}/{total})",
                 srFenceWaiting: "Aguardando {cluster}: {n} a isolar",
@@ -118981,6 +118995,8 @@
                 incusSyslogNote: '이 클러스터에 저장된 키로 SSH를 통해 읽었으며, 최신 줄이 먼저 표시됩니다.',
                 incusSyslogReadFailed: '저널을 읽을 수 없습니다',
                 incusUpdatesNote: '멤버는 이 클러스터에 저장된 키로 SSH를 통해 apt로 업데이트됩니다.',
+                incusMigMembersUnread: '이 클러스터의 멤버를 읽을 수 없습니다: 선택할 대상이 없습니다.',
+                rollRunUndoneGuestsUnread: '{node}에서 옮겨진 게스트 {count}개: 지금 있는 위치를 읽을 수 없습니다. 계속하기 전에 확인하세요',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "대상 기준, {cluster}의 사본 격리됨 ({n}/{total})",
                 srFenceWaiting: "{cluster} 대기 중: 격리할 사본 {n}개",
@@ -133946,6 +133962,8 @@
                 incusSyslogNote: 'Letto via SSH con la chiave memorizzata per questo cluster, la riga più recente per prima.',
                 incusSyslogReadFailed: 'Impossibile leggere il journal',
                 incusUpdatesNote: 'I membri vengono aggiornati via SSH con apt, con la chiave memorizzata per questo cluster.',
+                incusMigMembersUnread: 'Non è stato possibile leggere i membri di questo cluster: nessuna destinazione da scegliere.',
+                rollRunUndoneGuestsUnread: '{count} guest spostati da {node}: non è stato possibile leggere dove si trovano ora, controllali prima di continuare',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La destinazione conta, copie su {cluster} isolate ({n}/{total})",
                 srFenceWaiting: "In attesa di {cluster}: {n} da isolare",
@@ -148783,6 +148801,8 @@
                 incusSyslogNote: 'Прочитано по SSH ключом, сохранённым для этого кластера, самая новая строка первой.',
                 incusSyslogReadFailed: 'Не удалось прочитать журнал',
                 incusUpdatesNote: 'Участники обновляются по SSH через apt ключом, сохранённым для этого кластера.',
+                incusMigMembersUnread: 'Не удалось прочитать участников этого кластера: нет цели для выбора.',
+                rollRunUndoneGuestsUnread: 'Гости ({count}), перенесённые с {node}: не удалось прочитать, где они сейчас, проверьте их, прежде чем продолжить',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Целевая копия основная, копии на {cluster} изолированы ({n}/{total})",
                 srFenceWaiting: "Ожидание {cluster}: {n} к изоляции",
