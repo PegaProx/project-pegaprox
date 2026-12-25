@@ -71,6 +71,11 @@ def register_blueprints(app):
     from pegaprox.api.incus_catalog_api import bp as incus_catalog_bp
     # MK Dec 2026 - phase 3a: the export and the import of backups
     from pegaprox.api.incus_backups_api import bp as incus_backups_bp
+    # phase 3b: the limits of a project, the healing threshold of Incus and the SPICE
+    # console (its socket goes on the sock of realtime, so this import is before init_app)
+    from pegaprox.api.incus_projects_api import bp as incus_projects_bp
+    from pegaprox.api.incus_cluster_api import bp as incus_cluster_bp
+    from pegaprox.api.incus_spice_api import bp as incus_spice_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -127,6 +132,9 @@ def register_blueprints(app):
     app.register_blueprint(incus_infra_bp)
     app.register_blueprint(incus_catalog_bp)
     app.register_blueprint(incus_backups_bp)
+    app.register_blueprint(incus_projects_bp)
+    app.register_blueprint(incus_cluster_bp)
+    app.register_blueprint(incus_spice_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

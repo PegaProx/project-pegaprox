@@ -118,7 +118,7 @@ from pegaprox.api.helpers import incus_member_refusal, unread_failure
 from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
-                                  _request_caller)
+                                  _request_caller, incus_create_members)
 from pegaprox.api.ha import standby_console_refusal, STANDBY_CONSOLE_ERROR
 from pegaprox.core import ha, ha_transport
 from pegaprox.core import transfer_net, preflight, migration_tunnel
@@ -1188,8 +1188,9 @@ def _incus_caller_projects(cluster_id, manager):
     MK Dec 2026 - an ISO or image volume is a project's, which a guest of another project
     neither uses nor should see the name of. default stays in: a project without
     features.storage.volumes (the usual tenant project) takes its custom volumes from there"""
+    _user = build_authz_user(request.session.get('user', ''), request.session)
     try:
-        scoped = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+        scoped = caller_is_scoped(_user, cluster_id)
     except Exception as e:
         logging.warning(f"[datastore] scope on {_sl(cluster_id)} unknown, listed as confined: {e}")
         scoped = True
@@ -1198,8 +1199,17 @@ def _incus_caller_projects(cluster_id, manager):
     rows = manager.get_vm_resources()
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of {cluster_id} did not answer')
-    return {'default'} | {r.get('project') or 'default'
-                          for r in scope_vm_rows(cluster_id, [r for r in rows or () if isinstance(r, dict)])}
+    # MK Dec 2026 - phase 3b: and the projects they hold a grant on (a project is a pool), where
+    # they make guests whose ISOs come from there; a grant that cannot be read adds none
+    from pegaprox.utils.rbac import _pool_perms_for
+    try:
+        _granted = {p for p, held in (_pool_perms_for(cluster_id, _user.get('username', ''),
+                                                      _user.get('groups', [])) or {}).items() if held}
+    except Exception as e:
+        logging.warning(f"[datastore] the grants on {_sl(cluster_id)} unread, only the guests' projects: {e}")
+        _granted = set()
+    return {'default'} | _granted | {r.get('project') or 'default'
+                                     for r in scope_vm_rows(cluster_id, [r for r in rows or () if isinstance(r, dict)])}
 
 
 @bp.route('/api/clusters/<cluster_id>/datastores/<storage_name>/content', methods=['GET'])
@@ -9050,9 +9060,10 @@ def get_storage_list_api(cluster_id, node):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
     # MK Nov 2026 - the disk, clone and restore dialogs read the node of the caller's own
-    # guest; another node's storages are not theirs to list
+    # guest; another node's storages are not theirs to list. MK Dec 2026 - an Incus member a
+    # tenant may create on is (the create wizard, incus_create_members)
     _nerr = require_guest_node(cluster_id, node)
-    if _nerr:
+    if _nerr and node not in incus_create_members(cluster_id):
         return _nerr
     
     manager = cluster_managers[cluster_id]
@@ -9089,9 +9100,10 @@ def get_network_list_api(cluster_id, node):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
     # the NIC, create and migrate dialogs read the node of the caller's own guest, with the
-    # SDN vnets merged in that these dialogs offer
+    # SDN vnets merged in that these dialogs offer; an Incus member a tenant may create on
+    # as well (incus_create_members)
     _nerr = require_guest_node(cluster_id, node)
-    if _nerr:
+    if _nerr and node not in incus_create_members(cluster_id):
         return _nerr
     
     manager = cluster_managers[cluster_id]
@@ -9111,8 +9123,9 @@ def get_iso_list_api(cluster_id, node):
         return err
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
+    # an Incus member a tenant may create on as well (incus_create_members): the ISO of a new VM
     _nerr = require_guest_node(cluster_id, node)
-    if _nerr:
+    if _nerr and node not in incus_create_members(cluster_id):
         return _nerr
     
     manager = cluster_managers[cluster_id]
@@ -16171,6 +16184,10 @@ def get_cluster_nodes_status_api(cluster_id):
     except Exception as e:
         logging.error(f"[NODES] cannot read the caller's guests on {cluster_id}: {e}")
         return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
+    # MK Dec 2026 - and a tenant that makes guests on an Incus cluster the members its create
+    # may go to, also before it has a guest there (incus_create_members)
+    if mine is not None:
+        mine = set(mine) | incus_create_members(cluster_id)
     manager = cluster_managers[cluster_id]
     node_status = manager.get_node_status()
     
@@ -16386,6 +16403,16 @@ def get_templates_api(cluster_id, node):
         if bad:
             return bad
         templates = list(got or [])
+        # MK Dec 2026 - phase 3b: an image is its project's. A confined caller (now also one that
+        # makes guests in a granted project) gets those of the projects it may see, as the ISO
+        # and storage content routes have it, not the names of another tenant's images
+        try:
+            _projects = _incus_caller_projects(cluster_id, manager)
+        except Exception as e:
+            logging.error(f"[templates] cannot read the caller's guests on {_sl(cluster_id)}: {e}")
+            return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
+        if _projects is not None:
+            templates = [t for t in templates if isinstance(t, dict) and (t.get('project') or 'default') in _projects]
     else:
         templates = manager.get_templates(node) or []
     # sec (audit): VM template rows carry a vmid and are scoped per guest, twin of the scoped
@@ -16489,7 +16516,7 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
     # it takes is a call for the whole cluster, as on template and OCI deploy (#1081, #1086)
     _cerr = require_unconfined(cluster_id)
-    if _cerr:
+    if _cerr and not _incus_creates_confined(cluster_id):
         return _cerr, None
     if cluster_id not in cluster_managers:
         return (jsonify({'error': 'Cluster not found'}), 404), None
@@ -16615,6 +16642,18 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     return None, flight
 
 
+def _incus_creates_confined(cluster_id):
+    """True on an Incus cluster for a caller confined here who holds a grant on a project of
+    it with vm.create or pool.admin: such a caller makes guests in that project, and the
+    manager keeps it to it before anything is asked of Incus (incus_projects.project_for).
+    False for every other cluster and caller, whose confinement refuses the create as before.
+    MK Dec 2026 - phase 3b"""
+    if not is_incus(cluster_managers.get(cluster_id)):
+        return False
+    caller = incus_caller(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+    return caller is not None and caller.confined and bool(caller.projects)
+
+
 def _incus_create_preflight(manager, config, kind, node=None):
     """The create checks of an Incus cluster: no root credentials (an image brings its own
     login, cloud-init sets one), no VM ID and no tenant range (_incus_new_guest_refusal),
@@ -16649,8 +16688,12 @@ def _incus_create_preflight(manager, config, kind, node=None):
         # read for a tenant with a quota only: it asks Incus for the profiles. The body's
         # size where they cannot be read, as the quota is open on a failed check
         if tenant_has_quota(tenant):
+            # MK Dec 2026 - phase 3b: the profiles of the project the create goes to, checked
+            # against the caller's grants as the create checks it (not the body's as it came)
+            caller = incus_caller(build_authz_user(request.session.get('user', ''), request.session),
+                                  manager.id)
             got = incus_method(manager, 'create_footprint')(
-                node, config, 'virtual-machine' if kind == 'qemu' else 'container')
+                node, config, 'virtual-machine' if kind == 'qemu' else 'container', caller=caller)
             if got:
                 size = got
     except Exception as e:

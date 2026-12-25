@@ -1045,6 +1045,34 @@ def require_guest_node(cluster_id, node, user=None, max_age=GUEST_NODES_AGE):
     return jsonify({'error': 'Access denied: none of your guests run on this node'}), 403
 
 
+def incus_create_members(cluster_id, user=None):
+    """The members of an Incus cluster a confined caller who makes guests there may see for
+    a create: every member, as the create route takes any of them (or lets Incus place the
+    guest). Empty for anyone else and on any other cluster. Such a caller holds vm.create and
+    a grant on a project that carries vm.create or pool.admin (incus_policy.create_grants).
+    MK Dec 2026 - a tenant whose granted project held no guest yet saw no member at all, and
+    the create wizard had no member to read the images, pools and networks of (seen on Incus
+    7.0.2). The member list, the pools and the networks of a member are what it gets beyond
+    its guests' members; nothing of another tenant's guests."""
+    mgr = cluster_managers.get(cluster_id)
+    if getattr(mgr, 'cluster_type', None) != 'incus':
+        return frozenset()
+    who = user if user is not None else _request_caller()
+    if not who:
+        return frozenset()
+    from pegaprox.utils.rbac import has_permission
+    if not has_permission(who, 'vm.create'):
+        return frozenset()
+    caller = incus_caller(who, cluster_id)
+    if caller is None or not caller.confined or not caller.projects:
+        return frozenset()
+    try:
+        return frozenset(n for n in (mgr.get_node_status() or {}) if isinstance(n, str))
+    except Exception as e:
+        logging.warning(f"[SCOPE] members of {cluster_id} unread for a create: {e}")
+        return frozenset()
+
+
 def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
     """Filter a list of per-VM row dicts to the VMs the current caller may actually see.
 
@@ -1661,10 +1689,14 @@ def incus_missing():
 def incus_failed(result, fallback='The Incus cluster refused it', **more):
     """(response, status) for a manager answer of an Incus write or read that did not go
     through: its http_status (403 a refused caller, 404 a guest that is gone, 409 a changed
-    one), its code; 500 when it says no status."""
+    one), its code; 500 when it says no status. MK Dec 2026 - phase 3b: a write past a limit
+    of its project, which Incus answers with a 500 of its own, is the caller's: 403
+    INCUS_PROJECT_LIMIT with what Incus said (core/incus_projects.mark_limit)."""
     from flask import jsonify
     if not isinstance(result, dict):
         return jsonify({'error': fallback, **more}), 500
+    from pegaprox.core.incus_projects import mark_limit
+    result = mark_limit(result)
     status = result.get('http_status')
     if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
         status = 500

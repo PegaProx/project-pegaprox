@@ -357,6 +357,8 @@ CONSOLE_WRITES = frozenset((
     ('POST', '/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/termproxy'),
     ('POST', '/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/vnc-poll'),
     ('POST', '/api/vmware/<vmware_id>/vms/<vm_id>/console'),
+    # MK Dec 2026 - the SPICE session of an Incus VM: its channels connect to this instance
+    ('POST', '/api/clusters/<cluster_id>/incus/vms/<int:vmid>/spice-session'),
 ))
 
 # Shared configuration. Everything else in the database is per host: sessions,

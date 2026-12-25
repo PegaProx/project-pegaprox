@@ -53,7 +53,10 @@ _INLINE_AUTH = ('_require_session', 'validate_session(', 'validate_api_token(',
                 # code in the body, spent by the call
                 'accept_join',
                 # and a member's relayed request, upload or live feed (linked mode)
-                'header_verdict', '_peer_prelude')
+                'header_verdict', '_peer_prelude',
+                # MK Dec 2026 - Incus phase 3b: the SPICE channel socket signs in with the
+                # session id open_session minted for an account, read anew from its row
+                'resolve_authz_user')
 
 # ...and those two take that token only, so advertising apiToken/sessionId on them
 # sends an integrator straight into a 403.

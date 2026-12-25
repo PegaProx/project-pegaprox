@@ -34,6 +34,10 @@ The pull goes through the Incus server, never through PegaProx: POST /1.0/images
 source of type image, mode pull, protocol simplestreams and the configured URL, as an
 operation that is followed as a task. One pull per alias at a time. A guest is then created
 from the local image (core/incus_lifecycle.py).
+
+MK Dec 2026 - phase 3b: the pull goes into the project the create of the guest takes, and
+only into one that create could use (core/incus_projects.py project_for); one pull per
+alias and project at a time.
 """
 
 import ipaddress
@@ -902,13 +906,6 @@ class IncusCatalogMixin:
                     book = self._catalog_pull_book = _PullBook()
         return book
 
-    def _catalog_project(self):
-        """The project images are pulled into: default, or the first project of a
-        restricted certificate that may not use it."""
-        if self.restricted and self.projects and 'default' not in self.projects:
-            return self.projects[0]
-        return 'default'
-
     def _catalog_member_here(self):
         """The member the cluster client talks to, for the node of a pull without a target."""
         if not self._clustered():
@@ -1010,10 +1007,18 @@ class IncusCatalogMixin:
         self.on_op_done(PULL_ACTION, self._catalog_pull_ended)
         book.hooked = True
 
-    def pull_image(self, remote, alias, itype, target=None, *, caller=None, user=None, ip=None):
+    def pull_image(self, remote, alias, itype, target=None, *, caller=None, user=None, ip=None, project=None):
         """Pull the image `alias` of type `itype` from the configured remote `remote` (a name,
         None for the first) into the cluster, through the Incus server, on the member
         `target` or the one the cluster client talks to. caller: incus_policy.caller_of().
+
+        MK Dec 2026 - phase 3b: into `project`, the one the create of the guest takes, checked
+        as that create checks it before anything is asked of Incus (incus_projects.project_for:
+        a confined caller one of its grants with vm.create or pool.admin, any other what the
+        certificate allows, default_project() when none is named). A confined caller pulls
+        only into a project with images of its own (features.images): into another the image
+        would land in those of default, which the whole cluster shares (403
+        INCUS_PROJECT_SHARED_IMAGES).
 
         {'success': True, 'task': upid, 'node', 'data': {upid, node, remote, alias, type,
         project}}, else {'success': False, 'error', 'code', 'http_status'} (and 'task' of the
@@ -1022,13 +1027,19 @@ class IncusCatalogMixin:
         refused = caller_refusal(caller, self.id)
         if refused:
             return refused.result()
-        if caller.confined:
+        if caller.confined and not caller.projects:
             return _refused('An image lands in the image store of the whole cluster: not for a caller '
                             'limited to some guests here', 'INCUS_CONFINED', 403)
         if itype not in IMAGE_TYPES:
             return _refused('type is container or virtual-machine', 'INCUS_BAD_TYPE', 400)
         if not isinstance(alias, str) or not _ALIAS_RE.match(alias) or '..' in alias:
             return _refused('Invalid image alias', 'INCUS_BAD_ALIAS', 400)
+        if project is not None and not isinstance(project, str):
+            return _refused('project is the name of a project', 'INCUS_BAD_REQUEST', 400)
+        # where the create could not use it, nothing is pulled (and nothing asked of Incus)
+        project, refusal = self.project_for(caller, project)
+        if refusal:
+            return refusal
         from pegaprox.api.helpers import load_server_settings
         settings = load_server_settings()
         rem = _remote_named(image_remotes(settings), remote)
@@ -1048,14 +1059,23 @@ class IncusCatalogMixin:
         client = self._client
         if client is None or not self.is_connected:
             return _refused('The Incus cluster is not connected', 'INCUS_OFFLINE', 503)
+        if caller.confined:
+            try:
+                lands = self.images_project(client, project)
+            except IncusError as e:
+                return _refused(f'Where an image of project {project} lands could not be read: {e.message}',
+                                'INCUS_API_ERROR', 403 if e.status == 403 else 502)
+            if lands != project:
+                return _refused(f'Project {project} takes the images of project {lands}, which the whole cluster '
+                                f'shares: an image is pulled there by an administrator', 'INCUS_PROJECT_SHARED_IMAGES',
+                                403)
         if target not in (None, ''):
             node, where, refusal = self._catalog_target(target)
             if refusal:
                 return refusal
         else:
             node, where = self._catalog_member_here(), None
-        project = self._catalog_project()
-        key = (rem['name'], alias, itype)
+        key = (rem['name'], alias, itype, project)
         book = self._catalog_book()
         now, now_wall = _clock(), _wall()
         # claimed and looked up in one locked step: a second request for the alias waits for no
@@ -1170,15 +1190,18 @@ class IncusCatalogMixin:
             out['data']['fingerprint'] = fp
         return out
 
-    def catalog_pulls(self):
-        """The pulls of this cluster in flight and of the last hour, newest first (module text)."""
+    def catalog_pulls(self, projects=None):
+        """The pulls of this cluster in flight and of the last hour, newest first (module text);
+        those into one of `projects` only when given (MK Dec 2026 - phase 3b: what a caller
+        confined to its projects is shown)."""
         book = self._catalog_book()
         now, now_wall = _clock(), _wall()
         with book.lock:
             for rec in list(book.inflight.values()):
                 self._catalog_busy(book, rec, now)
             self._catalog_keep(book, now_wall)
-            out = [_public_pull(r) for r in reversed(book.recent.values())]
+            out = [_public_pull(r) for r in reversed(book.recent.values())
+                   if projects is None or r.get('project') in projects]
         return out
 
     def catalog_pull(self, upid):

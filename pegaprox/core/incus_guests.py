@@ -304,6 +304,9 @@ class IncusGuestsMixin:
             self._cache['guest_keys'] = {(g.project, g.name): g.vmid for g in guests.values()}
         if left:
             self._rates.forget(left)
+        # MK Dec 2026 - phase 3b: a project is a pool (incus_projects); what a project grant
+        # reaches follows the guests that came, went or changed their project
+        self._pools_follow(old, guests)
 
     def _note_gone(self, old, guests, stubs):
         """Remember the uuids of instances this process saw go: listed with their config
@@ -370,6 +373,9 @@ class IncusGuestsMixin:
         projects = self._cache.get('projects') or self._list_projects(client)
         rows, kept, denied, errors = [], set(), 0, []
         ok, why = self._project_ok, self._project_errors
+        # MK Dec 2026 - phase 3b: the projects Incus refused this pass, a partial result of
+        # the pools (incus_projects.get_pool_members says it)
+        refused = set()
         for p in projects:
             try:
                 got = client.get(api_path('instances'), project=p, recursion=1, max_bytes=LIST_CAP)
@@ -380,6 +386,7 @@ class IncusGuestsMixin:
                     denied += 1
                     ok.pop(p, None)
                     why.pop(p, None)
+                    refused.add(p)
                     continue
                 if isinstance(e, IncusCertChanged):
                     raise
@@ -400,6 +407,7 @@ class IncusGuestsMixin:
         for p in (set(ok) | set(why)) - set(projects):
             ok.pop(p, None)
             why.pop(p, None)
+        self.__dict__['_projects_refused'] = frozenset(refused)
         if errors and len(errors) + denied >= len(projects):
             raise errors[0]
         return rows, kept
@@ -581,14 +589,6 @@ class IncusGuestsMixin:
             why = self._step_errors.get('instances') or 'no answer'
             return UnreadList(f'the instance list was not read for {int(stale)} s: {why}')
         return held[1]
-
-    def get_pools(self) -> list:
-        """The resource pools of PVE, which an Incus cluster has none of (its projects are
-        not pools, phase 3 maps them): the pool grants of the RBAC cache find nothing here."""
-        return []
-
-    def get_pool_members(self, pool_id) -> dict:
-        return {'poolid': pool_id, 'members': []}
 
     def resolve_guest(self, vmid, vm_type=None):
         """(ref, None) of a vmid: ref the map row {vmid, uuid, project, name, itype}; or
