@@ -361,6 +361,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
                                      'which PegaProx does not follow', headers, fp)
 
 
+def _behind_proxy(mgr):
+    """via_proxy (models/tasks.py) of a manager, or of what stands in for one: the methods
+    are also called with an object that only has the attributes they read."""
+    return via_proxy_of(getattr(mgr, 'config', None))
+
+
 def pve_opener(context=None):
     """A urllib opener for the console logins and tickets that stops at a redirect.
 
@@ -381,7 +387,7 @@ from pegaprox.models.tasks import (MaintenanceTask, PegaProxConfig, balancer_coo
                                    BALANCER_COOLDOWN_DEFAULT, PREDICTIVE_THRESHOLD_DEFAULT,
                                    node_endpoint_of, ssh_port_of, api_port_of,
                                    endpoint_fails_over, endpoint_nodes_at, is_endpoint_host,
-                                   same_host)
+                                   same_host, via_proxy_of, failover_hosts_of)
 from pegaprox.core.config import save_config
 from pegaprox.utils.realtime import broadcast_sse, is_cluster_watched
 from pegaprox.utils.ssh import get_ssh_connection_stats, _ssh_track_connection, ssh_password_for, node_login
@@ -2884,6 +2890,15 @@ class PegaProxManager:
         host that answers on it."""
         return getattr(self.config, 'api_port', 8006)
 
+    @property
+    def via_proxy(self) -> bool:
+        """MK Dec 2026 - host and api_port are a reverse proxy in front of the cluster (an
+        admin's switch). The proxy routes by name, SNI and Host, so the name is kept for
+        every call and never swapped for its IP, and no node address stands in for it:
+        no fallback hosts, the proxy is the only door. It is no node either, so it is
+        never taken for one's address (SSH goes to the nodes, as before)."""
+        return _behind_proxy(self)
+
     def node_endpoint(self, node_name) -> dict:
         """What this cluster overrides for one node: {host?, ssh_port?, api_port?}."""
         return node_endpoint_of(self.config, node_name)
@@ -3358,6 +3373,9 @@ class PegaProxManager:
                 self.is_connected = False
                 return False
 
+            # MK Dec 2026 - the reverse proxy as this login found it (_proxy_moved_mid_login)
+            proxy_at = self._proxy_door()
+
             # NS: clear stale IPs/disk so reconnect doesn't serve old data
             with self._ip_cache_lock:
                 self._ip_cache.clear()
@@ -3370,15 +3388,16 @@ class PegaProxManager:
             self._node_status_cache = None
             self._tasks_cache = {}
 
-            # Build list of hosts to try: primary first, then fallbacks
-            hosts_to_try = [self.config.host] + (self.config.fallback_hosts or [])
+            # Build list of hosts to try: primary first, then fallbacks (none behind a
+            # reverse proxy, the node addresses they hold are not ways to the cluster there)
+            hosts_to_try = [self.config.host] + failover_hosts_of(self.config)
             # then the nodes with an address of their own, where both its ports are the
             # cluster's: after a failover the API, the console tunnel and the SSH
             # fallbacks all dial the connected host on the cluster's ports, so an entry
             # with a port of its own has another listener there (the forward's own sshd)
             # and is no stand-in for the cluster host. Capped like fallback_hosts: on a
             # cluster of hundreds of nodes a full map would turn one connect attempt into
-            # hundreds of timeouts.
+            # hundreds of timeouts. None behind a reverse proxy either (endpoint_fails_over).
             for _node, _ep in sorted((getattr(self.config, 'node_endpoints', None) or {}).items()):
                 if len(hosts_to_try) >= 32:
                     break
@@ -3429,8 +3448,8 @@ class PegaProxManager:
 
             for host in hosts_to_try:
                 # MK Dec 2026 - a pause can land while the login before this one waits for its
-                # answer: no further host is asked after it
-                if self._paused_mid_login():
+                # answer: no further host is asked after it. Nor after a switch of the proxy
+                if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                     return False
                 login_password = None
                 if not self._using_api_token:
@@ -3466,11 +3485,13 @@ class PegaProxManager:
 
                         if resp.status_code == 200:
                             # nor is an answer that came after it taken as a connection
-                            if self._paused_mid_login():
+                            if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                                 return False
                             # resolve hostname → IP to avoid repeated DNS lookups (#279)
                             # but only when ssl_verify is off — with ssl on, cert CN needs the hostname
-                            if not self._ssl_verify:
+                            # MK Dec 2026 - and never behind a reverse proxy: it routes by the
+                            # name (SNI, Host) and answers the bare IP with another site, a 421
+                            if not self._ssl_verify and not _behind_proxy(self):
                                 resolved = self._resolve_host(host)
                                 if resolved != host:
                                     self.logger.info(f"Resolved {host} → {resolved} (caching IP)")
@@ -3498,6 +3519,8 @@ class PegaProxManager:
                             return True
                         else:
                             self.logger.warning(f"API Token auth failed at {host}: {resp.status_code}")
+                            if _behind_proxy(self) and resp.status_code not in (401, 403):
+                                self.connection_error = self._proxy_refusal_text(host, resp.status_code)
                             # NS: stored token got revoked on PVE? fall back to password
                             if _stored_token and resp.status_code in (401, 403):
                                 self.logger.info("Stored API token rejected, trying password auth")
@@ -3559,13 +3582,14 @@ class PegaProxManager:
                                 self.connection_error = msg
                                 self.connection_error_code = 'NEEDS_2FA'   # #683 — frontend maps this to a localized message
                                 return False
-                            if self._paused_mid_login():
+                            if self._paused_mid_login() or self._proxy_moved_mid_login(proxy_at):
                                 return False
                             self._ticket = data['ticket']
                             self._csrf_token = data['CSRFPreventionToken']
                             self._api_token = None
 
-                            if not self._ssl_verify:
+                            # by name behind a reverse proxy, as on the token path above
+                            if not self._ssl_verify and not _behind_proxy(self):
                                 resolved = self._resolve_host(host)
                                 if resolved != host:
                                     self.logger.info(f"Resolved {host} → {resolved} (caching IP)")
@@ -3621,6 +3645,8 @@ class PegaProxManager:
                         else:
                             self.logger.warning(f"Failed to login to Proxmox at {host}: {resp.status_code}")
                             # self.logger.debug(f"Response body: {resp.text}")  # too verbose
+                            if _behind_proxy(self):
+                                self.connection_error = self._proxy_refusal_text(host, resp.status_code)
                         
                 except requests.exceptions.Timeout:
                     self.logger.warning(f"Connection timeout to {host}")
@@ -3632,6 +3658,10 @@ class PegaProxManager:
                     self.logger.warning(f"SSL error connecting to {host}: {ssl_err}")
                     self.is_connected = False
                     self.connection_error = f"SSL error connecting to {host} - check certificate or try hostname instead of IP"
+                    if _behind_proxy(self):
+                        # a name was given; the certificate is the proxy's own
+                        self.connection_error = (f"SSL error connecting to the reverse proxy at {host}: its "
+                                                 f"certificate is not trusted by this PegaProx")
                     # SSL errors are usually a config problem, not host-down — still mark
                     # the host so we don't burn the timeout repeatedly while admin fixes it
                     self._mark_host_failure(host)
@@ -3664,8 +3694,35 @@ class PegaProxManager:
         self.is_connected = False
         return True
 
+    def _proxy_door(self):
+        """(via_proxy, configured host): what a login has to find unchanged at its end."""
+        return (_behind_proxy(self), getattr(getattr(self, 'config', None), 'host', None))
+
+    def _proxy_moved_mid_login(self, started):
+        """MK Dec 2026 - True when via_proxy was switched, or the proxy moved, while
+        connect_to_proxmox was on its way (`started` is _proxy_door then). The answer it
+        waited for came from an address that is no door now, a node past the proxy or the
+        old proxy: nothing of it is kept and the next call logs in afresh. A cluster that
+        was and is without the proxy goes on as before."""
+        now = self._proxy_door()
+        if now == started or not (now[0] or started[0]):
+            return False
+        self._ticket = self._csrf_token = None
+        self.is_connected = False
+        return True
+
+    def _proxy_refusal_text(self, host, status):
+        """What the login's answer from a reverse proxy says when it is no PVE answer."""
+        why = ' (421: it has no site for this name)' if status == 421 else ''
+        return (f"The reverse proxy at {host}:{self.api_port} answered the login with "
+                f"HTTP {status}{why}")
+
     def _auto_discover_fallback_hosts(self):
         # find other nodes in cluster
+        if _behind_proxy(self):
+            # MK Dec 2026 - behind a reverse proxy the proxy is the only door: a node address
+            # is one it hides, or one that reaches pveproxy past it
+            return
         try:
             h = self.host
             url = f"https://{h}:{self.api_port}/api2/json/nodes"
@@ -8134,6 +8191,9 @@ class PegaProxManager:
     
     def _ha_discover_fallback_hosts(self):
         # find all node IPs for fallback
+        if _behind_proxy(self):
+            # none behind a reverse proxy (_auto_discover_fallback_hosts)
+            return
         self.logger.info("[HA] Auto-discovering cluster node IPs for fallback...")
         
         if not self.is_connected:
@@ -8182,6 +8242,8 @@ class PegaProxManager:
     
     def _ha_update_fallback_hosts(self):
         # update fallback hosts periodically
+        if _behind_proxy(self):
+            return
         try:
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes"
@@ -10339,7 +10401,12 @@ class PegaProxManager:
         Asked are the nodes the API host has outside, then the registered host and
         the fallback hosts, QUORATE_LOOK_HOSTS at a time and the next ones on the
         next look. The monitor looks every QUORATE_LOOK_EVERY seconds at most,
-        `now` is for the recovery gate."""
+        `now` is for the recovery gate.
+
+        MK Dec 2026 - never behind a reverse proxy: a node address on the proxy's port is no
+        way to the cluster there, the proxy is the only door."""
+        if _behind_proxy(self):
+            return False
         at = time.monotonic()
         if not now and at - self.__dict__.get('_ha_quorate_look_at', -self.QUORATE_LOOK_EVERY) \
                 < self.QUORATE_LOOK_EVERY:
@@ -12110,7 +12177,8 @@ fi
             # also when connect fails (no route in that family), not left for the GC
             s = socket.socket(socket.AF_INET6 if ':' in addr else socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                s.connect((addr, 8006))
+                # no packet goes out; the cluster's own port all the same (a proxy's, MK Dec 2026)
+                s.connect((addr, getattr(getattr(self, 'config', None), 'api_port', None) or 8006))
                 return s.getsockname()[0]
             finally:
                 s.close()
@@ -15614,6 +15682,10 @@ echo "AGENT_INSTALLED_OK"
 
             # If target is the local/primary node, return its IP directly
             # Otherwise the logic below skips it (ip == primary_ip filter)
+            # MK Dec 2026 - behind a reverse proxy the API host is the proxy and no node: the
+            # local node is found by its own address like any other, and the cluster's SSH
+            # login never goes to the proxy host
+            behind_proxy = _behind_proxy(self)
             try:
                 cs_url = f"https://{host}:{self.api_port}/api2/json/cluster/status"
                 cs_resp = self._api_get(cs_url)
@@ -15625,9 +15697,11 @@ echo "AGENT_INSTALLED_OK"
                         if item.get('type') == 'node' and item.get('name'):
                             if item.get('ip'):
                                 node_creds.note_address(getattr(self, 'id', None), item['name'], item['ip'])
-                            if item.get('local'):
+                            if item.get('local') and not behind_proxy:
                                 node_creds.note_address(getattr(self, 'id', None), item['name'], self.raw_host)
                     for item in cs_rows:
+                        if behind_proxy:
+                            break
                         if item.get('type') == 'node' and item.get('name') == node_name and item.get('local', 0) == 1:
                             # #199: in failover, self.host is the actual connected node,
                             # self.config.host is the (possibly dead) configured primary
@@ -15932,7 +16006,10 @@ echo "AGENT_INSTALLED_OK"
                 listed = self.nodes or {}
             except Exception:
                 listed = {}
-            if node_name in listed:
+            # MK Dec 2026 - and not behind a reverse proxy: the nodes are not where this box's
+            # resolver puts their names (a mesh VPN or a search domain knows another 'pve1'), and
+            # the login would follow. node_endpoints names an address there
+            if node_name in listed and not _behind_proxy(self):
                 try:
                     # Use getaddrinfo instead of gethostbyname (supports both IPv4+IPv6)
                     import socket
@@ -15963,7 +16040,8 @@ echo "AGENT_INSTALLED_OK"
             # MK Oct 2026 (#1143) - "literally" was a substring test: pve1 matched a host
             # named pve10.lab, and in a failover the configured host's name handed back the
             # one connected to. The whole name or a host name's first label, and that host.
-            for h in (self.host, self.config.host):
+            # Not behind a reverse proxy: that host is the proxy (see behind_proxy above).
+            for h in (() if behind_proxy else (self.host, self.config.host)):
                 bare = (h or '').strip('[]').lower()
                 if not bare:
                     continue
@@ -16018,6 +16096,15 @@ echo "AGENT_INSTALLED_OK"
             return 'CLUSTER_PAUSED'
         if bool(getattr(self.config, 'ssh_disabled', False)):
             return 'SSH_DISABLED'
+        # MK Dec 2026 - behind a reverse proxy the API host is the proxy and no node: no
+        # fallback that names it sends the cluster's SSH login there, nor to the host the
+        # API is connected to (the proxy too, an old one after a move). An address an admin
+        # gave a node in node_endpoints is that node's, wherever it points. The address a
+        # node reports for itself is that node's as well, also where it runs the proxy
+        if host is not None and _behind_proxy(self) \
+                and any(same_host(host, h) for h in (self.config.host, getattr(self, 'current_host', None)) if h) \
+                and not is_endpoint_host(self.config, host):
+            return 'SSH_PROXY_HOST'
         if getattr(self.config, 'ssh_key', ''):
             return None
         if ssh_password_for(self.config):
@@ -16187,6 +16274,9 @@ echo "AGENT_INSTALLED_OK"
                                      "to its nodes")
                 elif _blocked == 'CLUSTER_PAUSED':
                     self.logger.info("The cluster is paused - not connecting to its nodes")
+                elif _blocked == 'SSH_PROXY_HOST':
+                    self.logger.info(f"{host} is the reverse proxy in front of this cluster, no "
+                                     "node - not connecting to it by SSH")
                 else:
                     self.logger.info("No SSH credentials for this cluster (an API token is "
                                      "not one) - not connecting to its nodes")
@@ -17460,14 +17550,17 @@ echo "AGENT_INSTALLED_OK"
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
         
+        # MK Dec 2026 - behind a reverse proxy the endpoint of a remote migration is the proxy
+        # on its port, and the certificate there the proxy's (transfer_net.endpoint takes it)
+        port = self.api_port if _behind_proxy(self) else 8006
         try:
-            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, 8006)
+            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, port)
             
             return {
                 'success': True, 
                 'fingerprint': fingerprint_formatted,
                 'host': self.config.host,
-                'port': 8006
+                'port': port
             }
         except Exception as e:
             self.logger.error(f"Error getting fingerprint: {e}")
@@ -19808,7 +19901,8 @@ echo "AGENT_INSTALLED_OK"
         for h in (self.auth_host, self.current_host, self.config.host):
             if h and h not in candidates:
                 candidates.append(h)
-        for h in (getattr(self.config, 'fallback_hosts', None) or []):
+        # behind a reverse proxy the proxy alone (failover_hosts_of)
+        for h in failover_hosts_of(self.config):
             if h and h not in candidates:
                 candidates.append(h)
 

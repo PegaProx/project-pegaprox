@@ -21,7 +21,7 @@ from flask import Blueprint, jsonify, request, g, current_app, Response
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
-from pegaprox.models.tasks import ssh_port_of, node_endpoint_of
+from pegaprox.models.tasks import ssh_port_of, node_endpoint_of, failover_hosts_of, via_proxy_of
 from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import (require_auth, load_users, validate_session, build_authz_user,
@@ -6212,7 +6212,11 @@ _VM_SCREENSHOT_FAIL_TTL = 120.0
 def _vnc_tunnel_wanted(mgr):
     """vnc_tunnel is set and SSH to the nodes may go out. The tunnel is an SSH login like
     any other - with SSH switched off (#941) it logged in with the stored key regardless,
-    from every tile poll. Without it the console goes direct, as when the tunnel fails."""
+    from every tile poll. Without it the console goes direct, as when the tunnel fails.
+    MK Dec 2026 - never behind a reverse proxy: the tunnel's SSH login would go to the
+    proxy host, which is no node; the console goes through the proxy like the API."""
+    if via_proxy_of(mgr.config):
+        return False
     return bool(getattr(mgr.config, 'vnc_tunnel', False)) and not ssh_blocked_for(mgr)
 
 
@@ -12073,7 +12077,7 @@ def _execute_replication(job, paced=False):
             logging.info(f"[XCREPL] Job {job_id}: target endpoint host {fp['host']}"
                          + (f" (transfer network {xfer['network']})" if xfer and xfer['host'] else ''))
 
-            endpoint = transfer_net.endpoint(token, fp['host'], fp['fingerprint'])
+            endpoint = transfer_net.endpoint(token, fp['host'], fp['fingerprint'], fp.get('port'))
 
             # NS Apr 2026: #321 - second+ replication run fails because VM exists on target.
             # A replication job's whole point is to REPLACE the old copy, so remove it here
@@ -14073,7 +14077,8 @@ def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
     # MK May 2026 (CodeAnt CWE-918) - SSRF gate: the page names the host, and only the
     # cluster's own addresses are dialled
     allowed_hosts = {getattr(mgr, 'host', None)}
-    allowed_hosts.update(getattr(mgr.config, 'fallback_hosts', None) or [])
+    # behind a reverse proxy the proxy alone
+    allowed_hosts.update(failover_hosts_of(mgr.config))
     allowed_hosts.discard(None)
     allowed_hosts.discard('')
     if pve_host not in allowed_hosts:
@@ -16050,7 +16055,8 @@ def cross_cluster_migrate_api():
         # Step 3: Build target endpoint string
         # MK: Format must be exact - Proxmox is picky about this
         # Format: apitoken=PVEAPIToken=<user>!<tokenname>=<secret>,host=<host>,fingerprint=<fp>
-        target_endpoint = transfer_net.endpoint(target_token, fp_result['host'], fp_result['fingerprint'])
+        target_endpoint = transfer_net.endpoint(target_token, fp_result['host'], fp_result['fingerprint'],
+                                                fp_result.get('port'))
         
         # MK Aug 2026 (#733) — log the host + fingerprint we hand to PVE. remote_migrate on a
         # target added without SSL trust rejects with a bare {"data":null}/500 and swallows the

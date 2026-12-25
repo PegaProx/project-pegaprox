@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 
 import requests
 
+from pegaprox.models.tasks import failover_hosts_of, via_proxy_of
 from pegaprox.utils.concurrent import run_per_node
 
 log = logging.getLogger(__name__)
@@ -303,7 +304,10 @@ def check_clock(facts):
 
 
 def _host_nodes(mgr, nodes):
-    """{host string -> node name} for the API addresses we can place on a node."""
+    """{host string -> node name} for the API addresses we can place on a node. None
+    behind a reverse proxy: its one API address is the proxy, no node (MK Dec 2026)."""
+    if via_proxy_of(mgr.config):
+        return {}
     by_ip = {str(n.get('ip') or ''): n['name'] for n in nodes if n.get('ip')}
     names = {n['name'] for n in nodes}
     hosts = [mgr.config.host] + list(mgr.config.fallback_hosts or [])
@@ -504,8 +508,9 @@ def run_check(mgr, include_ssh=True):
                          timeout=_budget(len(online), mgr.per_node_timeout * 3 + 2)) if online else {}
 
     host_node = _host_nodes(mgr, nodes) if nodes else {}
+    behind_proxy = via_proxy_of(mgr.config)
     hosts = []
-    for h in [mgr.config.host] + list(mgr.config.fallback_hosts or []):
+    for h in [mgr.config.host] + failover_hosts_of(mgr.config):
         if h and h not in hosts:
             hosts.append(h)
 
@@ -520,7 +525,8 @@ def run_check(mgr, include_ssh=True):
     for h in hosts:
         items.append(host_results.get(h) or _item('api_host', 'fail', item_id=f'api:{h}',
                                                    hint='api_unreachable', host=h, detail='timed out'))
-    if len(hosts) == 1 and len(nodes) > 1:
+    # behind a reverse proxy one API address is what there is (MK Dec 2026)
+    if len(hosts) == 1 and len(nodes) > 1 and not behind_proxy:
         items.append(_item('api_fallbacks', 'warn', hint='api_no_fallback', nodes_total=len(nodes)))
 
     if not connected or status_error:
@@ -541,6 +547,7 @@ def run_check(mgr, include_ssh=True):
     return {
         'cluster_type': 'proxmox',
         'connected': connected,
+        'via_proxy': behind_proxy,
         'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'duration_ms': int((time.monotonic() - started) * 1000),
         'summary': summary,

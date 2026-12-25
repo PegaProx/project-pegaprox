@@ -475,9 +475,13 @@ def answers(mgr, timeout=PROBE_TIMEOUT):
     a cluster that is up. The flag is_connected is no such statement: three failed calls of
     anybody set it, and only a reconnect clears it."""
     import requests
+    from pegaprox.models.tasks import failover_hosts_of, via_proxy_of
     cfg = getattr(mgr, 'config', None)
     hosts = []
-    for h in [getattr(mgr, 'current_host', None), getattr(cfg, 'host', None)] + list(getattr(cfg, 'fallback_hosts', None) or []):
+    # behind a reverse proxy the proxy alone: a node address past it says nothing of the door,
+    # and neither does a connected host left from before the switch or the proxy's move
+    first = [] if via_proxy_of(cfg) else [getattr(mgr, 'current_host', None)]
+    for h in first + [getattr(cfg, 'host', None)] + failover_hosts_of(cfg):
         if isinstance(h, str) and h and h not in hosts:
             hosts.append(h)
     if not hosts:

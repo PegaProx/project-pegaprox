@@ -197,7 +197,10 @@ logged in to again. The check that this instance is not the one cut off asks the
 clusters the same way, whatever their flags say. A replication run the outage itself failed
 (it ended after the source went away, and the run before it was as recent as its schedule
 promises) does not hold the failover; one that failed before, or a replica older than its
-schedule allows, does.
+schedule allows, does. A source cluster reached through a reverse proxy
+([clusters.md](clusters.md#a-cluster-behind-a-reverse-proxy)) holds the auto-failover: the
+proxy is its only door, and a proxy that is away is no sign that the site is down. An
+emergency failover by hand stays.
 
 ## Restarts and a new active instance
 

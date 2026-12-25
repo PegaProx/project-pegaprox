@@ -2341,6 +2341,8 @@
             predictive_balancing: false, predictive_threshold: 75,
             balance_cpu_weight: 1.0, balance_mem_weight: 1.0, balance_io_weight: 0.0,
             cpu_baseline: null,
+            // LW Dec 2026 - reached through a reverse proxy: an admin switches it, the server writes it to the audit log
+            via_proxy: false,
         });
         const emptyXcpConfig = () => ({
             name: '', host: '', user: 'root', pass: '',
@@ -2389,6 +2391,21 @@
             const token = cfg.trust_token.trim();
             if (!token) return reconfigure ? body : null;
             return { ...body, trust_token: token };
+        }
+
+        // LW Dec 2026 - a Proxmox VE cluster behind a reverse proxy (via_proxy): what the server refuses
+        // and what it warns of, in the admin's language and never as the bare code
+        const CLUSTER_PROXY_REFUSALS = { PROXY_NEEDS_ADMIN: 'clusterProxyNeedsAdmin', PROXY_PVE_ONLY: 'clusterProxyPveOnly' };
+        function clusterProxyRefusal(t, body) {
+            const b = body || {};
+            const key = CLUSTER_PROXY_REFUSALS[b.error_code] || CLUSTER_PROXY_REFUSALS[b.code];
+            return key ? t(key) : '';
+        }
+        // the add and the re-configure answer it in warnings (a code, or an object with one) or as warning_code
+        function clusterProxyUnverified(body) {
+            const b = body || {};
+            const listed = Array.isArray(b.warnings) ? b.warnings.map(w => (w && typeof w === 'object' ? w.code : w)) : [];
+            return b.warning_code === 'PROXY_TLS_UNVERIFIED' || listed.includes('PROXY_TLS_UNVERIFIED');
         }
 
         // LW Oct 2026 (#1136) - the root password of single nodes, for clusters whose nodes do
@@ -2908,11 +2925,15 @@
         }
 
         // onEsxi: Corporate Redesigned adds an ESXi host in its own connection dialog (cr_esxi_source.js), the ESXi tab opens it
+        // LW Dec 2026 - one state and four parts: the type, the connection, the login and the advanced settings.
+        // Modern draws them here, Corporate Redesigned in its own kit (CrAddClusterDialog below). The Cloud shell
+        // mounts no add dialog at all, so it shows what it showed before
         function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, onEsxi, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
+            const { isAdmin } = useAuth();
             const [connectionType, setConnectionType] = useState(initialType);
-            
+
             // Sync with initialType when modal opens with different type
             useEffect(() => {
                 if (isOpen && initialType === 'vmware' && onEsxi && !reconfigureConfig) { onEsxi(); return; }
@@ -2931,18 +2952,22 @@
                         // just this subset. The omitted toggles (HA, ProxLB tags, predictive balancing +
                         // its weights/baseline) started at their defaults, so hitting Re-configure quietly
                         // switched them back off. The list GET already returns all of these.
-                        setConfig(prev => ({ ...prev, name: rc.name || '', host: rc.host || '', api_port: rc.api_port || 8006, node_ui_suffix: rc.node_ui_suffix || '', user: rc.user || '', pass: '', ssl_verification: rc.ssl_verification || false, migration_threshold: rc.migration_threshold || 20, migration_tolerance: rc.migration_tolerance || 10, check_interval: rc.check_interval || 300, auto_migrate: rc.auto_migrate || false, balance_containers: rc.balance_containers || false, balance_local_disks: rc.balance_local_disks || false, dry_run: rc.dry_run || false, ssh_user: rc.ssh_user || '', ssh_key: '', ssh_key_remove: false, ssh_disabled: rc.ssh_disabled || false, ha_enabled: rc.ha_enabled || false, proxlb_tags_enabled: rc.proxlb_tags_enabled || false, proxlb_pins_auto_migrate: rc.proxlb_pins_auto_migrate === true, proxlb_pins_strict: rc.proxlb_pins_strict === true, predictive_balancing: rc.predictive_balancing || false, predictive_threshold: rc.predictive_threshold || 75, balance_cpu_weight: rc.balance_cpu_weight || 1.0, balance_mem_weight: rc.balance_mem_weight || 1.0, balance_io_weight: rc.balance_io_weight || 0.0, cpu_baseline: rc.cpu_baseline || null }));
+                        setConfig(prev => ({ ...prev, name: rc.name || '', host: rc.host || '', api_port: rc.api_port || 8006, node_ui_suffix: rc.node_ui_suffix || '', user: rc.user || '', pass: '', ssl_verification: rc.ssl_verification || false, migration_threshold: rc.migration_threshold || 20, migration_tolerance: rc.migration_tolerance || 10, check_interval: rc.check_interval || 300, auto_migrate: rc.auto_migrate || false, balance_containers: rc.balance_containers || false, balance_local_disks: rc.balance_local_disks || false, dry_run: rc.dry_run || false, ssh_user: rc.ssh_user || '', ssh_key: '', ssh_key_remove: false, ssh_disabled: rc.ssh_disabled || false, ha_enabled: rc.ha_enabled || false, proxlb_tags_enabled: rc.proxlb_tags_enabled || false, proxlb_pins_auto_migrate: rc.proxlb_pins_auto_migrate === true, proxlb_pins_strict: rc.proxlb_pins_strict === true, predictive_balancing: rc.predictive_balancing || false, predictive_threshold: rc.predictive_threshold || 75, balance_cpu_weight: rc.balance_cpu_weight || 1.0, balance_mem_weight: rc.balance_mem_weight || 1.0, balance_io_weight: rc.balance_io_weight || 0.0, cpu_baseline: rc.cpu_baseline || null, via_proxy: rc.via_proxy === true }));
                         // a login other than root is easy to miss behind a closed section
                         if (rc.ssh_user) setShowSshSettings(true);
+                        // and so is a reverse proxy, whose switch sits in the advanced part
+                        if (rc.via_proxy === true) setShowAdvanced(true);
                     }
                 }
             }, [isOpen, initialType, reconfigureConfig]);
-            
+
             // Proxmox config
             const [config, setConfig] = useState(emptyProxmoxConfig);
             const [showSshSettings, setShowSshSettings] = useState(false);
             const [showRoleRecipe, setShowRoleRecipe] = useState(false);
             const [showCapabilities, setShowCapabilities] = useState(false);
+            // the advanced part of every type: the balancing, the node links, notes and the reverse proxy
+            const [showAdvanced, setShowAdvanced] = useState(false);
 
             // XCP-ng config
             const [xcpConfig, setXcpConfig] = useState(emptyXcpConfig);
@@ -2974,6 +2999,7 @@
                 setShowPbsSshSettings(false);
                 setShowRoleRecipe(false);
                 setShowCapabilities(false);
+                setShowAdvanced(false);
             }, [isOpen]);
 
             if (!isOpen) return null;
@@ -3024,13 +3050,55 @@
                 else if (connectionType === 'vmware') onAddVMware(vmwConfig);
             };
 
+            // LW Dec 2026 - the reverse proxy switch (via_proxy) is the admins', for Proxmox VE only. With the
+            // certificate check off TLS ends at the proxy, and nothing verifies the way from PegaProx to it
+            const proxyTlsOpen = connectionType === 'proxmox' && !!config.via_proxy && !config.ssl_verification;
+            const pickType = (id) => (id === 'vmware' && onEsxi ? onEsxi() : setConnectionType(id));
+            const submitBlocked = loading || (connectionType === 'incus' && incusConfig.manual && !reconfigureConfig && !incusBody);
+            const submitLabel = loading ? t('connecting') : reconfigureConfig ? (t('reconfigure') || 'Re-configure')
+                : connectionType === 'pbs' ? (t('addPbsServer') || 'Add Backup Server')
+                : connectionType === 'vmware' ? t('addEsxiServer')
+                : connectionType === 'xcpng' ? (t('addXcpngPool') || 'Add XCP-ng Pool')
+                : connectionType === 'incus' ? t('addIncusCluster')
+                : t('addCluster');
+
+            if (isCorporate) {
+                return (
+                    <CrAddClusterDialog form={{
+                        connectionType, pickType, reconfigureConfig, isAdmin, error, onClose, onSubmit: handleSubmit, submitBlocked, submitLabel,
+                        config, setConfig, xcpConfig, setXcpConfig, pbsConfig, setPbsConfig, vmwConfig, setVmwConfig,
+                        incusConfig, setIncusConfig, moveIncus, probeIncus, incusProbe, incusTokenBlank, proxyTlsOpen,
+                        showSshSettings, setShowSshSettings, showRoleRecipe, setShowRoleRecipe, showCapabilities, setShowCapabilities,
+                        showPbsSshSettings, setShowPbsSshSettings, showAdvanced, setShowAdvanced,
+                    }} />
+                );
+            }
+
+            const fieldCls = 'w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none transition-colors';
+            const advanced = (children, flag) => (
+                <AddClusterAdvanced open={showAdvanced} onToggle={() => setShowAdvanced(!showAdvanced)} flag={flag}>{children}</AddClusterAdvanced>
+            );
+            // that it is not recommended whenever it is on, and that TLS ends at the proxy, for whoever edits such a cluster
+            const proxyUnsafeNote = connectionType === 'proxmox' && !!config.via_proxy && (
+                <div data-via-proxy-unsafe="" role="status" className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+                    <Icons.AlertTriangle className="w-4 h-4 text-yellow-400 shrink-0 mt-0.5" />
+                    <p className="text-xs text-yellow-200">{t('clusterViaProxyUnsafe')}</p>
+                </div>
+            );
+            const proxyTlsNote = proxyTlsOpen && (
+                <div data-via-proxy-tls="" role="status" className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+                    <Icons.AlertTriangle className="w-4 h-4 text-yellow-400 shrink-0 mt-0.5" />
+                    <p className="text-xs text-yellow-200">{t('clusterViaProxyTlsOpen')}</p>
+                </div>
+            );
+
             return (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop bg-black/60" onClick={onClose}>
-                    <div 
-                        className="w-full max-w-lg bg-proxmox-card border border-proxmox-border rounded-2xl shadow-2xl animate-scale-in overflow-hidden max-h-[90vh] overflow-y-auto"
-                        onClick={e => e.stopPropagation()}
+                    <div
+                        className="w-full max-w-xl bg-proxmox-card border border-proxmox-border rounded-2xl shadow-2xl animate-scale-in overflow-hidden max-h-[90vh] flex flex-col"
+                        onClick={e => e.stopPropagation()} data-add-cluster={connectionType}
                     >
-                        <div className="p-6 border-b border-proxmox-border">
+                        <div className="p-6 border-b border-proxmox-border flex-shrink-0">
                             <h2 className="text-xl font-bold text-white">{reconfigureConfig ? (t('reconfigureCluster') || 'Re-configure Cluster') : t('addCluster')}</h2>
                             <div className="flex flex-wrap gap-2 mt-3">
                                 {[
@@ -3041,8 +3109,8 @@
                                     { id: 'incus', label: 'Incus (Tech Preview)', icon: Icons.Container, active: 'bg-purple-500/20 text-purple-400 border-purple-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
                                 ].map(tab => (
                                     <button
-                                        key={tab.id} data-add-tab={tab.id}
-                                        onClick={() => (tab.id === 'vmware' && onEsxi ? onEsxi() : setConnectionType(tab.id))}
+                                        key={tab.id} data-add-tab={tab.id} type="button" aria-pressed={connectionType === tab.id}
+                                        onClick={() => pickType(tab.id)}
                                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
                                             connectionType === tab.id ? tab.active : tab.inactive
                                         }`}
@@ -3055,276 +3123,306 @@
                         </div>
 
                         {error && (
-                            <div className="mx-6 mt-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-sm">
+                            <div className="mx-6 mt-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-sm flex-shrink-0">
                                 {error}
                             </div>
                         )}
 
-                        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+                        <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
+                            <div className="p-6 space-y-6 overflow-y-auto flex-1">
                             {/* ===== PROXMOX VE FORM ===== */}
                             {connectionType === 'proxmox' && (<>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
-                                    <input type="text" value={config.name} onChange={e => setConfig({...config, name: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="Production Cluster" />
+                            <AddClusterPart part="connection" icon={Icons.Globe} title={t('clusterPartConnection')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
+                                        <input type="text" value={config.name} onChange={e => setConfig({...config, name: e.target.value})} required
+                                            className={`${fieldCls} focus:border-proxmox-orange`} placeholder="Production Cluster" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                        <input type="text" value={config.host} onChange={e => setConfig({...config, host: e.target.value})} required
+                                            className={`${fieldCls} focus:border-proxmox-orange`} placeholder="proxmox.example.com" />
+                                    </div>
+                                    {/* MK May 2026 - the API port, 8006 unless PVE listens elsewhere. LW Dec 2026 - or the port of the
+                                        reverse proxy in front of it (via_proxy, in the advanced part) */}
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('apiPort') || 'Proxmox API Port'}</label>
+                                        <input type="number" value={config.api_port}
+                                            onChange={e => setConfig({...config, api_port: parseInt(e.target.value) || 8006})}
+                                            min="1" max="65535" className={`${fieldCls} focus:border-proxmox-orange`} placeholder="8006" />
+                                        <p className="mt-1 text-xs text-gray-500">{t('clusterPortHint')}</p>
+                                    </div>
+                                    <div>
+                                        <span className="block text-sm font-medium text-gray-300 mb-2">{t('certificate')}</span>
+                                        <Toggle checked={config.ssl_verification} onChange={v => setConfig({...config, ssl_verification: v})} label={t('sslVerification')} />
+                                        <p className="mt-2 text-xs text-gray-500">{t('crEsxiConnVerifyHint')}</p>
+                                    </div>
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
-                                    <input type="text" value={config.host} onChange={e => setConfig({...config, host: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="proxmox.example.com" />
+                            </AddClusterPart>
+
+                            <AddClusterPart part="login" icon={Icons.Key} title={t('clusterPartLogin')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
+                                        <input type="text" value={config.user} onChange={e => setConfig({...config, user: e.target.value})} required
+                                            className={`${fieldCls} focus:border-proxmox-orange`} placeholder="root@pam or user@pam!tokenid" />
+                                        <p className="mt-1 text-xs text-gray-500">{t('apiTokenHint') || 'For API tokens use: user@realm!tokenid'}</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('passwordOrToken') || t('password')}</label>
+                                        <input type="password" value={config.pass} onChange={e => setConfig({...config, pass: e.target.value})}
+                                            className={`${fieldCls} focus:border-proxmox-orange`}
+                                            placeholder={config.user.includes('!') ? 'Token Secret' : 'Password'} />
+                                    </div>
                                 </div>
-                            </div>
-                            {/* MK May 2026 — API-port override. Default 8006; override only if your PVE listens elsewhere.
-                                We never go through a reverse proxy — direct TLS to PVE, no MitM-able middlebox. */}
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('apiPort') || 'Proxmox API Port'}</label>
-                                    <input type="number" value={config.api_port}
-                                        onChange={e => setConfig({...config, api_port: parseInt(e.target.value) || 8006})}
-                                        min="1" max="65535"
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="8006" />
-                                    <p className="mt-1 text-xs text-gray-500">{t('apiPortHint') || 'Default 8006. Override only if PVE listens on a non-standard port. Direct TLS only — no reverse-proxy support.'}</p>
+
+                                {config.user.includes('!') && (
+                                    <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+                                        <div className="flex items-start gap-3">
+                                            <Icons.AlertTriangle className="w-5 h-5 text-yellow-400 shrink-0 mt-0.5" />
+                                            <div>
+                                                <p className="font-medium text-yellow-200">{t('apiTokenWarningTitle') || 'API Token Authentication'}</p>
+                                                <p className="text-sm text-yellow-300/80 mt-1">{t('apiTokenWarningDesc')}</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {/* LW Oct 2026 - the least-privilege account or token, before the credentials are typed in */}
+                                <div className="pt-4 border-t border-proxmox-border">
+                                    <button type="button" data-pve-role-toggle onClick={() => setShowRoleRecipe(!showRoleRecipe)}
+                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showRoleRecipe ? 'rotate-90' : ''}`} />
+                                        <Icons.Shield className="w-3.5 h-3.5" />
+                                        {t('pveRoleShow')}
+                                    </button>
+                                    {showRoleRecipe && <div className="mt-4 p-4 bg-proxmox-dark/50 rounded-lg"><PveRoleRecipe /></div>}
                                 </div>
-                                {/* MK Aug 2026 (#689) — optional FQDN suffix for "Open in Proxmox" node links */}
+
+                                <div className="pt-4 border-t border-proxmox-border">
+                                    <button type="button" onClick={() => setShowSshSettings(!showSshSettings)}
+                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showSshSettings ? 'rotate-90' : ''}`} />
+                                        {t('sshKeyOptional') || 'SSH Key (Optional)'}
+                                    </button>
+                                    {showSshSettings && (
+                                        <div className="mt-4 space-y-4 p-4 bg-proxmox-dark/50 rounded-lg">
+                                            <p className="text-xs text-gray-400">{t('sshKeyExplanation')}</p>
+                                            <div>
+                                                <label className="block text-xs text-gray-400 mb-1">{t('sshUser') || 'SSH User'}</label>
+                                                <input type="text" data-ssh-user value={config.ssh_user || ''} onChange={e => setConfig({...config, ssh_user: e.target.value})}
+                                                    placeholder="root" autoComplete="off" spellCheck={false}
+                                                    className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors text-sm" />
+                                                <p className="text-xs text-gray-500 mt-1">{t('sshUserHint')}</p>
+                                            </div>
+                                            <textarea value={config.ssh_key} onChange={e => setConfig({...config, ssh_key: e.target.value})}
+                                                className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs"
+                                                placeholder={reconfigureConfig?.has_ssh_key ? t('sshKeyStoredKeep') : '-----BEGIN OPENSSH PRIVATE KEY-----'} rows={4} />
+                                            {reconfigureConfig?.has_ssh_key && (
+                                                <label className="flex items-center gap-2 text-xs text-gray-400">
+                                                    <input type="checkbox" data-ssh-key-remove checked={!!config.ssh_key_remove} disabled={!!(config.ssh_key || '').trim()}
+                                                        onChange={e => setConfig({...config, ssh_key_remove: e.target.checked})} />
+                                                    {t('sshKeyRemove')}
+                                                </label>
+                                            )}
+                                            <div className="pt-2 border-t border-proxmox-border">
+                                                <Toggle checked={config.ssh_disabled} onChange={v => setConfig({...config, ssh_disabled: v})} label={t('sshDisabled') || 'No SSH to this cluster'} />
+                                                <p className="text-xs text-gray-400 mt-2">{t('sshDisabledDesc') || 'Blocks every SSH connection to this cluster\'s nodes, including the node shell and the VNC tunnel. Features that need a shell will say so.'}</p>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {reconfigureConfig && reconfigureConfig._cluster_id && (
+                                    <NodeCredentialsSection clusterId={reconfigureConfig._cluster_id} focus={reconfigureConfig._focus === 'nodeCreds'} />
+                                )}
+                                {reconfigureConfig && reconfigureConfig._cluster_id && (
+                                    <div className="pt-4 border-t border-proxmox-border">
+                                        <button type="button" data-capabilities-toggle onClick={() => setShowCapabilities(!showCapabilities)}
+                                            className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                            <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showCapabilities ? 'rotate-90' : ''}`} />
+                                            {t('capabTitle')}
+                                        </button>
+                                        {showCapabilities && <div className="mt-4 p-4 bg-proxmox-dark/50 rounded-lg"><ClusterCapabilities clusterId={reconfigureConfig._cluster_id} /></div>}
+                                    </div>
+                                )}
+                            </AddClusterPart>
+
+                            {advanced(<>
+                                {/* LW Dec 2026 - reached through a reverse proxy: admins only, the server audits every switch */}
+                                {isAdmin && (
+                                    <div data-via-proxy-block="" className="p-4 rounded-lg border border-proxmox-border bg-proxmox-dark/50 space-y-2">
+                                        <div className="flex items-center gap-3">
+                                            <button id="add-via-proxy" type="button" role="switch" aria-checked={!!config.via_proxy} data-via-proxy=""
+                                                onClick={() => setConfig({...config, via_proxy: !config.via_proxy})}
+                                                className={`toggle-switch flex-shrink-0 ${config.via_proxy ? 'active' : ''}`} />
+                                            <label htmlFor="add-via-proxy" className="text-sm text-gray-300 cursor-pointer">{t('clusterViaProxy')}</label>
+                                        </div>
+                                        <p className="text-xs text-gray-400 pl-12">{t('clusterViaProxyHint')}</p>
+                                        {proxyUnsafeNote}
+                                        {proxyTlsNote}
+                                    </div>
+                                )}
+                                {/* anyone else sees that it is on, and why there is no switch */}
+                                {!isAdmin && config.via_proxy && (
+                                    <div data-via-proxy-state="" className="p-4 rounded-lg border border-proxmox-border bg-proxmox-dark/50 space-y-2">
+                                        <div className="flex items-start gap-2">
+                                            <Icons.Info className="w-4 h-4 shrink-0 mt-0.5" />
+                                            <p className="text-xs text-gray-400">{t('clusterViaProxyHint')} {t('clusterProxyNeedsAdmin')}</p>
+                                        </div>
+                                        {proxyUnsafeNote}
+                                        {proxyTlsNote}
+                                    </div>
+                                )}
+                                {/* MK Aug 2026 (#689) - optional FQDN suffix for "Open in Proxmox" node links */}
                                 <div>
                                     <label className="block text-sm font-medium text-gray-300 mb-2">{t('nodeUiSuffix') || 'Node URL suffix'}</label>
                                     <input type="text" value={config.node_ui_suffix || ''}
                                         onChange={e => setConfig({...config, node_ui_suffix: e.target.value})}
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="example.local" />
+                                        className={`${fieldCls} focus:border-proxmox-orange`} placeholder="example.local" />
                                     <p className="mt-1 text-xs text-gray-500">{t('nodeUiSuffixHint') || 'Optional. "Open in Proxmox" node links use <node>.<suffix>:8006 (e.g. pve01.example.local). Empty = use the node IP.'}</p>
                                 </div>
-                            </div>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
-                                    <input type="text" value={config.user} onChange={e => setConfig({...config, user: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="root@pam or user@pam!tokenid" />
-                                    <p className="mt-1 text-xs text-gray-500">{t('apiTokenHint') || 'For API tokens use: user@realm!tokenid'}</p>
+                                <div className="space-y-4">
+                                    <Slider label={t('migrationThreshold')} description={t('migrationThresholdDesc')} value={config.migration_threshold}
+                                        onChange={v => setConfig({...config, migration_threshold: v})} min={5} max={100} />
+                                    <Slider label={t('checkInterval')} description={t('checkIntervalDesc')} value={config.check_interval}
+                                        onChange={v => setConfig({...config, check_interval: v})} min={60} max={3600} step={60} unit="s" />
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('passwordOrToken') || t('password')}</label>
-                                    <input type="password" value={config.pass} onChange={e => setConfig({...config, pass: e.target.value})}
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder={config.user.includes('!') ? 'Token Secret' : 'Password'} />
+                                <div className="flex flex-wrap gap-4 pt-4 border-t border-proxmox-border">
+                                    <Toggle checked={config.auto_migrate} onChange={v => setConfig({...config, auto_migrate: v})} label={t('autoMigrate')} />
+                                    <Toggle checked={config.dry_run} onChange={v => setConfig({...config, dry_run: v})} label={t('dryRunShort')} />
                                 </div>
-                            </div>
-                            
-                            {config.user.includes('!') && (
-                                <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
-                                    <div className="flex items-start gap-3">
-                                        <Icons.AlertTriangle className="w-5 h-5 text-yellow-400 shrink-0 mt-0.5" />
-                                        <div>
-                                            <p className="font-medium text-yellow-200">{t('apiTokenWarningTitle') || 'API Token Authentication'}</p>
-                                            <p className="text-sm text-yellow-300/80 mt-1">{t('apiTokenWarningDesc')}</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            )}
-
-                            {/* LW Oct 2026 - the least-privilege account or token, before the credentials are typed in */}
-                            <div className="pt-4 border-t border-proxmox-border">
-                                <button type="button" data-pve-role-toggle onClick={() => setShowRoleRecipe(!showRoleRecipe)}
-                                    className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                    <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showRoleRecipe ? 'rotate-90' : ''}`} />
-                                    <Icons.Shield className="w-3.5 h-3.5" />
-                                    {t('pveRoleShow')}
-                                </button>
-                                {showRoleRecipe && <div className="mt-4 p-4 bg-proxmox-dark/50 rounded-lg"><PveRoleRecipe /></div>}
-                            </div>
-
-                            <div className="pt-4 border-t border-proxmox-border">
-                                <button type="button" onClick={() => setShowSshSettings(!showSshSettings)}
-                                    className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                    <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showSshSettings ? 'rotate-90' : ''}`} />
-                                    {t('sshKeyOptional') || 'SSH Key (Optional)'}
-                                </button>
-                                {showSshSettings && (
-                                    <div className="mt-4 space-y-4 p-4 bg-proxmox-dark/50 rounded-lg">
-                                        <p className="text-xs text-gray-400">{t('sshKeyExplanation')}</p>
-                                        <div>
-                                            <label className="block text-xs text-gray-400 mb-1">{t('sshUser') || 'SSH User'}</label>
-                                            <input type="text" data-ssh-user value={config.ssh_user || ''} onChange={e => setConfig({...config, ssh_user: e.target.value})}
-                                                placeholder="root" autoComplete="off" spellCheck={false}
-                                                className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors text-sm" />
-                                            <p className="text-xs text-gray-500 mt-1">{t('sshUserHint')}</p>
-                                        </div>
-                                        <textarea value={config.ssh_key} onChange={e => setConfig({...config, ssh_key: e.target.value})}
-                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs"
-                                            placeholder={reconfigureConfig?.has_ssh_key ? t('sshKeyStoredKeep') : '-----BEGIN OPENSSH PRIVATE KEY-----'} rows={4} />
-                                        {reconfigureConfig?.has_ssh_key && (
-                                            <label className="flex items-center gap-2 text-xs text-gray-400">
-                                                <input type="checkbox" data-ssh-key-remove checked={!!config.ssh_key_remove} disabled={!!(config.ssh_key || '').trim()}
-                                                    onChange={e => setConfig({...config, ssh_key_remove: e.target.checked})} />
-                                                {t('sshKeyRemove')}
-                                            </label>
-                                        )}
-                                        <div className="pt-2 border-t border-proxmox-border">
-                                            <Toggle checked={config.ssh_disabled} onChange={v => setConfig({...config, ssh_disabled: v})} label={t('sshDisabled') || 'No SSH to this cluster'} />
-                                            <p className="text-xs text-gray-400 mt-2">{t('sshDisabledDesc') || 'Blocks every SSH connection to this cluster\'s nodes, including the node shell and the VNC tunnel. Features that need a shell will say so.'}</p>
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            {reconfigureConfig && reconfigureConfig._cluster_id && (
-                                <NodeCredentialsSection clusterId={reconfigureConfig._cluster_id} focus={reconfigureConfig._focus === 'nodeCreds'} />
-                            )}
-                            {reconfigureConfig && reconfigureConfig._cluster_id && (
                                 <div className="pt-4 border-t border-proxmox-border">
-                                    <button type="button" data-capabilities-toggle onClick={() => setShowCapabilities(!showCapabilities)}
-                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showCapabilities ? 'rotate-90' : ''}`} />
-                                        {t('capabTitle')}
-                                    </button>
-                                    {showCapabilities && <div className="mt-4 p-4 bg-proxmox-dark/50 rounded-lg"><ClusterCapabilities clusterId={reconfigureConfig._cluster_id} /></div>}
+                                    <div className="flex items-start gap-3">
+                                        <Toggle checked={config.balance_containers} onChange={v => setConfig({...config, balance_containers: v})} label={t('balanceContainers')} />
+                                    </div>
+                                    <div className="flex items-start gap-3 pt-3 mt-3 border-t border-gray-700/50">
+                                        <Toggle checked={config.balance_local_disks} onChange={v => setConfig({...config, balance_local_disks: v})} label={t('balanceLocalDisks')} />
+                                    </div>
+                                    <div className="text-xs text-gray-500 mt-1">{t('balanceLocalDisksDesc')}</div>
                                 </div>
-                            )}
-
-                            <div className="space-y-4 pt-4 border-t border-proxmox-border">
-                                <Slider label={t('migrationThreshold')} description={t('migrationThresholdDesc')} value={config.migration_threshold}
-                                    onChange={v => setConfig({...config, migration_threshold: v})} min={5} max={100} />
-                                <Slider label={t('checkInterval')} description={t('checkIntervalDesc')} value={config.check_interval}
-                                    onChange={v => setConfig({...config, check_interval: v})} min={60} max={3600} step={60} unit="s" />
-                            </div>
-
-                            <div className="flex flex-wrap gap-4 pt-4 border-t border-proxmox-border">
-                                <Toggle checked={config.ssl_verification} onChange={v => setConfig({...config, ssl_verification: v})} label={t('sslVerification')} />
-                                <Toggle checked={config.auto_migrate} onChange={v => setConfig({...config, auto_migrate: v})} label={t('autoMigrate')} />
-                                <Toggle checked={config.dry_run} onChange={v => setConfig({...config, dry_run: v})} label={t('dryRunShort')} />
-                            </div>
-
-                            <div className="pt-4 border-t border-proxmox-border">
-                                <div className="flex items-start gap-3">
-                                    <Toggle checked={config.balance_containers} onChange={v => setConfig({...config, balance_containers: v})} label={t('balanceContainers')} />
-                                </div>
-                                <div className="flex items-start gap-3 pt-3 mt-3 border-t border-gray-700/50">
-                                    <Toggle checked={config.balance_local_disks} onChange={v => setConfig({...config, balance_local_disks: v})} label={t('balanceLocalDisks')} />
-                                </div>
-                                <div className="text-xs text-gray-500 mt-1">{t('balanceLocalDisksDesc')}</div>
-                            </div>
+                            </>, config.via_proxy ? t('clusterViaProxyFlag') : '')}
                             </>)}
 
                             {/* ===== XCP-ng FORM ===== */}
                             {connectionType === 'xcpng' && (<>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
-                                    <input type="text" value={xcpConfig.name} onChange={e => setXcpConfig({...xcpConfig, name: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-cyan-400 transition-colors"
-                                        placeholder="XCP-ng Pool 1" />
+                            <AddClusterPart part="connection" icon={Icons.Globe} title={t('clusterPartConnection')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
+                                        <input type="text" value={xcpConfig.name} onChange={e => setXcpConfig({...xcpConfig, name: e.target.value})} required
+                                            className={`${fieldCls} focus:border-cyan-400`} placeholder="XCP-ng Pool 1" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                        <input type="text" value={xcpConfig.host} onChange={e => setXcpConfig({...xcpConfig, host: e.target.value})} required
+                                            className={`${fieldCls} focus:border-cyan-400`} placeholder="xcpng-master.example.com" />
+                                    </div>
                                 </div>
                                 <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
-                                    <input type="text" value={xcpConfig.host} onChange={e => setXcpConfig({...xcpConfig, host: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-cyan-400 transition-colors"
-                                        placeholder="xcpng-master.example.com" />
+                                    <Toggle checked={xcpConfig.ssl_verification} onChange={v => setXcpConfig({...xcpConfig, ssl_verification: v})} label={t('sslVerification')} />
+                                    <p className="mt-2 text-xs text-gray-500">{t('crEsxiConnVerifyHint')}</p>
                                 </div>
-                            </div>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
-                                    <input type="text" value={xcpConfig.user} onChange={e => setXcpConfig({...xcpConfig, user: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-cyan-400 transition-colors"
-                                        placeholder="root" />
+                                <div className="p-3 bg-cyan-500/10 border border-cyan-500/20 rounded-lg">
+                                    <p className="text-xs text-cyan-300/70">
+                                        {t('xcpngConnectHint') || 'Connect to the pool master host. XAPI port 443 is used by default.'}
+                                    </p>
+                                    <p className="text-xs text-amber-400/80 mt-1.5 font-medium">Tech Preview - {t('xcpngTechPreviewNote') || 'Some features may be limited or subject to change.'}</p>
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('password')}</label>
-                                    <input type="password" value={xcpConfig.pass} onChange={e => setXcpConfig({...xcpConfig, pass: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-cyan-400 transition-colors"
-                                        placeholder="Password" />
-                                </div>
-                            </div>
+                            </AddClusterPart>
 
-                            <div className="p-3 bg-cyan-500/10 border border-cyan-500/20 rounded-lg">
-                                <p className="text-xs text-cyan-300/70">
-                                    {t('xcpngConnectHint') || 'Connect to the pool master host. XAPI port 443 is used by default.'}
-                                </p>
-                                <p className="text-xs text-amber-400/80 mt-1.5 font-medium">Tech Preview - {t('xcpngTechPreviewNote') || 'Some features may be limited or subject to change.'}</p>
-                            </div>
+                            <AddClusterPart part="login" icon={Icons.Key} title={t('clusterPartLogin')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
+                                        <input type="text" value={xcpConfig.user} onChange={e => setXcpConfig({...xcpConfig, user: e.target.value})} required
+                                            className={`${fieldCls} focus:border-cyan-400`} placeholder="root" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('password')}</label>
+                                        <input type="password" value={xcpConfig.pass} onChange={e => setXcpConfig({...xcpConfig, pass: e.target.value})} required
+                                            className={`${fieldCls} focus:border-cyan-400`} placeholder="Password" />
+                                    </div>
+                                </div>
+                            </AddClusterPart>
 
-                            <div className="space-y-4 pt-4 border-t border-proxmox-border">
-                                <Slider label={t('migrationThreshold')} description={t('migrationThresholdDesc')} value={xcpConfig.migration_threshold}
-                                    onChange={v => setXcpConfig({...xcpConfig, migration_threshold: v})} min={5} max={100} />
-                                <Slider label={t('checkInterval')} description={t('checkIntervalDesc')} value={xcpConfig.check_interval}
-                                    onChange={v => setXcpConfig({...xcpConfig, check_interval: v})} min={60} max={3600} step={60} unit="s" />
-                            </div>
-
-                            <div className="flex flex-wrap gap-4 pt-4 border-t border-proxmox-border">
-                                <Toggle checked={xcpConfig.ssl_verification} onChange={v => setXcpConfig({...xcpConfig, ssl_verification: v})} label={t('sslVerification')} />
-                                <Toggle checked={xcpConfig.auto_migrate} onChange={v => setXcpConfig({...xcpConfig, auto_migrate: v})} label={t('autoMigrate')} />
-                                <Toggle checked={xcpConfig.dry_run} onChange={v => setXcpConfig({...xcpConfig, dry_run: v})} label={t('dryRunShort')} />
-                            </div>
+                            {advanced(<>
+                                <div className="space-y-4">
+                                    <Slider label={t('migrationThreshold')} description={t('migrationThresholdDesc')} value={xcpConfig.migration_threshold}
+                                        onChange={v => setXcpConfig({...xcpConfig, migration_threshold: v})} min={5} max={100} />
+                                    <Slider label={t('checkInterval')} description={t('checkIntervalDesc')} value={xcpConfig.check_interval}
+                                        onChange={v => setXcpConfig({...xcpConfig, check_interval: v})} min={60} max={3600} step={60} unit="s" />
+                                </div>
+                                <div className="flex flex-wrap gap-4 pt-4 border-t border-proxmox-border">
+                                    <Toggle checked={xcpConfig.auto_migrate} onChange={v => setXcpConfig({...xcpConfig, auto_migrate: v})} label={t('autoMigrate')} />
+                                    <Toggle checked={xcpConfig.dry_run} onChange={v => setXcpConfig({...xcpConfig, dry_run: v})} label={t('dryRunShort')} />
+                                </div>
+                            </>)}
                             </>)}
 
                             {/* ===== INCUS FORM ===== LW Dec 2026 (#542): no password, PegaProx gets a certificate
                                 of its own and pins the server's. The token goes to our server only, never back */}
                             {connectionType === 'incus' && (<>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
-                                    <input type="text" value={incusConfig.name} onChange={e => setIncusConfig({...incusConfig, name: e.target.value})} required data-incus-name=""
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder={t('incusNamePlaceholder')} />
+                            <AddClusterPart part="connection" icon={Icons.Globe} title={t('clusterPartConnection')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
+                                        <input type="text" value={incusConfig.name} onChange={e => setIncusConfig({...incusConfig, name: e.target.value})} required data-incus-name=""
+                                            className={`${fieldCls} focus:border-proxmox-orange`} placeholder={t('incusNamePlaceholder')} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                        <input type="text" value={incusConfig.host} onChange={e => moveIncus({ host: e.target.value })} required data-incus-host=""
+                                            autoComplete="off" spellCheck={false}
+                                            className={`${fieldCls} focus:border-proxmox-orange`} placeholder="incus1.example.com" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('port')}</label>
+                                        <input type="number" value={incusConfig.api_port} onChange={e => moveIncus({ api_port: parseInt(e.target.value) || 8443 })}
+                                            min="1" max="65535" data-incus-port=""
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-proxmox-orange transition-colors" />
+                                        <p className="mt-1 text-xs text-gray-500">{t('incusPortHint')}</p>
+                                    </div>
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
-                                    <input type="text" value={incusConfig.host} onChange={e => moveIncus({ host: e.target.value })} required data-incus-host=""
-                                        autoComplete="off" spellCheck={false}
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
-                                        placeholder="incus1.example.com" />
-                                </div>
-                            </div>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('port')}</label>
-                                    <input type="number" value={incusConfig.api_port} onChange={e => moveIncus({ api_port: parseInt(e.target.value) || 8443 })}
-                                        min="1" max="65535" data-incus-port=""
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-proxmox-orange transition-colors" />
-                                    <p className="mt-1 text-xs text-gray-500">{t('incusPortHint')}</p>
-                                </div>
-                            </div>
+                                {reconfigureConfig && reconfigureConfig.incus && reconfigureConfig.incus.server_fingerprint && (
+                                    <div className="text-xs text-gray-400" data-incus-pinned="">
+                                        <div>{t('incusPinnedCert')}</div>
+                                        <code className="block mt-1 font-mono text-gray-300 break-all">{reconfigureConfig.incus.server_fingerprint}</code>
+                                    </div>
+                                )}
+                            </AddClusterPart>
 
-                            {reconfigureConfig && reconfigureConfig.incus && reconfigureConfig.incus.server_fingerprint && (
-                                <div className="text-xs text-gray-400" data-incus-pinned="">
-                                    <div>{t('incusPinnedCert')}</div>
-                                    <code className="block mt-1 font-mono text-gray-300 break-all">{reconfigureConfig.incus.server_fingerprint}</code>
-                                </div>
-                            )}
+                            <AddClusterPart part="login" icon={Icons.Key} title={t('clusterPartLogin')}>
+                                {(!incusConfig.manual || reconfigureConfig) && (
+                                    <div data-incus-token-section="">
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('incusTrustToken')}</label>
+                                        <p className="text-xs text-gray-400">{reconfigureConfig ? t('incusTokenReenrolHint') : t('incusTokenHint')}</p>
+                                        <code className="block my-2 p-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-200 select-all">incus config trust add pegaprox</code>
+                                        <textarea value={incusConfig.trust_token} onChange={e => setIncusConfig({...incusConfig, trust_token: e.target.value})}
+                                            ref={el => { if (el) el.setCustomValidity(incusTokenBlank ? t('incusTokenBlank') : ''); }}
+                                            required={!reconfigureConfig} rows={3} autoComplete="off" spellCheck={false} data-incus-token=""
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs break-all"
+                                            placeholder={reconfigureConfig ? t('incusTokenKeepPlaceholder') : t('incusTokenPlaceholder')} />
+                                        <p className="mt-1 text-xs text-gray-500">{t('incusTokenPinHint')}</p>
+                                    </div>
+                                )}
 
-                            {(!incusConfig.manual || reconfigureConfig) && (
-                                <div data-incus-token-section="">
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('incusTrustToken')}</label>
-                                    <p className="text-xs text-gray-400">{reconfigureConfig ? t('incusTokenReenrolHint') : t('incusTokenHint')}</p>
-                                    <code className="block my-2 p-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-200 select-all">incus config trust add pegaprox</code>
-                                    <textarea value={incusConfig.trust_token} onChange={e => setIncusConfig({...incusConfig, trust_token: e.target.value})}
-                                        ref={el => { if (el) el.setCustomValidity(incusTokenBlank ? t('incusTokenBlank') : ''); }}
-                                        required={!reconfigureConfig} rows={3} autoComplete="off" spellCheck={false} data-incus-token=""
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs break-all"
-                                        placeholder={reconfigureConfig ? t('incusTokenKeepPlaceholder') : t('incusTokenPlaceholder')} />
-                                    <p className="mt-1 text-xs text-gray-500">{t('incusTokenPinHint')}</p>
-                                </div>
-                            )}
-
-                            {!reconfigureConfig && (
-                                <div className="pt-4 border-t border-proxmox-border">
-                                    <button type="button" data-incus-manual-toggle="" onClick={() => setIncusConfig({...incusConfig, manual: !incusConfig.manual, confirmed: false})}
-                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${incusConfig.manual ? 'rotate-90' : ''}`} />
-                                        <Icons.Key className="w-3.5 h-3.5" />
-                                        {t('incusManualToggle')}
-                                    </button>
-                                    {incusConfig.manual && (
-                                        <IncusManualPanel probe={incusProbe} onProbe={probeIncus} confirmed={incusConfig.confirmed}
-                                            onConfirm={v => setIncusConfig(c => ({ ...c, confirmed: v }))} />
-                                    )}
-                                </div>
-                            )}
+                                {!reconfigureConfig && (
+                                    <div className="pt-4 border-t border-proxmox-border">
+                                        <button type="button" data-incus-manual-toggle="" onClick={() => setIncusConfig({...incusConfig, manual: !incusConfig.manual, confirmed: false})}
+                                            className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                            <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${incusConfig.manual ? 'rotate-90' : ''}`} />
+                                            <Icons.Key className="w-3.5 h-3.5" />
+                                            {t('incusManualToggle')}
+                                        </button>
+                                        {incusConfig.manual && (
+                                            <IncusManualPanel probe={incusProbe} onProbe={probeIncus} confirmed={incusConfig.confirmed}
+                                                onConfirm={v => setIncusConfig(c => ({ ...c, confirmed: v }))} />
+                                        )}
+                                    </div>
+                                )}
+                            </AddClusterPart>
 
                             <div className="p-3 bg-purple-500/10 border border-purple-500/20 rounded-lg">
                                 <p className="text-xs text-amber-400/80 font-medium">{t('incusTechPreviewNote')}</p>
@@ -3333,142 +3431,155 @@
 
                             {/* ===== PBS FORM ===== */}
                             {connectionType === 'pbs' && (<>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('name')}</label>
-                                    <input type="text" value={pbsConfig.name} onChange={e => setPbsConfig({...pbsConfig, name: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
-                                        placeholder="Backup Server 1" />
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
-                                    <input type="text" value={pbsConfig.host} onChange={e => setPbsConfig({...pbsConfig, host: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
-                                        placeholder="pbs.example.com" />
-                                </div>
-                            </div>
-                            <div className="grid grid-cols-3 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
-                                    <input type="text" value={pbsConfig.user} onChange={e => setPbsConfig({...pbsConfig, user: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
-                                        placeholder="root@pam" />
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('passwordOrToken') || t('password')}</label>
-                                    <input type="password" value={pbsConfig.password} onChange={e => setPbsConfig({...pbsConfig, password: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
-                                        placeholder={pbsConfig.user.includes('!') ? 'Token Secret' : 'Password'} />
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">Port</label>
-                                    <input type="number" value={pbsConfig.port} onChange={e => setPbsConfig({...pbsConfig, port: parseInt(e.target.value) || 8007})}
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-blue-400 transition-colors" />
-                                </div>
-                                {/* LW Oct 2026 (#805) - a token goes in like on the PVE tab, the backend reads the '!' */}
-                                <p className="col-span-3 -mt-2 text-xs text-gray-500">{t('apiTokenHint') || 'For API tokens use: user@realm!tokenid'}</p>
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-gray-300 mb-2">Fingerprint ({t('optional') || 'Optional'})</label>
-                                <input type="text" value={pbsConfig.fingerprint} onChange={e => setPbsConfig({...pbsConfig, fingerprint: e.target.value})}
-                                    className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors font-mono text-xs"
-                                    placeholder="XX:XX:XX:..." />
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes') || 'Notes'} ({t('optional') || 'Optional'})</label>
-                                <input type="text" value={pbsConfig.notes} onChange={e => setPbsConfig({...pbsConfig, notes: e.target.value})}
-                                    className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
-                                    placeholder="Backup for production cluster" />
-                            </div>
-
-                            {/* NS Apr 2026: SSH settings — needed for running apt upgrade on the PBS host */}
-                            <div className="pt-4 border-t border-proxmox-border">
-                                <button type="button" onClick={() => setShowPbsSshSettings(!showPbsSshSettings)}
-                                    className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
-                                    <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showPbsSshSettings ? 'rotate-90' : ''}`} />
-                                    {t('sshKeyOptional') || 'SSH (Optional — needed for remote update)'}
-                                </button>
-                                {showPbsSshSettings && (
-                                    <div className="mt-4 space-y-3 p-4 bg-proxmox-dark/50 rounded-lg">
-                                        <p className="text-xs text-gray-400">
-                                            {t('pbsSshHint') || 'SSH is only used for the Update Manager (apt dist-upgrade). If left blank, PegaProx falls back to the PBS web password. Use a dedicated key if your PBS has password-login disabled.'}
-                                        </p>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs text-gray-400 mb-1">{t('sshUser') || 'SSH User'}</label>
-                                                <input type="text" value={pbsConfig.ssh_user} onChange={e => setPbsConfig({...pbsConfig, ssh_user: e.target.value})}
-                                                    placeholder="root"
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs text-gray-400 mb-1">{t('sshPort') || 'SSH Port'}</label>
-                                                <input type="number" value={pbsConfig.ssh_port} onChange={e => setPbsConfig({...pbsConfig, ssh_port: parseInt(e.target.value) || 22})}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm" />
-                                            </div>
-                                        </div>
-                                        <div>
-                                            <label className="block text-xs text-gray-400 mb-1">{t('sshPrivateKey') || 'SSH Private Key'}</label>
-                                            <textarea value={pbsConfig.ssh_key} onChange={e => setPbsConfig({...pbsConfig, ssh_key: e.target.value})}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 font-mono text-xs"
-                                                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" rows={4} />
-                                        </div>
+                            <AddClusterPart part="connection" icon={Icons.Globe} title={t('clusterPartConnection')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('name')}</label>
+                                        <input type="text" value={pbsConfig.name} onChange={e => setPbsConfig({...pbsConfig, name: e.target.value})} required
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
+                                            placeholder="Backup Server 1" />
                                     </div>
-                                )}
-                            </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                        <input type="text" value={pbsConfig.host} onChange={e => setPbsConfig({...pbsConfig, host: e.target.value})} required
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
+                                            placeholder="pbs.example.com" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">Port</label>
+                                        <input type="number" value={pbsConfig.port} onChange={e => setPbsConfig({...pbsConfig, port: parseInt(e.target.value) || 8007})}
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-blue-400 transition-colors" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">Fingerprint ({t('optional') || 'Optional'})</label>
+                                        <input type="text" value={pbsConfig.fingerprint} onChange={e => setPbsConfig({...pbsConfig, fingerprint: e.target.value})}
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors font-mono text-xs"
+                                            placeholder="XX:XX:XX:..." />
+                                    </div>
+                                </div>
+                            </AddClusterPart>
+
+                            <AddClusterPart part="login" icon={Icons.Key} title={t('clusterPartLogin')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
+                                        <input type="text" value={pbsConfig.user} onChange={e => setPbsConfig({...pbsConfig, user: e.target.value})} required
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
+                                            placeholder="root@pam" />
+                                        {/* LW Oct 2026 (#805) - a token goes in like on the PVE tab, the backend reads the '!' */}
+                                        <p className="mt-1 text-xs text-gray-500">{t('apiTokenHint') || 'For API tokens use: user@realm!tokenid'}</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('passwordOrToken') || t('password')}</label>
+                                        <input type="password" value={pbsConfig.password} onChange={e => setPbsConfig({...pbsConfig, password: e.target.value})} required
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
+                                            placeholder={pbsConfig.user.includes('!') ? 'Token Secret' : 'Password'} />
+                                    </div>
+                                </div>
+
+                                {/* NS Apr 2026: SSH settings - needed for running apt upgrade on the PBS host */}
+                                <div className="pt-4 border-t border-proxmox-border">
+                                    <button type="button" onClick={() => setShowPbsSshSettings(!showPbsSshSettings)}
+                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${showPbsSshSettings ? 'rotate-90' : ''}`} />
+                                        {t('sshKeyOptional') || 'SSH (Optional - needed for remote update)'}
+                                    </button>
+                                    {showPbsSshSettings && (
+                                        <div className="mt-4 space-y-3 p-4 bg-proxmox-dark/50 rounded-lg">
+                                            <p className="text-xs text-gray-400">
+                                                {t('pbsSshHint') || 'SSH is only used for the Update Manager (apt dist-upgrade). If left blank, PegaProx falls back to the PBS web password. Use a dedicated key if your PBS has password-login disabled.'}
+                                            </p>
+                                            <div className="grid grid-cols-2 gap-3">
+                                                <div>
+                                                    <label className="block text-xs text-gray-400 mb-1">{t('sshUser') || 'SSH User'}</label>
+                                                    <input type="text" value={pbsConfig.ssh_user} onChange={e => setPbsConfig({...pbsConfig, ssh_user: e.target.value})}
+                                                        placeholder="root"
+                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm" />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs text-gray-400 mb-1">{t('sshPort') || 'SSH Port'}</label>
+                                                    <input type="number" value={pbsConfig.ssh_port} onChange={e => setPbsConfig({...pbsConfig, ssh_port: parseInt(e.target.value) || 22})}
+                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm" />
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs text-gray-400 mb-1">{t('sshPrivateKey') || 'SSH Private Key'}</label>
+                                                <textarea value={pbsConfig.ssh_key} onChange={e => setPbsConfig({...pbsConfig, ssh_key: e.target.value})}
+                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 font-mono text-xs"
+                                                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" rows={4} />
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            </AddClusterPart>
+
+                            {advanced(
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes') || 'Notes'} ({t('optional') || 'Optional'})</label>
+                                    <input type="text" value={pbsConfig.notes} onChange={e => setPbsConfig({...pbsConfig, notes: e.target.value})}
+                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-blue-400 transition-colors"
+                                        placeholder="Backup for production cluster" />
+                                </div>
+                            )}
                             </>)}
 
                             {/* ===== VMWARE FORM ===== */}
                             {connectionType === 'vmware' && (<>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('name')}</label>
-                                    <input type="text" value={vmwConfig.name} onChange={e => setVmwConfig({...vmwConfig, name: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
-                                        placeholder={t('esxiServerNameExamplePlaceholder')} />
+                            <AddClusterPart part="connection" icon={Icons.Globe} title={t('clusterPartConnection')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('name')}</label>
+                                        <input type="text" value={vmwConfig.name} onChange={e => setVmwConfig({...vmwConfig, name: e.target.value})} required
+                                            className={`${fieldCls} focus:border-emerald-400`} placeholder={t('esxiServerNameExamplePlaceholder')} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                        <input type="text" value={vmwConfig.host} onChange={e => setVmwConfig({...vmwConfig, host: e.target.value})} required
+                                            className={`${fieldCls} focus:border-emerald-400`} placeholder="esxi.example.com" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('port')}</label>
+                                        <input type="number" value={vmwConfig.port} onChange={e => setVmwConfig({...vmwConfig, port: parseInt(e.target.value) || 443})}
+                                            className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-emerald-400 transition-colors" />
+                                    </div>
+                                    <div>
+                                        <span className="block text-sm font-medium text-gray-300 mb-2">{t('certificate')}</span>
+                                        <Toggle checked={vmwConfig.ssl_verify} onChange={v => setVmwConfig({...vmwConfig, ssl_verify: v})} label={t('sslVerification')} />
+                                    </div>
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
-                                    <input type="text" value={vmwConfig.host} onChange={e => setVmwConfig({...vmwConfig, host: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
-                                        placeholder="esxi.example.com" />
-                                </div>
-                            </div>
-                            <div className="grid grid-cols-3 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
-                                    <input type="text" value={vmwConfig.username} onChange={e => setVmwConfig({...vmwConfig, username: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
-                                        placeholder="root" />
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('password')}</label>
-                                    <input type="password" value={vmwConfig.password} onChange={e => setVmwConfig({...vmwConfig, password: e.target.value})} required
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
-                                        placeholder={t('password')} />
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('port')}</label>
-                                    <input type="number" value={vmwConfig.port} onChange={e => setVmwConfig({...vmwConfig, port: parseInt(e.target.value) || 443})}
-                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-emerald-400 transition-colors" />
-                                </div>
-                            </div>
-                            <div className="flex items-center gap-4">
-                                <Toggle checked={vmwConfig.ssl_verify} onChange={v => setVmwConfig({...vmwConfig, ssl_verify: v})} label={t('sslVerification')} />
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes')} ({t('optional')})</label>
-                                <input type="text" value={vmwConfig.notes} onChange={e => setVmwConfig({...vmwConfig, notes: e.target.value})}
-                                    className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
-                                    placeholder={t('esxiServerNotesPlaceholder')} />
-                            </div>
-                            </>)}
+                            </AddClusterPart>
 
-                            <div className="flex gap-3 pt-4 border-t border-proxmox-border">
+                            <AddClusterPart part="login" icon={Icons.Key} title={t('clusterPartLogin')}>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('username')}</label>
+                                        <input type="text" value={vmwConfig.username} onChange={e => setVmwConfig({...vmwConfig, username: e.target.value})} required
+                                            className={`${fieldCls} focus:border-emerald-400`} placeholder="root" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-300 mb-2">{t('password')}</label>
+                                        <input type="password" value={vmwConfig.password} onChange={e => setVmwConfig({...vmwConfig, password: e.target.value})} required
+                                            className={`${fieldCls} focus:border-emerald-400`} placeholder={t('password')} />
+                                    </div>
+                                </div>
+                            </AddClusterPart>
+
+                            {advanced(
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes')} ({t('optional')})</label>
+                                    <input type="text" value={vmwConfig.notes} onChange={e => setVmwConfig({...vmwConfig, notes: e.target.value})}
+                                        className={`${fieldCls} focus:border-emerald-400`} placeholder={t('esxiServerNotesPlaceholder')} />
+                                </div>
+                            )}
+                            </>)}
+                            </div>
+
+                            <div className="flex gap-3 px-6 py-4 border-t border-proxmox-border flex-shrink-0">
                                 <button type="button" onClick={onClose}
                                     className="flex-1 px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-gray-300 font-medium hover:bg-proxmox-hover transition-colors">
                                     {t('cancel')}
                                 </button>
-                                <button type="submit" disabled={loading || (connectionType === 'incus' && incusConfig.manual && !reconfigureConfig && !incusBody)}
+                                <button type="submit" disabled={submitBlocked}
                                     className={`flex-1 px-4 py-2.5 rounded-lg text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                                         connectionType === 'pbs' ? 'bg-blue-500 hover:bg-blue-600'
                                         : connectionType === 'vmware' ? 'bg-emerald-500 hover:bg-emerald-600'
@@ -3476,18 +3587,524 @@
                                         : connectionType === 'incus' ? 'bg-purple-500 hover:bg-purple-600'
                                         : 'bg-proxmox-orange hover:bg-orange-600'
                                     }`}>
-                                    {loading ? t('connecting') : reconfigureConfig ? (t('reconfigure') || 'Re-configure')
-                                        : connectionType === 'pbs' ? (t('addPbsServer') || 'Add Backup Server')
-                                        : connectionType === 'vmware' ? t('addEsxiServer')
-                                        : connectionType === 'xcpng' ? (t('addXcpngPool') || 'Add XCP-ng Pool')
-                                        : connectionType === 'incus' ? t('addIncusCluster')
-                                        : t('addCluster')}
+                                    {submitLabel}
                                 </button>
                             </div>
                         </form>
                     </div>
                 </div>
             );
+        }
+
+        // LW Dec 2026 - a part of the add dialog in Modern, under its title
+        function AddClusterPart({ part, icon: Icon, title, children }) {
+            return (
+                <section data-add-part={part} className="space-y-4">
+                    <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+                        <Icon className="w-4 h-4 text-gray-500" />{title}
+                    </h3>
+                    {children}
+                </section>
+            );
+        }
+
+        // the advanced part, folded until it is asked for; flag names what is switched on in it
+        function AddClusterAdvanced({ open, onToggle, flag, children }) {
+            const { t } = useTranslation();
+            return (
+                <section data-add-part="advanced" className="pt-5 border-t border-proxmox-border">
+                    <button type="button" data-add-advanced="" aria-expanded={open} onClick={onToggle}
+                        className="flex items-center gap-2 text-sm font-semibold text-gray-300 hover:text-white transition-colors">
+                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${open ? 'rotate-90' : ''}`} />
+                        <Icons.Settings className="w-4 h-4 text-gray-500" />
+                        {t('advanced')}
+                        {flag && <span className="ml-1 px-2 py-0.5 rounded-full text-xs font-medium bg-orange-500/10 text-orange-300 border border-orange-500/30">{flag}</span>}
+                    </button>
+                    {open && <div className="mt-4 space-y-5">{children}</div>}
+                </section>
+            );
+        }
+
+        // LW Dec 2026 - the add dialog of Corporate Redesigned: the parts of Modern's in the kit of the redesign.
+        // AddClusterModal keeps every value, check and request, this draws them. The form is the dialog, so the
+        // submit button in the footer belongs to it; the layer is a modal-backdrop too, the phone drawer closes for it
+        let crAcSeq = 0;
+        const CR_AC_TYPES = [
+            { id: 'proxmox', label: 'Proxmox VE', icon: 'Server', desc: 'pveClusterDesc' },
+            { id: 'xcpng', label: 'XCP-ng', icon: 'Cpu', desc: 'xcpngDesc' },
+            { id: 'pbs', label: 'PBS', icon: 'Shield', desc: 'pbsDesc' },
+            { id: 'vmware', label: 'ESXi', icon: 'Cloud', desc: 'vmwareDesc' },
+            { id: 'incus', label: 'Incus', icon: 'Container', desc: 'incusDesc' },
+        ];
+
+        function CrAddClusterDialog({ form }) {
+            const { t } = useTranslation();
+            const f = form;
+            const ref = useRef(null);
+            const errRef = useRef(null);
+            const back = useRef(typeof document !== 'undefined' ? document.activeElement : null);
+            const [titleId] = useState(() => `cr-ac-title-${++crAcSeq}`);
+            useEffect(() => {
+                if (ref.current) ref.current.focus({ preventScroll: true });
+                return () => crFocusBack(back.current);
+            }, []);
+            // the refusal sits at the end of the body, where the button that sent the form is
+            useEffect(() => { if (f.error && errRef.current) errRef.current.scrollIntoView({ block: 'nearest' }); }, [f.error]);
+            const onKey = (e) => {
+                if (e.key === 'Tab') {
+                    // crKeepTab focuses without scrolling, and the body scrolls on its own: the field Tab
+                    // lands on is brought into it, or one types into a field out of sight. A switch of the
+                    // kit hides its input, its label is what shows
+                    crKeepTab(e, ref.current);
+                    const at = document.activeElement;
+                    const shown = at && (at.closest('label') || at);
+                    if (shown && ref.current && ref.current.contains(shown) && shown.scrollIntoView) shown.scrollIntoView({ block: 'nearest' });
+                    return;
+                }
+                if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); f.onClose(); }
+            };
+            const rc = f.reconfigureConfig;
+            const type = f.connectionType;
+            const kind = CR_AC_TYPES.find(x => x.id === type) || CR_AC_TYPES[0];
+            // the cluster being changed: where it is now (XCP-ng names no port)
+            const sub = !rc || !rc.host ? '' : rc.cluster_type === 'xcpng' ? rc.host
+                : `${rc.host}:${rc.api_port || (rc.cluster_type === 'incus' ? 8443 : 8006)}`;
+            return (
+                <div className="cr-sb-layer modal-backdrop cr-ac-layer" onClick={(e) => { if (e.target === e.currentTarget) f.onClose(); }}>
+                    <form className="cr-sb-dialog cr-upd-dialog cr-ac-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}
+                        tabIndex={-1} ref={ref} onKeyDown={onKey} onSubmit={f.onSubmit} data-cr-add-cluster={type}>
+                        <header className="cr-sp-head">
+                            <div className="cr-sp-titles">
+                                <h2 className="cr-sp-title" id={titleId}>{rc ? t('reconfigureCluster') : t('addCluster')}</h2>
+                                {sub && <div className="cr-sp-sub">{sub}</div>}
+                            </div>
+                            <button type="button" className="cr-icon-btn" onClick={f.onClose} aria-label={t('close')} title={`${t('close')} (Esc)`}>
+                                <span className="cr-ico" aria-hidden="true"><Icons.X /></span>
+                            </button>
+                        </header>
+                        <div className="cr-sb-dbody">
+                            <CrVcSection id="add-type" title={t('clusterType')}>
+                                <div className="cr-seg cr-ac-types" role="group" aria-label={t('clusterType')}>
+                                    {CR_AC_TYPES.map(x => {
+                                        const Icon = Icons[x.icon];
+                                        return (
+                                            <button key={x.id} type="button" aria-pressed={type === x.id} data-add-tab={x.id}
+                                                className={type === x.id ? 'active' : undefined} onClick={() => f.pickType(x.id)}>
+                                                <Icon className="w-3.5 h-3.5" />{x.label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                                <p className="cr-vc-hint" data-add-type-desc="">{t(kind.desc)}</p>
+                            </CrVcSection>
+                            {type === 'proxmox' && <CrAcPve f={f} />}
+                            {type === 'xcpng' && <CrAcXcp f={f} />}
+                            {type === 'pbs' && <CrAcPbs f={f} />}
+                            {type === 'vmware' && <CrAcEsxi f={f} />}
+                            {type === 'incus' && <CrAcIncus f={f} />}
+                            {f.error && (
+                                <div ref={errRef} className="cr-callout cr-callout-error" role="alert" data-add-error="">
+                                    <Icons.AlertCircle className="w-4 h-4" />
+                                    <div>{f.error}</div>
+                                </div>
+                            )}
+                        </div>
+                        <footer className="cr-sp-foot cr-sb-dfoot">
+                            <CrButton onClick={f.onClose} data-add-cancel="">{t('cancel')}</CrButton>
+                            <button type="submit" className="cr-btn cr-btn-primary" disabled={f.submitBlocked} data-add-submit="">{f.submitLabel}</button>
+                        </footer>
+                    </form>
+                </div>
+            );
+        }
+
+        // a text or number field of the dialog: label, control, hint
+        function CrAcField({ id, label, hint, wide, children }) {
+            return <CrVcField label={label} htmlFor={`cr-ac-${id}`} hint={hint} wide={wide}>{children}</CrVcField>;
+        }
+        const crAcInput = (id, extra) => ({ id: `cr-ac-${id}`, className: 'cr-input cr-vc-input', 'data-add-field': id, ...(extra || {}) });
+
+        // a fold inside a part (the role recipe, SSH, what works); hook: the data-* its button has always had
+        function CrAcFold({ id, title, icon: Icon, open, onToggle, hook, children }) {
+            return (
+                <div className="cr-vc-adv" data-cr-ac-fold={id} data-open={open ? '1' : '0'}>
+                    <button type="button" className="cr-vc-fold cr-vc-adv-head" aria-expanded={!!open} onClick={onToggle} {...(hook || {})}>
+                        {open ? <Icons.ChevronDown className="w-3.5 h-3.5" /> : <Icons.ChevronRight className="w-3.5 h-3.5" />}
+                        {Icon && <Icon className="w-3.5 h-3.5" />}
+                        <span>{title}</span>
+                    </button>
+                    {open && <div className="cr-vc-adv-body">{children}</div>}
+                </div>
+            );
+        }
+
+        // the advanced part: a section whose head folds it; flag names what is switched on in it
+        function CrAcAdvanced({ f, flag, children }) {
+            const { t } = useTranslation();
+            const open = f.showAdvanced;
+            return (
+                <section className="cr-vc-sec" data-cr-vc-sec="add-advanced" data-add-part="advanced">
+                    <header className="cr-vc-sec-head">
+                        <button type="button" className="cr-vc-fold" aria-expanded={!!open} onClick={() => f.setShowAdvanced(!open)} data-add-advanced="">
+                            {open ? <Icons.ChevronDown className="w-3.5 h-3.5" /> : <Icons.ChevronRight className="w-3.5 h-3.5" />}
+                            <span className="cr-vc-sec-title">{t('advanced')}</span>
+                        </button>
+                        {flag && <span className="cr-vc-chip cr-vc-chip-warn" data-add-advanced-flag="">{flag}</span>}
+                    </header>
+                    {open && <div className="cr-vc-sec-body">{children}</div>}
+                </section>
+            );
+        }
+
+        // a range of the dialog with its value beside the label
+        function CrAcRange({ id, label, hint, value, onChange, min, max, step = 1, unit }) {
+            return (
+                <div className="cr-vc-field cr-ac-range" data-add-range={id}>
+                    <div className="cr-vc-label-row">
+                        <label className="cr-vc-label" htmlFor={`cr-ac-${id}`}>{label}</label>
+                        <span className="cr-ac-range-val">{value}{unit}</span>
+                    </div>
+                    <input id={`cr-ac-${id}`} type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(Number(e.target.value))} />
+                    {hint && <p className="cr-vc-hint">{hint}</p>}
+                </div>
+            );
+        }
+
+        function CrAcPve({ f }) {
+            const { t } = useTranslation();
+            const c = f.config, rc = f.reconfigureConfig;
+            const set = (patch) => f.setConfig({ ...c, ...patch });
+            const token = c.user.includes('!');
+            // that it is not recommended whenever it is on, and that TLS ends at the proxy, for whoever edits such a cluster
+            const unsafeNote = !!c.via_proxy && (
+                <div className="cr-callout cr-callout-warning" role="status" data-via-proxy-unsafe="">
+                    <Icons.AlertTriangle className="w-4 h-4" />
+                    <div>{t('clusterViaProxyUnsafe')}</div>
+                </div>
+            );
+            const tlsNote = f.proxyTlsOpen && (
+                <div className="cr-callout cr-callout-warning" role="status" data-via-proxy-tls="">
+                    <Icons.AlertTriangle className="w-4 h-4" />
+                    <div>{t('clusterViaProxyTlsOpen')}</div>
+                </div>
+            );
+            return (<>
+                <CrVcSection id="add-connection" title={t('clusterPartConnection')}>
+                    <div className="cr-vc-grid cr-ac-grid">
+                        <CrAcField id="name" label={t('clusterName')}>
+                            <input type="text" {...crAcInput('name')} required value={c.name} onChange={e => set({ name: e.target.value })} placeholder="Production Cluster" />
+                        </CrAcField>
+                        <CrAcField id="host" label={t('host')}>
+                            <input type="text" {...crAcInput('host')} required value={c.host} onChange={e => set({ host: e.target.value })}
+                                placeholder="proxmox.example.com" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="port" label={t('port')}>
+                            <input type="number" {...crAcInput('port')} min="1" max="65535" value={c.api_port}
+                                onChange={e => set({ api_port: parseInt(e.target.value) || 8006 })} placeholder="8006" />
+                        </CrAcField>
+                    </div>
+                    <p className="cr-vc-hint">{t('clusterPortHint')}</p>
+                    <CrEwSwitch field="add-verify" checked={!!c.ssl_verification} onChange={v => set({ ssl_verification: v })}
+                        label={t('crEsxiConnVerify')} hint={t('crEsxiConnVerifyHint')} hook={{ 'data-add-field': 'ssl_verification' }} />
+                </CrVcSection>
+
+                <CrVcSection id="add-login" title={t('clusterPartLogin')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcField id="user" label={t('username')} hint={t('apiTokenHint')}>
+                            <input type="text" {...crAcInput('user')} required value={c.user} onChange={e => set({ user: e.target.value })}
+                                placeholder="root@pam or user@pam!tokenid" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="pass" label={t('passwordOrToken')}>
+                            <input type="password" {...crAcInput('pass')} value={c.pass} onChange={e => set({ pass: e.target.value })}
+                                placeholder={token ? 'Token Secret' : 'Password'} autoComplete="new-password" />
+                        </CrAcField>
+                    </div>
+                    {token && (
+                        <div className="cr-callout cr-callout-warning" data-add-token-note="">
+                            <Icons.AlertTriangle className="w-4 h-4" />
+                            <div><p><strong>{t('apiTokenWarningTitle')}</strong></p><p>{t('apiTokenWarningDesc')}</p></div>
+                        </div>
+                    )}
+                    <CrAcFold id="role" title={t('pveRoleShow')} icon={Icons.Shield} open={f.showRoleRecipe}
+                        onToggle={() => f.setShowRoleRecipe(!f.showRoleRecipe)} hook={{ 'data-pve-role-toggle': '' }}>
+                        <div className="cr-ac-embed"><PveRoleRecipe /></div>
+                    </CrAcFold>
+                    <CrAcFold id="ssh" title={t('sshKeyOptional')} open={f.showSshSettings} onToggle={() => f.setShowSshSettings(!f.showSshSettings)}>
+                        <p className="cr-vc-hint">{t('sshKeyExplanation')}</p>
+                        <div className="cr-vc-grid cr-vc-grid-2">
+                            <CrAcField id="ssh-user" label={t('sshUser')} hint={t('sshUserHint')}>
+                                <input type="text" {...crAcInput('ssh-user', { 'data-ssh-user': '' })} value={c.ssh_user || ''} onChange={e => set({ ssh_user: e.target.value })}
+                                    placeholder="root" autoComplete="off" spellCheck={false} />
+                            </CrAcField>
+                        </div>
+                        <CrAcField id="ssh-key" label={t('sshPrivateKey')}>
+                            <textarea id="cr-ac-ssh-key" className="cr-input cr-mono cr-ac-textarea" rows={4} value={c.ssh_key} onChange={e => set({ ssh_key: e.target.value })}
+                                placeholder={rc && rc.has_ssh_key ? t('sshKeyStoredKeep') : '-----BEGIN OPENSSH PRIVATE KEY-----'} spellCheck={false} />
+                        </CrAcField>
+                        {rc && rc.has_ssh_key && (
+                            <label className="cr-switch">
+                                <input type="checkbox" data-ssh-key-remove="" checked={!!c.ssh_key_remove} disabled={!!(c.ssh_key || '').trim()}
+                                    onChange={e => set({ ssh_key_remove: e.target.checked })} />
+                                <span>{t('sshKeyRemove')}</span>
+                            </label>
+                        )}
+                        <CrEwSwitch field="add-ssh-disabled" checked={!!c.ssh_disabled} onChange={v => set({ ssh_disabled: v })}
+                            label={t('sshDisabled')} hint={t('sshDisabledDesc')} />
+                    </CrAcFold>
+                    {rc && rc._cluster_id && (
+                        <div className="cr-ac-embed"><NodeCredentialsSection clusterId={rc._cluster_id} focus={rc._focus === 'nodeCreds'} /></div>
+                    )}
+                    {rc && rc._cluster_id && (
+                        <CrAcFold id="capabilities" title={t('capabTitle')} open={f.showCapabilities}
+                            onToggle={() => f.setShowCapabilities(!f.showCapabilities)} hook={{ 'data-capabilities-toggle': '' }}>
+                            <div className="cr-ac-embed"><ClusterCapabilities clusterId={rc._cluster_id} /></div>
+                        </CrAcFold>
+                    )}
+                </CrVcSection>
+
+                <CrAcAdvanced f={f} flag={c.via_proxy ? t('clusterViaProxyFlag') : ''}>
+                    {f.isAdmin && (
+                        <div className="cr-ac-proxy" data-via-proxy-block="">
+                            <CrEwSwitch field="add-via-proxy" checked={!!c.via_proxy} onChange={v => set({ via_proxy: v })}
+                                label={t('clusterViaProxy')} hint={t('clusterViaProxyHint')} hook={{ 'data-via-proxy': '' }} />
+                            {unsafeNote}
+                            {tlsNote}
+                        </div>
+                    )}
+                    {/* anyone else sees that it is on, and why there is no switch */}
+                    {!f.isAdmin && c.via_proxy && (
+                        <div className="cr-ac-proxy" data-via-proxy-state="">
+                            <div className="cr-callout cr-callout-info">
+                                <Icons.Info className="w-4 h-4" />
+                                <div>{t('clusterViaProxyHint')} {t('clusterProxyNeedsAdmin')}</div>
+                            </div>
+                            {unsafeNote}
+                            {tlsNote}
+                        </div>
+                    )}
+                    <CrAcField id="node-ui-suffix" label={t('nodeUiSuffix')} hint={t('nodeUiSuffixHint')}>
+                        <input type="text" {...crAcInput('node-ui-suffix')} value={c.node_ui_suffix || ''} onChange={e => set({ node_ui_suffix: e.target.value })}
+                            placeholder="example.local" spellCheck={false} />
+                    </CrAcField>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcRange id="threshold" label={t('migrationThreshold')} hint={t('migrationThresholdDesc')} value={c.migration_threshold}
+                            onChange={v => set({ migration_threshold: v })} min={5} max={100} unit="%" />
+                        <CrAcRange id="interval" label={t('checkInterval')} hint={t('checkIntervalDesc')} value={c.check_interval}
+                            onChange={v => set({ check_interval: v })} min={60} max={3600} step={60} unit="s" />
+                    </div>
+                    <div className="cr-vc-switches">
+                        <CrCwToggle field="add-auto-migrate" checked={!!c.auto_migrate} onChange={v => set({ auto_migrate: v })} label={t('autoMigrate')} />
+                        <CrCwToggle field="add-dry-run" checked={!!c.dry_run} onChange={v => set({ dry_run: v })} label={t('dryRunShort')} />
+                        <CrCwToggle field="add-balance-ct" checked={!!c.balance_containers} onChange={v => set({ balance_containers: v })} label={t('balanceContainers')} />
+                        <CrCwToggle field="add-balance-local" checked={!!c.balance_local_disks} onChange={v => set({ balance_local_disks: v })} label={t('balanceLocalDisks')} />
+                    </div>
+                    <p className="cr-vc-hint">{t('balanceLocalDisksDesc')}</p>
+                </CrAcAdvanced>
+            </>);
+        }
+
+        function CrAcXcp({ f }) {
+            const { t } = useTranslation();
+            const c = f.xcpConfig;
+            const set = (patch) => f.setXcpConfig({ ...c, ...patch });
+            return (<>
+                <CrVcSection id="add-connection" title={t('clusterPartConnection')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcField id="name" label={t('clusterName')}>
+                            <input type="text" {...crAcInput('name')} required value={c.name} onChange={e => set({ name: e.target.value })} placeholder="XCP-ng Pool 1" />
+                        </CrAcField>
+                        <CrAcField id="host" label={t('host')}>
+                            <input type="text" {...crAcInput('host')} required value={c.host} onChange={e => set({ host: e.target.value })}
+                                placeholder="xcpng-master.example.com" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                    </div>
+                    <CrEwSwitch field="add-verify" checked={!!c.ssl_verification} onChange={v => set({ ssl_verification: v })}
+                        label={t('crEsxiConnVerify')} hint={t('crEsxiConnVerifyHint')} hook={{ 'data-add-field': 'ssl_verification' }} />
+                    <div className="cr-callout cr-callout-info">
+                        <Icons.Info className="w-4 h-4" />
+                        <div><p>{t('xcpngConnectHint')}</p><p>Tech Preview - {t('xcpngTechPreviewNote')}</p></div>
+                    </div>
+                </CrVcSection>
+                <CrVcSection id="add-login" title={t('clusterPartLogin')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcField id="user" label={t('username')}>
+                            <input type="text" {...crAcInput('user')} required value={c.user} onChange={e => set({ user: e.target.value })} placeholder="root" autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="pass" label={t('password')}>
+                            <input type="password" {...crAcInput('pass')} required value={c.pass} onChange={e => set({ pass: e.target.value })} placeholder="Password" autoComplete="new-password" />
+                        </CrAcField>
+                    </div>
+                </CrVcSection>
+                <CrAcAdvanced f={f}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcRange id="threshold" label={t('migrationThreshold')} hint={t('migrationThresholdDesc')} value={c.migration_threshold}
+                            onChange={v => set({ migration_threshold: v })} min={5} max={100} unit="%" />
+                        <CrAcRange id="interval" label={t('checkInterval')} hint={t('checkIntervalDesc')} value={c.check_interval}
+                            onChange={v => set({ check_interval: v })} min={60} max={3600} step={60} unit="s" />
+                    </div>
+                    <div className="cr-vc-switches">
+                        <CrCwToggle field="add-auto-migrate" checked={!!c.auto_migrate} onChange={v => set({ auto_migrate: v })} label={t('autoMigrate')} />
+                        <CrCwToggle field="add-dry-run" checked={!!c.dry_run} onChange={v => set({ dry_run: v })} label={t('dryRunShort')} />
+                    </div>
+                </CrAcAdvanced>
+            </>);
+        }
+
+        function CrAcPbs({ f }) {
+            const { t } = useTranslation();
+            const c = f.pbsConfig;
+            const set = (patch) => f.setPbsConfig({ ...c, ...patch });
+            return (<>
+                <CrVcSection id="add-connection" title={t('clusterPartConnection')}>
+                    <div className="cr-vc-grid cr-ac-grid">
+                        <CrAcField id="name" label={t('name')}>
+                            <input type="text" {...crAcInput('name')} required value={c.name} onChange={e => set({ name: e.target.value })} placeholder="Backup Server 1" />
+                        </CrAcField>
+                        <CrAcField id="host" label={t('host')}>
+                            <input type="text" {...crAcInput('host')} required value={c.host} onChange={e => set({ host: e.target.value })}
+                                placeholder="pbs.example.com" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="port" label={t('port')}>
+                            <input type="number" {...crAcInput('port')} value={c.port} onChange={e => set({ port: parseInt(e.target.value) || 8007 })} />
+                        </CrAcField>
+                    </div>
+                    <CrAcField id="fingerprint" label={`${t('pbsFingerprint')} (${t('optional')})`}>
+                        <input type="text" {...crAcInput('fingerprint')} className="cr-input cr-vc-input cr-mono" value={c.fingerprint}
+                            onChange={e => set({ fingerprint: e.target.value })} placeholder="XX:XX:XX:..." spellCheck={false} />
+                    </CrAcField>
+                </CrVcSection>
+                <CrVcSection id="add-login" title={t('clusterPartLogin')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcField id="user" label={t('username')} hint={t('apiTokenHint')}>
+                            <input type="text" {...crAcInput('user')} required value={c.user} onChange={e => set({ user: e.target.value })} placeholder="root@pam" autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="pass" label={t('passwordOrToken')}>
+                            <input type="password" {...crAcInput('pass')} required value={c.password} onChange={e => set({ password: e.target.value })}
+                                placeholder={c.user.includes('!') ? 'Token Secret' : 'Password'} autoComplete="new-password" />
+                        </CrAcField>
+                    </div>
+                    <CrAcFold id="pbs-ssh" title={t('sshKeyOptional')} open={f.showPbsSshSettings} onToggle={() => f.setShowPbsSshSettings(!f.showPbsSshSettings)}>
+                        <p className="cr-vc-hint">{t('pbsSshHint')}</p>
+                        <div className="cr-vc-grid cr-vc-grid-2">
+                            <CrAcField id="pbs-ssh-user" label={t('sshUser')}>
+                                <input type="text" {...crAcInput('pbs-ssh-user')} value={c.ssh_user} onChange={e => set({ ssh_user: e.target.value })} placeholder="root" autoComplete="off" />
+                            </CrAcField>
+                            <CrAcField id="pbs-ssh-port" label={t('sshPort')}>
+                                <input type="number" {...crAcInput('pbs-ssh-port')} value={c.ssh_port} onChange={e => set({ ssh_port: parseInt(e.target.value) || 22 })} />
+                            </CrAcField>
+                        </div>
+                        <CrAcField id="pbs-ssh-key" label={t('sshPrivateKey')}>
+                            <textarea id="cr-ac-pbs-ssh-key" className="cr-input cr-mono cr-ac-textarea" rows={4} value={c.ssh_key} onChange={e => set({ ssh_key: e.target.value })}
+                                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellCheck={false} />
+                        </CrAcField>
+                    </CrAcFold>
+                </CrVcSection>
+                <CrAcAdvanced f={f}>
+                    <CrAcField id="notes" label={`${t('notes')} (${t('optional')})`}>
+                        <input type="text" {...crAcInput('notes')} value={c.notes} onChange={e => set({ notes: e.target.value })} placeholder="Backup for production cluster" />
+                    </CrAcField>
+                </CrAcAdvanced>
+            </>);
+        }
+
+        // only where the ESXi tab cannot hand over to the connection dialog of the redesign (no onEsxi)
+        function CrAcEsxi({ f }) {
+            const { t } = useTranslation();
+            const c = f.vmwConfig;
+            const set = (patch) => f.setVmwConfig({ ...c, ...patch });
+            return (<>
+                <CrVcSection id="add-connection" title={t('clusterPartConnection')}>
+                    <div className="cr-vc-grid cr-ac-grid">
+                        <CrAcField id="name" label={t('name')}>
+                            <input type="text" {...crAcInput('name')} required value={c.name} onChange={e => set({ name: e.target.value })} placeholder={t('esxiServerNameExamplePlaceholder')} />
+                        </CrAcField>
+                        <CrAcField id="host" label={t('host')}>
+                            <input type="text" {...crAcInput('host')} required value={c.host} onChange={e => set({ host: e.target.value })}
+                                placeholder="esxi.example.com" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="port" label={t('port')}>
+                            <input type="number" {...crAcInput('port')} value={c.port} onChange={e => set({ port: parseInt(e.target.value) || 443 })} />
+                        </CrAcField>
+                    </div>
+                    <CrEwSwitch field="add-verify" checked={!!c.ssl_verify} onChange={v => set({ ssl_verify: v })}
+                        label={t('crEsxiConnVerify')} hint={t('crEsxiConnVerifyHint')} hook={{ 'data-add-field': 'ssl_verify' }} />
+                </CrVcSection>
+                <CrVcSection id="add-login" title={t('clusterPartLogin')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrAcField id="user" label={t('username')}>
+                            <input type="text" {...crAcInput('user')} required value={c.username} onChange={e => set({ username: e.target.value })} placeholder="root" autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="pass" label={t('password')}>
+                            <input type="password" {...crAcInput('pass')} required value={c.password} onChange={e => set({ password: e.target.value })}
+                                placeholder={t('password')} autoComplete="new-password" />
+                        </CrAcField>
+                    </div>
+                </CrVcSection>
+                <CrAcAdvanced f={f}>
+                    <CrAcField id="notes" label={`${t('notes')} (${t('optional')})`}>
+                        <input type="text" {...crAcInput('notes')} value={c.notes} onChange={e => set({ notes: e.target.value })} placeholder={t('esxiServerNotesPlaceholder')} />
+                    </CrAcField>
+                </CrAcAdvanced>
+            </>);
+        }
+
+        // no password and no certificate switch: PegaProx gets a certificate of its own and pins the server's (#542)
+        function CrAcIncus({ f }) {
+            const { t } = useTranslation();
+            const c = f.incusConfig, rc = f.reconfigureConfig;
+            return (<>
+                <CrVcSection id="add-connection" title={t('clusterPartConnection')}>
+                    <div className="cr-vc-grid cr-ac-grid">
+                        <CrAcField id="name" label={t('clusterName')}>
+                            <input type="text" {...crAcInput('name', { 'data-incus-name': '' })} required value={c.name}
+                                onChange={e => f.setIncusConfig({ ...c, name: e.target.value })} placeholder={t('incusNamePlaceholder')} />
+                        </CrAcField>
+                        <CrAcField id="host" label={t('host')}>
+                            <input type="text" {...crAcInput('host', { 'data-incus-host': '' })} required value={c.host}
+                                onChange={e => f.moveIncus({ host: e.target.value })} placeholder="incus1.example.com" spellCheck={false} autoComplete="off" />
+                        </CrAcField>
+                        <CrAcField id="port" label={t('port')}>
+                            <input type="number" {...crAcInput('port', { 'data-incus-port': '' })} min="1" max="65535" value={c.api_port}
+                                onChange={e => f.moveIncus({ api_port: parseInt(e.target.value) || 8443 })} />
+                        </CrAcField>
+                    </div>
+                    <p className="cr-vc-hint">{t('incusPortHint')}</p>
+                    {rc && rc.incus && rc.incus.server_fingerprint && (
+                        <div className="cr-ac-pinned" data-incus-pinned="">
+                            <div className="cr-vc-label">{t('incusPinnedCert')}</div>
+                            <code className="cr-mono">{rc.incus.server_fingerprint}</code>
+                        </div>
+                    )}
+                </CrVcSection>
+                <CrVcSection id="add-login" title={t('clusterPartLogin')}>
+                    {(!c.manual || rc) && (
+                        <div className="cr-vc-field" data-incus-token-section="">
+                            <label className="cr-vc-label" htmlFor="cr-ac-incus-token">{t('incusTrustToken')}</label>
+                            <p className="cr-vc-hint">{rc ? t('incusTokenReenrolHint') : t('incusTokenHint')}</p>
+                            <code className="cr-mono cr-ac-cmd">incus config trust add pegaprox</code>
+                            <textarea id="cr-ac-incus-token" className="cr-input cr-mono cr-ac-textarea" value={c.trust_token}
+                                onChange={e => f.setIncusConfig({ ...c, trust_token: e.target.value })}
+                                ref={el => { if (el) el.setCustomValidity(f.incusTokenBlank ? t('incusTokenBlank') : ''); }}
+                                required={!rc} rows={3} autoComplete="off" spellCheck={false} data-incus-token=""
+                                placeholder={rc ? t('incusTokenKeepPlaceholder') : t('incusTokenPlaceholder')} />
+                            <p className="cr-vc-hint">{t('incusTokenPinHint')}</p>
+                        </div>
+                    )}
+                    {!rc && (
+                        <CrAcFold id="incus-manual" title={t('incusManualToggle')} icon={Icons.Key} open={c.manual}
+                            onToggle={() => f.setIncusConfig({ ...c, manual: !c.manual, confirmed: false })} hook={{ 'data-incus-manual-toggle': '' }}>
+                            <div className="cr-ac-embed">
+                                <IncusManualPanel probe={f.incusProbe} onProbe={f.probeIncus} confirmed={c.confirmed}
+                                    onConfirm={v => f.setIncusConfig(x => ({ ...x, confirmed: v }))} />
+                            </div>
+                        </CrAcFold>
+                    )}
+                    <div className="cr-callout cr-callout-warning">
+                        <Icons.AlertTriangle className="w-4 h-4" />
+                        <div>{t('incusTechPreviewNote')}</div>
+                    </div>
+                </CrVcSection>
+            </>);
         }
 
         // User Profile Modal with Password Change and 2FA Setup

@@ -1822,6 +1822,8 @@ class PegaProxDB:
                 ('paused_note', "TEXT DEFAULT ''"),
                 # the random id PVE 9.3 gives a cluster (/cluster/status), as last read
                 ('pve_cluster_id', "TEXT DEFAULT ''"),
+                # MK Dec 2026 - host and api_port are a reverse proxy in front of the cluster
+                ('via_proxy', "INTEGER DEFAULT 0"),
             ]:
                 if col_name not in cluster_columns:
                     try:
@@ -5420,6 +5422,7 @@ class PegaProxDB:
                 'ssh_disabled': bool(row['ssh_disabled']) if 'ssh_disabled' in row.keys() else False,
                 'backup_sla_max_age_hours': int(row['backup_sla_max_age_hours']) if 'backup_sla_max_age_hours' in row.keys() and row['backup_sla_max_age_hours'] is not None else 0,
                 'api_port': int(row['api_port']) if 'api_port' in row.keys() and row['api_port'] is not None else 8006,
+                'via_proxy': bool(row['via_proxy']) if 'via_proxy' in row.keys() else False,
                 'node_endpoints': json.loads(row['node_endpoints'] or '{}') if 'node_endpoints' in row.keys() else {},
                 # MK May 2026 — worldmap fields (per-cluster)
                 'latitude': float(row['latitude']) if 'latitude' in row.keys() and row['latitude'] is not None else None,
@@ -5521,6 +5524,8 @@ class PegaProxDB:
             'backup_sla_max_age_hours': int(row['backup_sla_max_age_hours']) if 'backup_sla_max_age_hours' in row.keys() and row['backup_sla_max_age_hours'] is not None else 0,
             # MK May 2026 — Proxmox API port override (default 8006). Direct-TLS only, never proxied.
             'api_port': int(row['api_port']) if 'api_port' in row.keys() and row['api_port'] is not None else 8006,
+            # MK Dec 2026 - unless an admin switched via_proxy on: then it is a reverse proxy
+            'via_proxy': bool(row['via_proxy']) if 'via_proxy' in row.keys() else False,
             'node_endpoints': json.loads(row['node_endpoints'] or '{}') if 'node_endpoints' in row.keys() else {},
             # MK May 2026 — worldmap fields (per-cluster, NULL = not plotted)
             'latitude': float(row['latitude']) if 'latitude' in row.keys() and row['latitude'] is not None else None,
@@ -5561,7 +5566,7 @@ class PegaProxDB:
         cursor.execute('SELECT group_id, display_name, sort_order, created_at, '
                        'proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict, '
                        'migration_cooldown, transfer_network, smbios_autoconfig, '
-                       'paused, paused_by, paused_at, paused_note, pve_cluster_id '
+                       'paused, paused_by, paused_at, paused_note, pve_cluster_id, via_proxy '
                        'FROM clusters WHERE id = ?', (cluster_id,))
         existing = cursor.fetchone()
 
@@ -5604,7 +5609,7 @@ class PegaProxDB:
              balance_cpu_weight, balance_mem_weight, balance_io_weight,
              cpu_baseline, vnc_tunnel, ssh_disabled,
              backup_sla_max_age_hours,
-             api_port,
+             api_port, via_proxy,
              latitude, longitude, location_label,
              node_ui_suffix, node_endpoints,
              proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict,
@@ -5613,7 +5618,7 @@ class PegaProxDB:
              created_at, updated_at, fed_owner)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, COALESCE((SELECT fed_owner FROM clusters WHERE id = ?), ''))
         ''', (
             cluster_id,
@@ -5660,6 +5665,8 @@ class PegaProxDB:
             1 if data.get('ssh_disabled', False) else 0,
             int(data.get('backup_sla_max_age_hours', 0) or 0),
             int(data.get('api_port', 8006) or 8006),
+            # MK Dec 2026 - a save without it (a backup from before it) keeps what is stored
+            1 if data.get('via_proxy', bool(existing['via_proxy']) if existing else False) is True else 0,
             data.get('latitude', existing_lat),
             data.get('longitude', existing_lon),
             data.get('location_label', existing_loc_label) or '',
