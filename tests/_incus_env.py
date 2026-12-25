@@ -7,12 +7,17 @@ the add route stores it, and a manager built from the stored row as a start buil
 
     with lab_fake() as fake:                  # the lab of 22.12.2026, see seed_lab
         ...
+
+    key = make_ssh_key()                      # phase 3a: the SSH side of the members
+    with lab_fake(incus3='Online') as fake, lab_ssh(fake, key) as ssh:
+        store(db, 'inc0a1b2', fake, ident, **ssh_row(ssh, key))
 """
 import time
 
 import gevent
 
 from _incus_fake import GIB, IncusFake
+from _incus_ssh_fake import IncusSshFake, make_ssh_key  # noqa: F401 (make_ssh_key is for the tests)
 from pegaprox.core import incus_identity as idn
 from pegaprox.core.managers import build_manager
 from pegaprox.models.tasks import PegaProxConfig
@@ -99,6 +104,23 @@ def lab_fake(incus3='Offline', **kw):
     fake = IncusFake(server_name='incus-1', version='7.0.2', **kw)
     seed_lab(fake, incus3=incus3)
     return fake
+
+
+def lab_ssh(fake, key, **kw):
+    """The SSH side of the lab's members (MK Dec 2026, phase 3a): the user debian with `key`
+    (make_ssh_key()) and sudo without password, as the genericcloud images have it; incus-3
+    has no internet. Linked to `fake`: a reboot takes the member Offline there. Not started:
+    use it as a context manager."""
+    ssh = IncusSshFake(incus=fake, user='debian', authorized=[key.public], **kw)
+    for name, m in ssh.members.items():
+        m.internet = bool((fake.members.get(name) or {}).get('_internet', True))
+    return ssh
+
+
+def ssh_row(ssh, key, user='debian'):
+    """The SSH fields of a cluster row (store(..., **ssh_row(ssh, key))): the stored key and
+    login, and node_endpoints that send each member's SSH to its port on the SSH fake."""
+    return {'ssh_user': user, 'ssh_key': key.private, 'ssh_port': 22, 'node_endpoints': ssh.node_endpoints()}
 
 
 def trusted_identity(fake, name='pegaprox', restricted=False, projects=()):

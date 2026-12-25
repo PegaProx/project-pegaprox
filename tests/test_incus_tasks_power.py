@@ -241,15 +241,13 @@ def test_what_is_kept_is_bounded(mgr, monkeypatch):
 def test_no_power_method_the_scheduler_would_take_for_a_working_one():
     """The scheduler asks hasattr() whether a cluster runs a power or backup task; on
     Incus it refuses them until they are wired, honestly, not as a failure. MK Dec 2026 -
-    phase 2 wired the power ones (incus_schedule, tests/test_incus_scheduled_actions.py);
-    a backup stays refused."""
+    phase 2 wired the power ones (incus_schedule, tests/test_incus_scheduled_actions.py),
+    phase 3a the backup (incus_backups, tests/test_incus_scheduled_backup.py)."""
     from pegaprox.background.scheduler import _ACTION_METHODS
     from pegaprox.core.incus import IncusManager
     for action, name in _ACTION_METHODS.items():
-        if action in ('start', 'stop', 'restart', 'shutdown'):
+        if action in ('start', 'stop', 'restart', 'shutdown', 'backup'):
             assert callable(getattr(IncusManager, name, None)), name
-        elif action == 'backup':
-            assert not hasattr(IncusManager, name), name
 
 
 def test_the_operations_nobody_follows_are_asked_about_in_turn(mgr, monkeypatch):
