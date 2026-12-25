@@ -959,6 +959,10 @@ class IncusCatalogMixin:
         if status == 'running':
             return True
         rec['state'] = 'OK' if status == 'OK' else ('failed' if status else 'unknown')
+        if rec['state'] == 'unknown':
+            # MK Dec 2026 - a task the list let go of without an end holds the alias no longer:
+            # an unknown pull holds it only until its _hold_until, which was never set here
+            rec['_hold_until'] = now
         rec['error'] = rec['error'] or error
         rec['ended'] = rec['ended'] or int(_wall())
         return False

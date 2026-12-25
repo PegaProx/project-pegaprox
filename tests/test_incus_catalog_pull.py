@@ -247,6 +247,25 @@ def test_a_task_given_up_on_frees_the_alias_without_a_hook(mgr, fake):
         fake.finish_operation(upid)
 
 
+def test_a_task_the_tasks_let_go_of_frees_the_alias_and_the_list_stays_readable(mgr, fake):
+    """A pull whose task left the task list without an end (kept past its time, or one of too
+    many) is unknown and frees its alias; the next look at it neither raises nor holds it."""
+    fake.plan_operation(hold=True)
+    out = mgr.pull_image('images', 'debian/13', 'container', caller=ADMIN)
+    assert mgr.pull_image('images', 'debian/13', 'container', caller=ADMIN)['code'] == 'INCUS_PULL_RUNNING'
+    with mgr._task_lock:
+        mgr._ops.pop(out['task'], None)
+    for _ in range(2):
+        rows = mgr.catalog_pulls()
+        assert [r['state'] for r in rows if r['upid'] == out['task']] == ['unknown']
+    assert mgr.catalog_pull(out['task'])['state'] == 'unknown'
+    fake.plan_operation(hold=True)
+    again = mgr.pull_image('images', 'debian/13', 'container', caller=ADMIN)
+    assert again['success'] is True, again
+    for upid in (out['task'], again['task']):
+        fake.finish_operation(upid)
+
+
 # -- who and what -------------------------------------------------------------------------
 
 @pytest.mark.parametrize('caller,code', [
