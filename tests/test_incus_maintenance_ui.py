@@ -198,7 +198,8 @@ def test_runtime_cloud_the_host_menu_has_maintenance_and_update(open_app):
     menu = page.locator('.cloud-menu').first
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts() if x.strip()]
-    assert items == ['Manage host', 'Maintenance mode', 'Update (apt)'], items
+    # the update only from maintenance: the route refuses it otherwise
+    assert items == ['Manage host', 'Maintenance mode'], items
     menu.locator('.cloud-menu-item', has_text='Maintenance mode').first.click()
     dlg = page.locator('[data-testid="maint-dialog"]')
     dlg.wait_for(timeout=5000)
@@ -207,6 +208,40 @@ def test_runtime_cloud_the_host_menu_has_maintenance_and_update(open_app):
     assert _wait(page, lambda: writes(app, 'PUT', '/nodes/incus-1/maintenance'))
     assert writes(app, 'PUT', '/nodes/incus-1/maintenance')[0][2] == {'enable': True, 'skip_evacuation': False}
     assert not _refused(app), _refused(app)
+
+
+def test_runtime_cloud_a_member_in_maintenance_has_its_update_in_the_host_menu(open_app):
+    from test_incus_cluster_views_ui import INCUS, VM
+    app = open_app(layout='cloud', clusters=[INCUS], resources=[VM], status_map=_in_maintenance())
+    page = app.page
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    page.get_by_text('Hosts', exact=True).first.click()
+    card = page.locator('.cloud-node-card', has_text='incus-1').first
+    card.wait_for(timeout=8000)
+    card.locator('button[title="Actions"]').first.click()
+    menu = page.locator('.cloud-menu').first
+    menu.wait_for(timeout=3000)
+    items = [x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts() if x.strip()]
+    assert items[0] == 'Manage host' and items[-1] == 'Update (apt)' and len(items) == 3, items
+
+
+def test_runtime_modern_a_failed_evacuation_keeps_its_restore(open_app):
+    """An evacuation that failed stays registered while the member is online again and some guests
+    moved: the card offers the restore that brings them back, and no update."""
+    st = copy.deepcopy(STATUS_MAP)
+    st['incus-1']['maintenance_mode'] = True
+    st['incus-1']['maintenance_task'] = maint_task('incus-1', status='failed', migrated_vms=1,
+                                                   error='Incus could not evacuate incus-1, the member is online again')
+    app = open_app(layout='modern', status_map=st)
+    page = _modern_cluster(app)
+    card = page.locator('div.bg-proxmox-card', has=page.locator('h3', has_text='incus-1')).last
+    card.locator('[data-incus-evac-restore="incus-1"]').first.wait_for(timeout=5000)
+    assert 'the member is online again' in card.inner_text()
+    assert card.locator('[data-node-update="incus-1"]').count() == 0
+    card.locator('[data-incus-evac-restore="incus-1"]').first.click()
+    page.locator('[data-incus-restore-go]').click()
+    assert _wait(page, lambda: writes(app, 'DELETE', '/nodes/incus-1/maintenance'))
+    assert not app.errors, app.errors
 
 
 def test_runtime_a_proxmox_node_keeps_the_what_if_and_its_options(open_app):

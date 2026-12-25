@@ -125,14 +125,16 @@ def test_a_failing_maintenance_step_alone_is_no_failure_of_the_connection(mgr, m
 
 def test_only_the_import_route_takes_a_raw_body(api, seed):
     """app.validate_request lets application/octet-stream through to the backup import and
-    to no other route; the import takes nothing else. Both refused before any route runs."""
+    to no other route, which it refuses before the route runs. Another body of the import goes
+    on to the route, which refuses it once the caller was looked at (its 401 first, then its own
+    415: test_incus_backup_import.py); here the route finds no such cluster."""
     admin = _admin(api, seed)
     r = admin.post('/api/clusters/nosuch/vms/n1/lxc/100/backups/create', data=b'xyz',
                    headers={'Content-Type': 'application/octet-stream'})
     assert r.status_code == 415, r.data
     r = admin.post('/api/clusters/nosuch/incus/backups/upload?name=a&node=n1', data=b'{"a": 1}',
                    headers={'Content-Type': 'application/json'})
-    assert r.status_code == 415, r.data
+    assert r.status_code == 404 and r.get_json()['error'] == 'Cluster not found', r.data
     r = admin.post('/api/clusters/nosuch/incus/backups/upload?name=a&node=n1', data=b'xyz',
                    headers={'Content-Type': 'application/octet-stream'})
     assert r.status_code != 415, r.data

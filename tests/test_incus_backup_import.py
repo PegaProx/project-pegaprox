@@ -113,11 +113,24 @@ def test_without_its_own_address_the_member_would_not_get_it(mgr, lab):
 
 
 def test_the_body_is_never_held_in_memory(own, lab):
+    """What was read from the page and is not at Incus yet stays far below the body: one that is
+    read whole before it goes out has all of it at once."""
     size = 64 * MIB
-    src = BackupStream(backup_header('big1'), size)
+
+    class Counted(BackupStream):
+        read_at, ahead = 0, 0
+
+        def read(self, n=-1):
+            piece = super().read(n)
+            self.read_at += len(piece)
+            got = lab.backup_uploads[-1]['bytes'] if lab.backup_uploads else 0
+            self.ahead = max(self.ahead, self.read_at - got)
+            return piece
+    src = Counted(backup_header('big1'), size)
     r = own.import_backup(src, size, name='big1', member='incus-2', caller=ADMIN)
     assert r['success'], r
     assert lab.backup_uploads[-1]['bytes'] == size and lab.backup_uploads[-1]['complete']
+    assert src.read_at == size and src.ahead < size // 2, src.ahead
     _done(own, r)
 
 
@@ -395,6 +408,61 @@ def test_a_guest_that_cannot_be_read_to_be_checked_is_deleted(own, lab):
     task = _done(own, r)
     assert 'could not be read' in task['exitstatus'], task
     assert wait_for(lambda: ('default', 'imp1') not in lab.instances)
+
+
+def test_what_an_import_made_gets_no_vmid_and_says_running_until_it_was_checked(own, lab, monkeypatch):
+    """The refresh of the loop may run while the guest an import made is being checked: it gives
+    that guest no vmid (nobody starts it), and the task says running, not OK, until the check
+    said it stays."""
+    import threading
+    inside, go = threading.Event(), threading.Event()
+    real = own._bk_refusal
+
+    def refusal(*a, **k):
+        inside.set()
+        go.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(own, '_bk_refusal', refusal)
+    r, _src = _import(own, _tarball())
+    assert r['success'] and r['task'], r
+    try:
+        assert inside.wait(20) and ('default', 'imp1') in lab.instances
+        assert own.refresh_cache(force=True)
+        assert not any(row['name'] == 'imp1' for row in own.get_vm_resources())
+        assert own.get_task_status('incus-2', r['task'])['status'] == 'running'
+    finally:
+        go.set()
+    task = _done(own, r)
+    assert task['exitstatus'] == 'OK' and task['vmid'], task
+    assert own.get_task_status('incus-2', r['task'])['status'] == 'stopped'
+    assert own.refresh_cache(force=True)
+    assert [row['vmid'] for row in own.get_vm_resources() if row['name'] == 'imp1'] == [task['vmid']]
+
+
+def test_a_refused_one_that_could_not_be_deleted_gets_no_vmid(own, lab):
+    lab.fail('/1.0/instances/imp1', kind='status', status=500, message='database is locked', method='DELETE',
+             exact=True, times=None)
+    r, _src = _import(own, _tarball(config={'raw.lxc': 'x'}))
+    task = _done(own, r)
+    assert 'could not be deleted' in task['exitstatus'] and ('default', 'imp1') in lab.instances, task
+    assert own.refresh_cache(force=True)
+    assert not any(row['name'] == 'imp1' for row in own.get_vm_resources())
+    # another guest made under that name later is listed as any other
+    lab.delete_instance('imp1')
+    lab.add_instance('imp1', status='Stopped', location='incus-2')
+    assert own.refresh_cache(force=True)
+    assert any(row['name'] == 'imp1' for row in own.get_vm_resources())
+
+
+def test_a_uuid_is_checked_against_the_guests_as_they_are_now(own, lab):
+    """web1 was renamed outside PegaProx after the last pass: under its new name it still has
+    the uuid, and the copy of its backup is deleted again all the same."""
+    uid = lab.instance('web1')['config']['volatile.uuid']
+    lab.rename_instance('web1', 'web2')
+    r, _src = _import(own, _tarball('web1', config={'volatile.uuid': uid}), name='aaa-copy')
+    task = _done(own, r)
+    assert 'uuid' in task['exitstatus'] and 'default/web2' in task['exitstatus'], task
+    assert wait_for(lambda: ('default', 'aaa-copy') not in lab.instances)
 
 
 # -- the route ----------------------------------------------------------------------------

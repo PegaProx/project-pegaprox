@@ -89,6 +89,47 @@ def test_an_update_upgrades_reboots_and_proves_the_reboot_by_a_new_boot_id(lab, 
     assert mgr.clear_update_status('incus-2') is True and mgr.get_update_status('incus-2') is None
 
 
+def test_no_command_goes_out_after_the_cluster_was_paused_during_an_update(lab, monkeypatch):
+    """The pause stops the manager while apt-get update runs on the member: that one is let end,
+    neither the upgrade nor the reboot goes out after it."""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    real = mgr._ssh_stream
+
+    def stream(client, cmd, task, total, idle):
+        got = real(client, cmd, task, total, idle)
+        if 'dist-upgrade' not in cmd:
+            mgr.stop_event.set()            # what the pause does to the manager meanwhile
+        return got
+    monkeypatch.setattr(mgr, '_ssh_stream', stream)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=True, force=True))
+    assert task.status == 'failed' and 'was not sent' in task.error, task.error
+    runs = ssh.runs_on('incus-2')
+    assert not [r for r in runs if 'dist-upgrade' in r.command and ' -s ' not in r.command]
+    assert not [r for r in runs if r.ran('systemctl', 'reboot')]
+
+
+def test_the_package_count_outlasts_the_tail_of_a_long_upgrade(lab, monkeypatch):
+    """The output is kept as its tail: on a long upgrade the summary line of apt is gone from it by
+    the end, so it is counted as the line comes."""
+    fake, ssh, mgr = lab
+    monkeypatch.setattr(incus_ssh, 'STREAM_KEEP', 3)
+    ssh.set_updates('incus-2', PKGS)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=False, force=True))
+    assert task.status == 'completed' and task.packages_upgraded == 2, (task.error, task.packages_upgraded)
+
+
+def test_much_on_stderr_does_not_hold_the_output_of_the_upgrade(lab, monkeypatch):
+    """The window of a channel is per stream (2 MiB in paramiko): stderr that nobody reads fills it,
+    and the member stops sending stdout too. It is read beside stdout, the upgrade ends as apt says."""
+    fake, ssh, mgr = lab
+    monkeypatch.setattr(incus_ssh, 'UPGRADE_IDLE', 5)
+    ssh.set_updates('incus-2', PKGS)
+    ssh.members['incus-2'].stderr_noise = 3 << 20
+    task = wait_task(mgr.start_node_update('incus-2', reboot=False, force=True))
+    assert task.status == 'completed' and task.packages_upgraded == 2, (task.error, task.packages_upgraded)
+
+
 def test_an_uptime_only_proof_passes_a_member_that_never_rebooted(lab, monkeypatch):
     """incus-2 booted a moment ago and its reboot is a no-op: the command answers 0 and nothing
     goes down. Its uptime is below the time since the reboot was sent, which is what an

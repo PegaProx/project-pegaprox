@@ -346,6 +346,20 @@ def test_an_unread_answer_of_a_member_is_no_empty_one(env, seed, monkeypatch):
     assert r.status_code == 502 and r.get_json()['error'] == 'apt-get update failed'
 
 
+def test_a_refresh_of_the_package_lists_is_audited_with_who_asked(env, seed, monkeypatch):
+    """It runs apt-get update on the member: who asked, from where, and how it went is in the log."""
+    api, mgr, ids, stubs = env
+    admin = _admin(api, seed)
+    assert admin.post(f'/api/clusters/{CID}/nodes/incus2/apt/refresh', json={}).status_code == 200
+    monkeypatch.setattr(mgr, 'refresh_node_apt', Recorder({'success': False, 'error': 'apt-get update failed',
+                                                           'http_status': 502}), raising=False)
+    assert admin.post(f'/api/clusters/{CID}/nodes/incus2/apt/refresh', json={}).status_code == 502
+    rows = seed.db.conn.execute("SELECT user, details, ip_address FROM audit_log WHERE action = 'node.apt_refresh' "
+                                "ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == ['root', 'root'] and all(r[2] for r in rows), rows
+    assert 'incus2 refreshed' in rows[0][1] and 'not refreshed: apt-get update failed' in rows[1][1], rows
+
+
 def test_the_maintenance_mode_comes_from_the_list(env, seed):
     api, mgr, ids, stubs = env
     admin = _admin(api, seed)

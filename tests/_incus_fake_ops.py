@@ -332,7 +332,11 @@ class OpsMixin:
         with self.lock:
             m = self.members[name]
             m['status'] = 'Restoring'
-            failures = self._restore_guests(name, mode == 'skip', 'cli')
+            try:
+                failures = self._restore_guests(name, mode == 'skip', 'cli')
+            except ValueError as e:
+                # a guest of the member that does not start ends the restore, as over the API
+                failures = [str(e)]
             m['status'] = 'Evacuated' if failures else 'Online'
             _member_message(m)
         if not failures:

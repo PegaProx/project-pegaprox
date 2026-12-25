@@ -173,6 +173,43 @@ def test_runtime_corporate_redesigned_the_update_question_reads_the_members_own_
     assert not app.errors, app.errors
 
 
+def test_runtime_a_check_another_account_left_in_this_browser_is_not_shown(open_app):
+    """The check of the section is kept in this browser: an account that comes after another one
+    does not see the hosts and packages that one checked, it checks for itself."""
+    app = open_app(layout='modern')
+    page = _modern_cluster(app)
+    page.evaluate("""() => localStorage.setItem('updateCheck_i1', JSON.stringify({time: new Date().toISOString(),
+        user: 'someone-else', summary: {total_nodes: 1, nodes_with_updates: 1, nodes_failed: 0, total_updates: 1},
+        nodes: {'incus-9': {success: true, count: 1, updates: [{Package: 'their-pkg', Version: '1'}]}}}))""")
+    page.locator('button', has_text='Settings').first.click()
+    sec = page.locator('[data-update-kind="incus"]').first
+    sec.wait_for(timeout=8000)
+    assert _wait(page, lambda: writes(app, 'POST', '/updates/check'))
+    sec.locator('h3', has_text='Update Manager').first.click()
+    sec.get_by_text('incus-1').first.wait_for(timeout=5000)
+    assert 'incus-9' not in sec.inner_text()
+    assert not app.errors, app.errors
+
+
+def test_runtime_modern_a_member_update_that_fails_later_says_why(open_app):
+    """The start of a member's update is answered at once; apt or the reboot fail later, in its
+    task: the section says so with the reason of the task."""
+    st = copy.deepcopy(STATUS_MAP)
+    st['incus-2']['maintenance_mode'] = True
+    st['incus-2']['maintenance_task'] = maint_task('incus-2')
+    app = open_app(layout='modern', status_map=st,
+                   answers={('GET', r'^/nodes/incus-2/update$'): (200, {'status': 'failed', 'error': 'E: Could not get lock'})})
+    page, sec = _settings(app)
+    assert _wait(page, lambda: writes(app, 'POST', '/updates/check'))
+    sec.locator('h3', has_text='Update Manager').first.click()
+    sec.get_by_text('incus-2', exact=True).first.click()
+    sec.locator('button', has_text='Update this Node').first.click()
+    page.locator('button', has_text='Start Update').last.click()
+    assert _wait(page, lambda: writes(app, 'POST', '/nodes/incus-2/update'))
+    assert _wait(page, lambda: page.get_by_text('E: Could not get lock').count() > 0, timeout=15)
+    assert say3a('updateFailed') in page.get_by_text('E: Could not get lock').first.inner_text()
+
+
 def test_runtime_a_proxmox_cluster_keeps_its_rolling_options(open_app):
     """Counterproof: the PVE cluster's section is a Proxmox one and its rolling run offers Ceph and local disks."""
     app = open_app(layout='modern', extra={

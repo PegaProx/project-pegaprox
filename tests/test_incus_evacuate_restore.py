@@ -347,3 +347,115 @@ def test_a_rolling_update_stops_at_once_on_an_evacuation_that_was_refused(api, s
             api.as_user(root).delete(f'/api/clusters/{RUN_CID}/updates/rolling')
             _until(lambda: not rolling_runs._live)
         rolling_runs.reset_for_tests()
+
+
+# -- read now, sent once ------------------------------------------------------------------------
+
+def test_a_guest_made_on_the_member_since_the_last_pass_is_checked_too(mgr, fake):
+    """The CLI made cli1 on incus-2 after the last pass, and it has a backup: the guests are read
+    now, so it refuses the evacuation as a listed one would (the restore would not bring it
+    back). A list that cannot be read now sends nothing."""
+    fake.add_instance('cli1', location='incus-2')
+    fake.add_backup('cli1')
+    fake.clear_calls()
+    task = mgr.enter_maintenance_mode('incus-2', who='root')
+    assert (task.status, task.code) == ('failed', 'INCUS_HAS_BACKUPS') and 'cli1' in task.error, task.to_dict()
+    fake.fail('/1.0/instances', status=500, message='database is locked', method='GET', exact=True)
+    task = mgr.enter_maintenance_mode('incus-2', who='root')
+    assert (task.status, task.code) == ('failed', 'INCUS_UNREAD'), task.to_dict()
+    assert _state_posts(fake) == [] and mgr.nodes_in_maintenance == {}
+
+
+def test_a_member_incus_shows_evacuated_is_shown_as_it_is_and_not_evacuated_again(mgr, fake):
+    """Evacuated with the CLI before PegaProx read it (after a restart, say): the request finds
+    it so and registers it, it sends no second evacuation."""
+    fake.evacuate_member('incus-2')
+    fake.clear_calls()
+    task = mgr.enter_maintenance_mode('incus-2', who='root', skip_evacuation=True)
+    assert task.discovered and task.status == 'completed', task.to_dict()
+    assert mgr.nodes_in_maintenance['incus-2'] is task and _state_posts(fake) == []
+
+
+def test_two_evacuations_at_once_leave_a_member_for_the_guests(mgr, fake, monkeypatch):
+    """incus-3 is offline, incus-1 and incus-2 are asked at once and each reads the other online.
+    The one asked second sees the first being evacuated and is refused: Incus gets one."""
+    import threading
+    fake.set_member('incus-3', status='Offline')
+    assert mgr.refresh_cache(force=True)
+    inside, go = threading.Event(), threading.Event()
+    real = mgr._mnt_guests
+
+    def guests(client, node):
+        if node == 'incus-2':
+            inside.set()
+            go.wait(10)
+        return real(client, node)
+    monkeypatch.setattr(mgr, '_mnt_guests', guests)
+    first = []
+    t = threading.Thread(target=lambda: first.append(mgr.enter_maintenance_mode('incus-2', who='root')))
+    t.start()
+    try:
+        assert inside.wait(10)
+        second = mgr.enter_maintenance_mode('incus-1', who='root')
+    finally:
+        go.set()
+        t.join(20)
+    assert (second.status, second.code) == ('failed', 'INCUS_LAST_MEMBER'), second.to_dict()
+    assert first and first[0].status == 'evacuating' and _done(first[0])
+    assert _state_posts(fake, 'incus-1') == [] and len(_state_posts(fake)) == 1
+
+
+def test_a_lost_restore_of_a_member_that_was_online_before_is_not_taken_for_one(mgr, fake):
+    """After a failed evacuation the member is online again. A restore that never arrived
+    leaves it online too, which says nothing: the maintenance stays, nothing is sent again."""
+    fake.fail_move('vm1', err='Instance move to destination failed: the disk broke')
+    _set_status(fake.instance('web1'), 'Stopped', fake.now())
+    task = _evacuated(mgr, fake)
+    assert task.status == 'failed' and fake.members['incus-2']['status'] == 'Online', task.to_dict()
+    fake.clear_calls()
+    fake.fail('/1.0/cluster/members/incus-2/state', kind='reset', method='POST', exact=True)
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is False
+    assert mgr.nodes_in_maintenance.get('incus-2') is task and 'as before' in task.error, task.to_dict()
+    assert len(_state_posts(fake)) == 1
+
+
+def test_two_exits_at_once_send_one_restore(mgr, fake, monkeypatch):
+    """Both read the member before either sent the restore: the second one follows the first."""
+    import threading
+    _evacuated(mgr, fake)
+    fake.clear_calls()
+    both, seen = threading.Barrier(2, timeout=10), []
+    real = mgr._mnt_member
+
+    def member(client, name):
+        got = real(client, name)
+        seen.append(name)
+        if len(seen) <= 2:
+            both.wait()
+        return got
+    monkeypatch.setattr(mgr, '_mnt_member', member)
+    out = []
+    t = threading.Thread(target=lambda: out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True)))
+    t.start()
+    out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True))
+    t.join(20)
+    assert out == [True, True] and len(_state_posts(fake)) == 1, (out, _state_posts(fake))
+    assert 'incus-2' not in mgr.nodes_in_maintenance
+
+
+def test_a_member_list_on_its_way_when_the_evacuation_ended_is_no_news(mgr, fake, monkeypatch):
+    """A read of the members Incus answered online before the evacuation and that came back after
+    PegaProx saw it end: it is as new as when it began, and the maintenance stays."""
+    task = _evacuated(mgr, fake)
+    real = mgr._refresh_members
+
+    def read_of_before(client):
+        fake.set_member('incus-2', status='Online')
+        try:
+            real(client)
+        finally:
+            fake.set_member('incus-2', status='Evacuated')
+        task._done_at = mgr._mono()
+    monkeypatch.setattr(mgr, '_refresh_members', read_of_before)
+    mgr.refresh_maintenance_status()
+    assert mgr.nodes_in_maintenance.get('incus-2') is task, mgr.nodes_in_maintenance

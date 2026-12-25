@@ -375,6 +375,19 @@ def test_a_restore_ends_at_the_first_start_on_the_member_that_fails(lab):
     assert fake.members['incus-2']['status'] == 'Evacuated'
 
 
+def test_a_cli_restore_that_ends_at_a_failed_start_leaves_the_member_evacuated(lab):
+    """The CLI restore of the fake (restore_member) ends the same way: Evacuated, and the failure
+    said, never a member left Restoring."""
+    fake, c = lab
+    assert _done(c, _state(c, 'incus-2', 'evacuate', 'stop'))['status'] == 'Success'
+    _stop(fake, 'web1')
+    fake.instance('web1')['location'] = 'incus-2'
+    fake.instance('web1')['status'] = 'Running'
+    failures = fake.restore_member('incus-2')
+    assert len(failures) == 1 and 'Instance DNS name "web1" already used on network' in failures[0], failures
+    assert fake.members['incus-2']['status'] == 'Evacuated'
+
+
 # ---------------------------------------------------------------------------
 # the member state: evacuate and restore
 # ---------------------------------------------------------------------------

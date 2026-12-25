@@ -156,6 +156,55 @@ def test_a_body_short_of_its_length_is_no_whole_body(mgr, lab):
     assert st.closed
 
 
+def test_a_body_is_bound_by_its_length_and_without_one_by_the_limit(mgr, lab):
+    """A member that sends without end: a body with a length goes whole, also past the limit (the
+    length is its bound), a body that says none stops just past the limit."""
+    path = instance_path('web1', 'backups', 'nightly', 'export')
+    lab.add_backup('web1', 'nightly', size=2 * MIB)
+    st = mgr._client.stream(path, limit=MIB)
+    assert st.length == 2 * MIB and sum(len(p) for p in st) == 2 * MIB
+    lab.fail(path, kind='huge', size=3 * MIB, chunked=True)
+    st = mgr._client.stream(path, limit=MIB)
+    assert st.length is None
+    with pytest.raises(IncusError) as ex:
+        for _piece in st:
+            pass
+    assert ex.value.code == 'INCUS_TOO_LARGE' and MIB < st.got <= MIB + incus_client.STREAM_PIECE and st.closed
+
+
+def test_a_piece_that_came_after_the_total_ran_out_is_not_handed_on(mgr, lab, monkeypatch):
+    """A read may wait up to the idle time: what it brings once the total is over goes nowhere."""
+    monkeypatch.setattr(incus_client, 'upload_total', lambda n: 2.0)
+    lab.add_backup('web1', 'nightly', size=MIB)
+    lab.stall_next_export(128 * 1024, 3.0)
+    st = mgr._client.stream(instance_path('web1', 'backups', 'nightly', 'export'))
+    got = 0
+    with pytest.raises(IncusError) as ex:
+        for piece in st:
+            got += len(piece)
+    assert ex.value.code == 'INCUS_TIMEOUT' and got <= 128 * 1024, got
+
+
+def test_an_export_goes_whole_by_its_length_and_without_one_ends_at_the_import_cap(mgr, lab, monkeypatch):
+    """A backup larger than what an import takes still downloads whole when Incus says its length;
+    one Incus sends without a length ends just past the cap, short of a whole tarball."""
+    monkeypatch.setenv('PEGAPROX_INCUS_BACKUP_MAX_GB', str(1 / 1024))       # 1 MiB
+    lab.add_backup('web1', 'nightly', size=2 * MIB)
+    out = mgr.export_backup(vmid_of(mgr, 'web1'), None, 'nightly', caller=ADMIN)
+    assert isinstance(out, tuple), out
+    chunks, length, _name = out
+    assert length == 2 * MIB and _drain(chunks)[1] == 2 * MIB
+    assert incus_backups.exports_running() == 0
+    lab.fail(instance_path('web1', 'backups', 'nightly', 'export'), kind='huge', size=3 * MIB, chunked=True)
+    chunks, length, _name = mgr.export_backup(vmid_of(mgr, 'web1'), None, 'nightly', caller=ADMIN)
+    got = 0
+    with pytest.raises(ExportBroken):
+        for piece in chunks:
+            got += len(piece)
+    assert length is None and got <= MIB < 3 * MIB and not chunks.complete and 'more' in chunks.broken
+    assert incus_backups.exports_running() == 0
+
+
 # -- the route ----------------------------------------------------------------------------
 
 def test_the_route_sends_the_tarball_as_a_download_never_cached(app_lab, seed):

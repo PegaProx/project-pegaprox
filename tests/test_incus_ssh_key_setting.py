@@ -93,6 +93,26 @@ def test_an_empty_field_keeps_it_and_a_remove_takes_it_away(cluster, db):
     assert admin.get(f'/api/clusters/{cid}/config/export').get_json()['has_ssh_key'] is False
 
 
+def test_an_edit_that_is_not_stored_changes_nothing(cluster, db, monkeypatch):
+    """save_config logs a row it cannot write and goes on: the edit asks for the row itself, and
+    one that is not stored is a 500 with the key and the rest as before (after a restart the old
+    ones would be back)."""
+    from pegaprox.core.db import get_db
+    api, admin, cid, mgr = cluster
+    key = _key()
+    assert admin.patch(f'/api/clusters/{cid}/config', json={'ssh_key': key}).status_code == 200
+
+    def broken(*a, **k):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(get_db(), 'save_cluster', broken)
+    for send, url in ((admin.patch, f'/api/clusters/{cid}/config'), (admin.put, f'/api/clusters/{cid}')):
+        r = send(url, json={'ssh_key_remove': True, 'ssh_user': 'debian'})
+        assert r.status_code == 500, r.data
+        assert mgr.config.ssh_key == key and getattr(mgr.config, 'ssh_user', None) != 'debian'
+    monkeypatch.undo()
+    assert db.get_cluster(cid)['ssh_key'] == key
+
+
 @pytest.mark.parametrize('bad', [
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPublicKeyPastedByMistake user@host',
     ['-----BEGIN OPENSSH PRIVATE KEY-----'],

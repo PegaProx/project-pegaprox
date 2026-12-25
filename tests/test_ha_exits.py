@@ -1001,9 +1001,14 @@ AUTOMATIONS = {
     # job; and the timer that drops its finished task from the node rows (memory only, #592)
     ('pegaprox/core/incus_ssh.py', 'IncusSshMixin.start_node_update'): (1, 'job'),
     ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_clear_later'): (1, 'read'),
+    # the reader of the stderr of an upgrade beside its stdout: it reads the open channel only
+    ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_stream'): (1, 'read'),
     # MK Dec 2026 - phase 3a: a move with restart whose shutdown outlasts the request goes on
     # as a job (ha.as_job): it waits for the stop, then moves and starts the guest
     ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_restart'): (1, 'job'),
+    # and one whose answer was lost while the guest could not be read: a job reads it again and
+    # starts it where it is (the move is never sent again)
+    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_lost'): (1, 'job'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),

@@ -211,6 +211,26 @@ def test_runtime_corporate_redesigned_the_tree_menu_moves_an_incus_guest(open_ap
     assert not app.errors, app.errors
 
 
+def test_runtime_a_move_of_a_guest_of_another_cluster_offers_its_members(open_app):
+    """A guest of a cluster other than the one selected (its sidebar menu): the members it may move
+    to are that cluster's, read from there, not the nodes of the selected one."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('.corp-tree-child', has_text='web1').first.wait_for(timeout=8000)
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('pve1').first.wait_for(timeout=8000)
+    page.locator('.corp-tree-child', has_text='web1').first.click(button='right')
+    menu = page.locator('.corp-context-menu').first
+    menu.wait_for(timeout=3000)
+    menu.locator('.corp-ctx-item', has_text='Migrate').first.click()
+    dlg = _dialog(page, 100)
+    opts = dlg.locator('[data-incus-mig-target] option')
+    assert _wait(page, lambda: opts.all_inner_texts()[1:] == ['incus-2', 'incus-3']), opts.all_inner_texts()
+    assert ('GET', '/api/clusters/i1/nodes-status') in app.server.calls
+    assert not app.errors, app.errors
+
+
 def test_runtime_corporate_redesigned_the_guest_page_offers_migrate(open_app):
     app = open_app(layout='corporate-redesigned')
     page = app.page

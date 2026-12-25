@@ -176,3 +176,43 @@ def test_an_ended_operation_of_this_move_is_still_its_task(mgr, fake):
     (op,) = [o for o in fake.operations.values() if o.description == 'Migrating instance']
     assert got['success'] and got['task'] == op.id, got
     assert _ended(mgr, got['task']) and _kept(mgr, got['task'])['_extra']['ended_on'] == 'incus-2'
+
+
+def test_a_move_before_that_just_ended_is_not_taken_for_the_lost_one(mgr, fake):
+    """The same within the clock skew the operation list is read with: the move before ended
+    a moment ago and counts as made since. It left the guest on incus-2, not where this move
+    went, so it is not this move's."""
+    _stopped(fake, 'web1')
+    fake.op_duration, fake.op_linger = 0.0, 120.0
+    vmid = _vmid(mgr, 'web1')
+    first = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-2', caller=ADMIN)
+    assert first['success'] and _ended(mgr, first['task']), first
+    (before,) = [o for o in fake.operations.values() if o.description == 'Migrating instance']
+    _made_ago(before, 0)
+    fake.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    got = mgr.migrate_vm_manual('incus-2', vmid, 'lxc', 'incus-3', caller=ADMIN)
+    assert (got['success'], got.get('code')) == (False, 'INCUS_MOVE_LOST'), got
+    assert fake.instance('web1')['location'] == 'incus-2'
+
+
+def test_a_restart_move_lost_while_the_guest_could_not_be_read_starts_it_once_it_can_be(mgr, fake, monkeypatch):
+    """No answer to the move, and the read back fails too: unknown, not sent again. The guest
+    was shut down for it, so a job reads it again and starts it where it is."""
+    from pegaprox.core import incus_migrate as im
+    from pegaprox.core.incus_client import IncusError
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.1, 0.1, 0.1, 0.1))
+    vmid = _vmid(mgr, 'web1')
+    fake.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    real_get, misses = mgr._client.get, []
+
+    def get(path, **kw):
+        if path == '/1.0/instances/web1' and _moves_sent(fake) and len(misses) < 2:
+            misses.append(path)
+            raise IncusError('database is locked', status=500)
+        return real_get(path, **kw)
+    monkeypatch.setattr(mgr._client, 'get', get)
+    got = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-3', online=False, options={'restart': True},
+                                caller=ADMIN)
+    assert (got['http_status'], got['code']) == (504, 'INCUS_MOVE_UNKNOWN') and 'starts again' in got['error'], got
+    assert wait_for(lambda: fake.instance('web1')['status'] == 'Running')
+    assert fake.instance('web1')['location'] == 'incus-1' and len(_moves_sent(fake)) == 1

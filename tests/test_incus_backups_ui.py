@@ -15,7 +15,7 @@ The built bundle in headless Chromium against the fake of tests/_incus_ui3a.py. 
 """
 import os
 
-from _incus_ui3a import open_app, say3a, writes  # noqa: F401
+from _incus_ui3a import BACKUPS, open_app, say3a, writes  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
 from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait
 
@@ -306,3 +306,30 @@ def test_runtime_a_proxmox_guest_keeps_its_backups_tab(open_app):
     page.get_by_text('Backups').first.click()
     assert _wait(page, lambda: any(c[1] == '/api/clusters/c1/vms/pve1/qemu/100/backups' for c in app.server.calls))
     assert page.locator('[data-incus-backups]').count() == 0
+
+
+def test_runtime_a_backup_that_ends_after_the_guest_changed_reads_nothing_of_the_old_one(open_app):
+    """The guest view keeps its Backups tab when another guest is picked: a write of the first one
+    that ends then reads nothing again, so its rows never come under the second one (whose delete
+    would then go to a namesake of theirs)."""
+    import json
+    import re
+    app = open_app(layout='corporate-redesigned')
+    app.server.backups[103] = [dict(BACKUPS[0], name='alp-only', volid='alp-only')]
+    page, panel = _cr_backups(app)
+    assert _wait(page, lambda: panel.get_attribute('data-incus-read-state') == 'ok')
+    held = []
+    page.route(re.compile(r'.*/vms/incus-1/lxc/100/backups/create$'), lambda route: held.append(route))
+    panel.locator('[data-incus-backup-new]').click()
+    panel.locator('[data-incus-backup-take]').click()
+    assert _wait(page, lambda: held)
+    page.locator('.corp-tree-child', has_text='alp1').first.click()
+    other = page.locator('[data-incus-backups="103"]')
+    other.wait_for(timeout=8000)
+    assert _wait(page, lambda: _names(other) == ['alp-only']), _names(other)
+    reads = app.server.calls.count(('GET', '/api/clusters/i1' + GUEST))
+    held[0].fulfill(status=200, body=json.dumps({'success': True, 'task': None}), headers={'Content-Type': 'application/json'})
+    page.wait_for_timeout(3200)        # past the second read a write asks for
+    assert app.server.calls.count(('GET', '/api/clusters/i1' + GUEST)) == reads
+    assert _names(other) == ['alp-only'] and not other.locator('[data-incus-backup-take]').count()
+    assert not app.errors, app.errors

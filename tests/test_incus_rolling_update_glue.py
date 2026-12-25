@@ -40,7 +40,7 @@ class _Incus:
     cluster_type = 'incus'
     is_connected = True
 
-    def __init__(self, pending=None, unread=(), looks=None, update_fails=()):
+    def __init__(self, pending=None, unread=(), looks=None, update_fails=(), restore_fails=()):
         self.id = CID
         self.config = types.SimpleNamespace(name='lab')
         self.nodes_in_maintenance = {}
@@ -51,6 +51,8 @@ class _Incus:
         self.unread = set(unread)
         self.looks = {m: list(rows) for m, rows in (looks or {}).items()}
         self.update_fails = set(update_fails)
+        self.restore_fails = set(restore_fails)
+        self.fresh = True
 
     def get_node_status(self):
         return {m: {'status': 'online', 'uptime': 10 ** 6, 'maintenance_mode': m in self.nodes_in_maintenance}
@@ -61,6 +63,13 @@ class _Incus:
 
     def get_vm_resources(self, *a, **k):
         return []
+
+    def refresh_now(self, *steps, **kw):
+        return self.fresh
+
+    def get_maintenance_status(self, node_name):
+        t = self.nodes_in_maintenance.get(node_name)
+        return {'status': t.status, 'error': t.error} if t is not None else None
 
     def refresh_node_apt(self, node):
         self.calls.append(('refresh', node))
@@ -85,6 +94,11 @@ class _Incus:
 
     def exit_maintenance_mode(self, node_name, who='system', *, restore_mode=None, wait=False):
         self.calls.append(('exit', node_name, who, restore_mode, wait))
+        if node_name in self.restore_fails:
+            t = self.nodes_in_maintenance.get(node_name)
+            if t is not None:
+                t.status, t.error = 'completed_with_errors', f'The restore of {node_name} failed'
+            return False
         return self.nodes_in_maintenance.pop(node_name, None) is not None
 
     def start_node_update(self, node_name, reboot=True, force=False):
@@ -243,6 +257,19 @@ def test_a_failed_update_restores_the_member_and_waits_for_it(api, seed, db, roo
     assert ('exit', 'incus-1', 'root', None, True) in cluster.calls, cluster.calls
 
 
+def test_a_member_that_was_not_restored_pauses_the_run_before_the_next(api, seed, db, root, fast, cancel_after):
+    """The restore of incus-1 failed (a backup made meanwhile, say): it stays evacuated with guests
+    away from it, and the run pauses as on a failed node before it evacuates incus-2."""
+    cluster = _Incus(restore_fails={'incus-1'})
+    cancel_after.append(cluster)
+    _run(api, root, cluster)
+    assert _until(lambda: _state(cluster).get('status') == 'paused'), _state(cluster).get('logs')
+    state = _state(cluster)
+    assert state['paused_reason'] == 'node_failure', state
+    assert any('incus-1 was not restored: The restore of incus-1 failed' in line for line in state['logs']), state['logs']
+    assert ('enter', 'incus-2', 'root', None) not in cluster.calls, cluster.calls
+
+
 def test_a_run_over_members_that_were_not_read_does_not_start(api, seed, db, root, monkeypatch):
     cluster = _Incus()
     monkeypatch.setattr(cluster, 'get_node_status', lambda: UnreadDict('the members were not read yet'))
@@ -303,4 +330,8 @@ def test_a_cancel_names_only_the_guests_that_did_not_come_back(db):
     cluster.get_vm_resources = lambda: [{'vmid': 100, 'node': 'incus-2'}, {'vmid': 104, 'node': 'incus-2'}]
     assert rolling_guests_left_moved(cluster) == []
     cluster.get_vm_resources = lambda: UnreadList()
+    assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_stay', 'node': 'incus-2', 'count': 2}]
+    # a cache of before the restore is no reading: without a read now the run's record is said
+    cluster.get_vm_resources = lambda: [{'vmid': 100, 'node': 'incus-2'}, {'vmid': 104, 'node': 'incus-2'}]
+    cluster.fresh = False
     assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_stay', 'node': 'incus-2', 'count': 2}]

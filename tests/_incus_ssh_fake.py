@@ -20,7 +20,8 @@ upgradable (what `apt list --upgradable` shows), available (what shows after the
 command returns and nothing reboots, 'drop' - the session dies before the exit status),
 sudo ('nopasswd', 'password', 'none'), upgrade_takes (seconds an upgrade holds the dpkg lock),
 resolve_takes (seconds apt-get update without internet waits on DNS, holding the lists lock;
-seen on Incus 7.0.2: minutes, so a client that stops reading leaves it running there).
+seen on Incus 7.0.2: minutes, so a client that stops reading leaves it running there),
+stderr_noise (bytes an upgrade writes to stderr before its output).
 Seeding and knobs: set_updates(member, pkgs, refreshed=False), rotate_host_key(member) (a
 changed host key), reboot(member) (from outside), sshd_off/sshd_on(member) (connections are
 reset), authorize(public, user, member), passwords={user: pw} (password logins, the node
@@ -180,6 +181,7 @@ class SshMember:
         self.apt_busy = False
         self.upgrade_takes = 0.0    # seconds an upgrade holds the dpkg lock
         self.resolve_takes = 0.0    # seconds apt-get update waits on DNS without internet
+        self.stderr_noise = 0       # bytes on stderr before the output of an upgrade
         self.transports = set()
 
 
@@ -460,6 +462,10 @@ class IncusSshFake:
                 self._go_down(m)
                 self._later(self.down_for, lambda: self._come_up(m))
                 return
+            noise = m.stderr_noise if 'dist-upgrade' in command and ' -s ' not in command else 0
+            if noise:
+                # a member that writes much to stderr before the output of the upgrade
+                channel.sendall_stderr(b'W: noise\n' * (noise // 9 + 1))
             if out:
                 channel.sendall(out.encode())
             if err:

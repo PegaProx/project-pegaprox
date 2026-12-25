@@ -321,8 +321,9 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     menu.wait_for(timeout=3000)
     items = [x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts() if x.strip()]
     if kind == 'incus':
-        # LW Dec 2026 (phase 3a, A6) - its maintenance and its update, no reboot or shutdown
-        assert items == ['Manage host', 'Maintenance mode', 'Update (apt)'], items
+        # LW Dec 2026 (phase 3a, A6) - its maintenance, no reboot or shutdown; its update only once it is
+        # in maintenance (test_incus_maintenance_ui.py), the route refuses it otherwise
+        assert items == ['Manage host', 'Maintenance mode'], items
         assert not _refused(app), _refused(app)
     else:
         assert 'Reboot Node' in items and 'Maintenance mode' in items, items

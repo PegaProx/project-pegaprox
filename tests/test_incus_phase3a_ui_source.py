@@ -170,3 +170,26 @@ def test_the_bundle_was_rebuilt():
                    'function IncusEvacOptions(', 'function IncusRestoreDialog(', 'function IncusMemberSyslog(',
                    'function CrNodeIncusSyslog(', 'nodeShell:', 'data-incus-mig-go', 'data-incus-restore-skip'):
         assert needle in bundle, needle
+
+
+def test_the_cloud_updates_page_is_drawn_anew_for_another_cluster():
+    """Its confirmation would otherwise stay open over the next cluster and post there."""
+    assert '<UpdateManagerSection key={cid} clusterId={cid}' in _src('cloud.js')
+
+
+def test_the_import_and_evacuation_texts_say_what_the_server_does():
+    """The cap of an import is a default the server setting lowers or raises; a refused guest whose
+    delete failed is left to be deleted by hand; a guest the evacuation did not move as planned is
+    not said to be stopped on the member (it may have moved and not started, or not been read)."""
+    src = _src('translations.js')
+
+    def all_of(key):
+        return re.findall(r"^ {16}%s: '((?:[^'\\]|\\.)*)',$" % key, src, re.M)
+    caps, notes, stay = all_of('incusImportCap'), all_of('incusImportNote'), all_of('incusVmsStayStopped')
+    assert len(caps) == len(notes) == len(stay) == 10
+    assert all('{max}' in c and '{ceiling}' in c and 'PEGAPROX_INCUS_BACKUP_MAX_GB' in c for c in caps)
+    assert all('{n}' in s for s in stay)
+    de, en = 0, 1                        # the order of the blocks: de, en, zh, ...
+    assert 'lowers or raises' in caps[en] and 'senkt oder erhöht' in caps[de], caps[:2]
+    assert 'by hand' in notes[en] and 'von Hand' in notes[de], notes[:2]
+    assert 'stopped them' not in stay[en] and 'gestoppt' not in stay[de], stay[:2]
