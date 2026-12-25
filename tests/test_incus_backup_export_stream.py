@@ -185,6 +185,27 @@ def test_a_piece_that_came_after_the_total_ran_out_is_not_handed_on(mgr, lab, mo
     assert ex.value.code == 'INCUS_TIMEOUT' and got <= 128 * 1024, got
 
 
+def test_a_read_that_stalls_is_cut_when_the_total_runs_out(mgr, lab, monkeypatch):
+    """Under gevent what is left of the total cuts a read that waits for the socket (up to the
+    idle time), and a total asked for bounds the head too."""
+    import time
+    monkeypatch.setattr(incus_client, 'upload_total', lambda n: 1.0)
+    lab.add_backup('web1', 'nightly', size=MIB)
+    lab.stall_next_export(128 * 1024, 5.0)
+    path = instance_path('web1', 'backups', 'nightly', 'export')
+    st = mgr._client.stream(path)
+    began = time.monotonic()
+    with pytest.raises(IncusError) as ex:
+        for _piece in st:
+            pass
+    assert ex.value.code == 'INCUS_TIMEOUT' and time.monotonic() - began < 3.5, time.monotonic() - began
+    lab.fail(path, kind='timeout', delay=5.0)
+    began = time.monotonic()
+    with pytest.raises(IncusError) as ex:
+        mgr._client.stream(path, total=0.8)
+    assert ex.value.code == 'INCUS_TIMEOUT' and time.monotonic() - began < 3.5, time.monotonic() - began
+
+
 def test_an_export_goes_whole_by_its_length_and_without_one_ends_at_the_import_cap(mgr, lab, monkeypatch):
     """A backup larger than what an import takes still downloads whole when Incus says its length;
     one Incus sends without a length ends just past the cap, short of a whole tarball."""

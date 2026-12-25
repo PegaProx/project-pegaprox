@@ -270,6 +270,27 @@ def test_a_member_that_was_not_restored_pauses_the_run_before_the_next(api, seed
     assert ('enter', 'incus-2', 'root', None) not in cluster.calls, cluster.calls
 
 
+def test_a_rolling_update_of_incus_members_asks_what_their_maintenance_asks(api, seed, db, root, cancel_after):
+    """Each member is evacuated and restored through Incus, which the maintenance routes give only
+    with node.maintenance: a run started, continued or scheduled without it is a 403 and touches
+    nothing; at run time the schedule of a creator without it does not arm."""
+    from pegaprox.api.schedules import _creator_may_update
+    cluster = _Incus()
+    cancel_after.append(cluster)
+    api.set_manager(CID, cluster)
+    upd = api.as_user(seed.user('upd', role='viewer', permissions=['node.view', 'node.update']))
+    for path, body in (('/updates/rolling', {'include_reboot': False}), ('/updates/rolling/resume', {}),
+                       ('/updates/schedule', {'enabled': True, 'include_reboot': False})):
+        r = upd.post(f'/api/clusters/{CID}{path}', json=body)
+        assert r.status_code == 403 and r.get_json()['required'] == 'node.maintenance', (path, r.data)
+    assert cluster.calls == [] and not _state(cluster)
+    assert _creator_may_update(CID, {'created_by': 'upd', 'include_reboot': False}) is False
+    seed.user('ops', role='viewer', permissions=['node.view', 'node.update', 'node.maintenance'])
+    assert _creator_may_update(CID, {'created_by': 'ops', 'include_reboot': False}) is True
+    _run(api, root, cluster)
+    assert _over(cluster), _state(cluster).get('logs')
+
+
 def test_a_run_over_members_that_were_not_read_does_not_start(api, seed, db, root, monkeypatch):
     cluster = _Incus()
     monkeypatch.setattr(cluster, 'get_node_status', lambda: UnreadDict('the members were not read yet'))
@@ -318,7 +339,7 @@ def test_a_member_stuck_in_maintenance_is_told_how_incus_restores_it(db):
 def test_a_cancel_names_only_the_guests_that_did_not_come_back(db):
     """The exit of an Incus member is a restore that brings its guests back (seen on Incus 7.0.2: the
     cancel of a run said alp1 stayed off incus-3 when the restore had brought it home). The
-    report reads where they are now; one that was not read counts as the run saw it."""
+    report reads where they are now; when they could not be read, their place is unknown."""
     from pegaprox.api.helpers import rolling_guests_left_moved
     cluster = _Incus()
     rolling_runs.begin(cluster, CID, {'status': 'running', 'nodes': list(MEMBERS), 'logs': []}, 'root')
@@ -330,8 +351,10 @@ def test_a_cancel_names_only_the_guests_that_did_not_come_back(db):
     cluster.get_vm_resources = lambda: [{'vmid': 100, 'node': 'incus-2'}, {'vmid': 104, 'node': 'incus-2'}]
     assert rolling_guests_left_moved(cluster) == []
     cluster.get_vm_resources = lambda: UnreadList()
-    assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_stay', 'node': 'incus-2', 'count': 2}]
-    # a cache of before the restore is no reading: without a read now the run's record is said
+    assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_unknown', 'node': 'incus-2', 'count': 2}]
+    # a cache of before the restore is no reading either: where they are is not known
     cluster.get_vm_resources = lambda: [{'vmid': 100, 'node': 'incus-2'}, {'vmid': 104, 'node': 'incus-2'}]
     cluster.fresh = False
-    assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_stay', 'node': 'incus-2', 'count': 2}]
+    assert rolling_guests_left_moved(cluster) == [{'kind': 'guests_unknown', 'node': 'incus-2', 'count': 2}]
+    from pegaprox.api.settings import _rolling_report_lines
+    assert any('could not be read' in line for line in _rolling_report_lines(rolling_guests_left_moved(cluster)))

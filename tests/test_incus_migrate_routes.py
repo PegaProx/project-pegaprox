@@ -158,3 +158,28 @@ def test_a_bulk_row_whose_move_answered_without_a_task_is_read_back(served, seed
     row = _run_rows(admin, run['id'])[web]
     assert (row['state'], row['to'], row['task']) == ('done', 'incus-2', None), row
     assert fake.instance('web1')['location'] == 'incus-2'
+
+
+def test_the_name_on_the_target_names_no_guest_of_another_project(served, seed, fake):
+    """Through the route, for a caller who may move the guest: the block, the warning and the failure
+    of a read of a namesake on the target name no project and count no guests."""
+    import json
+    api, m, ids = served
+    web = ids[('default', 'web1')]
+    c = api.as_user(seed.user('mover', role='user'))
+    url = f'/api/clusters/{CID}/vms/incus-1/lxc/{web}/migrate-check?target=incus-2'
+    _set_status(fake.instance('web1'), 'Running', fake.now())
+    _set_status(fake.instance('web1', 'tenant-a'), 'Running', fake.now())
+    body = c.get(url).get_json()
+    blocks = [b for b in body.get('blocks') or () if b['code'] == 'INCUS_NAME_ON_TARGET']
+    assert len(blocks) == 1, body
+    block = blocks[0]
+    assert block['text'].startswith('Another guest of this name') and 'tenant-a' not in json.dumps(body), body
+    _set_status(fake.instance('web1'), 'Stopped', fake.now())
+    body = c.get(url).get_json()
+    assert [w for w in body['warnings'] if w.startswith('Another guest of this name')], body
+    assert 'tenant-a' not in json.dumps(body), body
+    fake.fail('/1.0/instances/web1', status=500, message='database is locked', method='GET', exact=True,
+              project='tenant-a', times=None)
+    r = c.get(url)
+    assert r.status_code >= 500 and 'tenant-a' not in r.get_data(as_text=True), r.data

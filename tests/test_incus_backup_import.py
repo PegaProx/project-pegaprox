@@ -430,6 +430,8 @@ def test_what_an_import_made_gets_no_vmid_and_says_running_until_it_was_checked(
         assert own.refresh_cache(force=True)
         assert not any(row['name'] == 'imp1' for row in own.get_vm_resources())
         assert own.get_task_status('incus-2', r['task'])['status'] == 'running'
+        # the list of the tasks too, whatever the listing of Incus says of the operation
+        assert [t['status'] for t in own.get_tasks() if t['upid'] == r['task']] == ['running']
     finally:
         go.set()
     task = _done(own, r)
@@ -463,6 +465,72 @@ def test_a_uuid_is_checked_against_the_guests_as_they_are_now(own, lab):
     task = _done(own, r)
     assert 'uuid' in task['exitstatus'] and 'default/web2' in task['exitstatus'], task
     assert wait_for(lambda: ('default', 'aaa-copy') not in lab.instances)
+
+
+def test_a_manager_in_the_place_of_another_takes_no_import_while_incus_unpacks_one(own, lab, db):
+    """A re-configure (or a restart) puts a new manager in place, which has no task of the import
+    the old one sent: Incus' own operations say that one is still unpacked."""
+    from _incus_backup_env import manager
+    lab.plan_operation(hold=True)
+    r, _src = _import(own, _tarball())
+    assert r['success'] and r['task'], r
+    other = manager(lab)
+    try:
+        sent = len(_uploads(lab))
+        again, _src = _import(other, _tarball('imp2'), name='imp2')
+        assert (again['http_status'], again['code']) == (409, 'INCUS_IMPORT_RUNNING'), again
+        assert again['task'] == r['task'] and len(_uploads(lab)) == sent
+    finally:
+        lab.finish_operation(r['task'])
+        _done(own, r)
+        other.stop()
+
+
+def test_a_listed_guest_whose_uuid_cannot_be_read_is_no_proof_of_none(own, lab):
+    """A guest on a member that does not answer is listed without its config: one PegaProx has a
+    vmid for is checked by the uuid the map has, one it never mapped refuses the import."""
+    uid = lab.instance('alp1')['config']['volatile.uuid']
+    lab.set_member('incus-3', status='Offline')
+    r, _src = _import(own, _tarball('alp1', config={'volatile.uuid': uid}), name='alp-copy')
+    task = _done(own, r)
+    assert 'uuid' in task['exitstatus'] and 'default/alp1' in task['exitstatus'], task
+    lab.add_instance('cli9', location='incus-3')
+    r, _src = _import(own, _tarball('imp2'), name='imp2')
+    task = _done(own, r)
+    assert 'cli9 could not be read' in task['exitstatus'], task
+    assert wait_for(lambda: ('default', 'imp2') not in lab.instances)
+
+
+def test_a_refused_one_never_read_is_held_until_its_name_is_gone(own, lab):
+    """Neither read nor deleted: held by its name alone. Once a whole list no longer has that name
+    (someone deleted it), a guest made under it later is listed as any other."""
+    lab.plan_operation(hold=True)
+    r, _src = _import(own, _tarball())
+    assert r['success'] and r['task'], r
+    for method in ('GET', 'DELETE'):
+        lab.fail('/1.0/instances/imp1', kind='status', status=500, message='database is locked', method=method,
+                 exact=True, times=None)
+    lab.finish_operation(r['task'])
+    task = _done(own, r)
+    assert 'could not be deleted' in task['exitstatus'] and own._bk_held().get(('default', 'imp1')) == '', task
+    lab.clear_faults()
+    lab.delete_instance('imp1')
+    assert own.refresh_cache(force=True)
+    assert ('default', 'imp1') not in own._bk_held()
+    lab.add_instance('imp1', status='Stopped', location='incus-2')
+    assert own.refresh_cache(force=True)
+    assert any(row['name'] == 'imp1' for row in own.get_vm_resources())
+
+
+def test_a_project_answered_with_no_list_is_no_project_without_guests(own, lab):
+    """The list of a project read for a restricted certificate (and the uuid check of an import)
+    that comes as something else is a project not read, not one without guests."""
+    import json
+    lab.fail('/1.0/instances', kind='raw', method='GET', exact=True, project='tenant-a', times=None,
+             raw=(200, {'Content-Type': 'application/json'},
+                  json.dumps({'type': 'sync', 'status': 'Success', 'status_code': 200, 'metadata': {}}).encode()))
+    _rows, kept = own._instances_per_project(own._client)
+    assert 'tenant-a' in kept, kept
 
 
 # -- the route ----------------------------------------------------------------------------

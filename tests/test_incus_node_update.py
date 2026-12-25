@@ -96,8 +96,8 @@ def test_no_command_goes_out_after_the_cluster_was_paused_during_an_update(lab, 
     ssh.set_updates('incus-2', PKGS)
     real = mgr._ssh_stream
 
-    def stream(client, cmd, task, total, idle):
-        got = real(client, cmd, task, total, idle)
+    def stream(client, cmd, task, total, idle, seen=None):
+        got = real(client, cmd, task, total, idle, seen=seen)
         if 'dist-upgrade' not in cmd:
             mgr.stop_event.set()            # what the pause does to the manager meanwhile
         return got
@@ -107,6 +107,55 @@ def test_no_command_goes_out_after_the_cluster_was_paused_during_an_update(lab, 
     runs = ssh.runs_on('incus-2')
     assert not [r for r in runs if 'dist-upgrade' in r.command and ' -s ' not in r.command]
     assert not [r for r in runs if r.ran('systemctl', 'reboot')]
+
+
+@pytest.mark.parametrize('during', ['command -v apt-get', 'test -f /run/reboot-required'])
+def test_no_command_goes_out_after_a_pause_during_the_step_before_it(lab, monkeypatch, during):
+    """The pause comes while the look for apt-get, or the look whether a reboot is due, runs: the
+    command after it (apt-get update, the reboot) does not go out."""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    real = mgr._ssh_run
+
+    def run(client, cmd, timeout):
+        got = real(client, cmd, timeout)
+        if cmd.startswith(during):
+            mgr.stop_event.set()
+        return got
+    monkeypatch.setattr(mgr, '_ssh_run', run)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=True, force=True))
+    assert task.status == 'failed' and 'was not sent' in task.error, task.error
+    runs = ssh.runs_on('incus-2')
+    assert not [r for r in runs if r.ran('systemctl', 'reboot')]
+    if during == 'command -v apt-get':
+        assert not [r for r in runs if r.ran('apt-get', '-q', '-o', 'APT::Update::Error-Mode=any', 'update')]
+
+
+def test_a_failed_upgrade_counts_no_package_as_upgraded(lab, monkeypatch):
+    """apt prints how many it will upgrade before it downloads them: an upgrade that fails then
+    upgraded none."""
+    fake, ssh, mgr = lab
+    ssh.set_updates('incus-2', PKGS)
+    real = mgr._ssh_stream
+
+    def stream(client, cmd, task, total, idle, seen=None):
+        if 'dist-upgrade' in cmd:
+            ssh.members['incus-2'].internet = False         # the download of the archives fails
+        return real(client, cmd, task, total, idle, seen=seen)
+    monkeypatch.setattr(mgr, '_ssh_stream', stream)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=False, force=True))
+    assert task.status == 'failed' and task.packages_upgraded == 0, (task.error, task.packages_upgraded)
+
+
+def test_a_stderr_quiet_while_the_output_goes_on_is_read_to_its_end(lab, monkeypatch):
+    """stderr says nothing for longer than the idle time while the upgrade prints on, then much at
+    once: its reader times out on the way and reads on, and the upgrade ends as apt says."""
+    fake, ssh, mgr = lab
+    monkeypatch.setattr(incus_ssh, 'UPGRADE_IDLE', 1.5)
+    ssh.set_updates('incus-2', PKGS)
+    ssh.members['incus-2'].stderr_late = (3.0, 3 << 20)
+    task = wait_task(mgr.start_node_update('incus-2', reboot=False, force=True))
+    assert task.status == 'completed' and task.packages_upgraded == 2, (task.error, task.packages_upgraded)
 
 
 def test_the_package_count_outlasts_the_tail_of_a_long_upgrade(lab, monkeypatch):
@@ -320,8 +369,8 @@ def test_a_login_that_dropped_after_the_upgrade_is_opened_again_for_the_reboot(l
     real = mgr._ssh_stream
     cut = []
 
-    def stream(client, cmd, task, total, idle):
-        got = real(client, cmd, task, total, idle)
+    def stream(client, cmd, task, total, idle, seen=None):
+        got = real(client, cmd, task, total, idle, seen=seen)
         if 'dist-upgrade' in cmd:
             # the connection goes once the upgrade is through (a network blip, sshd restarted)
             ssh._cut(ssh.members['incus-1'])

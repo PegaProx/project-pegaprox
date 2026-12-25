@@ -21,7 +21,8 @@ command returns and nothing reboots, 'drop' - the session dies before the exit s
 sudo ('nopasswd', 'password', 'none'), upgrade_takes (seconds an upgrade holds the dpkg lock),
 resolve_takes (seconds apt-get update without internet waits on DNS, holding the lists lock;
 seen on Incus 7.0.2: minutes, so a client that stops reading leaves it running there),
-stderr_noise (bytes an upgrade writes to stderr before its output).
+stderr_noise (bytes an upgrade writes to stderr before its output), stderr_late ((seconds, bytes):
+an upgrade prints lines on stdout alone that long, then that much on stderr).
 Seeding and knobs: set_updates(member, pkgs, refreshed=False), rotate_host_key(member) (a
 changed host key), reboot(member) (from outside), sshd_off/sshd_on(member) (connections are
 reset), authorize(public, user, member), passwords={user: pw} (password logins, the node
@@ -182,6 +183,7 @@ class SshMember:
         self.upgrade_takes = 0.0    # seconds an upgrade holds the dpkg lock
         self.resolve_takes = 0.0    # seconds apt-get update waits on DNS without internet
         self.stderr_noise = 0       # bytes on stderr before the output of an upgrade
+        self.stderr_late = None     # (seconds of stdout lines alone, then bytes on stderr) of an upgrade
         self.transports = set()
 
 
@@ -466,6 +468,13 @@ class IncusSshFake:
             if noise:
                 # a member that writes much to stderr before the output of the upgrade
                 channel.sendall_stderr(b'W: noise\n' * (noise // 9 + 1))
+            late = m.stderr_late if 'dist-upgrade' in command and ' -s ' not in command else None
+            if late:
+                end = time.monotonic() + late[0]
+                while time.monotonic() < end and not self._stop.is_set():
+                    channel.sendall(b'Progress: working\n')
+                    self._stop.wait(0.25)
+                channel.sendall_stderr(b'W: noise\n' * (late[1] // 9 + 1))
             if out:
                 channel.sendall(out.encode())
             if err:

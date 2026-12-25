@@ -329,7 +329,33 @@ def test_runtime_a_backup_that_ends_after_the_guest_changed_reads_nothing_of_the
     assert _wait(page, lambda: _names(other) == ['alp-only']), _names(other)
     reads = app.server.calls.count(('GET', '/api/clusters/i1' + GUEST))
     held[0].fulfill(status=200, body=json.dumps({'success': True, 'task': None}), headers={'Content-Type': 'application/json'})
-    page.wait_for_timeout(3200)        # past the second read a write asks for
+    # its toast comes in the step that would have asked the old guest again: from then on, past its second read
+    assert _wait(page, lambda: page.get_by_text(say3a('incusBackupStarted')).count() > 0, timeout=10)
+    page.wait_for_timeout(2700)
     assert app.server.calls.count(('GET', '/api/clusters/i1' + GUEST)) == reads
     assert _names(other) == ['alp-only'] and not other.locator('[data-incus-backup-take]').count()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_delete_is_said_once_its_task_ended_and_how(open_app):
+    """Incus answers a delete with its task: "Backup deleted" is said once that ended OK, and a
+    delete that failed in Incus says its failure instead."""
+    import json
+    import re
+    upid = 'b7c3a1d0-6f2e-4c8a-9e51-0d3f2a6b9c11'
+    app = open_app(layout='corporate-redesigned',
+                   answers={('DELETE', r'/backups/backup0$'): (200, {'message': 'Delete started', 'task': upid})})
+    page, panel = _cr_backups(app)
+    assert _wait(page, lambda: panel.get_attribute('data-incus-read-state') == 'ok')
+    status = {'status': 'running', 'exitstatus': None}
+    page.route(re.compile(r'.*/tasks/[^/]+/status$'), lambda route: route.fulfill(
+        status=200, body=json.dumps(status), headers={'Content-Type': 'application/json'}))
+    panel.locator('[data-incus-backup-delete="backup0"]').click()
+    assert _wait(page, lambda: writes(app, 'DELETE', GUEST + '/backup0'))
+    page.wait_for_timeout(2000)
+    assert page.get_by_text(say3a('incusBackupDeleted')).count() == 0
+    status.update(status='stopped', exitstatus='backup0 is in use')
+    assert _wait(page, lambda: page.get_by_text('backup0 is in use').count() > 0, timeout=8)
+    assert say3a('deleteFailed') in page.get_by_text('backup0 is in use').first.inner_text()
+    assert page.get_by_text(say3a('incusBackupDeleted')).count() == 0
     assert not app.errors, app.errors

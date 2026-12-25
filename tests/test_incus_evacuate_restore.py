@@ -459,3 +459,56 @@ def test_a_member_list_on_its_way_when_the_evacuation_ended_is_no_news(mgr, fake
     monkeypatch.setattr(mgr, '_refresh_members', read_of_before)
     mgr.refresh_maintenance_status()
     assert mgr.nodes_in_maintenance.get('incus-2') is task, mgr.nodes_in_maintenance
+
+
+def test_an_exit_that_follows_a_restore_whose_post_failed_hears_it_at_once(mgr, fake, monkeypatch):
+    """Two exits read the member before either sent the restore; the one that sends it is refused.
+    The one that follows it learns that at once, not when its wait of hours runs out."""
+    import threading
+    import time
+    monkeypatch.setattr(imn, 'OP_MAX_S', 8)
+    _evacuated(mgr, fake)
+    fake.clear_calls()
+    fake.fail('/1.0/cluster/members/incus-2/state', status=500, message='the database is locked', method='POST',
+              exact=True, times=None)
+    both, seen = threading.Barrier(2, timeout=10), []
+    real = mgr._mnt_member
+
+    def member(client, name):
+        got = real(client, name)
+        seen.append(name)
+        if len(seen) <= 2:
+            both.wait()
+        return got
+    monkeypatch.setattr(mgr, '_mnt_member', member)
+    out, began = [], time.monotonic()
+    t = threading.Thread(target=lambda: out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True)))
+    t.start()
+    out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True))
+    t.join(20)
+    assert out == [False, False] and len(_state_posts(fake)) == 1, (out, _state_posts(fake))
+    assert time.monotonic() - began < 6, 'the follower waited for its wait to run out'
+    assert mgr.nodes_in_maintenance['incus-2'].status == 'completed'
+
+
+def test_a_follower_of_a_failed_restore_wakes_its_own_exit_not_a_later_one(mgr, fake, monkeypatch):
+    """The restore fails in Incus (a backup made meanwhile); another exit may send the next one the
+    moment the task says so. The follower of the first tells the exit of the first, and leaves the
+    second one's alone."""
+    import threading
+    import time
+    monkeypatch.setattr(imn, 'OP_MAX_S', 8)
+    task = _evacuated(mgr, fake)
+    fake.add_backup('vm1')
+    later = {'done': threading.Event(), 'ok': None}
+    real = mgr._mnt_restored
+
+    def restored(t, op):
+        got = real(t, op)
+        t._restore_try = later              # a second exit took the next attempt meanwhile
+        return got
+    monkeypatch.setattr(mgr, '_mnt_restored', restored)
+    began = time.monotonic()
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is False
+    assert time.monotonic() - began < 6 and not later['done'].is_set()
+    assert task.status == 'completed_with_errors'

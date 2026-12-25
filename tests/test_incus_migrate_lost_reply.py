@@ -216,3 +216,21 @@ def test_a_restart_move_lost_while_the_guest_could_not_be_read_starts_it_once_it
     assert (got['http_status'], got['code']) == (504, 'INCUS_MOVE_UNKNOWN') and 'starts again' in got['error'], got
     assert wait_for(lambda: fake.instance('web1')['status'] == 'Running')
     assert fake.instance('web1')['location'] == 'incus-1' and len(_moves_sent(fake)) == 1
+
+
+def test_a_lost_answer_takes_this_moves_operation_not_the_one_of_the_move_before(mgr, fake):
+    """web1 went incus-1 to incus-2 through PegaProx, then on to incus-3 with its answer lost. Both
+    operations ended and are listed, the one before first: the one PegaProx followed already is
+    that move's, the task of this move is the operation of this move."""
+    _stopped(fake, 'web1')
+    fake.op_duration, fake.op_linger = 0.0, 120.0
+    vmid = _vmid(mgr, 'web1')
+    first = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-2', caller=ADMIN)
+    assert first['success'] and _ended(mgr, first['task']), first
+    (before,) = [o for o in fake.operations.values() if o.description == 'Migrating instance']
+    _made_ago(before, 0)
+    fake.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    got = mgr.migrate_vm_manual('incus-2', vmid, 'lxc', 'incus-3', caller=ADMIN)
+    (this,) = [o for o in fake.operations.values() if o.description == 'Migrating instance' and o is not before]
+    assert got['success'] and got['task'] == this.id != first['task'], got
+    assert fake.instance('web1')['location'] == 'incus-3'

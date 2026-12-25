@@ -113,6 +113,43 @@ def test_an_edit_that_is_not_stored_changes_nothing(cluster, db, monkeypatch):
     assert db.get_cluster(cid)['ssh_key'] == key
 
 
+def test_two_edits_at_once_keep_the_one_that_was_stored(cluster, db, monkeypatch):
+    """An edit whose row is not stored puts back what it found. One that ran beside it would have
+    written its fields as well and lost its own change to that put-back: one edit at a time."""
+    import threading
+    import gevent
+    from pegaprox.core.db import get_db
+    api, admin, cid, mgr = cluster
+    store = get_db()
+    real = store.save_cluster
+    inside, go = threading.Event(), threading.Event()
+
+    def save(cluster_id, data):
+        if data.get('ssh_user') == 'first':
+            inside.set()
+            go.wait(10)
+            raise RuntimeError('database is locked')
+        return real(cluster_id, data)
+    monkeypatch.setattr(store, 'save_cluster', save)
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault('a', admin.patch(f'/api/clusters/{cid}/config',
+                                                                            json={'ssh_user': 'first'})))
+    first.start()
+    assert inside.wait(10)
+    second = threading.Thread(target=lambda: out.setdefault('b', admin.patch(f'/api/clusters/{cid}/config',
+                                                                             json={'ssh_port': 2222})))
+    second.start()
+    gevent.sleep(0.5)
+    go.set()
+    first.join(10)
+    second.join(10)
+    assert (out['a'].status_code, out['b'].status_code) == (500, 200), (out['a'].data, out['b'].data)
+    assert mgr.config.ssh_port == 2222 and getattr(mgr.config, 'ssh_user', None) != 'first'
+    monkeypatch.undo()
+    row = db.get_cluster(cid)
+    assert row['ssh_port'] == 2222 and row.get('ssh_user') != 'first', row
+
+
 @pytest.mark.parametrize('bad', [
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPublicKeyPastedByMistake user@host',
     ['-----BEGIN OPENSSH PRIVATE KEY-----'],

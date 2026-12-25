@@ -13,6 +13,9 @@ its section with those options (counterproof).
 The built bundle in headless Chromium against the fake of tests/_incus_ui3a.py. LW Dec 2026
 """
 import copy
+import re
+
+import pytest
 
 from _incus_ui3a import maint_task, open_app, say3a, seen, writes  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
@@ -181,13 +184,47 @@ def test_runtime_a_check_another_account_left_in_this_browser_is_not_shown(open_
     page.evaluate("""() => localStorage.setItem('updateCheck_i1', JSON.stringify({time: new Date().toISOString(),
         user: 'someone-else', summary: {total_nodes: 1, nodes_with_updates: 1, nodes_failed: 0, total_updates: 1},
         nodes: {'incus-9': {success: true, count: 1, updates: [{Package: 'their-pkg', Version: '1'}]}}}))""")
+    held = []
+    page.route(re.compile(r'.*/api/clusters/i1/updates/check$'), lambda route: held.append(route))
     page.locator('button', has_text='Settings').first.click()
     sec = page.locator('[data-update-kind="incus"]').first
     sec.wait_for(timeout=8000)
-    assert _wait(page, lambda: writes(app, 'POST', '/updates/check'))
+    assert _wait(page, lambda: held)
     sec.locator('h3', has_text='Update Manager').first.click()
+    # while its own check is on the way, the copy of the other account is not shown
+    page.wait_for_timeout(800)
+    assert 'incus-9' not in sec.inner_text()
+    held[0].fallback()
     sec.get_by_text('incus-1').first.wait_for(timeout=5000)
     assert 'incus-9' not in sec.inner_text()
+    assert not app.errors, app.errors
+
+
+def _cached(page, user):
+    page.evaluate("""(user) => localStorage.setItem('updateCheck_i1', JSON.stringify({time: new Date().toISOString(),
+        user, summary: {total_nodes: 1, nodes_with_updates: 1, nodes_failed: 0, total_updates: 1},
+        nodes: {'incus-9': {success: true, count: 1, updates: [{Package: 'old-pkg', Version: '1'}]}}}))""", user)
+
+
+@pytest.mark.parametrize('may_read', [True, False])
+def test_runtime_a_check_of_this_account_is_shown_while_it_may_read_it(open_app, may_read):
+    """The same account's copy is shown at once, but not once it may no longer read the update
+    status (node.view): it checks for itself then."""
+    perms = ['node.update', 'cluster.config'] + (['node.view'] if may_read else [])
+    app = open_app(layout='modern', admin=False, permissions=perms)
+    page = _modern_cluster(app)
+    _cached(page, 'viewer')
+    held = []
+    page.route(re.compile(r'.*/api/clusters/i1/updates/check$'), lambda route: held.append(route))
+    page.locator('button', has_text='Settings').first.click()
+    sec = page.locator('[data-update-kind="incus"]').first
+    sec.wait_for(timeout=8000)
+    sec.locator('h3', has_text='Update Manager').first.click()
+    page.wait_for_timeout(1200)
+    assert ('incus-9' in sec.inner_text()) is may_read, sec.inner_text()
+    assert bool(held) is not may_read
+    for route in held:
+        route.fallback()
     assert not app.errors, app.errors
 
 

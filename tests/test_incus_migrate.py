@@ -341,13 +341,13 @@ def test_a_guest_does_not_move_to_where_one_of_its_name_runs_on_its_network(mgr,
     got = mgr.migrate_vm_manual('incus-1', web, 'lxc', 'incus-2', options={'restart': True}, caller=ADMIN)
     assert (got['http_status'], got['code']) == (409, 'INCUS_NAME_ON_TARGET'), got
     # the other project's guest is not named: the caller may see none of it
-    assert 'another project' in got['error'] and 'tenant-a' not in got['error'] and _writes(fake) == []
+    assert 'Another guest of this name' in got['error'] and 'tenant-a' not in got['error'] and _writes(fake) == []
     assert [b['code'] for b in mgr.migration_check(web, 'lxc', 'incus-2')['blocks']] == ['INCUS_NAME_ON_TARGET',
                                                                                          'INCUS_RUNNING']
     assert [b['code'] for b in mgr.migration_check(web, 'lxc', 'incus-3')['blocks']] == ['INCUS_RUNNING']
     _stopped(fake, 'web1')
     got = mgr.migration_check(web, 'lxc', 'incus-2')
-    assert got['blocks'] == [] and any('another project' in w for w in got['warnings']), got
+    assert got['blocks'] == [] and any('Another guest of this name' in w for w in got['warnings']), got
     assert not any('tenant-a' in w for w in got['warnings']), got
     _stopped(fake, 'web1', 'tenant-a')
     assert mgr.migration_check(web, 'lxc', 'incus-2') == {'live_ok': False, 'blocks': [], 'warnings': []}
@@ -374,6 +374,24 @@ def test_a_member_that_went_into_maintenance_during_the_shutdown_gets_no_move(mg
     assert fake.instance('web1')['location'] == 'incus-1'
 
 
+def test_a_restart_that_does_not_go_through_is_said_as_such(mgr, fake, monkeypatch):
+    """The same refusal after the shutdown, and its start is refused too: the answer says that the
+    guest stays stopped, it does not say that it starts again."""
+    web = _vmid(mgr, 'web1')
+    real = mgr._mig_wait_stopped
+
+    def wait(*a):
+        got = real(*a)
+        fake.set_member('incus-3', status='Evacuated')
+        fake.fail('/1.0/instances/web1/state', status=500, message='Failed to start', method='PUT', exact=True)
+        return got
+    monkeypatch.setattr(mgr, '_mig_wait_stopped', wait)
+    got = mgr.migrate_vm_manual('incus-1', web, 'lxc', 'incus-3', online=False, options={'restart': True},
+                                caller=ADMIN)
+    assert got.get('code') == 'INCUS_TARGET_MAINTENANCE' and 'stays stopped' in got['error'], got
+    assert 'starts again' not in got['error'] and fake.instance('web1')['status'] == 'Stopped'
+
+
 def test_the_start_after_a_move_starts_only_the_guest_that_moved(mgr, fake):
     """The start goes by name: once that name holds another guest (deleted and made again
     meanwhile), nothing is started and the failure is audited."""
@@ -382,7 +400,7 @@ def test_the_start_after_a_move_starts_only_the_guest_that_moved(mgr, fake):
     fake.delete_instance('web1')
     fake.add_instance('web1', status='Stopped', location='incus-1')
     fake.clear_calls()
-    assert mgr._mig_start_again(ref, 'root') is None
+    assert mgr._mig_start_again(ref, 'root') is False
     assert _writes(fake) == [] and fake.instance('web1')['status'] == 'Stopped'
 
 
