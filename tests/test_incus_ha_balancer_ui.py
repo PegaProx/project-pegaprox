@@ -398,6 +398,40 @@ def test_runtime_the_healing_says_the_wait_incus_keeps(open_app, layout):
         assert say3a('incusHealOn').replace('{s}', '5') not in line.inner_text()
 
 
+# LW Dec 2026 - a standalone server keeps a threshold and heals nothing: enabled false is what the server says
+STANDALONE_HA = dict(copy.deepcopy(HA_STATUS), enabled=False, clustered=False,
+                     warnings=['A standalone Incus server has no other member to heal its guests on'])
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_healing_the_server_says_is_off_is_off_whatever_the_threshold(open_app, layout):
+    app = _open(open_app, layout, ha=copy.deepcopy(STANDALONE_HA))
+    card = _heal_in(app, layout)
+    state = card.locator('[data-incus-heal-on]')
+    assert state.get_attribute('data-incus-heal-on') == '0'
+    assert state.inner_text().strip() == say3a('incusHealOff'), state.inner_text()
+    # the threshold that is set stays in the box, and why it heals nothing is said
+    assert card.locator('[data-incus-heal-input]').input_value() == '300'
+    assert 'no other member' in card.locator('[data-incus-heal-warnings]').inner_text()
+    if layout == 'corporate-redesigned':
+        line = _dc_line(app)
+        assert say3a('incusHealOff') in line.inner_text(), line.inner_text()
+        assert say3a('incusHealOn').replace('{s}', '300') not in line.inner_text(), line.inner_text()
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_a_status_without_enabled_goes_by_the_threshold(open_app, layout):
+    """Counterproof: where the status names no enabled, the threshold says it, as before."""
+    ha = {k: v for k, v in copy.deepcopy(HA_STATUS).items() if k != 'enabled'}
+    app = _open(open_app, layout, ha=ha)
+    card = _heal_in(app, layout)
+    assert card.locator('[data-incus-heal-on]').get_attribute('data-incus-heal-on') == '1'
+    assert card.locator('[data-incus-heal-on]').inner_text().strip() == say3a('incusHealOn').replace('{s}', '300')
+    if layout == 'corporate-redesigned':
+        assert say3a('incusHealOn').replace('{s}', '300') in _dc_line(app).inner_text()
+
+
 def _bal_in(app, layout):
     page = app.page
     if layout == 'modern':

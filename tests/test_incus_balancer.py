@@ -216,6 +216,40 @@ def test_a_candidate_that_left_the_busy_member_is_passed_over(env, monkeypatch):
     assert (got['proposal'] or {}).get('vmid') != ids['vm1'], got
 
 
+def _held_meanwhile(mgr, how):
+    from pegaprox.models.tasks import UpdateTask
+    if how == 'source maintenance':
+        # PegaProx' own maintenance, no evacuation: Incus keeps incus-2 Online with its guests
+        task = mgr.enter_maintenance_mode('incus-2', skip_evacuation=True, who='admin')
+        assert task.status == 'completed' and mgr.nodes_in_maintenance.get('incus-2') is task, task.error
+    elif how == 'target updating':
+        mgr.nodes_updating['incus-3'] = UpdateTask('incus-3', reboot=False)
+    else:
+        mgr.config.excluded_nodes = ['incus-3']
+
+
+@pytest.mark.parametrize('how', ['source maintenance', 'target updating', 'target excluded'])
+def test_a_member_held_while_the_check_reads_moves_nothing(env, monkeypatch, how):
+    """The members took part when the check began; an admin takes incus-2 into maintenance
+    without evacuation, an update of incus-3 starts or incus-3 is excluded while the candidates
+    are read. The move boundary asks the two members again: nothing sent, no row. A manual
+    move of an admin is not the balancer's and goes out as before."""
+    from pegaprox.core import incus_policy as pol
+    fake, mgr, _clock, ids = env
+    _after_eligible(mgr, monkeypatch, lambda vmid: _held_meanwhile(mgr, how))
+    got = mgr.run_balance_check()
+    held = 'incus-2' if how == 'source maintenance' else 'incus-3'
+    assert got['reason'] == 'member_held' and got['text'].startswith(held), got
+    assert got['proposal']['vmid'] == ids['vm1'], got
+    assert _moves(fake) == [] and _history() == []
+    assert mgr.last_migration_log == []
+    if how == 'source maintenance':
+        moved = mgr.migrate_vm_manual('incus-2', ids['vm1'], 'qemu', 'incus-3', online=True,
+                                      options={'restart': False}, caller=pol.Caller(pol.ADMIN, 'root', CID))
+        assert moved.get('success'), moved
+        assert [m[1:3] for m in _moves(fake)] == [('/1.0/instances/vm1', 'incus-3')]
+
+
 @pytest.mark.parametrize('key,value', [('cluster.rebalance.interval', '5'), ('cluster.rebalance.threshold', '30')])
 def test_nothing_moves_while_incus_balances_itself(env, key, value):
     fake, mgr, _clock, _ids = env
@@ -468,6 +502,38 @@ def test_the_tick_settles_a_move_and_holds_the_next_check_while_it_runs(env, mon
     assert wait_for(lambda: mgr._ops[op.id]['status'] == 'OK')
     _tick(mgr)
     assert [r['status'] for r in _history()] == ['success'] and ran == [False]
+
+
+@pytest.mark.parametrize('outcome', ['success', 'failure'])
+def test_a_move_past_the_wait_limit_frees_the_balancer_and_its_end_is_still_written(env, outcome):
+    """A live move that runs longer than MOVE_WAIT_MAX holds the next check no longer; once its
+    task ends, how it ended still reaches the history and the last migrations."""
+    fake, mgr, clock, ids = env
+    fake.plan_operation(hold=True)
+    assert mgr.run_balance_check()['reason'] == 'moved'
+    [op] = [o for o in fake.operations.values() if o.description == 'Migrating instance']
+    assert mgr._bal_settle() is True
+    clock.advance(ib.MOVE_WAIT_MAX + 1)
+    assert mgr._bal_settle() is False, 'the balancer still waits past the limit'
+    # the next check moves the next VM, while the first move still runs
+    read_twice(mgr, clock)
+    resumed = mgr.run_balance_check(force=True)
+    assert resumed['reason'] == 'moved' and resumed['moved']['vmid'] == ids['vm2'], resumed
+    assert [r for r in _history() if r['vmid'] == ids['vm1']] == [] and \
+        not [e for e in mgr.last_migration_log if e['vmid'] == ids['vm1']]
+    fake.finish_operation(op.id, outcome=outcome, err='the fake was told to fail' if outcome == 'failure' else '')
+    assert wait_for(lambda: mgr._ops[op.id]['status'] != 'running')
+    assert (mgr._ops[op.id]['status'] == 'OK') == (outcome == 'success'), mgr._ops[op.id]
+    mgr._bal_settle()
+    [row] = [r for r in _history() if r['vmid'] == ids['vm1']]
+    assert row['status'] == ('success' if outcome == 'success' else 'failed'), row
+    [line] = [e for e in mgr.last_migration_log if e['vmid'] == ids['vm1']]
+    assert line['success'] is (outcome == 'success') and line['to_node'] == 'incus-3', line
+    # written once, and the second move has its row as well
+    assert _settled(mgr)
+    assert len([r for r in _history() if r['vmid'] == ids['vm1']]) == 1
+    assert [r['status'] for r in _history() if r['vmid'] == ids['vm2']] == ['success']
+    assert not mgr.__dict__.get('_bal_late')
 
 
 def test_the_round_of_the_loop_does_not_wait_for_the_check(env, monkeypatch):

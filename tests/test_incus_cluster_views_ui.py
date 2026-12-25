@@ -704,6 +704,30 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     assert not app.errors, app.errors
 
 
+# LW Dec 2026 - the notes of a member and an instance say when Incus heals: once its healing is switched on, and
+# only the guests on a remote pool come back; the HA of PegaProx is named apart, first
+HEAL_NOTE = ('The HA of PegaProx does not run on Incus', 'healing is switched on', 'off by default', 'remote pool')
+
+
+@pytest.mark.parametrize('view', ['modern-guest', 'modern-member', 'cr-guest', 'cr-member'])
+def test_runtime_the_preview_notes_say_when_incus_heals(open_app, view):
+    app = open_app(layout='modern' if view.startswith('modern') else 'corporate-redesigned')
+    if view == 'modern-guest':
+        box = _modern_guest(app, 'vm1').locator('[data-incus-guest-facts]')
+    elif view == 'modern-member':
+        box = _node_modal(app).locator('[data-incus-member-summary]')
+    elif view == 'cr-guest':
+        box = _cr_guest(app, 'vm1').locator('[data-cr-vm-incus]')
+    else:
+        box = _cr_node(app).locator('[data-cr-incus-member]')
+    box.wait_for(timeout=8000)
+    assert _wait(app.page, lambda: 'Tech Preview' in box.inner_text())
+    text = box.inner_text()
+    assert all(w in text for w in HEAL_NOTE), text
+    assert text.index(HEAL_NOTE[0]) < text.index(HEAL_NOTE[1]), text
+    assert not app.errors, app.errors
+
+
 def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_guest(app, 'vm1')

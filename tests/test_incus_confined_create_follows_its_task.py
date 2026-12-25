@@ -98,3 +98,33 @@ def test_the_starter_reads_how_its_create_ended_before_the_guest_is_in_its_pool(
     assert r.status_code == 200 and r.get_json()['exitstatus'] == 'OK', r.get_json()
     assert _status(tom, task).status_code == 403
     assert _log(tina, task).status_code == 403
+
+
+def test_a_create_that_gets_its_vmid_between_the_two_reads_still_answers_its_starter(app_lab, seed, monkeypatch):
+    """The status route reads the vmid of the task, then asks who started it. The follower hands the
+    task its vmid in between (played here by a hook on the first read, which lets the operation end
+    and waits until the vmid is there): the starter still reads its create, as the wizard polls it,
+    and another tenant stays refused."""
+    api, m, lab = app_lab
+    tina = tenant(api, seed, 'tina', {'tenant-a': ['pool.view', 'vm.create']})
+    tom = tenant(api, seed, 'tom', {'tenant-b': ['pool.view', 'vm.create']})
+    lab.plan_operation(hold=True)
+    r = tina.post(f'/api/clusters/{CID}/nodes/incus-2/lxc', json=_ct('ct7'))
+    assert r.status_code == 200, r.get_json()
+    task = r.get_json()['task']
+    real, fired = m.task_vmid, []
+
+    def landed_meanwhile(upid):
+        got = real(upid)
+        if upid == task and got is None and not fired:
+            fired.append(upid)
+            lab.finish_operation(task)
+            assert wait_for(lambda: real(task) is not None)
+        return got
+    monkeypatch.setattr(m, 'task_vmid', landed_meanwhile)
+    r = _status(tina, task)
+    assert fired == [task], 'the vmid did not come between the two reads'
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['status'] in ('running', 'stopped'), r.get_json()
+    monkeypatch.setattr(m, 'task_vmid', real)
+    assert _status(tom, task).status_code == 403

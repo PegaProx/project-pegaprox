@@ -6,7 +6,8 @@ instance, and the network and disks of a member, were not available. Phase 2 bro
 (#542), and a note that still said so sent an admin away from what is there; phase 3a
 brought the migration and the backups of an instance, the updates, maintenance and shell of
 a member. The first sentence of each note stays, the runtime tests of
-tests/test_incus_cluster_views_ui.py look for it. LW Dec 2026
+tests/test_incus_cluster_views_ui.py look for it. Phase 3b: the healing of Incus is named with
+what it needs (switched on, a remote pool), in every language. LW Dec 2026
 """
 import os
 import re
@@ -89,3 +90,36 @@ def test_no_note_says_the_graphical_console_is_missing_in_any_language():
             # the first sentence says what there is, the rest what is not (zh ends a sentence with 。)
             missing = re.split(r'[.\u3002]', note, maxsplit=1)[1]
             assert 'SPICE' not in missing and 'HA' in missing, (lang, key, note)
+
+
+# LW Dec 2026 - the healing of Incus brings a member's guests back only once it is switched on (off until a threshold
+# is set) and only those whose disks are on a remote pool: both notes say so, apart from the HA of PegaProx
+HEALING_PREREQUISITES = {
+    'en': ('healing is switched on', 'off by default', 'remote pool'),
+    'de': ('Selbstheilung eingeschaltet', 'ab Werk aus', 'entfernten Pool'),
+    'zh': ('开启自愈后', '默认关闭', '远程存储池'),
+    'pl': ('samonaprawa jest włączona', 'domyślnie wyłączona', 'zdalnej puli'),
+    'fr': ('auto-réparation activée', 'désactivée par défaut', 'pool distant'),
+    'es': ('autorreparación activada', 'desactivada por defecto', 'pool remoto'),
+    'pt': ('autocorreção ativada', 'desativada por padrão', 'pool remoto'),
+    'ko': ('자동 복구가 켜져 있을 때만', '기본값은 꺼짐', '원격 풀'),
+    'it': ('auto-riparazione attivata', 'disattivata di default', 'pool remoto'),
+    'ru': ('включённом самовосстановлении', 'по умолчанию выключено', 'удалённом пуле'),
+}
+
+
+def test_both_notes_say_when_incus_heals_in_every_language():
+    with open(os.path.join(ROOT, 'web', 'src', 'translations.js'), encoding='utf-8') as fh:
+        src = fh.read()
+    starts = sorted((m.start(), m.group(1)) for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M))
+    assert sorted(lang for _s, lang in starts) == sorted(HEALING_PREREQUISITES)
+    for n, (start, lang) in enumerate(starts):
+        block = src[start:starts[n + 1][0] if n + 1 < len(starts) else len(src)]
+        for key in ('incusGuestPreview', 'incusNodePreview'):
+            note = re.search(rf"^ {{16}}{key}: '(.*)',$", block, re.M).group(1)
+            rest = re.split(r'[.。]', note, maxsplit=1)[1]
+            # the HA of PegaProx first, then what the healing of Incus needs
+            assert 'HA' in rest and 'PegaProx' in rest, (lang, key, note)
+            missing = [w for w in HEALING_PREREQUISITES[lang] if w not in rest]
+            assert not missing, (lang, key, missing, note)
+            assert rest.index('PegaProx') < min(rest.index(w) for w in HEALING_PREREQUISITES[lang]), (lang, key, note)

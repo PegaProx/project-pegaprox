@@ -365,7 +365,7 @@ def test_a_backup_import_is_held_to_the_limits_too(lab):
 def test_a_backup_import_counts_a_device_only_the_header_names(lab):
     """The limit check before the operation takes the devices the restore installs: a root
     device the backup lacks and X-Incus-devices names whole (its size too) counts with that
-    size, and the import goes through."""
+    size: under the limit the import goes through, over it nothing is restored."""
     from _incus_fake_ops import backup_tarball
     fake, c = lab
     fake.add_project('tenant-x')
@@ -377,6 +377,16 @@ def test_a_backup_import_counts_a_device_only_the_header_names(lab):
                              'X-Incus-devices': root})
     assert _done(c, resp)['status'] == 'Success'
     assert fake.instance('imp2', 'tenant-x')['devices']['root']['size'] == '1GiB'
+    # MK Dec 2026 - and counts: with a header-only root of 3GiB the next one is over the 2GiB (imp2 alone is not)
+    blob = backup_tarball('imp3', devices={})
+    with pytest.raises(IncusError) as e:
+        c.upload(api_path('instances'), io.BytesIO(blob), length=len(blob), project='tenant-x',
+                 headers={'Content-Type': 'application/octet-stream', 'X-Incus-name': 'imp3',
+                          'X-Incus-devices': root.replace('size=1GiB', 'size=3GiB')})
+    assert (e.value.status, e.value.message) == (
+        500, 'Failed checking if instance creation allowed: Reached maximum aggregate value "2GiB" for "limits.disk" '
+             'in project "tenant-x"')
+    assert ('tenant-x', 'imp3') not in fake.instances
 
 
 # ---------------------------------------------------------------------------
