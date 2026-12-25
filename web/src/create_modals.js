@@ -5840,20 +5840,22 @@
             };
             useEffect(readProjects, [clusterId]);
             const project = projects.state === 'ok' ? (f.project || '') : '';
-            useEffect(() => {
-                if (projects.state !== 'ok') return;
-                const names = projects.rows.map(p => p.name);
-                // the one the server names, the only one there is, else the caller picks
-                if (!names.includes(f.project)) set('project', names.includes(projects.dflt) ? projects.dflt : names.length === 1 ? names[0] : '');
-            }, [projects]);
             // an image of one project is none of another's: a local pick goes with the project it was of, and a
-            // catalogue pick where the caller may not pull into the new one
+            // catalogue pick where the caller may not pull into the new one. LW Dec 2026 - an ISO volume is a
+            // project's as well (its pool/name is looked up in the project of the create), so it goes too
             const setProject = (p) => setF(o => {
                 if (o.project === p) return o;
                 const row = projects.rows.find(x => x.name === p);
-                const keep = o.pick && (o.pick.src === 'iso' || (o.pick.src === 'catalog' && (!row || row.pull)));
+                const keep = o.pick && o.pick.src === 'catalog' && (!row || row.pull);
                 return { ...o, project: p, pick: keep ? o.pick : null, src: o.src === 'catalog' && row && !row.pull ? 'local' : o.src };
             });
+            useEffect(() => {
+                if (projects.state !== 'ok') return;
+                const names = projects.rows.map(p => p.name);
+                // the one the server names, the only one there is, else the caller picks. LW Dec 2026 - with the rules
+                // of a pick above: the catalogue opened while the list was read is no source in a project without a pull
+                if (!names.includes(f.project)) setProject(names.includes(projects.dflt) ? projects.dflt : names.length === 1 ? names[0] : '');
+            }, [projects]);
             const projectRow = projects.rows.find(p => p.name === project);
             // the project whose images a guest of the project is made from (default where it has no images of its own)
             const imageProject = project ? ((projectRow && projectRow.images) || project) : 'default';
@@ -5927,7 +5929,12 @@
             // a guest of anyone but an administrator joins a managed network only (core/incus_policy.py)
             const networks = ((rd.networks && rd.networks.rows) || []).filter(n => n && typeof (n.name || n.iface) === 'string'
                 && n.managed !== false && (isAdmin || n.user_may_join !== false));
-            const isos = ((rd.isos && rd.isos.rows) || []).filter(s => s && typeof s.volid === 'string');
+            // LW Dec 2026 - the ISO volumes the project of the guest takes: its own where it holds some (a project with
+            // features.storage.volumes), else those of default; none before a project is picked where one has to be
+            const isoRows = ((rd.isos && rd.isos.rows) || []).filter(s => s && typeof s.volid === 'string');
+            const isoOf = (s) => (typeof s.project === 'string' && s.project) || 'default';
+            const isoProject = isoRows.some(s => isoOf(s) === project) ? project : 'default';
+            const isos = projects.state !== 'ok' ? isoRows : !project ? [] : isoRows.filter(s => isoOf(s) === isoProject);
             const srcs = [{ id: 'local', on: true }, { id: 'catalog', on: catalogOn },
                           { id: 'iso', on: f.kind === 'qemu' && incusCan(incus, 'iso') }].filter(s => s.on).map(s => s.id);
 

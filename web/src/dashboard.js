@@ -2552,6 +2552,8 @@
             const num = (v) => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
             const threshold = num(d.healing_threshold);
             const offline = num(d.offline_threshold);
+            // LW Dec 2026 - the wait Incus keeps, at least cluster.offline_threshold (effective_threshold)
+            const effective = num(d.effective_threshold);
             const remote = incusNames(d.remote_pools);
             const healing = Array.isArray(d.recovery_in_progress) ? incusNames(d.recovery_in_progress) : d.recovery_in_progress ? [t('yes')] : [];
             // null while the volumes or the guests were not read (protected_error says why): no 0
@@ -2564,7 +2566,8 @@
             const typed = draft === null ? (threshold === null ? '' : String(threshold)) : draft;
             const valid = /^[0-9]+$/.test(typed.trim()) && Number(typed) <= INCUS_HEAL_MAX;
             const value = valid ? Number(typed) : null;
-            const noRemote = st.state === 'ok' && !remote.length;
+            // the remote pools a confined caller is not told of are unknown, not none (no warning)
+            const noRemote = st.state === 'ok' && Array.isArray(d.remote_pools) && !remote.length;
             const changed = value !== null && value !== threshold;
             const submit = async () => {
                 if (!changed || save.state === 'running') return;
@@ -2603,7 +2606,7 @@
                         <div className="space-y-2">
                             {row('state', t('incusHealState'), (
                                 <span data-incus-heal-on={on ? '1' : '0'} className={on ? 'text-green-400' : 'text-gray-400'}>
-                                    {on && threshold !== null ? incusT(t, 'incusHealOn', { s: threshold }) : t(on ? 'enabled' : 'incusHealOff')}
+                                    {on && threshold !== null ? incusT(t, 'incusHealOn', { s: effective !== null ? effective : threshold }) : t(on ? 'enabled' : 'incusHealOff')}
                                 </span>
                             ))}
                             {row('offline', t('incusHealOffline'), offline === null ? '-' : `${offline} s`)}
@@ -2684,27 +2687,45 @@
             // is still waiting goes out at once when the card goes away
             const pending = useRef({});
             const timer = useRef(null);
-            const before = useRef({});
-            const flush = async () => {
+            // LW Dec 2026 - per field the value the server last kept, its edits so far and its saves still out: a save
+            // that failed puts back the kept value only where no newer edit came since (two saves may overlap), and
+            // Balance now waits for every save that is still out
+            const saved = useRef({});
+            const edits = useRef({});
+            const out = useRef({});
+            const flights = useRef(new Set());
+            const flush = () => {
                 timer.current = null;
-                const body = pending.current, was = before.current;
+                const body = pending.current;
                 pending.current = {};
-                before.current = {};
-                if (!Object.keys(body).length) return;
-                const r = await incusApi(getAuthHeaders, 'PATCH', `${base}/config`, body);
-                const kept = r.ok && r.data && Array.isArray(r.data.updated_fields) ? r.data.updated_fields : [];
-                const lost = Object.keys(body).filter(k => !kept.includes(k));
-                lost.forEach(k => onPatch(k, was[k]));
-                if (!lost.length) addToast(t('settingsSaved') || 'Settings saved');
-                else addToast(r.ok ? incusT(t, 'incusBalNotKept', { fields: lost.join(', ') })
-                    : PegaProxApiErrors.coded(r.data, t, t('saveError') || 'Error saving'), 'error');
+                const keys = Object.keys(body);
+                if (!keys.length) return Promise.resolve(true);
+                const seq = {};
+                keys.forEach(k => { seq[k] = edits.current[k]; out.current[k] = (out.current[k] || 0) + 1; });
+                const go = (async () => {
+                    const r = await incusApi(getAuthHeaders, 'PATCH', `${base}/config`, body);
+                    keys.forEach(k => { out.current[k] -= 1; });
+                    const kept = r.ok && r.data && Array.isArray(r.data.updated_fields) ? r.data.updated_fields : [];
+                    keys.filter(k => kept.includes(k)).forEach(k => { saved.current[k] = body[k]; });
+                    const lost = keys.filter(k => !kept.includes(k));
+                    lost.filter(k => edits.current[k] === seq[k]).forEach(k => onPatch(k, saved.current[k]));
+                    if (!lost.length) addToast(t('settingsSaved') || 'Settings saved');
+                    else addToast(r.ok ? incusT(t, 'incusBalNotKept', { fields: lost.join(', ') })
+                        : PegaProxApiErrors.coded(r.data, t, t('saveError') || 'Error saving'), 'error');
+                    return !lost.length;
+                })().catch(() => false);
+                flights.current.add(go);
+                go.finally(() => flights.current.delete(go));
+                return go;
             };
             const flushRef = useRef(flush);
             flushRef.current = flush;
             useEffect(() => () => { if (timer.current) { clearTimeout(timer.current); flushRef.current(); } }, []);
             const put = (key, value) => {
                 if (!may) return;
-                if (!(key in before.current)) before.current[key] = cluster[key];
+                // the value the card was given is the kept one while no save of the field is waiting or out
+                if (!(key in pending.current) && !(out.current[key] > 0)) saved.current[key] = cluster[key];
+                edits.current[key] = (edits.current[key] || 0) + 1;
                 pending.current[key] = value;
                 onPatch(key, value);
                 if (timer.current) clearTimeout(timer.current);
@@ -2713,6 +2734,14 @@
             const balanceNow = async () => {
                 if (!may || now.state === 'running') return;
                 setNow({ state: 'running', text: '' });
+                // LW Dec 2026 - the settings first: a dry run switched on just now is saved before the check starts, and
+                // no check starts while a setting the card shows was not kept
+                if (timer.current) { clearTimeout(timer.current); flush(); }
+                const saves = await Promise.all([...flights.current]);
+                if (saves.some(ok => !ok)) {
+                    setNow({ state: 'error', text: t('incusBalNowUnsaved') });
+                    return;
+                }
                 const r = await incusApi(getAuthHeaders, 'POST', `${base}/balance-now`, {});
                 const said = r.data && typeof r.data === 'object' ? (r.data.message || r.error) : r.error;
                 setNow({ state: r.ok ? 'ok' : 'error', text: said || (r.ok ? t('balanceNowStarted') : t('connectionError')) });

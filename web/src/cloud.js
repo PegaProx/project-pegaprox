@@ -725,7 +725,8 @@
             const safe = Array.isArray(rows) ? rows : [];
             const [query, setQuery] = React.useState('');
             const [statusFilter, setStatusFilter] = React.useState('all');
-            const [projectFilter, setProjectFilter] = React.useState('all');
+            // LW Dec 2026 - '' is all projects: 'all' is a name Incus takes for a project, an empty name it does not
+            const [projectFilter, setProjectFilter] = React.useState('');
             const projectOf = (r) => (r && typeof r.project === 'string' && r.project) || 'default';
             const projects = incus ? Array.from(new Set(safe.map(projectOf))).sort() : [];
             const [checked, setChecked] = React.useState({});
@@ -734,14 +735,14 @@
 
             // reset transient state when the list identity changes — kind OR cluster.
             // (without clusterId here a same-VMID guest in another cluster would inherit the selection)
-            React.useEffect(() => { setChecked({}); setPage(0); setProjectFilter('all'); }, [kind, clusterId]);
+            React.useEffect(() => { setChecked({}); setPage(0); setProjectFilter(''); }, [kind, clusterId]);
 
             const title = kind === 'lxc' ? (t('cloud.containers') || 'Containers') : (t('cloud.vms') || 'Virtual Machines');
             const RowIcon = kind === 'lxc' ? (Icons.Box || Icons.Container) : Icons.Server;
 
             const q = query.trim().toLowerCase();
             let view = safe.filter(r => r && (statusFilter === 'all' || (statusFilter === 'running' ? r.status === 'running' : r.status !== 'running'))
-                && (!incus || projectFilter === 'all' || projectOf(r) === projectFilter));
+                && (!incus || projectFilter === '' || projectOf(r) === projectFilter));
             if (q) view = view.filter(r => (r.name || '').toLowerCase().includes(q) || String(r.vmid != null ? r.vmid : '').includes(q) || (r.node || '').toLowerCase().includes(q));
             view = view.slice().sort((a, b) => {
                 const k = sort.key; let av = a[k], bv = b[k];
@@ -839,7 +840,7 @@
                                         {projects.length > 1 && (
                                             <select className="cloud-input" style={{ width: 'auto' }} value={projectFilter} data-incus-project-filter="" aria-label={t('incusProject')}
                                                 onChange={(e) => { setProjectFilter(e.target.value); setPage(0); }}>
-                                                <option value="all">{t('incusAllProjects')}</option>
+                                                <option value="">{t('incusAllProjects')}</option>
                                                 {projects.map(p => <option key={p} value={p}>{p}</option>)}
                                             </select>
                                         )}
@@ -851,12 +852,12 @@
                             </div>
                         </div>
 
-                        {(q || statusFilter !== 'all' || projectFilter !== 'all') && (
+                        {(q || statusFilter !== 'all' || projectFilter !== '') && (
                             <div className="cloud-filterchips">
-                                {projectFilter !== 'all' && (
+                                {projectFilter !== '' && (
                                     <span className="cloud-filterchip">
                                         {t('incusProject')}: {projectFilter}
-                                        <button type="button" onClick={() => { setProjectFilter('all'); setPage(0); }} aria-label={t('cloud.removeFilter') || 'Remove filter'}><Icons.X /></button>
+                                        <button type="button" onClick={() => { setProjectFilter(''); setPage(0); }} aria-label={t('cloud.removeFilter') || 'Remove filter'}><Icons.X /></button>
                                     </span>
                                 )}
                                 {statusFilter !== 'all' && (
@@ -871,7 +872,7 @@
                                         <button type="button" onClick={() => { setQuery(''); setPage(0); }} aria-label={t('cloud.removeFilter') || 'Remove filter'}><Icons.X /></button>
                                     </span>
                                 )}
-                                <button type="button" className="cloud-clearfilters" onClick={() => { setStatusFilter('all'); setQuery(''); setProjectFilter('all'); setPage(0); }}>{t('cloud.clearFilters') || 'Clear all filters'}</button>
+                                <button type="button" className="cloud-clearfilters" onClick={() => { setStatusFilter('all'); setQuery(''); setProjectFilter(''); setPage(0); }}>{t('cloud.clearFilters') || 'Clear all filters'}</button>
                             </div>
                         )}
 

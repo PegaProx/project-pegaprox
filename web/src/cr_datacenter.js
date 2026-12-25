@@ -76,14 +76,17 @@
             const b = r.state === 'ok' ? r.body : null;
             if (!b) return <CrDcLine id="healing" tone="warning">{`${t('incusHealTitle')}: ${t('crDcNotRead')} (${crDcWhy(r, t)})`}</CrDcLine>;
             const s = Number(b.healing_threshold);
+            // LW Dec 2026 - the wait Incus keeps (effective_threshold, at least cluster.offline_threshold); remote pools a
+            // confined caller is not told of are unknown, not none
+            const eff = typeof b.effective_threshold === 'number' && Number.isFinite(b.effective_threshold) ? b.effective_threshold : s;
             const busy = Array.isArray(b.recovery_in_progress) ? b.recovery_in_progress.filter(x => typeof x === 'string') : [];
-            const remote = Array.isArray(b.remote_pools) ? b.remote_pools : [];
+            const noRemote = Array.isArray(b.remote_pools) && !b.remote_pools.length;
             const on = Number.isFinite(s) ? s > 0 : !!b.enabled;
             return (
                 <>
-                    <CrDcLine id="healing" tone={on && !remote.length ? 'warning' : undefined}>
-                        {`${t('incusHealTitle')}: ${on && Number.isFinite(s) ? crFill(t('incusHealOn'), { s }) : t(on ? 'enabled' : 'incusHealOff')}`}
-                        {on && !remote.length ? ` - ${t('incusHealNoRemote')}` : ''}
+                    <CrDcLine id="healing" tone={on && noRemote ? 'warning' : undefined}>
+                        {`${t('incusHealTitle')}: ${on && Number.isFinite(s) ? crFill(t('incusHealOn'), { s: eff }) : t(on ? 'enabled' : 'incusHealOff')}`}
+                        {on && noRemote ? ` - ${t('incusHealNoRemote')}` : ''}
                     </CrDcLine>
                     {(busy.length > 0 || b.recovery_in_progress === true) && (
                         <CrDcLine id="healing-now" tone="warning">{`${t('incusHealRecovering')}: ${busy.join(', ') || t('yes')}`}</CrDcLine>

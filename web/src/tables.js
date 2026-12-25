@@ -1721,8 +1721,9 @@
             const [tagFilter, setTagFilter] = useState('all');
             // LW Dec 2026 - phase 3b: the guests of an Incus cluster are in projects, and two projects may each have a
             // web1. Its list has a Project column and filter; another cluster's has neither
-            const [projectFilter, setProjectFilter] = useState('all');
-            useEffect(() => { setProjectFilter('all'); }, [clusterId]);
+            // LW Dec 2026 - '' is all projects: 'all' is a name Incus takes for a project, an empty name it does not
+            const [projectFilter, setProjectFilter] = useState('');
+            useEffect(() => { setProjectFilter(''); }, [clusterId]);
             const projectOf = (r) => (r && typeof r.project === 'string' && r.project) || 'default';
             // NS #431: remember the table sort per user (localStorage, keyed by
             // username so a shared browser keeps each operator's choice).
@@ -1970,7 +1971,7 @@
                         (filter === 'lxc' && r.type === 'lxc');
                     const matchesNode = nodeFilter === 'all' || r.node === nodeFilter;
                     const matchesTag = tagFilter === 'all' || (Array.isArray(r.tags) ? r.tags : (r.tags || '').split(';')).some(t => t.trim().toLowerCase() === tagFilter.toLowerCase());
-                    const matchesProject = !incusHere || projectFilter === 'all' || projectOf(r) === projectFilter;
+                    const matchesProject = !incusHere || projectFilter === '' || projectOf(r) === projectFilter;
                     return matchesSearch && matchesFilter && matchesNode && matchesTag && matchesProject;
                 });
                 
@@ -2206,12 +2207,15 @@
 
             const availableProjects = useMemo(() => (incusHere ? Array.from(new Set(resources.map(projectOf))).sort() : []),
                 [resources, incusHere]);
-            // the filter of the projects of an Incus cluster, in the toolbar of either layout
+            // the filter of the projects of an Incus cluster, in the toolbar of either layout. LW Dec 2026 - shown while a
+            // project is picked as well, with that project, so a filter whose last guest went away can still be reset
+            const projectPickShown = incusHere && (availableProjects.length > 1 || projectFilter !== '');
             const projectPick = (cls) => (
                 <select value={projectFilter} onChange={e => setProjectFilter(e.target.value)} data-incus-project-filter=""
                     aria-label={t('incusProject')} className={cls}>
-                    <option value="all">{t('incusAllProjects')}</option>
-                    {availableProjects.map(p => <option key={p} value={p}>{p}</option>)}
+                    <option value="">{t('incusAllProjects')}</option>
+                    {(projectFilter && !availableProjects.includes(projectFilter) ? [...availableProjects, projectFilter] : availableProjects)
+                        .map(p => <option key={p} value={p}>{p}</option>)}
                 </select>
             );
 
@@ -2353,9 +2357,9 @@
                                     {filterLabels[f]}
                                 </button>
                             ))}
-                            {availableProjects.length > 1 && (<>
+                            {projectPickShown && (<>
                                 <span className="corp-toolbar-divider" />
-                                {projectPick(`corp-toolbar-filter ${projectFilter !== 'all' ? 'active' : ''}`)}
+                                {projectPick(`corp-toolbar-filter ${projectFilter !== '' ? 'active' : ''}`)}
                             </>)}
                             <span className="corp-toolbar-divider" />
                             <span className="text-[11px]" style={{color: '#728b9a'}}>
@@ -2441,8 +2445,8 @@
                                     {availableNodes.map(n => <option key={n} value={n}>{n}</option>)}
                                 </select>
                             )}
-                            {availableProjects.length > 1 && projectPick(`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
-                                projectFilter !== 'all' ? 'bg-proxmox-orange text-white' : 'bg-proxmox-dark text-gray-400 border border-proxmox-border'}`)}
+                            {projectPickShown && projectPick(`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                                projectFilter !== '' ? 'bg-proxmox-orange text-white' : 'bg-proxmox-dark text-gray-400 border border-proxmox-border'}`)}
                             {availableTags.length > 0 && (
                                 <select
                                     value={tagFilter}

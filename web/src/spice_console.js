@@ -27,6 +27,9 @@
         // spice-html5 names its canvases spice_surface_<n> in the document, so two sessions in one page draw
         // into each other's: the one that opens ends the one before it
         let incusSpiceOwner = null;
+        // LW Dec 2026 - and spice-html5 finds its screen by document.getElementById: one id per mounted screen, a VM 100
+        // of another cluster has a screen of its own (a console tab that stepped aside stays mounted)
+        let incusSpiceScreens = 0;
 
         // the session id of an answer: session as the route gives it (sid, session_id taken as well)
         function incusSpiceSid(data) {
@@ -56,10 +59,14 @@
             const connRef = useRef(null);
             const onStateRef = useRef(onState);
             onStateRef.current = onState;
-            const screenId = `incus-spice-${String(vm.vmid).replace(/[^0-9]/g, '')}`;
+            const screenSeq = useRef(0);
+            if (!screenSeq.current) screenSeq.current = ++incusSpiceScreens;
+            const screenId = `incus-spice-${String(vm.vmid).replace(/[^0-9]/g, '')}-${screenSeq.current}`;
 
             useEffect(() => {
                 let gone = false;
+                // ended by another console that opened: what is still starting here opens nothing (LW Dec 2026)
+                let ended = false;
                 let last = 'loading';
                 let wasUp = false;
                 const say = (next, message = '', code = '') => {
@@ -74,14 +81,15 @@
                     connRef.current = null;
                     if (handle) try { handle.close(); } catch (_) {}
                 };
-                const mine = { end: (message) => { stop(); say('ended', message); } };
+                const mine = { end: (message) => { ended = true; stop(); say('ended', message); } };
+                const away = () => gone || ended || incusSpiceOwner !== mine;
                 if (incusSpiceOwner && incusSpiceOwner !== mine) incusSpiceOwner.end(t('incusSpiceOtherOpened'));
                 incusSpiceOwner = mine;
                 (async () => {
                     const r = await incusApi(getAuthHeaders, 'POST',
                         `/clusters/${encodeURIComponent(clusterId)}/incus/vms/${encodeURIComponent(vm.vmid)}/spice-session`,
                         force ? { force: true } : {});
-                    if (gone) return;
+                    if (away()) return;
                     const sid = r.ok ? incusSpiceSid(r.data) : '';
                     if (!sid) {
                         const said = r.ok ? t('incusSpiceNoSession') : PegaProxApiErrors.coded(r.data, t, r.status ? t('incusSpiceRefused') : t('connectionError'));
@@ -92,10 +100,10 @@
                     try {
                         glue = await incusSpiceLoad();
                     } catch (e) {
-                        say('error', t('incusSpiceNoClient'));
+                        if (!away()) say('error', t('incusSpiceNoClient'));
                         return;
                     }
-                    if (gone) return;
+                    if (away()) return;
                     try {
                         connRef.current = glue.open({
                             path: incusSpicePath(clusterId, sid, r.data), screenId,
@@ -108,7 +116,9 @@
                             // the server says why it closed the main channel (its close code and reason: a console another
                             // client holds, no right, idle, ended); a held console is a refusal, whatever had linked by then
                             onclose: (ev) => {
-                                connRef.current = null;
+                                // LW Dec 2026 - the client torn down as well (its surfaces and listeners of the
+                                // document): spice-html5 does not stop itself when its main socket closes
+                                stop();
                                 if (!ev || (!ev.reason && ev.code !== INCUS_SPICE_BUSY)) return;
                                 const held = ev.code === INCUS_SPICE_BUSY;
                                 say(wasUp && !held ? 'ended' : 'error', ev.reason || t('incusSpiceRefused'), held ? 'INCUS_CONSOLE_IN_USE' : '');
