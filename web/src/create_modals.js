@@ -3078,7 +3078,13 @@
             const advanced = (children, flag) => (
                 <AddClusterAdvanced open={showAdvanced} onToggle={() => setShowAdvanced(!showAdvanced)} flag={flag}>{children}</AddClusterAdvanced>
             );
-            // that TLS ends at the proxy, for whoever edits such a cluster
+            // that it is not recommended whenever it is on, and that TLS ends at the proxy, for whoever edits such a cluster
+            const proxyUnsafeNote = connectionType === 'proxmox' && !!config.via_proxy && (
+                <div data-via-proxy-unsafe="" role="status" className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+                    <Icons.AlertTriangle className="w-4 h-4 text-yellow-400 shrink-0 mt-0.5" />
+                    <p className="text-xs text-yellow-200">{t('clusterViaProxyUnsafe')}</p>
+                </div>
+            );
             const proxyTlsNote = proxyTlsOpen && (
                 <div data-via-proxy-tls="" role="status" className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
                     <Icons.AlertTriangle className="w-4 h-4 text-yellow-400 shrink-0 mt-0.5" />
@@ -3254,6 +3260,7 @@
                                             <label htmlFor="add-via-proxy" className="text-sm text-gray-300 cursor-pointer">{t('clusterViaProxy')}</label>
                                         </div>
                                         <p className="text-xs text-gray-400 pl-12">{t('clusterViaProxyHint')}</p>
+                                        {proxyUnsafeNote}
                                         {proxyTlsNote}
                                     </div>
                                 )}
@@ -3264,6 +3271,7 @@
                                             <Icons.Info className="w-4 h-4 shrink-0 mt-0.5" />
                                             <p className="text-xs text-gray-400">{t('clusterViaProxyHint')} {t('clusterProxyNeedsAdmin')}</p>
                                         </div>
+                                        {proxyUnsafeNote}
                                         {proxyTlsNote}
                                     </div>
                                 )}
@@ -3643,7 +3651,16 @@
             // the refusal sits at the end of the body, where the button that sent the form is
             useEffect(() => { if (f.error && errRef.current) errRef.current.scrollIntoView({ block: 'nearest' }); }, [f.error]);
             const onKey = (e) => {
-                if (e.key === 'Tab') { crKeepTab(e, ref.current); return; }
+                if (e.key === 'Tab') {
+                    // crKeepTab focuses without scrolling, and the body scrolls on its own: the field Tab
+                    // lands on is brought into it, or one types into a field out of sight. A switch of the
+                    // kit hides its input, its label is what shows
+                    crKeepTab(e, ref.current);
+                    const at = document.activeElement;
+                    const shown = at && (at.closest('label') || at);
+                    if (shown && ref.current && ref.current.contains(shown) && shown.scrollIntoView) shown.scrollIntoView({ block: 'nearest' });
+                    return;
+                }
                 if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); f.onClose(); }
             };
             const rc = f.reconfigureConfig;
@@ -3758,7 +3775,13 @@
             const c = f.config, rc = f.reconfigureConfig;
             const set = (patch) => f.setConfig({ ...c, ...patch });
             const token = c.user.includes('!');
-            // that TLS ends at the proxy, for whoever edits such a cluster
+            // that it is not recommended whenever it is on, and that TLS ends at the proxy, for whoever edits such a cluster
+            const unsafeNote = !!c.via_proxy && (
+                <div className="cr-callout cr-callout-warning" role="status" data-via-proxy-unsafe="">
+                    <Icons.AlertTriangle className="w-4 h-4" />
+                    <div>{t('clusterViaProxyUnsafe')}</div>
+                </div>
+            );
             const tlsNote = f.proxyTlsOpen && (
                 <div className="cr-callout cr-callout-warning" role="status" data-via-proxy-tls="">
                     <Icons.AlertTriangle className="w-4 h-4" />
@@ -3844,6 +3867,7 @@
                         <div className="cr-ac-proxy" data-via-proxy-block="">
                             <CrEwSwitch field="add-via-proxy" checked={!!c.via_proxy} onChange={v => set({ via_proxy: v })}
                                 label={t('clusterViaProxy')} hint={t('clusterViaProxyHint')} hook={{ 'data-via-proxy': '' }} />
+                            {unsafeNote}
                             {tlsNote}
                         </div>
                     )}
@@ -3854,6 +3878,7 @@
                                 <Icons.Info className="w-4 h-4" />
                                 <div>{t('clusterViaProxyHint')} {t('clusterProxyNeedsAdmin')}</div>
                             </div>
+                            {unsafeNote}
                             {tlsNote}
                         </div>
                     )}
