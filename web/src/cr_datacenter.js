@@ -81,7 +81,8 @@
             const eff = typeof b.effective_threshold === 'number' && Number.isFinite(b.effective_threshold) ? b.effective_threshold : s;
             const busy = Array.isArray(b.recovery_in_progress) ? b.recovery_in_progress.filter(x => typeof x === 'string') : [];
             const noRemote = Array.isArray(b.remote_pools) && !b.remote_pools.length;
-            const on = Number.isFinite(s) ? s > 0 : !!b.enabled;
+            // LW Dec 2026 - what the server says when it says it: a standalone server keeps a threshold and heals nothing
+            const on = typeof b.enabled === 'boolean' ? b.enabled : Number.isFinite(s) && s > 0;
             return (
                 <>
                     <CrDcLine id="healing" tone={on && noRemote ? 'warning' : undefined}>

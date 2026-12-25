@@ -1814,12 +1814,21 @@
             
             // NS: scroll to highlighted VM from global search
             // claude helped with the pagination math here - kept getting off-by-one errors
+            // LW Dec 2026 - and a guest of another Incus project than the one picked: the project filter goes, once
+            // for each jump; an update of the list while the guest is highlighted leaves the filter as it is then
+            const projectJumpRef = useRef(null);
             useEffect(() => {
                 if (highlightedVm) {
                     // clear filters first
                     setSearch('');
                     setFilter('all');
-                    
+                    const hit = resources.find(r => r.vmid === highlightedVm.vmid);
+                    if (hit && projectJumpRef.current !== highlightedVm) {
+                        projectJumpRef.current = highlightedVm;
+                        const there = projectOf(hit);
+                        setProjectFilter(p => (p !== '' && p !== there ? '' : p));
+                    }
+
                     // jump to correct page
                     const vmIndex = resources.findIndex(r => r.vmid === highlightedVm.vmid);
                     if (vmIndex !== -1) {

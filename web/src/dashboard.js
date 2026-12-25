@@ -2560,7 +2560,8 @@
             const guests = Array.isArray(d.protected_vms) ? d.protected_vms.filter(g => g && (typeof g === 'object' || typeof g === 'number')) : null;
             const warned = Array.isArray(d.warnings) ? d.warnings.filter(w => typeof w === 'string' && w) : [];
             const members = incusHaMembers(d.nodes);
-            const on = threshold !== null ? threshold > 0 : !!d.enabled;
+            // LW Dec 2026 - enabled when the server says it (a standalone server keeps a threshold and heals nothing)
+            const on = typeof d.enabled === 'boolean' ? d.enabled : threshold !== null && threshold > 0;
             // the threshold: an administrator's, on the active instance (#625)
             const mayEdit = !!isAdmin && !haReadOnly;
             const typed = draft === null ? (threshold === null ? '' : String(threshold)) : draft;
@@ -15352,11 +15353,12 @@
         // disk rates are fed from every frame through pegaprox-resources-frame instead
         // LW Dec 2026 - and the Pool column when a guest goes to another pool (#1225), and the
         // notes: search when a container takes the id of a VM (or the other way round)
+        // LW Dec 2026 - and the Project column and filter of an Incus list when a guest goes to another project (#542)
         function _resSig(r) {
             return r.vmid + '|' + (r.type || '') + '|' + (r.status || '') + '|' + (r.node || '') + '|' + (r.name || '') +
                    '|' + Math.floor((r.cpu_percent || 0) / 5) + '|' + Math.floor((r.mem_percent || 0) / 2) +
                    '|' + (r.ip || '') + '|' + (r.tags || '') + '|' + (r.agent_running === undefined ? '' : r.agent_running) +
-                   '|' + (r.pool || '');
+                   '|' + (r.pool || '') + '|' + (r.project || '');
         }
         function announceResourcesFrame(clusterId, rows) {
             try { window.dispatchEvent(new CustomEvent('pegaprox-resources-frame', { detail: { cluster_id: clusterId, rows } })); } catch (e) {}
