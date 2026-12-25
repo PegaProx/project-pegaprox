@@ -30,6 +30,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.audit import get_client_ip, log_audit
 from pegaprox.utils.auth import build_authz_user, require_auth
+from pegaprox.utils.rbac import user_can_access_vm
 
 bp = Blueprint('incus_backups', __name__)
 
@@ -85,6 +86,10 @@ def export_backup(cluster_id, vmid, name):
     mgr, username, caller, err = _gate(cluster_id)
     if err:
         return err
+    # MK Dec 2026 - and the guest itself, as every guest route asks: an admin's API token may be
+    # held to other guests (build_authz_user applies its role)
+    if not user_can_access_vm(build_authz_user(username, request.session), cluster_id, vmid, 'vm.backup'):
+        return jsonify({'error': 'Access denied to this VM (vm.backup)'}), 403
     fn = getattr(mgr, 'export_backup', None)
     if not callable(fn):
         from pegaprox.api.helpers import incus_missing

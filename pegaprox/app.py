@@ -225,8 +225,10 @@ def create_app():
         if request.method in ['POST', 'PUT', 'PATCH'] and request.content_length:
             content_type = request.content_type or ''
             allowed_types = ['application/json', 'multipart/form-data', 'application/x-www-form-urlencoded']
+            # MK Dec 2026 - a raw-body route takes its octet-stream here as well; any other body is
+            # its own to refuse (415), once require_auth and the portal check have seen the caller
             if request.endpoint in _RAW_BODY_ENDPOINTS:
-                allowed_types = ['application/octet-stream']
+                allowed_types = allowed_types + ['application/octet-stream']
             if not any(t in content_type for t in allowed_types):
                 if request.content_length > 0:
                     return jsonify({'error': 'Invalid Content-Type'}), 415
