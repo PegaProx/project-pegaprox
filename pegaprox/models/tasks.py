@@ -181,11 +181,31 @@ def endpoint_fails_over(config, node_name) -> bool:
     with it (the API, the console tunnel, the SSH fallbacks of Ceph, HA and the storage
     rescan). An entry where either port differs from the cluster's has another listener
     behind the cluster's port at that address, the forward's own sshd for one, so it
-    stays a node address and never becomes the cluster's."""
+    stays a node address and never becomes the cluster's.
+
+    Behind a reverse proxy (via_proxy_of) none does: the cluster's API port is the
+    proxy's, and a node address there is a way past the proxy the admin did not switch
+    on. The entry stays what the node is dialled at by SSH."""
+    if via_proxy_of(config):
+        return False
     entry = node_endpoint_of(config, node_name)
     host = entry.get('host')
     return bool(host) and all(_port_of(config, node_name, host, k) == _cluster_port(config, k)
                               for k in ('ssh_port', 'api_port'))
+
+
+def via_proxy_of(config) -> bool:
+    """Whether PegaProx reaches this Proxmox VE cluster through a reverse proxy (via_proxy)."""
+    return getattr(config, 'via_proxy', False) is True
+
+
+def failover_hosts_of(config) -> list:
+    """The fallback hosts the cluster's API may be dialled at. None behind a reverse proxy:
+    the proxy is the only door there, and a node address the cluster reports is one the
+    proxy hides (or one that reaches pveproxy past it). MK Dec 2026"""
+    if via_proxy_of(config):
+        return []
+    return list(getattr(config, 'fallback_hosts', None) or [])
 
 
 # MK: the score above which a node trends to overload. A row from before the
@@ -358,14 +378,17 @@ class PegaProxConfig:
         # MK May 2026 — Proxmox API port. Default :8006 covers ~all installs,
         # but ops running PVE on a non-standard port (firewall constraint,
         # multi-tenant single-IP, hardened jumpbox) need to override this.
-        # NOTE: We do NOT support reverse-proxied PVE — direct TLS to PVE is
-        # the only supported path, by design (no MitM-able intermediate hop).
+        # Direct TLS to PVE, unless an admin switched via_proxy on (below).
         try:
             self.api_port = int(cluster_data.get('api_port', 8006) or 8006)
             if not (1 <= self.api_port <= 65535):
                 self.api_port = 8006
         except (TypeError, ValueError):
             self.api_port = 8006
+        # MK Dec 2026 - host and api_port are a reverse proxy in front of the cluster, an
+        # admin's switch: every API call and console goes there by name (no IP pinned, SNI
+        # and Host stay the name), no node address stands in for it (failover_hosts_of)
+        self.via_proxy = cluster_data.get('via_proxy', False) is True
         # A node is normally reached at the address it reports for itself and at the
         # cluster's ssh_port/api_port. Where that is not true -- a NAT forward per node
         # in front of one public address, a node behind its own firewall -- the node

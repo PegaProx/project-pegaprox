@@ -1576,7 +1576,9 @@ _IDENTITY = (
       'api_token_user', 'api_token_secret_encrypted', 'ssh_user', 'ssh_key_encrypted',
       'ssh_port', 'ssh_disabled',
       # a pause on the active holds the standby's manager, a resume builds it anew
-      'paused')),
+      'paused',
+      # and a manager that pinned the API host's IP drops it once that is a reverse proxy
+      'via_proxy')),
     ('pbs', 'pbs_servers', True,
      ('host', 'port', 'user', 'pass_encrypted', 'api_token_id', 'api_token_secret_encrypted',
       'fingerprint', 'ssl_verify', 'ssh_user', 'ssh_port', 'ssh_key_encrypted')),
@@ -11097,8 +11099,10 @@ def lease_status(st=None, checks=None):
 
 def _reaches(mgr):
     from pegaprox.core.manager import PegaProxManager
+    from pegaprox.models.tasks import failover_hosts_of
     hosts = [getattr(mgr, 'host', None)]
-    hosts += list(getattr(getattr(mgr, 'config', None), 'fallback_hosts', None) or [])
+    # behind a reverse proxy the proxy alone
+    hosts += failover_hosts_of(getattr(mgr, 'config', None))
     for host in [h for h in hosts if isinstance(h, str) and h][:REACH_HOSTS]:
         try:
             # mgr.host comes bracketed, a fallback host as it was found or typed

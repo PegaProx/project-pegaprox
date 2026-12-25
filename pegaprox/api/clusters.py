@@ -18,7 +18,7 @@ from pegaprox.models.permissions import *
 from pegaprox.models.tasks import (PegaProxConfig, balancer_cooldown, BALANCER_COOLDOWN_MIN,
                                    BALANCER_COOLDOWN_MAX, PREDICTIVE_THRESHOLD_DEFAULT,
                                    normalize_node_endpoints, endpoint_host, endpoint_port,
-                                   endpoint_fails_over, same_host)
+                                   endpoint_fails_over, same_host, via_proxy_of)
 from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.core.cache import StorageDataCache
@@ -181,6 +181,8 @@ def get_clusters():
                 'node_endpoints': getattr(mgr.config, 'node_endpoints', {}) or {},
                 'ssh_port': getattr(mgr.config, 'ssh_port', 22) or 22,
                 'api_port': getattr(mgr.config, 'api_port', 8006) or 8006,
+                # MK Dec 2026 - host and api_port are a reverse proxy in front of the cluster
+                'via_proxy': via_proxy_of(mgr.config),
                 'current_host': getattr(mgr, '_original_host', None) or getattr(mgr, 'current_host', None),
                 'last_run': mgr.last_run.isoformat() if mgr.last_run else None,
                 'api_token_active': bool(getattr(mgr, '_using_api_token', False)),
@@ -330,6 +332,88 @@ def _drop_minted_token(manager):
 _NOT_FROM_THE_BODY = ('paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cluster_id')
 
 
+# --- a Proxmox VE cluster behind a reverse proxy ----------------------------------------------
+#
+# MK Dec 2026 - via_proxy: host and api_port are a reverse proxy in front of the cluster
+# (models/tasks.py). Only an administrator switches it on or off, and every add with it on,
+# every switch and every new host or port while it is on is in the audit log, with the
+# certificate check: with that off TLS ends at the proxy and the leg to it is unverified.
+
+PROXY_TLS_UNVERIFIED = ('Certificate checking is off: TLS ends at the reverse proxy, and the '
+                        'connection from PegaProx to the proxy is not verified')
+
+
+def _via_proxy_error(data, cluster_type, current=False):
+    """400 or 403 for the via_proxy of a body, None when it may go on. Left out or null it
+    stays `current`. A real bool only; true for a Proxmox VE cluster alone (PROXY_PVE_ONLY),
+    and another value than `current` from an administrator alone (PROXY_NEEDS_ADMIN)."""
+    if data.get('via_proxy') is None:
+        data.pop('via_proxy', None)
+        return None
+    wanted = data['via_proxy']
+    if type(wanted) is not bool:
+        return jsonify({'error': "'via_proxy' must be a boolean"}), 400
+    if wanted and cluster_type != 'proxmox':
+        return jsonify({'error': 'Only a Proxmox VE cluster can be reached through a reverse proxy',
+                        'code': 'PROXY_PVE_ONLY'}), 400
+    if wanted != (current is True) and not caller_acts_as_admin():
+        return jsonify({'error': 'Only an administrator can switch the reverse proxy of a cluster '
+                                 'on or off', 'code': 'PROXY_NEEDS_ADMIN'}), 403
+    return None
+
+
+def _proxy_state(cfg):
+    """(via_proxy, host, api_port) of a config, what the audit compares."""
+    return (via_proxy_of(cfg), getattr(cfg, 'host', ''), int(getattr(cfg, 'api_port', 8006) or 8006))
+
+
+def _audit_proxy(user, cluster_id, cfg, before=None, how=''):
+    """The audit entry of an add with via_proxy on (before None), of via_proxy switched on
+    or off, or of a new host or port while it is on. Nothing else is written. `how` ends
+    the details (a restore says so)."""
+    on, host, port = _proxy_state(cfg)
+    if before is None:
+        if not on:
+            return
+        action = 'cluster.proxy_on'
+    elif on != before[0]:
+        action = 'cluster.proxy_on' if on else 'cluster.proxy_off'
+    elif on and (not same_host(host, before[1]) or port != before[2]):
+        action = 'cluster.proxy_address'
+    else:
+        return
+    check = 'on' if getattr(cfg, 'ssl_verification', False) else 'off'
+    name = getattr(cfg, 'name', '') or cluster_id
+    if action == 'cluster.proxy_off':
+        what = f"is reached at {host}:{port} directly, no longer through a reverse proxy"
+    elif action == 'cluster.proxy_address':
+        what = f"is reached through the reverse proxy at {host}:{port} (was {before[1]}:{before[2]})"
+    else:
+        what = f"is reached through the reverse proxy at {host}:{port}"
+    if check == 'off' and on:
+        what += ', TLS ends at the proxy and the leg to it is unverified'
+    log_audit(user, action, f"Cluster {name} {what}; certificate check {check}{how}",
+              cluster=name, cluster_id=cluster_id,
+              severity='warning' if check == 'off' and on else None)
+
+
+def _proxy_warnings(cfg):
+    """The warnings an answer carries for a cluster behind a reverse proxy."""
+    if via_proxy_of(cfg) and not getattr(cfg, 'ssl_verification', False):
+        return [{'code': 'PROXY_TLS_UNVERIFIED', 'message': PROXY_TLS_UNVERIFIED}]
+    return []
+
+
+def _after_proxy_switch(mgr):
+    """A manager whose via_proxy was switched logs in afresh: behind the proxy by name, the
+    IP pinned before goes; without it as before."""
+    for attr in ('_ticket', '_csrf_token', '_original_host'):
+        if hasattr(mgr, attr):
+            setattr(mgr, attr, None)
+    mgr.current_host = None
+    mgr.is_connected = False
+
+
 @bp.route('/api/clusters', methods=['POST'])
 @require_auth(perms=['cluster.add'])
 def add_cluster():
@@ -346,6 +430,9 @@ def add_cluster():
         return jsonify({'error': 'Expected a JSON object'}), 400
     cluster_type = cluster_type_of(data)
     refused = _cluster_type_refusal(cluster_type)
+    if refused:
+        return refused
+    refused = _via_proxy_error(data, cluster_type)
     if refused:
         return refused
     if cluster_type == 'incus':
@@ -422,11 +509,15 @@ def add_cluster():
     # Audit log
     log_audit(request.session['user'], 'cluster.added',
               f"Added {_TYPE_LABELS[cluster_type]} cluster: {data.get('name')} ({data.get('host')})")
+    _audit_proxy(request.session['user'], cluster_id, config)
 
     result = {'id': cluster_id, 'message': 'Cluster added successfully'}
     # NS: let frontend know if we auto-created an API token (#110)
     if getattr(manager, '_token_auto_created', False):
         result['api_token_created'] = True
+    warnings = _proxy_warnings(config)
+    if warnings:
+        result['warnings'] = warnings
     if cluster_type == 'proxmox':
         # MK Oct 2026 (#1136) - one login per node in the background: a node with a root
         # password of its own refuses the cluster's, and the UI points at Node credentials
@@ -996,6 +1087,7 @@ def _export_of(mgr, c):
         # were missing, so a re-save switched the HA off, dropped the API port, the node
         # link suffix and the predictive settings
         'api_port': getattr(c, 'api_port', 8006) or 8006,
+        'via_proxy': via_proxy_of(c),  # MK Dec 2026
         'node_ui_suffix': getattr(c, 'node_ui_suffix', '') or '',
         'ha_enabled': bool(getattr(c, 'ha_enabled', False)),
         'predictive_balancing': bool(getattr(c, 'predictive_balancing', False)),
@@ -1225,6 +1317,14 @@ def reconfigure_cluster(cluster_id):
     if cluster_type != old_type and 'incus' in (cluster_type, old_type):
         return jsonify({'error': 'An Incus cluster cannot become another kind of cluster, nor the other '
                                  'way round: add it as a new one', 'code': 'CLUSTER_TYPE_FIXED'}), 400
+    # MK Dec 2026 - the reverse proxy switch stays what it is unless the body says otherwise
+    # (_KEPT_BY_RECONFIGURE); a cluster that is no Proxmox VE cluster any more has none
+    proxy_before = _proxy_state(cluster_managers[cluster_id].config)
+    if cluster_type != 'proxmox' and proxy_before[0] and data.get('via_proxy') is None:
+        data['via_proxy'] = False
+    refused = _via_proxy_error(data, cluster_type, proxy_before[0])
+    if refused:
+        return refused
     if cluster_type == 'incus':
         return _reconfigure_incus(cluster_id, data, username)
 
@@ -1343,12 +1443,16 @@ def reconfigure_cluster(cluster_id):
     save_config()
 
     log_audit(username, 'cluster.reconfigured', f"Re-configured cluster: {data.get('name')} ({data.get('host')})")
+    _audit_proxy(username, cluster_id, new_config, proxy_before)
 
     result = {'success': True, 'message': 'Cluster re-configured successfully'}
     if getattr(new_mgr, '_token_auto_created', False):
         result['api_token_created'] = True
     if cleared:
         result['node_passwords_cleared'] = cleared
+    warnings = _proxy_warnings(new_config)
+    if warnings:
+        result['warnings'] = warnings
     return jsonify(result)
 
 
@@ -1502,6 +1606,7 @@ _KEPT_BY_RECONFIGURE = (
     'vnc_tunnel', 'latitude', 'longitude', 'location_label', 'node_ui_suffix',
     'predictive_balancing', 'predictive_threshold', 'balance_cpu_weight', 'balance_mem_weight',
     'balance_io_weight', 'cpu_baseline', 'backup_sla_max_age_hours', 'node_endpoints',
+    'via_proxy',
 )
 
 
@@ -3547,6 +3652,7 @@ ALLOWED_CONFIG_FIELDS = {
     'node_ui_suffix',  # MK Aug 2026 (#689) — FQDN suffix for "Open in Proxmox" node links
     'node_endpoints',  # per-node address/port overrides, see docs/node-endpoints.md
     'transfer_network',  # MK Oct 2026 - CIDR for remote migrations into this cluster
+    'via_proxy',  # MK Dec 2026 - an admin's switch, checked by _via_proxy_error first
 }
 
 # These persist as INTEGER (db.py save_cluster) and reload through bool(), so a
@@ -3939,6 +4045,10 @@ def update_cluster_config(cluster_id):
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
     mgr = cluster_managers[cluster_id]
+    _perr = _via_proxy_error(data, getattr(mgr, 'cluster_type', 'proxmox'),
+                             via_proxy_of(getattr(mgr, 'config', None)))
+    if _perr:
+        return _perr
     if getattr(mgr, 'cluster_type', None) == 'incus':
         return _update_incus_config(mgr, data)
 
@@ -3967,6 +4077,7 @@ def update_cluster_config(cluster_id):
     # update config - only allowed fields
     updated = []
     old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
+    proxy_before = _proxy_state(mgr.config)
     for key, value in data.items():
         if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
             old = getattr(mgr.config, key)
@@ -3983,8 +4094,23 @@ def update_cluster_config(cluster_id):
                   f"{', '.join(rebind['moved'])} changed with the credential re-entered")
     log_audit(usr, 'cluster.config_changed', f"Cluster {mgr.config.name} config updated: {', '.join(updated)}")
 
-    return jsonify(_with_cleared({'message': 'Configuration updated successfully',
-                                  'updated_fields': updated}, rebind, ep_cleared))
+    return jsonify(_proxy_edit_done(mgr, cluster_id, proxy_before, data, _with_cleared(
+        {'message': 'Configuration updated successfully', 'updated_fields': updated}, rebind, ep_cleared)))
+
+
+def _proxy_edit_done(mgr, cluster_id, before, data, body):
+    """After PUT /api/clusters/<id> or PATCH .../config: the audit entry of the reverse
+    proxy (_audit_proxy), a fresh login where via_proxy was switched, and the warning in
+    the answer when the edit touched it, the host or the certificate check."""
+    _audit_proxy(getattr(request, 'session', {}).get('user', 'system'), cluster_id, mgr.config, before)
+    if via_proxy_of(mgr.config) != before[0]:
+        _after_proxy_switch(mgr)
+    if {'via_proxy', 'host', 'ssl_verification'} & set(data):
+        warnings = _proxy_warnings(mgr.config)
+        if warnings:
+            body['warnings'] = warnings
+    return body
+
 
 @bp.route('/api/clusters/<cluster_id>/config', methods=['PATCH'])
 @require_auth(perms=['cluster.config'])
@@ -4004,6 +4130,10 @@ def update_cluster_config_live(cluster_id):
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
     mgr = cluster_managers[cluster_id]
+    _perr = _via_proxy_error(data, getattr(mgr, 'cluster_type', 'proxmox'),
+                             via_proxy_of(getattr(mgr, 'config', None)))
+    if _perr:
+        return _perr
     if getattr(mgr, 'cluster_type', None) == 'incus':
         return _update_incus_config(mgr, data)
 
@@ -4031,6 +4161,7 @@ def update_cluster_config_live(cluster_id):
 
     updated = []
     old_eps = dict(getattr(mgr.config, 'node_endpoints', None) or {})
+    proxy_before = _proxy_state(mgr.config)
     for key, value in data.items():
         if key in ALLOWED_CONFIG_FIELDS and hasattr(mgr.config, key):
             setattr(mgr.config, key, value)
@@ -4049,8 +4180,8 @@ def update_cluster_config_live(cluster_id):
         log_audit(usr, 'cluster.config_changed', f"Cluster {mgr.config.name} config updated: "
                   f"{', '.join(updated)}")
 
-    return jsonify(_with_cleared({'message': 'Configuration updated successfully',
-                                  'updated_fields': updated}, rebind, ep_cleared))
+    return jsonify(_proxy_edit_done(mgr, cluster_id, proxy_before, data, _with_cleared(
+        {'message': 'Configuration updated successfully', 'updated_fields': updated}, rebind, ep_cleared)))
 
 
 @bp.route('/api/clusters/<cluster_id>/cpu-compatibility', methods=['GET'])

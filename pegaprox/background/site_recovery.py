@@ -1153,7 +1153,7 @@ def _migrate_vm_cross_cluster(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_
 
         # build target endpoint string (Proxmox format)
         target_endpoint = transfer_net.endpoint({'token_id': token_id, 'token_value': token_value},
-                                                target_host, fingerprint)
+                                                target_host, fingerprint, fp_result.get('port'))
 
         # execute migration
         result = src_mgr.remote_migrate_vm(

@@ -229,7 +229,7 @@ def run_cross_cluster_balance_check(group):
         transfer_net.report_fallback(xfer, getattr(hi_mgr, 'logger', None))
 
         # LW: same endpoint format as manual cross-cluster migration
-        endpoint = transfer_net.endpoint(token, fp['host'], fp['fingerprint'])
+        endpoint = transfer_net.endpoint(token, fp['host'], fp['fingerprint'], fp.get('port'))
 
         logger.info(f"[XCLB] Migrating {vm_type}/{vmid} ({vm_name}): "
                      f"{hi_cid}/{source_node} -> {lo_cid}/{target_node}")

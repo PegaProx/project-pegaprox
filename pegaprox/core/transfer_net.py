@@ -306,11 +306,19 @@ def describe(route):
             'host': route.get('host'), 'reason': route.get('reason')}
 
 
-def endpoint(token, host, fingerprint):
+def endpoint(token, host, fingerprint, port=None):
     """PVE's target-endpoint property string. An IPv6 host goes in bare, the way PVE's
-    address format takes it."""
-    return (f"apitoken=PVEAPIToken={token['token_id']}={token['token_value']},"
-            f"host={host},fingerprint={fingerprint}")
+    address format takes it. `port` where it is not PVE's 8006 (a target behind a reverse
+    proxy, get_cluster_fingerprint names it), else none, as before. MK Dec 2026"""
+    out = (f"apitoken=PVEAPIToken={token['token_id']}={token['token_value']},"
+           f"host={host},fingerprint={fingerprint}")
+    try:
+        port = int(port) if port not in (None, '') else None
+    except (TypeError, ValueError):
+        port = None
+    if port and port != PVE_PORT and 1 <= port <= 65535:
+        out += f",port={port}"
+    return out
 
 
 # --- the token of a remote migration ---------------------------------------------------

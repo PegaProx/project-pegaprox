@@ -195,6 +195,8 @@ def save_config(only=None):
                     'backup_sla_max_age_hours': int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0),
                     # MK May 2026 — Proxmox API port override (default 8006). Direct-TLS only.
                     'api_port': int(getattr(manager.config, 'api_port', 8006) or 8006),
+                    # MK Dec 2026 - unless the admin said host and api_port are a reverse proxy
+                    'via_proxy': getattr(manager.config, 'via_proxy', False) is True,
                     'node_endpoints': getattr(manager.config, 'node_endpoints', {}) or {},
                     # MK Dec 2026 - a pause has to survive the next save and a restart
                     'paused': getattr(manager.config, 'paused', False) is True,

@@ -12,6 +12,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117 t
 import threading
 import re
 from datetime import datetime
+from types import SimpleNamespace
 from flask import Blueprint, jsonify, request, Response, make_response, send_from_directory, send_file
 
 from pegaprox.constants import *
@@ -3936,6 +3937,9 @@ def restore_config():
                     existing = database.get_cluster(cluster_id)
                     moved = _cluster_moves(cluster, existing) if existing else []
                     cluster_name = str(cluster.get('name') or cluster_id)
+                    # MK Dec 2026 - what the reverse proxy switch was, for its audit entry below
+                    from pegaprox.api.clusters import _audit_proxy, _proxy_state
+                    proxy_before = _proxy_state(SimpleNamespace(**existing)) if existing else None
                     
                     if existing and mode == 'merge':
                         _keep_guarded_ha_settings(cluster, existing)
@@ -4005,6 +4009,13 @@ def restore_config():
                             results['errors'].append(f"Cluster {cluster_id}: {_nep}, the nodes go "
                                                      f"without addresses and ports of their own")
                         cluster['node_endpoints'] = {} if _nep else normalize_node_endpoints(cluster['node_endpoints'])
+                    # the reverse proxy switch is a Proxmox VE cluster's alone, as on the cluster
+                    # routes (_via_proxy_error); save_cluster writes the type the same way
+                    if cluster.get('cluster_type', 'proxmox') != 'proxmox':
+                        if cluster.get('via_proxy') is True:
+                            results['errors'].append(f"Cluster {cluster_id}: only a Proxmox VE cluster can be "
+                                                     f"reached through a reverse proxy, it is restored without")
+                        cluster['via_proxy'] = False
 
                     if not dry_run:
                         if moved:
@@ -4012,6 +4023,12 @@ def restore_config():
                             from pegaprox.api.clusters import _drop_node_passwords
                             _drop_node_passwords(cluster_id, cluster_name, moved)
                         database.save_cluster(cluster_id, cluster)
+                        # a cluster that comes back with the switch on, switched, or at another
+                        # proxy address is in the audit log as an add or an edit puts it there
+                        _restored = database.get_cluster(cluster_id)
+                        if _restored:
+                            _audit_proxy(username, cluster_id, SimpleNamespace(**_restored), proxy_before,
+                                         how=', restored from a backup')
                     cluster_count += 1
                 except Exception as e:
                     cluster_id_str = cluster.get('id', 'unknown') if isinstance(cluster, dict) else str(cluster)[:20]

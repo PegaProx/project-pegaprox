@@ -29,6 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from pegaprox.core import conncheck
+from pegaprox.models.tasks import failover_hosts_of
 from pegaprox.utils.concurrent import run_per_node
 
 log = logging.getLogger(__name__)
@@ -107,8 +108,9 @@ def _status_nodes(mgr, host=None):
 
 
 def _place(cid, mgr, nodes, now):
-    """{host: node or None} for the registered and fallback hosts of the cluster."""
-    hosts = [mgr.config.host] + list(getattr(mgr.config, 'fallback_hosts', None) or [])
+    """{host: node or None} for the registered and fallback hosts of the cluster (no
+    fallback host behind a reverse proxy)."""
+    hosts = [mgr.config.host] + failover_hosts_of(mgr.config)
     hosts = [h for h in dict.fromkeys(hosts) if isinstance(h, str) and h]
     key = (tuple(hosts), tuple(sorted((n['name'], str(n.get('ip') or '')) for n in nodes)))
     hit = _places.get(cid)
