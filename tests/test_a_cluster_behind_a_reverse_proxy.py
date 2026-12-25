@@ -259,7 +259,8 @@ def test_a_node_named_like_the_proxy_is_not_given_its_address(rig, monkeypatch):
 def test_a_node_name_is_not_looked_up_in_dns_behind_the_proxy(rig, monkeypatch, via_proxy):
     """A member whose reported address does not answer: behind the proxy its name is looked up
     nowhere (this box's resolver may know another host of that name, and the SSH login would
-    go there); a cluster without the switch takes the DNS answer as before."""
+    go there); a cluster without the switch asks DNS, and takes no answer whose host key was
+    never pinned (tests/test_node_ip_dns_needs_a_pinned_host_key.py)."""
     m = _cluster(rig, via_proxy=via_proxy)
     assert m.connect_to_proxmox(), m.connection_error
     rig.fake.ips = ('127.0.0.9', '127.0.0.8')
@@ -274,10 +275,8 @@ def test_a_node_name_is_not_looked_up_in_dns_behind_the_proxy(rig, monkeypatch, 
         return real(host, *a, **k)
     monkeypatch.setattr(socket, 'getaddrinfo', resolver)
     got = m._get_node_ip_impl('pve1')
-    if via_proxy:
-        assert got is None and asked == []
-    else:
-        assert got == '192.0.2.77' and asked == ['pve1']
+    assert got is None
+    assert asked == ([] if via_proxy else ['pve1'])
 
 
 def test_ssh_to_the_proxy_host_is_refused(rig):
