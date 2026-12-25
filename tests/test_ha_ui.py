@@ -2115,8 +2115,9 @@ def test_the_update_check_does_not_run_from_a_standby():
     # a cached result still shows
     assert mount.index('setUpdateStatus({ summary: data.summary') < mount.index('!haReadOnly')
     rolling = comp[comp.index('// #183: auto-refresh update counts'):]
-    assert rolling.index('if (haReadOnly) return;') < rolling.index('checkUpdates();')
-    assert "{!haReadOnly && <button\n                                    onClick={(e) => { e.stopPropagation(); checkUpdates(true); }}" in comp
+    # the standby comes first; an Incus account that may not read the lists starts no check either
+    assert rolling.index('if (haReadOnly || !mayReadUpdates) return;') < rolling.index('checkUpdates();')
+    assert "{!haReadOnly && mayReadUpdates && <button\n                                    onClick={(e) => { e.stopPropagation(); checkUpdates(true); }}" in comp
     assert "json.code === 'HA_STANDBY' ? (haServing ? t('pgHaServingRefused') : t('pgHaStandbyRefused'))" in comp
 
 
