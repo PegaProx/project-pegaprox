@@ -1268,7 +1268,10 @@ class OpsMixin:
                                                           if project != 'default' else '')
         # createFromBackup asks AllowInstanceCreation before the operation (phase 3b)
         cfg0 = dict({str(k): str(v) for k, v in info['config'].items()}, **overrides)
-        devs0 = {k: dict(v, **dev_over.get(k, {})) for k, v in (info.get('devices') or {}).items()}
+        # the devices as the restore below makes them: a device only the header names comes too
+        devs0 = {k: dict(v) for k, v in (info.get('devices') or {}).items()}
+        for dev, kv in dev_over.items():
+            devs0.setdefault(dev, {}).update(kv)
         with self.lock:
             limit = self._limit_problem(project, new={'name': name, 'project': project, 'type': itype, 'config': cfg0,
                                                       'devices': devs0,

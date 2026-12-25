@@ -118,6 +118,64 @@ def test_a_message_over_a_mib_ends_the_channel_either_way(env, fake, monkeypatch
     assert spice.join() and nothing_held()
 
 
+def _channel_over_a_pair():
+    """A SpiceChannel on a real websocket-client socket whose other end the test writes the
+    frames of Incus into, byte for byte."""
+    import socket
+    import websocket
+    ours, theirs = socket.socketpair()
+    ws = websocket.WebSocket()
+    ws.sock, ws.connected = ours, True
+    return incus_spice.SpiceChannel(ws), theirs
+
+
+def _header(opcode, length, fin=True):
+    import struct
+    return bytes([(0x80 if fin else 0) | opcode, 127]) + struct.pack('!Q', length)
+
+
+def test_a_frame_from_incus_over_the_cap_ends_the_channel_from_its_header(monkeypatch):
+    """The header says more than FRAME_MAX: the channel ends there, before a byte of the
+    payload is read (a header may say up to 2^63 bytes, which recv_data used to read whole
+    before the check). A message of several frames counts them together."""
+    monkeypatch.setattr(incus_spice, 'FRAME_MAX', 1000)
+    chan, incus = _channel_over_a_pair()
+    try:
+        incus.sendall(_header(2, 1 << 40) + b'\xaa' * 16)
+        try:
+            chan.recv(2.0)
+            raise AssertionError('the channel took the frame')
+        except incus_spice.SpiceClosed as e:
+            assert 'Incus sent a frame of more than' in str(e), e
+    finally:
+        incus.close()
+    chan, incus = _channel_over_a_pair()
+    try:
+        # 600 bytes, not the last frame; then a continuation that would make it 1200
+        incus.sendall(_header(2, 600, fin=False) + b'\xbb' * 600 + _header(0, 600) + b'\xbb' * 16)
+        try:
+            for _ in range(3):
+                chan.recv(2.0)
+            raise AssertionError('the channel took the message')
+        except incus_spice.SpiceClosed as e:
+            assert 'Incus sent a frame of more than' in str(e), e
+        assert chan.received == 0
+    finally:
+        incus.close()
+    # a message under the cap in two frames comes whole
+    chan, incus = _channel_over_a_pair()
+    try:
+        incus.sendall(_header(2, 400, fin=False) + b'\x01' * 400 + _header(0, 400) + b'\x02' * 400)
+        got = b''
+        for _ in range(3):
+            got += chan.recv(2.0)
+            if got:
+                break
+        assert got == b'\x01' * 400 + b'\x02' * 400 and chan.ended is None
+    finally:
+        incus.close()
+
+
 def test_an_account_opens_eight_sessions_at_most_and_a_page_that_never_came_frees_its_place(env, fake, monkeypatch):
     api, mgr, ids, client = env
     for _ in range(spice_api.SESSIONS_PER_USER):
@@ -144,6 +202,8 @@ def test_a_killed_main_channel_gives_back_what_it_held_and_closes_control(env, f
     assert spice.join()
     assert vga.ended and all(c.closed_by is not None for c in vga.channels)
     assert all(p.closed is not None for p in pages)
+    # the main page too: its relay was killed before it could close it
+    assert spice.main.closed == (spice_api.CLOSE_ENDED, 'The console ended'), spice.main.closed
     assert nothing_held()
 
 

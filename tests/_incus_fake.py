@@ -1649,7 +1649,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             raise ValueError(f'Instance "{name}" in project "{project}" has no "{key}" config, either directly or '
                              f'via a profile')
         try:
-            return _limit_value(key, value)
+            return _limit_value(key, value, strict=True)
         except ValueError:
             if skip_unset:
                 return None
@@ -2762,20 +2762,29 @@ def _expiry(text):
     return _rfc3339(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total))
 
 
-def _limit_value(key, value):
+def _limit_value(key, value, strict=False):
     """aggregateLimitConfigValueParsers: the number a limit value stands for; ValueError
-    with Incus' text otherwise."""
+    with Incus' text otherwise. strict (the value of an instance): a size that does not
+    parse is a ValueError (units.ParseByteSizeString), not 0. A project's own limits are
+    checked where they are written."""
     value = str(value)
+    size = _strict_bytes if strict else _bytes
     if key == 'limits.memory':
         if value.endswith('%'):
             raise ValueError("Value can't be a percentage")
-        return _bytes(value)
+        return size(value)
     if key == 'limits.cpu':
         if ',' in value or '-' in value:
             raise ValueError("CPUs can't be pinned if project limits are used")
         return int(value)
     if key == 'limits.processes':
         return int(value)
+    return size(value)
+
+
+def _strict_bytes(value):
+    if not re.match(r'^\s*\d+(?:\.\d+)?\s*([KMGTP]i?B|B)?\s*$', str(value)):
+        raise ValueError(f'Invalid value: {value}')
     return _bytes(value)
 
 

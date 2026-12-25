@@ -16,12 +16,13 @@ The built bundle in headless Chromium against the wizard fake of tests/test_incu
 with the projects answered here; the pure helpers run in node. LW Dec 2026
 """
 import json
+import re
 
 import pytest
 
 from test_ha_ui import VM, _App, browser  # noqa: F401
 from test_incus_cluster_views_ui import INCUS
-from test_incus_create_wizard_ui import (FP_CT, FP_PULLED, IMAGES, LAYOUTS, _S7Server, _all, _block, _clean, _img, _next,
+from test_incus_create_wizard_ui import (FP_CT, FP_PULLED, IMAGES, ISOS, LAYOUTS, _S7Server, _all, _block, _clean, _img, _next,
                                          _node, _open_wizard, _q, _run, _wait, url_adapter)  # noqa: F401
 
 FP_A = 'e5' * 32
@@ -32,17 +33,31 @@ PROJECTS = {'projects': [{'name': 'default', 'images': 'default', 'pull': True},
 
 
 class _ProjServer(_S7Server):
-    """The wizard fake with GET .../incus/projects answered: projects is a body or (status, body)."""
+    """The wizard fake with GET .../incus/projects answered: projects is a body or (status, body). With
+    park_projects the read waits in .parked until let_go() answers it (LW Dec 2026)."""
 
-    def __init__(self, projects=None, **kw):
+    def __init__(self, projects=None, park_projects=False, **kw):
         kw.setdefault('images', IMAGES_3B)
         super().__init__(**kw)
         self.projects = PROJECTS if projects is None else projects
+        self.park_projects = park_projects
+        self.parked = []
 
     def _incus(self, method, sub, body):
         if method == 'GET' and sub == '/incus/projects':
             return self.projects if isinstance(self.projects, tuple) else (200, self.projects)
         return super()._incus(method, sub, body)
+
+    def handle(self, route):
+        path = re.sub(r'^https?://[^/]+', '', route.request.url).split('?')[0]
+        if self.park_projects and path == '/api/clusters/i1/incus/projects':
+            self.parked.append(route)
+            return None
+        return super().handle(route)
+
+    def let_go(self):
+        self.park_projects = False
+        return super().handle(self.parked.pop(0))
 
 
 @pytest.fixture
@@ -238,6 +253,64 @@ def test_runtime_the_proxmox_wizard_asks_no_project_of_incus(open_app):
     page.wait_for_timeout(1500)
     assert page.locator('[data-incus-cw]').count() == 0
     assert not [c for c in app.server.calls if '/incus/projects' in c[1]], app.server.calls
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_sole_project_without_a_pull_read_late_takes_the_catalogue_away(open_app, layout):
+    """The catalogue was opened and an image of it picked while the projects were read; the answer is one
+    project that takes the images of default and no pull. The wizard is back on the local images with no
+    pick, as a pick of that project would be: the catalogue pane and its pick are gone (LW Dec 2026)."""
+    one = {'projects': [{'name': 'tenant-b', 'images': 'default', 'pull': False}], 'default': 'tenant-b'}
+    app = open_app(layout=layout, projects=one, park_projects=True)
+    page = _open_wizard(app, layout)
+    assert _wait(page, lambda: len(app.server.parked) == 1)
+    _q(page, '[data-incus-cw-src="catalog"]').click()
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.wait_for(timeout=8000)
+    _all(page, '[data-incus-cw-cat="debian/13/cloud"]').first.click()
+    app.server.let_go()
+    assert _wait(page, lambda: _q(page, '[data-incus-cw-src="local"]').get_attribute('aria-selected') == 'true')
+    assert _all(page, '[data-incus-cw-src="catalog"]').count() == 0
+    assert _all(page, '[data-incus-cw-q]').count() == 0 and _all(page, '[data-incus-cw-cat]').count() == 0
+    # no pick: the Source step keeps the wizard
+    _next(page)
+    assert _q(page, '[data-incus-cw-body]').get_attribute('data-incus-cw-body') == 'source'
+    assert not app.server.pulled
+
+
+ISOS_3B = ISOS + [{'volid': 'tenant-a:local/tenant.iso', 'iso': 'local/tenant.iso', 'name': 'tenant.iso', 'storage': 'local',
+                   'size': 70 * 1024 * 1024, 'project': 'tenant-a', 'node': 'incus-1', 'content': 'iso', 'format': 'iso'}]
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_an_iso_of_one_project_is_not_taken_into_another(open_app, layout):
+    """An ISO volume is a project's: the create looks its pool/name up in the project of the guest. The wizard
+    lists those the picked project takes (its own, else those of default) and lets go of a pick of another."""
+    app = open_app(layout=layout, isos=ISOS_3B)
+    page = _open_wizard(app, layout, 'VM')
+    pick = _q(page, '[data-incus-cw-project]')
+    pick.wait_for(timeout=8000)
+    assert pick.input_value() == 'default'
+    _q(page, '[data-incus-cw-src="iso"]').click()
+    iso = _q(page, '[data-incus-cw-iso]')
+    iso.wait_for(timeout=8000)
+
+    def offered():
+        return [v for v in iso.evaluate('e => [...e.options].map(o => o.value)') if v]
+    assert _wait(page, lambda: offered() == ['local/alpine-virt.iso']), offered()
+    iso.select_option('local/alpine-virt.iso')
+    # tenant-a has volumes of its own: the ISO of default is none of them
+    pick.select_option('tenant-a')
+    assert _wait(page, lambda: offered() == ['local/tenant.iso']), offered()
+    assert iso.input_value() == ''
+    # and the pick went with it: the Source step wants an ISO again
+    _next(page)
+    assert _q(page, '[data-incus-cw-body]').get_attribute('data-incus-cw-body') == 'source'
+    assert _all(page, '[data-incus-cw-error="image"]').count() == 1
+    iso.select_option('local/tenant.iso')
+    # tenant-b has none of its own and takes those of default
+    pick.select_option('tenant-b')
+    assert _wait(page, lambda: offered() == ['local/alpine-virt.iso']), offered()
+    assert iso.input_value() == ''
 
 
 # -- the pure helpers -----------------------------------------------------------------------------

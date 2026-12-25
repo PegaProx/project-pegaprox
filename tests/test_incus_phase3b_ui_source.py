@@ -43,7 +43,7 @@ PARTS = {
 # the lines B5 added to components that were there, by a marker each holds
 LINES = {
     'tables.js': ('data-incus-project-filter=""', "{ key: 'project', incus: true, label: t('incusProject') },",
-                  '<td className="px-4 py-3" data-col="project">', "<option value=\"all\">{t('incusAllProjects')}</option>"),
+                  '<td className="px-4 py-3" data-col="project">', "<option value=\"\">{t('incusAllProjects')}</option>"),
     'cloud.js': ('data-incus-project-filter=""', '{incus && <td data-col="project">'),
     'settings_modal.js': ("t('incusProjGrantNote')", 'data-incus-proj-unread=""', 'data-incus-proj-create-hint=""',
                           "t('incusProjSelect')", "t('incusProjNone')", "incusT(t, 'incusProjPermsFor'",

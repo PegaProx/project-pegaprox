@@ -394,3 +394,113 @@ def test_no_dash_and_no_secret_in_the_page_code(name):
     block = src if name == 'spice_console.js' else src[src.index('function IncusConsoleModal('):src.index('function useIncusMemberRead(')]
     assert chr(0x2014) not in block and chr(0x2013) not in block
     assert 'secret' not in block.lower().replace('no secret', '').replace('never a secret', '')
+
+
+# -- LW Dec 2026 - one screen per mounted console, a start that another console overtook, the client torn down ----
+
+LAYOUTS = ['modern', 'corporate-redesigned', 'cloud']
+VM2 = _guest(105, 'vm2', 'qemu', 'incus-1', 'running')
+
+
+def _app(open_app, layout, **kw):
+    if layout == 'cloud':
+        from test_incus_cluster_views_ui import INCUS, VM
+        kw.setdefault('clusters', [INCUS])
+        kw.setdefault('resources', [VM])
+    kw.setdefault('guests', GUESTS + [VM2])
+    app = open_app(layout=layout, **kw)
+    socks = Sockets(app)
+    page = app.page
+    if layout == 'modern':
+        _list(app)
+    elif layout == 'corporate-redesigned':
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('.corp-tree-child', has_text='vm1').first.wait_for(timeout=8000)
+    else:
+        page.locator('.cloud-shell').first.wait_for(timeout=10000)
+        page.locator('.cloud-nav-item', has_text='Virtual Machines').first.click()
+        page.get_by_text('vm1', exact=True).first.wait_for(timeout=8000)
+    return app, socks, page
+
+
+def _open_vga(page, layout, guest, vmid):
+    """The graphical console of the guest as each layout opens it: the SPICE button of the row in Modern, the
+    console of the tree and its Graphical mode in Corporate Redesigned, the SPICE entry of the row in Cloud."""
+    if layout == 'modern':
+        _row(page, guest).locator(f'button[title="{say3a("spiceConsole")}"]').first.click()
+    elif layout == 'corporate-redesigned':
+        page.locator('.corp-tree-child', has_text=guest).first.click(button='right')
+        menu = page.locator('.corp-context-menu').first
+        menu.wait_for(timeout=3000)
+        menu.locator('.corp-ctx-item', has_text='Console').first.click()
+        win = page.locator(f'[data-incus-console="{vmid}"]')
+        win.wait_for(timeout=8000)
+        win.locator('[data-incus-mode="vga"]').click()
+    else:
+        page.locator('tr', has=page.get_by_text(guest, exact=True)).first.locator('button[title="Actions"]').first.click()
+        menu = page.locator('.cloud-menu').first
+        menu.wait_for(timeout=3000)
+        menu.locator('.cloud-menu-item', has_text=say3a('spiceConsole')).first.click()
+    return _screen(page, vmid)
+
+
+def _aside(page, vmid):
+    # the window steps aside as another tab of the console bar would: it stays mounted
+    page.locator(f'[data-incus-console="{vmid}"]').evaluate('e => { e.style.display = "none"; }')
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_the_screen_is_the_one_of_this_console_where_another_has_its_vmid(open_app, layout):
+    """A console of VM 102 of another cluster that stepped aside stays mounted with its screen: spice-html5
+    finds the screen by document.getElementById, and it must find the one of this console."""
+    app, _socks, page = _app(open_app, layout)
+    page.evaluate("""() => {
+        const d = document.createElement('div');
+        d.setAttribute('data-decoy-screen', '');
+        d.innerHTML = '<div id="incus-spice-102"></div>';
+        document.body.prepend(d);
+    }""")
+    scr = _open_vga(page, layout, 'vm1', 102)
+    assert _wait(page, lambda: _state(page) == 'connected'), spice(app)
+    made = spice(app)['made']
+    assert len(made) == 1 and made[0]['has_screen'] and not made[0]['decoy'], made
+    sid = scr.locator('[data-incus-spice-screen]').get_attribute('id')
+    assert page.evaluate('(id) => document.querySelectorAll(`[id="${id}"]`).length', sid) == 1
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_console_still_starting_when_another_opened_opens_nothing(open_app, layout):
+    """The session of vm1 is still being asked for when vm2's console opens: vm1 is ended then, and the
+    answer that comes after it opens no client (two clients would draw into each other's surfaces)."""
+    app, _socks, page = _app(open_app, layout)
+    app.server.park('POST', r'/incus/vms/102/spice-session$')
+    _open_vga(page, layout, 'vm1', 102)
+    assert _wait(page, lambda: len(app.server.parked) == 1)
+    assert _state(page, 102) == 'loading'
+    _aside(page, 102)
+    _open_vga(page, layout, 'vm2', 105)
+    assert _wait(page, lambda: _state(page, 105) == 'connected'), spice(app)
+    assert _state(page, 102) == 'ended'
+    # the answer of vm1 comes now; once the page has read it, a setTimeout lets every step after it run
+    with page.expect_request_finished(lambda r: r.url.endswith('/incus/vms/102/spice-session')):
+        app.server.let_go()
+    page.evaluate('() => new Promise(r => setTimeout(() => setTimeout(r, 0), 0))')
+    made = spice(app)['made']
+    assert [m['path'] for m in made] == [f'/api/clusters/{CID}/incus/spice/{SID}/ws'], made
+    assert _state(page, 102) == 'ended' and _state(page, 105) == 'connected'
+    assert spice(app)['opened'] == 1
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_session_the_server_closes_tears_the_client_down(open_app, layout):
+    """The relay closes the main channel: the client is stopped as well (spice-html5 does not stop itself, its
+    surfaces and the mouseup listener of the document would stay)."""
+    app, socks, page = _app(open_app, layout)
+    _open_vga(page, layout, 'vm1', 102)
+    assert _wait(page, lambda: _state(page) == 'connected')
+    assert spice(app)['stopped'] == 0
+    socks.sockets[0]['ws'].close(code=4408, reason='The console was idle for 1800 s')
+    assert _wait(page, lambda: _state(page) == 'ended')
+    assert _wait(page, lambda: spice(app)['stopped'] == 1), spice(app)

@@ -13,10 +13,12 @@ Proxmox VE cluster of the same page keeps its columns, its filters and its pool 
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui3b.py. LW Dec 2026
 """
+import pytest
+
 from _incus_ui3a import say3a
 from _incus_ui3b import open_app, seen, writes  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
-from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait
+from test_incus_cluster_views_ui import GUESTS, _guest, _modern_cluster, _refused, _wait
 
 
 def _list(app, cluster='Lab', layout='modern'):
@@ -56,11 +58,12 @@ def _check_list(page, table):
     assert sorted(_rows(table)) == [('100', 'default'), ('101', 'tenant-a'), ('102', 'default'), ('103', 'default'),
                                     ('104', 'default')], _rows(table)
     pick = page.locator('[data-incus-project-filter]').first
-    assert pick.evaluate('e => [...e.options].map(o => o.value)') == ['all', 'default', 'tenant-a']
+    # LW Dec 2026 - '' is all projects: 'all' is a name a project may have
+    assert pick.evaluate('e => [...e.options].map(o => o.value)') == ['', 'default', 'tenant-a']
     pick.select_option('tenant-a')
     # the web1 of tenant-a, not the one of default
     assert _wait(page, lambda: _rows(table) == [('101', 'tenant-a')]), _rows(table)
-    pick.select_option('all')
+    pick.select_option(index=0)
     assert _wait(page, lambda: len(_rows(table)) == 5)
     # sorted by project
     table.locator('th[data-col="project"]').click()
@@ -127,6 +130,68 @@ def test_runtime_a_proxmox_list_has_no_project_column_or_filter(open_app):
     cl.page.get_by_text('web01', exact=True).first.wait_for(timeout=8000)
     assert cl.page.locator('td[data-col="project"]').count() == 0
     assert cl.page.locator('[data-incus-project-filter]').count() == 0
+
+
+# LW Dec 2026 - a project named all, and a filter whose last guest went away
+ALL_PROJECT = _guest(106, 'web9', 'lxc', 'incus-1', 'running', project='all')
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cr'])
+def test_runtime_a_project_named_all_is_a_project_of_its_own(open_app, layout):
+    app = open_app(layout='modern' if layout == 'modern' else 'corporate-redesigned', guests=GUESTS + [ALL_PROJECT])
+    page, table = _list(app, layout=layout)
+    pick = page.locator('[data-incus-project-filter]').first
+    pick.select_option('all')
+    assert _wait(page, lambda: _rows(table) == [('106', 'all')]), _rows(table)
+    assert pick.evaluate('e => [...e.options].map(o => o.value)') == ['', 'all', 'default', 'tenant-a']
+    pick.select_option(index=0)
+    assert _wait(page, lambda: len(_rows(table)) == 6), _rows(table)
+
+
+def test_runtime_cloud_a_project_named_all_is_a_project_of_its_own(open_app):
+    from test_incus_cluster_views_ui import INCUS, VM
+    app = open_app(layout='cloud', clusters=[INCUS], resources=[VM], guests=GUESTS + [ALL_PROJECT])
+    page = app.page
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    page.locator('.cloud-nav-item', has_text='Containers').first.click()
+    page.get_by_text('web9', exact=True).first.wait_for(timeout=8000)
+    table = page.locator('.cloud-table').first
+
+    def shown():
+        return sorted(x.strip() for x in table.locator('td[data-col="project"]').all_inner_texts())
+    page.locator('[data-incus-project-filter]').first.select_option('all')
+    assert _wait(page, lambda: shown() == ['all']), shown()
+    chip = page.locator('.cloud-filterchip', has_text='all')
+    assert chip.count() == 1
+    chip.locator('button').click()
+    assert _wait(page, lambda: shown() == ['all', 'default', 'default', 'default', 'tenant-a']), shown()
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cr'])
+def test_runtime_a_project_filter_whose_last_guest_went_stays_resettable(open_app, layout):
+    """tenant-a is picked and its last guest goes: one project is left, and the filter still shows
+    tenant-a, so it can be set back to all projects."""
+    app = open_app(layout='modern' if layout == 'modern' else 'corporate-redesigned')
+    page, table = _list(app, layout=layout)
+    page.locator('[data-incus-project-filter]').first.select_option('tenant-a')
+    assert _wait(page, lambda: _rows(table) == [('101', 'tenant-a')]), _rows(table)
+    app.server.guests = [g for g in app.server.guests if g['vmid'] != 101]
+    # the list read again: the r shortcut of the dashboard, with nothing focused
+    def reads():
+        return len([c for c in app.server.calls if c == ('GET', '/api/clusters/i1/resources')])
+    before = reads()
+    page.evaluate('() => document.activeElement && document.activeElement.blur()')
+    page.keyboard.press('r')
+    assert _wait(page, lambda: reads() > before)
+    assert _wait(page, lambda: table.locator('tbody td[data-col="project"]').count() == 0)
+    assert say3a('noResults') in table.locator('tbody').first.inner_text()
+    pick = page.locator('[data-incus-project-filter]')
+    assert pick.count() == 1, 'the filter of a project that went away cannot be set back'
+    assert pick.first.input_value() == 'tenant-a'
+    pick.first.select_option(index=0)
+    assert _wait(page, lambda: len(_rows(table)) == 4), _rows(table)
+    # with one project left there is nothing to pick: the filter goes
+    assert _wait(page, lambda: page.locator('[data-incus-project-filter]').count() == 0)
 
 
 # -- the grants on a project -----------------------------------------------------------------------

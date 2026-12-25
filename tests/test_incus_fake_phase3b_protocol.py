@@ -334,6 +334,22 @@ def test_an_aggregate_limit_refuses_a_create_an_update_and_a_volume(lab):
     assert c.get('/1.0/projects/tenant-x/state')['resources']['disk']['Usage'] == 3 * GIB
 
 
+def test_a_size_of_an_instance_that_does_not_parse_fails_the_aggregate_check(lab):
+    """getInstanceLimits: units.ParseByteSizeString fails on it, and the check says so (its
+    value is no 0); the state of the project skips it."""
+    fake, c = lab
+    fake.add_project('tenant-x')
+    fake.projects['tenant-x']['config'].update({'features.images': 'false', 'limits.memory': '1GiB'})
+    assert _done(c, c.post(api_path('instances'), dict(CT, config={'limits.memory': '256MiB'}),
+                           project='tenant-x'))['status'] == 'Success'
+    fake.instance('n1', 'tenant-x')['config']['limits.memory'] = 'bogus'
+    assert _err(lambda: c.post(api_path('instances'), dict(CT, name='n2', config={'limits.memory': '256MiB'}),
+                               project='tenant-x')) == (
+        500, 'Failed checking if instance creation allowed: Failed getting usage of project entities: Failed parsing '
+             '"limits.memory" for instance "n1" in project "tenant-x"')
+    assert c.get('/1.0/projects/tenant-x/state')['resources']['memory']['Usage'] == 0
+
+
 def test_a_backup_import_is_held_to_the_limits_too(lab):
     """instances_post.go createFromBackup asks AllowInstanceCreation before the operation."""
     from _incus_fake_ops import backup_tarball
@@ -344,6 +360,23 @@ def test_a_backup_import_is_held_to_the_limits_too(lab):
         c.upload(api_path('instances'), io.BytesIO(blob), length=len(blob), project='tenant-a',
                  headers={'Content-Type': 'application/octet-stream', 'X-Incus-name': 'imp1'})
     assert (e.value.status, e.value.message) == (500, 'Reached maximum number of instances in project "tenant-a"')
+
+
+def test_a_backup_import_counts_a_device_only_the_header_names(lab):
+    """The limit check before the operation takes the devices the restore installs: a root
+    device the backup lacks and X-Incus-devices names whole (its size too) counts with that
+    size, and the import goes through."""
+    from _incus_fake_ops import backup_tarball
+    fake, c = lab
+    fake.add_project('tenant-x')
+    fake.projects['tenant-x']['config'].update({'features.images': 'false', 'limits.disk': '2GiB'})
+    blob = backup_tarball('imp2', devices={})
+    root = 'root,type=disk root,path=/ root,pool=local root,size=1GiB'
+    resp = c.upload(api_path('instances'), io.BytesIO(blob), length=len(blob), project='tenant-x',
+                    headers={'Content-Type': 'application/octet-stream', 'X-Incus-name': 'imp2',
+                             'X-Incus-devices': root})
+    assert _done(c, resp)['status'] == 'Success'
+    assert fake.instance('imp2', 'tenant-x')['devices']['root']['size'] == '1GiB'
 
 
 # ---------------------------------------------------------------------------

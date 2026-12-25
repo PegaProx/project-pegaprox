@@ -267,6 +267,34 @@ def test_a_tenant_with_a_grant_on_tenant_a_sees_its_web1_and_no_other(app_lab, s
     assert put.path == '/1.0/instances/web1/state' and put.query.get('project') == 'tenant-a'
 
 
+def test_a_guest_that_changes_its_project_is_not_acted_on_under_its_old_grant(app_lab, seed, monkeypatch):
+    """The instance pass moves web1's vmid to tenant-b at once; the rows and the pool cache
+    follow at the end of the pass. A stop of a tenant of tenant-a in between was checked
+    against tenant-a and went to tenant-b: until both say the same project, a 409 and nothing
+    sent. After the pass the grant on tenant-a no longer reaches it."""
+    api, m, lab = app_lab
+    tina = tenant(api, seed, 'tina', {'tenant-a': ['pool.view', 'vm.start', 'vm.stop']})
+    a_web1 = vmid(m, 'web1', 'tenant-a')
+    assert rbac.get_vm_pool_cached(CID, a_web1, 'lxc') == 'tenant-a'
+    lab.move_instance('web1', 'tenant-b', project='tenant-a')
+    real = m._refresh_metrics
+    seen = []
+
+    def metrics(client):
+        # after the instance list, before the rows are made of it
+        lab.clear_calls()
+        r = tina.post(f'/api/clusters/{CID}/vms/incus-2/lxc/{a_web1}/stop', json={})
+        seen.append((r.status_code, [(c.method, c.query.get('project')) for c in lab.calls if c.method != 'GET']))
+        return real(client)
+    monkeypatch.setattr(m, '_refresh_metrics', metrics)
+    assert m.refresh_cache(force=True)
+    assert m.resolve_guest(a_web1)[0]['project'] == 'tenant-b'
+    assert seen == [(409, [])], seen
+    lab.clear_calls()
+    r = tina.post(f'/api/clusters/{CID}/vms/incus-2/lxc/{a_web1}/stop', json={})
+    assert r.status_code == 403 and [c for c in lab.calls if c.method != 'GET'] == [], r.get_json()
+
+
 def test_the_pool_routes_answer_for_the_projects(app_lab, seed):
     from test_ha_api import _admin
     api, m, _lab = app_lab

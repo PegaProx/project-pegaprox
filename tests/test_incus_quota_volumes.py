@@ -100,6 +100,28 @@ def test_a_list_that_does_not_answer_is_no_whole_read(mgr, lab):
     assert isinstance(got, rbac._PartialAllocations) and got[vmid(mgr, 'db1')] == pytest.approx(13.0)
 
 
+@pytest.mark.parametrize('restricted', [False, True])
+def test_a_volume_list_answered_with_no_list_is_no_whole_read(db, lab, monkeypatch, restricted):
+    """A sync answer whose metadata is {} is no pool without volumes: counted as one, the
+    custom volume of db1 dropped out of its quota until the cache aged."""
+    lab.add_instance('db1', project='tenant-a' if restricted else 'default', location='incus-1',
+                     devices=dict(ROOT, data={'type': 'disk', 'pool': 'local', 'source': 'vol1', 'path': '/data'}))
+    lab.add_volume('local', 'vol1', location='incus-1', config={'size': '5GiB'},
+                   **({'project': 'tenant-a'} if restricted else {}))
+    m = connect(db, lab, **({'restricted': True, 'projects': ('tenant-a',)} if restricted else {}))
+    try:
+        real = m._client.get
+
+        def no_list(path, *a, **kw):
+            if path.endswith('/volumes'):
+                return {}
+            return real(path, *a, **kw)
+        monkeypatch.setattr(m._client, 'get', no_list)
+        assert m.disk_allocations() is None
+    finally:
+        m.stop()
+
+
 def test_nothing_is_counted_from_a_guest_list_not_read(mgr, lab):
     mgr._step_ok.pop('instances')
     lab.clear_calls()

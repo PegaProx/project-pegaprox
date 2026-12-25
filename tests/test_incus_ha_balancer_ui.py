@@ -19,6 +19,8 @@ The built bundle in headless Chromium against the fake of tests/_incus_ui3b.py. 
 """
 import copy
 
+import pytest
+
 from _incus_ui3a import say3a
 from _incus_ui3b import HA_STATUS, open_app, seen, writes  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
@@ -313,3 +315,150 @@ def test_runtime_guests_that_were_not_counted_and_the_warnings_of_incus_are_said
     assert card.locator('[data-incus-heal-bad]').count() == 1
     card.locator('[data-incus-heal-input]').fill('604800')
     assert card.locator('[data-incus-heal-bad]').count() == 0 and not card.locator('[data-incus-heal-save]').is_disabled()
+
+
+# -- LW Dec 2026 - what a confined caller is not told, the wait Incus keeps, and saves that overlap ----------------
+
+LAYOUTS = ['modern', 'corporate-redesigned', 'cloud']
+
+
+def _heal_in(app, layout):
+    page = app.page
+    if layout == 'modern':
+        return _heal(_settings(app))
+    if layout == 'corporate-redesigned':
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('[data-cr-tab="settings"]').first.click()
+        return _heal(page)
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    page.locator('.cloud-nav-item', has_text=say3a('cloudNavHa')).first.click()
+    return _heal(page)
+
+
+def _open(open_app, layout, **kw):
+    if layout == 'cloud':
+        from test_incus_cluster_views_ui import INCUS, VM
+        kw.setdefault('clusters', [INCUS])
+        kw.setdefault('resources', [VM])
+    return open_app(layout=layout, **kw)
+
+
+def _dc_line(app):
+    page = app.page
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    line = page.locator('[data-cr-dc-line="healing"]')
+    line.wait_for(timeout=8000)
+    assert _wait(page, lambda: 'Not read' not in line.inner_text())
+    return line
+
+
+# the healing status of a caller confined to some guests (api/clusters.py ha_status_answer): whether it is on,
+# their members and guests; no threshold, no pools of the cluster
+CONFINED_HA = {'enabled': True, 'nodes': {'incus-2': {'status': 'online'}}, 'recovery_in_progress': [],
+               'protected_vms': [{'vmid': 102, 'name': 'vm1', 'node': 'incus-2', 'type': 'qemu'}]}
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_remote_pools_a_confined_caller_is_not_told_of_are_no_missing_pool(open_app, layout):
+    app = _open(open_app, layout, ha=copy.deepcopy(CONFINED_HA))
+    card = _heal_in(app, layout)
+    assert card.get_attribute('data-incus-heal-state') == 'ok'
+    assert card.locator('[data-incus-heal-on]').get_attribute('data-incus-heal-on') == '1'
+    assert card.locator('[data-incus-heal-noremote]').count() == 0, card.inner_text()
+    assert _fact(card, 'remote') == '-'
+    if layout == 'corporate-redesigned':
+        line = _dc_line(app)
+        assert say3a('incusHealNoRemote') not in line.inner_text(), line.inner_text()
+        assert line.locator('.cr-dot-warning').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_corporate_redesigned_an_empty_pool_list_still_warns_on_the_datacenter_line(open_app):
+    """Counterproof: remote_pools [] of a status that names them is no remote pool, said as before."""
+    ha = dict(copy.deepcopy(HA_STATUS), remote_pools=[])
+    app = open_app(layout='corporate-redesigned', ha=ha)
+    app.page.locator('.corp-tree-item', has_text='Lab').first.click()
+    line = _dc_line(app)
+    assert say3a('incusHealNoRemote') in line.inner_text() and line.locator('.cr-dot-warning').count() == 1
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_the_healing_says_the_wait_incus_keeps(open_app, layout):
+    """healing_threshold 5 below cluster.offline_threshold 20: Incus heals after 20 s (effective_threshold)."""
+    ha = dict(copy.deepcopy(HA_STATUS), healing_threshold=5, offline_threshold=20, effective_threshold=20)
+    app = _open(open_app, layout, ha=ha)
+    card = _heal_in(app, layout)
+    said = card.locator('[data-incus-heal-on]').inner_text().strip()
+    assert said == say3a('incusHealOn').replace('{s}', '20'), said
+    # what is set stays in the box
+    assert card.locator('[data-incus-heal-input]').input_value() == '5'
+    if layout == 'corporate-redesigned':
+        line = _dc_line(app)
+        assert say3a('incusHealOn').replace('{s}', '20') in line.inner_text(), line.inner_text()
+        assert say3a('incusHealOn').replace('{s}', '5') not in line.inner_text()
+
+
+def _bal_in(app, layout):
+    page = app.page
+    if layout == 'modern':
+        return _bal(_settings(app))
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="settings"]').first.click()
+    return _bal(page)
+
+
+def _on(card, key):
+    return card.locator(f'[data-incus-bal-toggle="{key}"]').get_attribute('data-on')
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_an_older_save_that_fails_leaves_a_newer_edit_as_it_is(open_app, layout):
+    """Two saves of dry_run overlap: the first is answered only after two newer ones were kept, and with an
+    error. The switch stays where the newer edit and the server have it."""
+    app = open_app(layout=layout)
+    page = app.page
+    card = _bal_in(app, layout)
+    assert _on(card, 'dry_run') == '0'
+    app.server.park('PATCH', r'/config$')
+    _flip(card, 'dry_run')
+    assert _wait(page, lambda: len(app.server.parked) == 1)
+    app.server.parks.clear()
+    _flip(card, 'dry_run')
+    assert _wait(page, lambda: len(writes(app, 'PATCH', '/config')) == 1)
+    _flip(card, 'dry_run')
+    assert _wait(page, lambda: len(writes(app, 'PATCH', '/config')) == 2)
+    assert [b for _p, _q, b in writes(app, 'PATCH', '/config')] == [{'dry_run': False}, {'dry_run': True}]
+    assert _on(card, 'dry_run') == '1'
+    app.server.let_go((500, {'error': 'database is locked'}))
+    assert _wait(page, lambda: 'database is locked' in page.locator('body').inner_text())
+    assert _on(card, 'dry_run') == '1', 'an older failed save put back what the newer edit replaced'
+    assert card.locator('[data-incus-bal-dry]').count() == 1
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_balance_now_starts_after_the_settings_are_kept_and_not_after_one_failed(open_app, layout):
+    app = open_app(layout=layout)
+    page = app.page
+    card = _bal_in(app, layout)
+    # dry run switched on and Balance now pressed before the pause of the save ran out
+    app.server.park('PATCH', r'/config$')
+    _flip(card, 'dry_run')
+    card.locator('[data-incus-bal-now]').click()
+    assert _wait(page, lambda: len(app.server.parked) == 1)
+    assert not writes(app, 'POST', '/balance-now'), 'the check started before dry run was saved'
+    app.server.let_go()
+    assert _wait(page, lambda: writes(app, 'POST', '/balance-now'))
+    assert [b for _p, _q, b in writes(app, 'PATCH', '/config')] == [{'dry_run': True}]
+    assert _wait(page, lambda: card.locator('[data-incus-bal-now-said="ok"]').count() == 1)
+    # a save that is out when Balance now is pressed, and fails: no check
+    app.server.park('PATCH', r'/config$')
+    _flip(card, 'auto_migrate')
+    assert _wait(page, lambda: len(app.server.parked) == 1)
+    card.locator('[data-incus-bal-now]').click()
+    assert _wait(page, lambda: card.locator('[data-incus-bal-now]').is_disabled())
+    app.server.let_go((500, {'error': 'database is locked'}))
+    said = card.locator('[data-incus-bal-now-said="error"]')
+    said.wait_for(timeout=5000)
+    assert say3a('incusBalNowUnsaved') in said.inner_text()
+    assert len(writes(app, 'POST', '/balance-now')) == 1
+    assert _on(card, 'auto_migrate') == '0'

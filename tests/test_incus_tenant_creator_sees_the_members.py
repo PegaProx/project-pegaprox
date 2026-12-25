@@ -58,3 +58,64 @@ def test_without_a_create_grant_or_without_vm_create_only_the_members_of_its_gue
     assert _members(ann) == ['incus-2']
     assert _reads(ann, 'incus-2')['networks'] == 200
     assert set(_reads(ann, 'incus-1').values()) == {403}
+
+
+FIGURES = {'cpu_percent', 'mem_percent', 'mem_total', 'cpus', 'arch'}
+
+
+def _rows(client):
+    r = client.get(f'/api/clusters/{CID}/nodes-status')
+    assert r.status_code == 200, r.get_json()
+    return {n['node']: n for n in r.get_json()}
+
+
+def test_a_member_seen_for_a_create_only_gives_its_name_and_state_and_no_figures(app_lab, seed):
+    api, _m, _lab = app_lab
+    tina = tenant(api, seed, 'tina', {'tenant-b': ['pool.view', 'vm.create']})
+    rows = _rows(tina)
+    assert sorted(rows) == MEMBERS
+    for node, row in rows.items():
+        assert set(row) == {'node', 'status'} and row['status'] == 'online', row
+    # a creator with a guest on incus-2 (web1 of tenant-a): that member with its figures, the others without
+    tom = tenant(api, seed, 'tom', {'tenant-a': ['pool.view', 'vm.create']})
+    rows = _rows(tom)
+    assert sorted(rows) == MEMBERS
+    assert FIGURES <= set(rows['incus-2']), rows['incus-2']
+    assert set(rows['incus-1']) == set(rows['incus-3']) == {'node', 'status'}, rows
+    # one that makes no guest sees the member of its guest with every figure, as before
+    ann = tenant(api, seed, 'ann', {'tenant-a': ['pool.view']})
+    rows = _rows(ann)
+    assert sorted(rows) == ['incus-2'] and FIGURES <= set(rows['incus-2']), rows
+    # an admin reads every member with its figures
+    root = api.as_user(seed.user('root', role='admin'))
+    rows = _rows(root)
+    assert sorted(rows) == MEMBERS and all(FIGURES <= set(r) for r in rows.values()), rows
+
+
+def test_the_isos_and_images_of_a_project_come_with_a_create_grant_there_only(app_lab, seed):
+    """tenant-c keeps its own volumes and images. A grant on it without vm.create or
+    pool.admin names none of them, also on the member of the caller's own guest; with
+    vm.create there they are listed for the create."""
+    api, m, lab = app_lab
+    lab.add_project('tenant-c', config={'features.storage.volumes': 'true', 'features.images': 'true'})
+    lab.add_volume('local', 'c-only.iso', project='tenant-c', content_type='iso', location='incus-2',
+                   config={'size': '10MiB'})
+    lab.add_image('c-only', project='tenant-c', members=MEMBERS)
+    assert m.refresh_cache(force=True)
+
+    def listed(client):
+        isos = client.get(f'/api/clusters/{CID}/nodes/incus-2/isos')
+        images = client.get(f'/api/clusters/{CID}/nodes/incus-2/templates')
+        assert isos.status_code == 200 and images.status_code == 200, (isos.get_json(), images.get_json())
+        return ({r.get('project') for r in isos.get_json() if isinstance(r, dict)},
+                {r.get('project') for r in images.get_json() if isinstance(r, dict)})
+    root = api.as_user(seed.user('root', role='admin'))
+    assert all('tenant-c' in got for got in listed(root)), listed(root)
+    viewer = tenant(api, seed, 'vic', {'tenant-a': ['pool.view', 'vm.start'], 'tenant-c': ['pool.view', 'vm.start']})
+    assert not any('tenant-c' in got for got in listed(viewer)), listed(viewer)
+    maker = tenant(api, seed, 'mia', {'tenant-a': ['pool.view'], 'tenant-c': ['pool.view', 'vm.create']})
+    assert all('tenant-c' in got for got in listed(maker)), listed(maker)
+    # vm.create in the grant, none in the account: it makes no guest, so no ISO of tenant-c either
+    nia = tenant(api, seed, 'nia', {'tenant-a': ['pool.view'], 'tenant-c': ['pool.view', 'vm.create']},
+                 permissions=[])
+    assert not any('tenant-c' in got for got in listed(nia)), listed(nia)

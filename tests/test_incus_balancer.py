@@ -151,6 +151,71 @@ def test_a_lease_refused_at_the_exit_stops_the_check(env, monkeypatch):
     assert _history() == []
 
 
+# -- between the check and the move: what changed meanwhile decides --------------------------------
+
+def _after_eligible(mgr, monkeypatch, then):
+    """Run then(vmid) right after the check found a VM eligible, before the move goes out."""
+    real = mgr._bal_eligible
+
+    def hooked(row, *a):
+        got = real(row, *a)
+        if got[0] is None:
+            then(row['vmid'])
+        return got
+    monkeypatch.setattr(mgr, '_bal_eligible', hooked)
+
+
+def test_dry_run_switched_on_while_the_check_reads_moves_nothing(env, monkeypatch):
+    """The check began with dry_run off; an admin turns it on while the candidates are read.
+    The move boundary reads the setting again: a proposal, nothing sent."""
+    fake, mgr, _clock, ids = env
+    _after_eligible(mgr, monkeypatch, lambda vmid: setattr(mgr.config, 'dry_run', True))
+    got = mgr.run_balance_check()
+    assert got['reason'] == 'dry_run' and got['proposal']['vmid'] == ids['vm1'], got
+    assert _moves(fake) == []
+    assert [r['status'] for r in _history()] == ['dry_run']
+
+
+def test_a_vm_that_stops_after_its_check_is_not_moved_cold(env, monkeypatch):
+    """migrate_vm_manual moves a stopped guest cold; the balancer's call takes a live move
+    or nothing, on the fresh read of the guest the executor makes."""
+    from _incus_fake import _set_status
+    fake, mgr, _clock, ids = env
+    _after_eligible(mgr, monkeypatch, lambda vmid: _set_status(fake.instance('vm1'), 'Stopped', 0))
+    got = mgr.run_balance_check()
+    assert got['reason'] == 'failed' and 'does not move live' in got['text'], got
+    assert _moves(fake) == []
+    assert fake.instance('vm1')['location'] == 'incus-2'
+    [row] = _history()
+    assert row['status'] == 'failed' and row['vmid'] == ids['vm1'], row
+
+
+def test_a_vm_that_left_its_member_after_its_check_is_not_moved(env, monkeypatch):
+    """The loads were worked out for a move off incus-2; a VM that is on incus-1 by the time
+    the executor reads it is not that move."""
+    fake, mgr, _clock, ids = env
+    _after_eligible(mgr, monkeypatch, lambda vmid: fake.instance('vm1').update(location='incus-1'))
+    got = mgr.run_balance_check()
+    assert got['reason'] == 'failed' and 'is on incus-1 now' in got['text'], got
+    assert _moves(fake) == []
+
+
+def test_a_candidate_that_left_the_busy_member_is_passed_over(env, monkeypatch):
+    """The cached row says incus-2, the fresh read says incus-1: skipped, the next VM is looked at."""
+    fake, mgr, _clock, ids = env
+    real = mgr._fetch_guest
+
+    def moved_away(vmid, *a, **kw):
+        if vmid == ids['vm1']:
+            fake.instance('vm1')['location'] = 'incus-1'
+        return real(vmid, *a, **kw)
+    monkeypatch.setattr(mgr, '_fetch_guest', moved_away)
+    mgr.config.dry_run = True
+    got = mgr.run_balance_check()
+    assert {'vmid': ids['vm1'], 'why': 'not on incus-2 now'} in got['skipped'], got
+    assert (got['proposal'] or {}).get('vmid') != ids['vm1'], got
+
+
 @pytest.mark.parametrize('key,value', [('cluster.rebalance.interval', '5'), ('cluster.rebalance.threshold', '30')])
 def test_nothing_moves_while_incus_balances_itself(env, key, value):
     fake, mgr, _clock, _ids = env

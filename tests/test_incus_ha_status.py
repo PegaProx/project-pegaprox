@@ -291,6 +291,75 @@ def test_a_lost_answer_is_read_back_and_never_sent_again(mgr, fake, monkeypatch,
         assert fake.server_value('cluster.healing_threshold') == '0'
 
 
+def test_a_lost_answer_says_the_offline_threshold_of_the_read_back(mgr, fake, monkeypatch):
+    """The PATCH landed and its answer was lost; meanwhile another admin raised the offline
+    threshold. The answer says the delay of the config it read back, not of the read before."""
+    _ceph(fake, mgr, 'db1')
+    client = mgr._client
+    real = client.patch
+
+    def lost(*a, **kw):
+        real(*a, **kw)
+        fake.server_config['cluster.offline_threshold'] = '120'
+        raise IncusError('Incus at the member did not answer in time (PATCH /1.0)', code='INCUS_TIMEOUT')
+    monkeypatch.setattr(client, 'patch', lost)
+    got = mgr.set_healing({'healing_threshold': 30}, caller=ADMIN)
+    assert got['success'] and got['effective_threshold'] == 120, got
+    assert any('offline_threshold (120 s)' in w for w in got['warnings']), got
+
+
+def test_a_status_read_a_threshold_write_overtook_is_not_kept(mgr, fake, monkeypatch):
+    """A status read sends GET /1.0, and before its answer is in, a write sets the threshold
+    and drops the cache. The read's own answer is of before; the next status read within
+    SERVER_TTL says the new threshold."""
+    _ceph(fake, mgr, 'db1')
+    mgr._ha_forget()
+    client = mgr._client
+    real = client.get_etag
+    held = {'once': True}
+
+    def overtaken(path, *a, **kw):
+        got = real(path, *a, **kw)
+        if held['once'] and path == '/1.0':
+            held['once'] = False
+            # the write runs while this answer is on its way
+            assert mgr.set_healing({'healing_threshold': 600}, caller=ADMIN)['success']
+        return got
+    monkeypatch.setattr(client, 'get_etag', overtaken)
+    first = mgr.get_ha_status()
+    assert first['healing_threshold'] == 0 and not held['once'], first
+    assert fake.server_value('cluster.healing_threshold') == '600'
+    assert mgr.get_ha_status()['healing_threshold'] == 600
+
+
+def test_healing_on_asks_the_pools_of_now_not_the_last_read(mgr, fake, monkeypatch):
+    """The last remote pool is gone after the last read of the pools: switching healing on
+    reads them again, and without a remote pool it wants accept_local. When that read fails
+    nothing is sent; switching healing off needs no pool read."""
+    _ceph(fake, mgr, 'db1', 'db2')
+    for name in ('db1', 'db2'):
+        fake.instance(name)['devices']['root']['pool'] = 'default'
+    fake.pools.pop('ceph')
+    assert mgr._ha_remote_pools() == ['ceph'], 'the cache still has it'
+    fake.clear_calls()
+    got = mgr.set_healing({'healing_threshold': 60}, caller=ADMIN)
+    assert (got.get('http_status'), got.get('code')) == (409, 'INCUS_NO_REMOTE_POOL'), got
+    assert _writes(fake) == []
+    # the refresh of the pools fails from now on: the read before that is no proof of a remote pool
+    fake.add_pool('ceph', driver='ceph')
+    assert mgr.refresh_now('storage') and mgr._ha_remote_pools() == ['ceph']
+    fake.pools.pop('ceph')
+
+    def broken(client):
+        raise IncusError('Incus at the member did not answer in time (GET /1.0/storage-pools)', code='INCUS_TIMEOUT')
+    monkeypatch.setattr(mgr, '_refresh_storage', broken)
+    got = mgr.set_healing({'healing_threshold': 60}, caller=ADMIN)
+    assert (got.get('http_status'), got.get('code')) == (503, 'INCUS_UNREAD'), got
+    assert _writes(fake) == [] and fake.server_value('cluster.healing_threshold') == '0'
+    off = mgr.set_healing({'healing_threshold': 0}, caller=ADMIN)
+    assert off['success'] and off['changed'] is False, off
+
+
 @pytest.mark.parametrize('settings,code', [
     ({'healing_threshold': True}, 'INCUS_BAD_REQUEST'), ({'healing_threshold': -1}, 'INCUS_BAD_REQUEST'),
     ({'healing_threshold': iha.HEALING_MAX + 1}, 'INCUS_BAD_REQUEST'), ({'healing_threshold': '60'}, 'INCUS_BAD_REQUEST'),
@@ -368,6 +437,25 @@ def test_a_confined_caller_gets_the_members_and_guests_of_their_own(served, seed
     assert set(body['nodes']) == {'incus-1'}, body
     assert [r['vmid'] for r in body['protected_vms']] == [ids['db1']]
     assert 'healing_threshold' not in body and 'remote_pools' not in body
+
+
+def test_a_confined_caller_is_told_the_protected_guests_were_not_read(served, seed, fake, monkeypatch):
+    """A volume list that failed is unread for a confined caller too, with a reason that names
+    no pool and no project of the cluster."""
+    api, m = served
+    ids = _ceph(fake, m, 'db1')
+    from pegaprox.utils.rbac import invalidate_vm_acls_cache
+    narrow = api.as_user(seed.user('narrow', role='viewer'))
+    seed.vm_acl(CID, ids['db1'], ['narrow'])
+    invalidate_vm_acls_cache()
+    m._ha_forget()
+
+    def broken(*a, **kw):
+        raise IncusError('Storage pool "ceph" of project "tenant-b" is unavailable', status=503)
+    monkeypatch.setattr(m, '_st_volumes', broken)
+    body = narrow.get(f'/api/clusters/{CID}/ha').get_json()
+    assert 'protected_vms' in body and body['protected_vms'] is None, body
+    assert body['protected_error'] and 'ceph' not in body['protected_error'] and 'tenant-b' not in body['protected_error']
 
 
 def test_a_confined_caller_counts_only_its_own_guests_on_a_member(served, seed, fake):

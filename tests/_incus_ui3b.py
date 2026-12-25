@@ -24,6 +24,7 @@ the page shows the key itself, and say3a() gives what the page shows either way.
 LW Dec 2026
 """
 import copy
+import json
 import re
 
 import pytest
@@ -42,7 +43,9 @@ function open(o) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const uri = `${proto}//${location.host}${o.path}`;
     let done = false;
-    rec.made.push({ uri, path: o.path, has_screen: !!document.getElementById(o.screenId) });
+    // the element spice-html5 would draw into: document.getElementById, as display.js finds it
+    const el = document.getElementById(o.screenId);
+    rec.made.push({ uri, path: o.path, has_screen: !!el, decoy: !!(el && el.closest('[data-decoy-screen]')) });
     const ws = new WebSocket(uri, 'binary');
     ws.binaryType = 'arraybuffer';
     ws.addEventListener('open', () => { rec.opened++; if (o.onsuccess) o.onsuccess(); });
@@ -88,7 +91,9 @@ class Phase3bServer(Phase3aServer):
     ha: the healing status (a dict, or (status, body) for a refusal). create_projects: the answer of
     GET .../incus/projects as (status, body) or a body. kept: the balancer fields PATCH .../config
     keeps (updated_fields). answers: {(method, regex): (status, body)} for any route of 3b too.
-    real_spice: the glue and spice-html5 of the checkout instead of the stub."""
+    real_spice: the glue and spice-html5 of the checkout instead of the stub. park(method, regex) keeps
+    the requests to a path that matches unanswered (in .parked) until let_go() answers the first of them,
+    as the fake would or as (status, body) says: a race of the page is played in its order, no sleep."""
 
     def __init__(self, ha=None, create_projects=None, pools=None, limits=None, kept=BALANCE_FIELDS, excluded=(),
                  real_spice=False, **kw):
@@ -102,6 +107,8 @@ class Phase3bServer(Phase3aServer):
         self.excluded = list(excluded)
         self.real_spice = real_spice
         self.static = []
+        self.parks = []
+        self.parked = []
 
     def _incus(self, method, sub, body):
         query = self._q()
@@ -197,7 +204,27 @@ class Phase3bServer(Phase3aServer):
                                                     'path': f'/api/clusters/{CID}/incus/spice/{SID}/ws'}))
         return super()._incus(method, sub, body)
 
+    def park(self, method, rx):
+        self.parks.append((method, rx))
+
+    def let_go(self, answer=None, keep_parking=False):
+        """Answers the first request held: as the fake would, or with answer (status, body)."""
+        if not keep_parking:
+            self.parks = []
+        route = self.parked.pop(0)
+        if answer is not None:
+            return route.fulfill(status=answer[0], body=json.dumps(answer[1]), headers={'Content-Type': 'application/json'})
+        return self._serve(route)
+
     def handle(self, route):
+        req = route.request
+        path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
+        if path.startswith('/api/') and any(m == req.method and re.search(rx, path) for m, rx in self.parks):
+            self.parked.append(route)
+            return None
+        return self._serve(route)
+
+    def _serve(self, route):
         req = route.request
         path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
         if path == SPICE_PATH or path.startswith('/static/js/spice/'):

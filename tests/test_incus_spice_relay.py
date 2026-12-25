@@ -219,6 +219,40 @@ def test_vm_console_on_the_vm_is_asked_for_the_session_and_for_every_channel(env
     assert spice.join()
 
 
+def test_a_grant_on_the_project_of_the_vm_opens_the_console_for_a_tenant_with_no_cluster(env, fake, seed):
+    """A tenant with no cluster of its own reaches an Incus cluster through a grant on a
+    project there (check_cluster_access, #555). With vm.console in that grant the session
+    and every channel are let through, as each other route lets it in; without it, no."""
+    api, mgr, ids, client = env
+    seed.tenant('t-none', clusters=[])
+    tina = api.as_user(seed.user('tina', role='user', tenant_id='t-none'))
+    seed.pool(CID, 'default', 'tina', ['pool.view', 'vm.console'])
+    rbac.invalidate_pool_cache(CID)
+    spice = Spice(api, new_session(tina, ids['vm1'])['session'])
+    spice.link_main()
+    pages = spice.link_listed()
+    assert len(pages) == LISTED and all(p.closed is None for p in pages)
+    spice.leave()
+    assert spice.join()
+    tom = api.as_user(seed.user('tom', role='user', tenant_id='t-none'))
+    seed.pool(CID, 'default', 'tom', ['pool.view', 'vm.start'])
+    rbac.invalidate_pool_cache(CID)
+    r = tom.post(session_path(ids['vm1']), json={})
+    assert r.status_code == 403 and spice_api.sessions_open() == 0, r.get_json()
+
+
+def test_the_project_reach_of_the_console_gate_is_no_arm_of_a_proxmox_cluster(api, seed, spice_state):
+    """The same tenant with the same pool grant on a Proxmox VE cluster is refused the console
+    at the cluster gate as before."""
+    from pegaprox.api.vms import _console_authz
+    api.set_manager('pve1', api.make_fake_manager('pve1', cluster_type='proxmox'))
+    seed.tenant('t-none', clusters=[])
+    user = seed.user('tina', role='user', tenant_id='t-none')
+    seed.pool('pve1', 'gold', 'tina', ['pool.view', 'vm.console'])
+    rbac.invalidate_pool_cache('pve1')
+    assert _console_authz(user, 'pve1', 100, 'qemu') == (False, 'no cluster access')
+
+
 def test_a_right_that_went_closes_the_whole_session_at_the_next_check(env, fake, seed, monkeypatch):
     api, mgr, ids, client = env
     monkeypatch.setattr(vms, 'CONSOLE_REAUTHZ_INTERVAL', 0.3)
