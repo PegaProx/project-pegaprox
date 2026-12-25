@@ -324,10 +324,9 @@ class IncusMigrateMixin:
         if isinstance(clash, dict):
             return clash
         if clash:
-            one = len(clash) == 1
-            text = (f'{"A guest" if one else f"{len(clash)} guests"} of another project {"runs" if one else "run"} on '
-                    f'{target} under the name of {kind} {vmid} on the same network: Incus does not start {kind} {vmid} '
-                    f'there while {"it runs" if one else "they run"}')
+            # the same words for a block and a warning, and no count: the caller may see none of them
+            text = (f'Another guest of this name on that member shares a network with {kind} {vmid}: Incus does not '
+                    f'start {kind} {vmid} there while that one runs')
             if running:
                 hard.append(_block('INCUS_NAME_ON_TARGET', text))
             else:
@@ -547,9 +546,10 @@ class IncusMigrateMixin:
             held = status in MAINTENANCE_STATES or target in self.nodes_in_maintenance
             why = bad['error'] if bad else f'{target} is {"in maintenance" if held else status.lower() or "no member"} now'
             self.logger.warning(f"Move with restart of {ref['project']}/{ref['name']}: not sent, {why}")
-            self._mig_start_again(ref, user, ip)
-            return dict(_failure(f'Nothing was moved, {kind} {ref["vmid"]} starts again on {look["source"]}: {why}',
-                                 502 if bad else 409),
+            started = self._mig_start_again(ref, user, ip) is not False
+            after = (f'starts again on {look["source"]}' if started else
+                     f'stays stopped on {look["source"]}, its start failed (see the audit log)')
+            return dict(_failure(f'Nothing was moved, {kind} {ref["vmid"]} {after}: {why}', 502 if bad else 409),
                         code='INCUS_UNREAD' if bad else 'INCUS_TARGET_MAINTENANCE' if held else 'INCUS_TARGET_OFFLINE',
                         task=upid)
         got = self._mig_send(client, ref, look, False, True, warnings, user, ip)
@@ -647,10 +647,13 @@ class IncusMigrateMixin:
             groups = client.get(api_path('operations'), project=ref['project'], recursion=1)
         except IncusError:
             return None
-        found = None
+        with self._task_lock:
+            # MK Dec 2026 - the operation of a move PegaProx followed already is that move's, not this one
+            ours = set(self._ops)
+        found, best = None, None
         for ops in (groups.values() if isinstance(groups, dict) else ()):
             for op in ops if isinstance(ops, list) else ():
-                if not isinstance(op, dict) or not valid_operation_id(op.get('id')) \
+                if not isinstance(op, dict) or not valid_operation_id(op.get('id')) or op['id'] in ours \
                         or op.get('description') not in ('Migrating instance', 'Live-migrating instance') \
                         or not made_since(op, since):
                     continue
@@ -658,8 +661,10 @@ class IncusMigrateMixin:
                 for url in urls if isinstance(urls, list) else ():
                     hit = instance_of(url)
                     if hit and hit[0] == ref['name'] and (hit[1] or ref['project']) == ref['project']:
-                        if found is None or int(op.get('status_code') or 0) < 200:
-                            found = op
+                        # a running one first, else the newest
+                        key = (int(op.get('status_code') or 0) < 200, _epoch(op.get('created_at')) or 0)
+                        if found is None or key > best:
+                            found, best = op, key
         return found
 
     def _mig_where(self, ref):
@@ -719,7 +724,8 @@ class IncusMigrateMixin:
             self._vm_resources_cache = (held[0], rows)
 
     def _mig_start_again(self, ref, user=None, ip=None):
-        """Start a guest PegaProx shut down for its move with restart, wherever it is now.
+        """Start a guest PegaProx shut down for its move with restart, wherever it is now: the
+        operation id (None when Incus answered at once), False when no start went through.
         Never raises: one that does not start is logged and audited, it stays stopped."""
         what = f"{ref['project']}/{ref['name']} (vmid {ref['vmid']})"
         client, why = self._client, None
@@ -744,7 +750,7 @@ class IncusMigrateMixin:
         return self._mig_not_started(ref, user, ip, why)
 
     def _mig_not_started(self, ref, user, ip, why):
-        """Log and audit a guest shut down for its move that is not started again. None."""
+        """Log and audit a guest shut down for its move that is not started again. False."""
         what = f"{ref['project']}/{ref['name']} (vmid {ref['vmid']})"
         self.logger.error(f'{what} was shut down for its move and could not be started again: {why}')
         try:
@@ -754,4 +760,4 @@ class IncusMigrateMixin:
                       cluster_id=self.id, severity='warning')
         except Exception as e:
             self.logger.warning(f'The failed start of {what} was not audited: {type(e).__name__}')
-        return None
+        return False

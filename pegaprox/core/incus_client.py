@@ -1325,6 +1325,9 @@ class IncusClient:
             idle = STREAM_IDLE
         began = time.monotonic()
         head_deadline = began + CONNECT_TIMEOUT + idle
+        if total is not None:
+            # MK Dec 2026 - a total asked for bounds the head as well
+            head_deadline = min(head_deadline, began + max(0.1, float(total)))
         kwargs = {'params': self._params(None, project, False, target, None),
                   'headers': {'Accept': 'application/octet-stream', 'Accept-Encoding': 'identity'},
                   'timeout': (CONNECT_TIMEOUT, idle), 'stream': True, 'allow_redirects': False}
@@ -1454,9 +1457,23 @@ class IncusStream:
             self.close()
             raise self._client._error(f'The body of {self._where} took too long ({self.got} bytes came)',
                                       code='INCUS_TIMEOUT')
+        timer = None
+        if _sockets_yield():
+            # MK Dec 2026 - a read waits up to `idle`: what is left of the total cuts it, under gevent
+            import gevent
+            from pegaprox.utils.concurrent import clock_now
+            clock_now()
+            timer = gevent.Timeout(max(0.01, self._deadline - time.monotonic()))
+            timer.start()
         try:
             piece = self._resp.raw.read1(STREAM_PIECE, decode_content=False)
-        except Exception as e:
+        except BaseException as e:
+            if timer is not None and e is timer:
+                self.close()
+                raise self._client._error(f'The body of {self._where} took too long ({self.got} bytes came)',
+                                          code='INCUS_TIMEOUT') from None
+            if not isinstance(e, Exception):
+                raise
             self.close()
             if 'timed out' in str(e).lower() or isinstance(e, (socket.timeout, urllib3.exceptions.ReadTimeoutError)):
                 raise self._client._error(f'Incus sent nothing of {self._where} for a while ({self.got} bytes '
@@ -1465,6 +1482,9 @@ class IncusStream:
             raise self._client._error(f'The connection to Incus broke while reading {self._where} after '
                                       f'{self.got} bytes: {_plain_reason(e)}',
                                       code='INCUS_STREAM_SHORT' if self.length else 'INCUS_UNREACHABLE') from None
+        finally:
+            if timer is not None:
+                timer.close()
         if not piece:
             self.close()
             if self.length is not None and self.got < self.length:

@@ -233,7 +233,11 @@ class IncusGuestsMixin:
         old = self._cache.get('guests') or {}
         held = self.__dict__.get('_bk_held_imports')
         if held:
-            # MK Dec 2026 - an import not checked yet, or refused and not deleted: no vmid, so no start
+            # MK Dec 2026 - an import not checked yet, or refused and not deleted: no vmid, so no start.
+            # A refused one whose uuid was never read goes once a whole list no longer has its name
+            there = {(i.get('project') or 'default', i.get('name')) for i in rows if isinstance(i, dict)}
+            for key in [k for k, v in list(held.items()) if v == '' and k not in there and k[0] not in kept]:
+                held.pop(key, None)
             rows = [i for i in rows if not _held_import(i, held)]
         rows = self._one_per_uuid(rows, old)
         vmids = self.map_vmids(rows)
@@ -385,10 +389,16 @@ class IncusGuestsMixin:
                 errors.append(e)
                 why[p] = e.message
                 continue
+            if not isinstance(got, list):
+                # MK Dec 2026 - an answer that is no list is no project without guests
+                kept.add(p)
+                errors.append(IncusError('Incus answered the instance list with something else',
+                                         code='INCUS_BAD_RESPONSE'))
+                why[p] = 'Incus answered the instance list with something else'
+                continue
             ok[p] = self._mono()
             why.pop(p, None)
-            if isinstance(got, list):
-                rows.extend(got)
+            rows.extend(got)
         for p in (set(ok) | set(why)) - set(projects):
             ok.pop(p, None)
             why.pop(p, None)

@@ -708,6 +708,10 @@ class IncusBackupsMixin:
             # the upload of the last one is over, Incus may still unpack it: the free space was
             # read without it
             unpacking = self._bk_unpacking()
+            if not unpacking:
+                unpacking, bad = self._bk_unpacking_in_incus(client)
+                if bad:
+                    return bad
             if unpacking:
                 return dict(_failure('Incus still unpacks the last import of this cluster, try again when it is '
                                      'done', 409), code=IMPORT_RUNNING, task=unpacking)
@@ -826,6 +830,24 @@ class IncusBackupsMixin:
         if key in held and (refused or held.get(key) is None):
             held.pop(key, None)
 
+    def _bk_unpacking_in_incus(self, client):
+        """(the id of an import Incus unpacks in this cluster now or None, None), or (None, the
+        failure when the operations could not be read). MK Dec 2026 - asked of Incus as well:
+        a manager that took the place of the one that sent the last import (a re-configure,
+        a restart) has no task of it."""
+        for p in (self._cache.get('projects') or ['default']) if self.restricted else [None]:
+            try:
+                groups = client.get(api_path('operations'), recursion=1,
+                                    **({'project': p} if p else {'all_projects': True}))
+            except IncusError as e:
+                return None, failure_of(e, 'The operations of the cluster could not be read, no import was sent: ')
+            for ops in groups.values() if isinstance(groups, dict) else ():
+                for op in ops if isinstance(ops, list) else ():
+                    if isinstance(op, dict) and op.get('description') == 'Restoring backup' \
+                            and int(op.get('status_code') or 0) < 200 and valid_operation_id(op.get('id')):
+                        return op['id'], None
+        return None, None
+
     def _bk_unpacks(self, upid):
         """upid is the import Incus unpacks now: the next one waits for it (_bk_unpacking)."""
         self.__dict__['_bk_import_upid'] = upid
@@ -927,10 +949,28 @@ class IncusBackupsMixin:
             return f'the guests of the cluster could not be read to check its uuid: {e.message}'
         if not isinstance(rows, list):
             return 'Incus answered the guest list with something else: its uuid was not checked'
+        mapped = None
         for inst in rows:
-            cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
             other = (inst.get('project') or 'default', inst.get('name')) if isinstance(inst, dict) else None
-            if other and other != (project, name) and str(cfg.get('volatile.uuid') or '').lower() == uid:
+            if not other or other == (project, name):
+                continue
+            cfg = inst.get('config')
+            if isinstance(cfg, dict):
+                have = str(cfg.get('volatile.uuid') or '').lower()
+            else:
+                # MK Dec 2026 - a guest whose member does not answer is listed without its config: the
+                # uuid the vmid map has for it, and one PegaProx never mapped is no "not this uuid"
+                if mapped is None:
+                    from pegaprox.core.db import get_db
+                    try:
+                        mapped = {(r['project'], r['name']): r['uuid'] for r in get_db().incus_vmid_rows(self.id)}
+                    except Exception as e:
+                        return f'the vmid map could not be read to check its uuid ({type(e).__name__})'
+                have = mapped.get(other)
+                if have is None:
+                    return (f'the uuid of {_text(other[0], 64)}/{_text(other[1], 64)} could not be read (its member '
+                            f'does not answer), so its own was not checked')
+            if have == uid:
                 return (f'it has the uuid of {_text(other[0], 64)}/{_text(other[1], 64)} ({uid}), which is still '
                         f'there: two guests of one uuid would share a vmid')
         return None

@@ -1725,6 +1725,31 @@ def incus_member_refusal(mgr, node, status=404):
     return None
 
 
+INCUS_ROLLING_PERM = 'node.maintenance'
+
+
+def incus_rolling_denied(mgr, user):
+    """Whether `user` may not run a rolling update of this cluster as an Incus one asks (below),
+    outside a request too (the scheduler asks at run time)."""
+    if not is_incus(mgr):
+        return False
+    from pegaprox.utils.rbac import has_permission
+    return not (user and has_permission(user, INCUS_ROLLING_PERM))
+
+
+def incus_rolling_refusal(mgr, user):
+    """None, or the 403 for a rolling update of an Incus cluster that `user` (an authz user)
+    may not run. MK Dec 2026 - such a run evacuates and restores each member through Incus,
+    which the maintenance routes give only with node.maintenance: a run asks it as well.
+    Any other manager: None (a Proxmox VE run asks node.update, and node.reboot to reboot)."""
+    if not incus_rolling_denied(mgr, user):
+        return None
+    from flask import jsonify
+    return jsonify({'error': 'An Incus rolling update takes each member into maintenance and out of it: it needs '
+                             'the node.maintenance permission', 'code': 'MISSING_PERMISSION',
+                    'required': INCUS_ROLLING_PERM}), 403
+
+
 def rolling_exit_kwargs(mgr, who):
     """What a rolling update hands exit_maintenance_mode besides the node. An Incus member
     is restored by an operation, and the run waits for it (wait=True): the next member is
@@ -1923,18 +1948,21 @@ def rolling_moved_guests(mgr, node_name, before, task=None):
 
 def rolling_guests_left_moved(mgr):
     """For the report of a cancel: the guests the evacuation of a node the run did not finish
-    moved away. Nothing moves them back (a pinned one goes back with the pin reconciliation)."""
+    moved away. Nothing moves them back (a pinned one goes back with the pin reconciliation).
+    An Incus member is restored, which may have brought them back: 'guests_unknown' when where
+    they are now could not be read."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
-    where = None
+    where, kind = None, 'guests_stay'
     if is_incus(mgr):
-        # the exit of an Incus member is a restore, which brings them back: where they are is
-        # read now (seen on Incus 7.0.2: alp1 was back on incus-3 and the cancel said it stayed away).
-        # Not from a cache of before the restore: without a read the run's own record is said
+        # read now (seen on Incus 7.0.2: alp1 was back on incus-3 and the cancel said it stayed away),
+        # never from a cache of before the restore
         fresh = getattr(mgr, 'refresh_now', None)
         rows = mgr.get_vm_resources() if callable(fresh) and fresh('instances') else None
         if rows is not None and not getattr(rows, 'unavailable', False):
             where = {str(r.get('vmid')): r.get('node') for r in rows or ()}
+        else:
+            kind = 'guests_unknown'
     out = []
     for n, s in sorted((state.get('node_state') or {}).items()):
         count = int(s.get('moved_count') or 0)
@@ -1942,7 +1970,7 @@ def rolling_guests_left_moved(mgr):
         if where is not None and count <= len(listed):
             count = sum(1 for v in listed if where.get(str(v.get('vmid'))) not in (None, n))
         if s.get('result') not in ('done', 'skipped') and count > 0:
-            out.append({'kind': 'guests_stay', 'node': n, 'count': count})
+            out.append({'kind': kind, 'node': n, 'count': count})
     return out
 
 

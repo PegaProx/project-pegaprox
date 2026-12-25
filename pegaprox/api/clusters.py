@@ -3591,9 +3591,23 @@ def _incus_ssh_key_change(fields, data):
     return None
 
 
+_incus_edit_locks = {}
+_incus_edit_guard = threading.Lock()
+
+
 def _update_incus_config(mgr, data):
     """PUT /api/clusters/<id> and PATCH .../config of an Incus cluster: the fields of
-    INCUS_CONFIG_FIELDS, each checked before any is set; others are left out as above."""
+    INCUS_CONFIG_FIELDS, each checked before any is set; others are left out as above.
+    MK Dec 2026 - one edit of a cluster at a time: one whose row is not stored puts back what
+    it found, which must not be over the change of another one (whose save wrote this one's
+    fields as well)."""
+    with _incus_edit_guard:
+        lock = _incus_edit_locks.setdefault(mgr.id, threading.Lock())
+    with lock:
+        return _incus_config_edit(mgr, data)
+
+
+def _incus_config_edit(mgr, data):
     cfg = mgr.config
     fields = {k: data[k] for k in INCUS_CONFIG_FIELDS if k in data}
     err = _incus_ssh_key_change(fields, data)

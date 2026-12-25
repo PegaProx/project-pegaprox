@@ -34,7 +34,7 @@ from pegaprox.api.helpers import (
     evacuation_options, evacuation_options_said, evacuation_at_once, rolling_options_intro, rolling_node_templates,
     rolling_moved_templates, rolling_rules_give_way, rolling_rules_back_on, rolling_in_maintenance,
     rolling_moved_guests, rolling_wind_down, rolling_guests_left_moved, UI_LANGUAGE_LOCKS,
-    is_incus, unread_failure, rolling_exit_kwargs,
+    is_incus, unread_failure, rolling_exit_kwargs, incus_rolling_refusal,
 )
 from pegaprox.api.federation import refuse_mirror_caller
 from pegaprox.app import get_allowed_origins, add_allowed_origin
@@ -6317,6 +6317,10 @@ def start_rolling_update(cluster_id):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    from pegaprox.utils.auth import build_authz_user as _bau
+    refused = incus_rolling_refusal(mgr, _bau(request.session.get('user', ''), request.session))
+    if refused:
+        return refused
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -7423,6 +7427,9 @@ def _rolling_report_lines(report):
         elif item.get('kind') == 'guests_stay':
             lines.append(f"Not undone: {item.get('count')} guest(s) moved off {item.get('node')} stay on the "
                          f"nodes they were moved to")
+        elif item.get('kind') == 'guests_unknown':
+            lines.append(f"Not known: where the {item.get('count')} guest(s) moved off {item.get('node')} are now "
+                         f"could not be read - look at them before you go on")
         elif item.get('kind') == 'error':
             lines.append(f"Cleanup stopped: {item.get('error')} - check the nodes and the HA rules by hand")
     return lines
@@ -7545,6 +7552,10 @@ def resume_rolling_update(cluster_id):
     if typed is False:
         return jsonify({'error': 'typed: the node name, as text or as a list of one'}), 400
     manager = cluster_managers[cluster_id]
+    from pegaprox.utils.auth import build_authz_user as _bau
+    refused = incus_rolling_refusal(manager, _bau(request.session.get('user', ''), request.session))
+    if refused:
+        return refused
     opened = rolling_runs.open_run(manager, cluster_id)
     if opened is None:
         return jsonify({'error': 'No rolling update in progress'}), 400

@@ -82,6 +82,7 @@ class IncusMaintenanceTask(MaintenanceTask):
         self._done_at = None            # monotonic, when PegaProx saw it end
         self._restore_done = None
         self._restore_ok = None
+        self._restore_try = None        # {'done': Event, 'ok'} of the restore that went out last
 
     def refused(self, error, code):
         self.status, self.error, self.code = 'failed', error, code
@@ -336,18 +337,19 @@ class IncusMaintenanceMixin:
 
     # -- following the operation -------------------------------------------------------------
 
-    def _mnt_spawn(self, task, op_id, restore):
+    def _mnt_spawn(self, task, op_id, restore, attempt=None):
         try:
-            threading.Thread(target=self._mnt_follow, args=(task, op_id, restore), daemon=True,
+            threading.Thread(target=self._mnt_follow, args=(task, op_id, restore, attempt), daemon=True,
                              name=f"incus-{'restore' if restore else 'evacuate'}-{task.node[:20]}").start()
         except Exception as e:
             self.logger.error(f'[MAINT] {task.node}: no thread follows the operation ({type(e).__name__})')
-            self._mnt_follow(task, op_id, restore)
+            self._mnt_follow(task, op_id, restore, attempt)
 
-    def _mnt_follow(self, task, op_id, restore):
+    def _mnt_follow(self, task, op_id, restore, attempt=None):
+        ok = False
         try:
             op = self._mnt_wait(task, op_id) if op_id else None
-            (self._mnt_restored if restore else self._mnt_evacuated)(task, op)
+            ok = (self._mnt_restored if restore else self._mnt_evacuated)(task, op)
         except Exception as e:
             why = scrub(f'{type(e).__name__}: {e}')[:300]
             self.logger.error(f"[MAINT] following the {'restore' if restore else 'evacuation'} of {task.node} broke "
@@ -358,7 +360,11 @@ class IncusMaintenanceMixin:
                 task.status, task.error, task.code = 'failed', f'PegaProx stopped following it: {why}', \
                     'INCUS_EVACUATION_FAILED'
         finally:
-            if restore and task._restore_done is not None:
+            # MK Dec 2026 - the attempt this follower is for: a retry meanwhile has one of its own
+            if restore and attempt is not None:
+                attempt['ok'] = ok is True
+                attempt['done'].set()
+            elif restore and task._restore_done is not None:
                 task._restore_done.set()
 
     def _mnt_wait(self, task, op_id):
@@ -511,8 +517,8 @@ class IncusMaintenanceMixin:
             task.error = f'{node_name} is still being evacuated: it leaves maintenance once that ended'
             self.logger.warning(f'[MAINT] {task.error}')
             return False
-        if state == 'restoring' and isinstance(task, IncusMaintenanceTask) and task._restore_done is not None:
-            return self._mnt_wait_restore(task) if wait else True
+        if state == 'restoring' and isinstance(task, IncusMaintenanceTask) and task._restore_try is not None:
+            return self._mnt_wait_restore(task, task._restore_try) if wait else True
         client = self._client
         if client is None or not self.is_connected:
             return False
@@ -549,34 +555,38 @@ class IncusMaintenanceMixin:
         if restore_mode:
             body['mode'] = restore_mode
         with self.maintenance_lock:
-            done = task._restore_done if task.status == 'restoring' else None
-            if done is None:
+            joined = task._restore_try if task.status == 'restoring' else None
+            if joined is None:
                 before = task.status
+                attempt = {'done': threading.Event(), 'ok': None}
                 task.restore_mode, task.status, task.error = restore_mode, 'restoring', None
-                task._restore_done, task._restore_ok = threading.Event(), None
-        if done is not None:
+                task._restore_try, task._restore_done, task._restore_ok = attempt, attempt['done'], None
+        if joined is not None:
             # another exit sent the restore while this one read the member: it follows that one
-            return self._mnt_wait_restore(task, done) if wait else True
+            return self._mnt_wait_restore(task, joined) if wait else True
+
+        def not_sent(text):
+            # what follows this attempt learns it at once, not when its wait runs out
+            task.status, task.error, task._restore_ok = before, text, False
+            attempt['ok'] = False
+            attempt['done'].set()
+            self.logger.warning(f'[MAINT] {text}')
+            return False
         since = time.time()
         try:
             resp = client.post(member_path(self._target(node) or node, 'state'), body)
         except IncusError as e:
             if not (e.status is None and e.code in LOST_CODES):
-                task.status, task.error = before, f'Incus refused the restore of {node}: {e.message}'
-                self.logger.warning(f'[MAINT] {task.error}')
-                return False
+                return not_sent(f'Incus refused the restore of {node}: {e.message}')
             # no answer: what Incus does now says whether it took it, it is not sent again
             op_id = self._mnt_find_op(client, node, RESTORE_OP, since)
             now, _why = self._mnt_member(client, node)
             # a member that was online before (a failed evacuation) says nothing by being online now
             if op_id is None and (now != 'Online' or was == 'Online'):
-                task.status = before
-                task.error = (f'Incus did not answer the restore of {node}, and it is {str(now).lower()}'
-                              f'{" as before" if was == now else ""}: it was not sent again, try once more')
-                self.logger.warning(f'[MAINT] {task.error}')
-                return False
-        except Exception:
-            task.status = before
+                return not_sent(f'Incus did not answer the restore of {node}, and it is {str(now).lower()}'
+                                f'{" as before" if was == now else ""}: it was not sent again, try once more')
+        except Exception as e:
+            not_sent(f'The restore of {node} was not sent: {type(e).__name__}')
             raise
         else:
             op_id = resp.operation if resp.kind == 'async' and valid_operation_id(resp.operation) else None
@@ -584,16 +594,15 @@ class IncusMaintenanceMixin:
         skip = ' (skip: the guests stay where they are)' if restore_mode else ''
         self.logger.info(f"[MAINT] {node} is restored{skip}, by {who or 'system'}"
                          + (f', operation {op_id}' if op_id else ''))
-        self._mnt_spawn(task, op_id, restore=True)
-        return self._mnt_wait_restore(task) if wait else True
+        self._mnt_spawn(task, op_id, restore=True, attempt=attempt)
+        return self._mnt_wait_restore(task, attempt) if wait else True
 
-    def _mnt_wait_restore(self, task, done=None):
+    def _mnt_wait_restore(self, task, attempt):
+        """Whether the restore of `attempt` went through, once it ended."""
         from pegaprox.utils.concurrent import clock_now
-        done = done or task._restore_done
         clock_now()
-        done.wait(OP_MAX_S)
-        # a restore after this one goes out only once this one failed
-        return task._restore_done is done and task._restore_ok is True
+        attempt['done'].wait(OP_MAX_S)
+        return attempt['ok'] is True
 
     def _mnt_restored(self, task, op):
         """The restore ended (op None: Incus lost it). Through: the task goes, and a guest the
@@ -615,7 +624,7 @@ class IncusMaintenanceMixin:
                                     f"come back to it")
             task._restore_ok = True
             self._mnt_drop(node, task, 'is restored')
-            return
+            return True
         said = _guest_errors(op.get('err')) if isinstance(op, dict) else {}
         task.failed_vms = [{'vmid': (task._guests.get(k) or {}).get('vmid')
                             or (self._cache.get('guest_keys') or {}).get(k), 'name': k[1], 'error': why}
@@ -629,6 +638,7 @@ class IncusMaintenanceMixin:
         task.status, task.code, task._restore_ok = 'completed_with_errors', 'INCUS_RESTORE_FAILED', False
         task.current_vm = None
         self.logger.warning(f'[MAINT] {task.error}')
+        return False
 
     def _mnt_drop(self, node, task, said):
         with self.maintenance_lock:

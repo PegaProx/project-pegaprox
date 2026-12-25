@@ -425,9 +425,11 @@ class IncusSshMixin:
             self.logger.debug(f"Update of {node}: logged in as {failure.get('user')} at {failure.get('host')}")
             task.add_output("SSH connection established")
             sudo = self._ssh_sudo()
+            self._ssh_go_on(node, 'The update')
             if self._ssh_run(client, HAS_APT, 30)[0] == NO_APT:
                 raise RuntimeError(_no_apt(node))
 
+            self._ssh_go_on(node, 'apt-get update')
             task.phase = 'apt_update'
             task.add_output("Running apt-get update...")
             rc, out, err = self._ssh_stream(client, _refresh_cmd(sudo), task, APT_REFRESH_TIMEOUT,
@@ -441,10 +443,13 @@ class IncusSshMixin:
             self._ssh_go_on(node, 'apt-get dist-upgrade')
             task.phase = 'apt_dist_upgrade'
             task.add_output("Running apt-get dist-upgrade...")
+            seen = {}
             rc, out, err = self._ssh_stream(client, f'{sudo}{APT_ENV}{APT_UPGRADE}', task, UPGRADE_TIMEOUT,
-                                            UPGRADE_IDLE)
+                                            UPGRADE_IDLE, seen=seen)
             if rc != 0:
                 raise RuntimeError(self._ssh_apt_failure(node, rc, out, err, {}, plain=True)['error'])
+            # the count apt said before it began: installed only once it went through
+            task.packages_upgraded = seen.get('upgraded', 0)
             task.add_output(f"[OK] apt-get dist-upgrade ({task.packages_upgraded} packages)")
 
             if task.reboot:
@@ -508,6 +513,8 @@ class IncusSshMixin:
         # what proves this reboot: a boot id other than this one
         self._ssh_state('_incus_boot_ids')[node] = before
         try:
+            # what ran before it (the reboot check, the boot id) may have outlasted a pause
+            self._ssh_go_on(node, 'The reboot')
             self._ssh_send_reboot(client, sudo)
         except _NotSent as e:
             task.reboot_issued = False
@@ -632,11 +639,11 @@ class IncusSshMixin:
             self.logger.debug(f"Member {node} is not served yet: {e}")
             return False
 
-    def _ssh_stream(self, client, cmd, task, total, idle):
+    def _ssh_stream(self, client, cmd, task, total, idle, seen=None):
         """(rc, out, err) of a long command, its lines into the task as they come. 124 when no
         line came for `idle` seconds or it did not end within `total`. stderr is read beside it
         to its end: a channel's window is per stream, and one full of unread stderr stops the
-        member sending stdout too."""
+        member sending stdout too. seen gets 'upgraded', the count of apt's summary line."""
         deadline = time.monotonic() + max(1, total)
         _in, stdout, stderr = client.exec_command(cmd, timeout=idle)
         ch = stdout.channel
@@ -646,7 +653,13 @@ class IncusSshMixin:
         def drain():
             try:
                 while True:
-                    block = stderr.read(65536)
+                    try:
+                        block = stderr.read(65536)
+                    except (socket.timeout, TimeoutError):
+                        # stderr quiet for the idle time while stdout goes on: read on to its end
+                        if time.monotonic() > deadline or ch.closed:
+                            break
+                        continue
                     if not block:
                         break
                     tail.append(block)
@@ -666,8 +679,8 @@ class IncusSshMixin:
                     task.add_output(line)
                     # counted as it comes: the tail kept drops it on a long upgrade
                     m = _UPGRADED.match(line.strip())
-                    if m:
-                        task.packages_upgraded = int(m.group(1))
+                    if m and seen is not None:
+                        seen['upgraded'] = int(m.group(1))
                 if time.monotonic() > deadline:
                     return 124, '\n'.join(kept), f'it did not end within {total}s'
         except (socket.timeout, TimeoutError):
