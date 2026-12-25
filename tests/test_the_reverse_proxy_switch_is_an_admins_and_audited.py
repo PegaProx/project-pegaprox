@@ -349,6 +349,104 @@ def test_a_switch_logs_in_afresh(api, seed, db, connects):
     assert (m.current_host, m.is_connected, m._ticket) == (None, False, None)
 
 
+@pytest.mark.parametrize('via_proxy', [True, False], ids=['behind-proxy', 'direct'])
+def test_the_proxy_moving_logs_in_afresh(api, seed, db, connects, via_proxy):
+    """A host the cluster knows already (a fallback host stored before the switch) needs no
+    credential and dropped no login: the calls went on to the old proxy. Without the switch
+    such an edit leaves the connection as before."""
+    u = _users(api, seed)
+    m = _existing(via_proxy=via_proxy, fallback_hosts=['proxy-b.example.test'])
+    m.current_host, m.is_connected, m._ticket = ROW['host'], True, 'PVE:root@pam:old'
+    r = u.admin.patch('/api/clusters/c1/config', json={'host': 'proxy-b.example.test'})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    if via_proxy:
+        assert (m.current_host, m.is_connected, m._ticket) == (None, False, None)
+    else:
+        assert (m.current_host, m.is_connected) == (ROW['host'], True)
+
+
+def _boom(cid):
+    raise RuntimeError('database is locked')
+
+
+@pytest.mark.parametrize('method, path', [('put', '/api/clusters/c1'), ('patch', '/api/clusters/c1/config')])
+def test_a_switch_that_cannot_be_stored_is_undone_and_not_audited(api, seed, db, connects, monkeypatch,
+                                                                    method, path):
+    """The next start takes the row: a switch the row lacks is undone by it, and its audit
+    entry said what was not stored. An edit without the switch is saved as before."""
+    u = _users(api, seed)
+    m = _existing(check_interval=300)
+    m.current_host, m.is_connected = ROW['host'], True
+    stored = clusters_api.save_cluster_row
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', _boom)
+    r = getattr(u.admin, method)(path, json={'via_proxy': True, 'check_interval': 120})
+    assert r.status_code == 500 and 'nothing was changed' in r.get_json()['error']
+    assert (m.config.via_proxy, m.config.check_interval) == (False, 300)
+    assert (m.current_host, m.is_connected) == (ROW['host'], True)
+    assert _proxy_audit(db) == [] and _audit(db, 'cluster.config_changed') == []
+    r = getattr(u.admin, method)(path, json={'check_interval': 90})
+    assert r.status_code == 200 and m.config.check_interval == 90
+    monkeypatch.setattr(clusters_api, 'save_cluster_row', stored)
+    r = getattr(u.admin, method)(path, json={'via_proxy': True})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert db.get_cluster('c1')['via_proxy'] is True and len(_proxy_audit(db)) == 1
+
+
+@pytest.mark.parametrize('via_proxy', [True, False], ids=['behind-proxy', 'direct'])
+def test_a_re_configure_does_not_undo_a_switch_made_while_it_tested(api, seed, db, connects, monkeypatch,
+                                                                     via_proxy):
+    """The re-configure copied the switch (off) before its connection test; an admin switched
+    it on meanwhile, on the manager that runs. Put in place, the copy switched it off again,
+    past the admin check and the audit. A cluster without the switch, edited meanwhile, is
+    re-configured as before."""
+    u = _users(api, seed)
+    m = _existing()
+
+    def connect(self):
+        connects.append(self.config.host)
+        if self is not m:
+            # what PATCH .../config does while the test waits
+            if via_proxy:
+                m.config.via_proxy = True
+            else:
+                m.config.check_interval = 90
+        self.is_connected = True
+        return True
+    monkeypatch.setattr(PegaProxManager, 'connect_to_proxmox', connect)
+    r = _reconfigure(u.op)
+    if via_proxy:
+        assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED'
+        assert ppglobals.cluster_managers['c1'] is m and m.config.via_proxy is True
+        assert _audit(db, 'cluster.reconfigured') == [] and _proxy_audit(db) == []
+    else:
+        assert r.status_code == 200, r.get_data(as_text=True)
+        assert ppglobals.cluster_managers['c1'] is not m
+
+
+@pytest.mark.parametrize('method, path', [('put', '/api/clusters/c1'), ('patch', '/api/clusters/c1/config')])
+def test_a_switch_waits_for_a_re_configure_that_puts_its_manager_in_place(api, seed, db, connects, method, path):
+    """The re-configure swaps the manager under the lock of an add (stopping the old one takes
+    seconds): a switch that lands then goes on the manager that is put away, and the new one
+    runs with the copy from before it. It waits and is refused instead; an edit without the
+    switch does not wait, as before."""
+    import gevent
+    u = _users(api, seed)
+    m = _existing()
+    with clusters_api._adding:
+        plain = gevent.spawn(getattr(u.admin, method), path, json={'check_interval': 120})
+        edit = gevent.spawn(getattr(u.admin, method), path, json={'via_proxy': True})
+        gevent.sleep(0.3)
+        assert plain.ready() and plain.value.status_code == 200
+        assert not edit.ready()
+        new = PegaProxManager('c1', PegaProxConfig(dict(ROW)))
+        ppglobals.cluster_managers['c1'] = new
+    edit.join(10)
+    r = edit.value
+    assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED'
+    assert m.config.via_proxy is False and new.config.via_proxy is False
+    assert _proxy_audit(db) == []
+
+
 # --- the field goes where a cluster field goes --------------------------------------------------
 
 def test_the_switch_survives_the_row_the_config_and_a_save_without_it(db):

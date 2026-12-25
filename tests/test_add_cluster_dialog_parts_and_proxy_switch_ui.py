@@ -7,8 +7,9 @@
   ESXi type of Corporate Redesigned still hands over to its own connection dialog.
 - The Cloud shell mounts no add dialog, before and after: it shows what it showed.
 - via_proxy (a cluster reached through a reverse proxy) is a switch in the advanced part of a Proxmox VE
-  cluster, off by default and shown to administrators only. With the certificate check off it warns
-  that TLS ends at the proxy. Re-configure shows and keeps its value, for an account that may not switch
+  cluster, off by default and shown to administrators only. Its hint says it is not recommended, and
+  whenever it is on a warning says so and that it counts as insecure; with the certificate check off a
+  second one warns that TLS ends at the proxy. Re-configure shows and keeps its value, for an account that may not switch
   it as well, and tells that account it is on and why it has no switch. An XCP-ng or Incus body never
   carries it. The type bar of the redesign is a row of toggle buttons, as in Modern.
 - The server's PROXY_NEEDS_ADMIN and PROXY_PVE_ONLY show as a sentence, never as the code, and the
@@ -31,8 +32,12 @@ SHOTS = os.environ.get('PEGAPROX_UI_SHOTS', '')
 MARKER = '// LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views'
 NEW_KEYS = ('clusterPartConnection', 'clusterPartLogin', 'clusterPortHint', 'clusterViaProxy', 'clusterViaProxyHint',
             'clusterViaProxyTlsOpen', 'clusterViaProxyFlag', 'clusterProxyNeedsAdmin', 'clusterProxyPveOnly',
-            'clusterProxyTlsUnverified')
+            'clusterProxyTlsUnverified', 'clusterViaProxyUnsafe')
 TLS_OPEN = 'The certificate check is off: TLS ends at the proxy'
+# the owner's word on the switch: shown whenever it is on, whatever the certificate check says
+UNSAFE = ('Not recommended: a reverse proxy in front of Proxmox VE counts as insecure. Use it only when the cluster '
+          'cannot be reached directly.')
+HINT_NOT_RECOMMENDED = 'Not recommended where the cluster can be reached directly.'
 TLS_SAVED = 'Saved with the reverse proxy and without the certificate check'
 NEEDS_ADMIN = 'Only an administrator can switch the reverse proxy setting of a cluster on or off.'
 PVE_ONLY = 'Only a Proxmox VE cluster can be reached through a reverse proxy.'
@@ -114,6 +119,8 @@ def test_the_form_carries_the_switch_and_re_configure_fills_it():
     modern = modern[:modern.index('                                )}')]
     assert "{t('clusterViaProxyHint')} {t('clusterProxyNeedsAdmin')}" in modern and '{proxyTlsNote}' in modern
     assert src.count('{proxyTlsNote}') == 2 and src.count('{tlsNote}') == 2
+    assert src.count('{proxyUnsafeNote}') == 2 and src.count('{unsafeNote}') == 2
+    assert '{proxyUnsafeNote}' in modern
     dash = _read('web', 'src', 'dashboard.js')
     assert dash.count('clusterProxyUnverified(data)') == 2 and dash.count('clusterProxyRefusal(t, ') == 2
 
@@ -144,6 +151,7 @@ def test_no_dash_no_vendor_name_and_the_bundle_was_rebuilt():
         assert vendor not in text
     bundle = _read('web', 'index.html')
     for needle in ('function CrAddClusterDialog(', 'function AddClusterPart(', 'data-via-proxy-tls', 'PROXY_TLS_UNVERIFIED',
+                   'data-via-proxy-unsafe', "clusterViaProxyUnsafe:'Not recommended: a reverse proxy",
                    "clusterViaProxy:'Reached through a reverse proxy'"):
         assert needle in bundle, needle
 
@@ -255,6 +263,12 @@ def _flip_verify(page, layout):
         page.locator('[data-add-part="connection"] .toggle-switch').click()
 
 
+def _warning_style(loc, layout):
+    """The warning callout of the dialog (yellow in Modern, cr-callout-warning in the redesign), not its info one"""
+    cls = (loc.get_attribute('class') or '').split()
+    return 'cr-callout-warning' in cls if _cr(layout) else 'bg-yellow-500/10' in cls
+
+
 def _part(page, layout, part):
     if _cr(layout) and part != 'advanced':
         return page.locator(f'[data-cr-vc-sec="add-{part}"]')
@@ -301,21 +315,35 @@ def test_runtime_an_admin_gets_the_switch_off_and_its_warning_with_the_check_off
     page.locator('[data-add-advanced]').click()
     _proxy(page, layout).wait_for(state='attached', timeout=3000)
     assert not _proxy_on(page, layout)
-    assert page.locator('[data-via-proxy-tls]').count() == 0
+    assert page.locator('[data-via-proxy-tls]').count() == 0 and page.locator('[data-via-proxy-unsafe]').count() == 0
     block = page.locator('[data-via-proxy-block]').inner_text()
     assert 'Reached through a reverse proxy' in block and 'keeps the host name and talks to this address only' in block
+    # read before it is switched on
+    assert HINT_NOT_RECOMMENDED in block
     _flip_proxy(page, layout)
     assert _proxy_on(page, layout)
+    unsafe = page.locator('[data-via-proxy-block] [data-via-proxy-unsafe]')
+    assert _wait(page, lambda: unsafe.count() == 1), 'switched on, it says it is not recommended'
+    assert unsafe.inner_text().strip() == UNSAFE
     warn = page.locator('[data-via-proxy-tls]')
     warn.wait_for(timeout=3000)
     assert TLS_OPEN in warn.inner_text()
+    # the warning style of the dialog, and the TLS one below it
+    assert _warning_style(unsafe, layout) and _warning_style(warn, layout)
+    assert unsafe.bounding_box()['y'] < warn.bounding_box()['y']
     assert 'Reverse proxy' in page.locator('[data-add-advanced-flag]' if _cr(layout) else '[data-add-advanced]').inner_text()
     _shot(page, f'{layout}-proxy-on-check-off')
-    # the check on: TLS is verified up to the proxy, no warning
+    # the check on: TLS is verified up to the proxy, no TLS warning; not recommended all the same
     _flip_verify(page, layout)
     assert _wait(page, lambda: page.locator('[data-via-proxy-tls]').count() == 0)
+    assert page.locator('[data-via-proxy-unsafe]').count() == 1
     _flip_verify(page, layout)
     warn.wait_for(timeout=3000)
+    # off again: both go
+    _flip_proxy(page, layout)
+    assert _wait(page, lambda: page.locator('[data-via-proxy-unsafe], [data-via-proxy-tls]').count() == 0)
+    _flip_proxy(page, layout)
+    assert _wait(page, lambda: unsafe.count() == 1)
     _submit(page)
     assert _wait(page, lambda: '/api/clusters' in app.server.bodies)
     body = app.server.bodies['/api/clusters'][-1]
@@ -390,6 +418,7 @@ def test_runtime_re_configure_shows_and_keeps_the_switch(open_app, layout, store
         page.locator('[data-add-advanced]').click()
     assert _proxy_on(page, layout) is stored
     assert (page.locator('[data-via-proxy-tls]').count() == 1) is stored
+    assert (page.locator('[data-via-proxy-unsafe]').count() == 1) is stored
     _shot(page, f'{layout}-reconfigure-{stored}')
     page.locator('input[type="password"][placeholder="Password"]').fill('cluster-pw')
     _submit(page)
@@ -414,11 +443,14 @@ def test_runtime_re_configure_by_an_account_that_is_no_admin_keeps_the_switch_an
     text = state.inner_text()
     assert 'keeps the host name and talks to this address only' in text and NEEDS_ADMIN in text, text
     assert 'Reverse proxy' in page.locator('[data-add-advanced-flag]').inner_text()
+    unsafe = state.locator('[data-via-proxy-unsafe]')
+    assert unsafe.count() == 1, 'the state block says it is not recommended as well'
+    assert unsafe.inner_text().strip() == UNSAFE and _warning_style(unsafe, layout)
     assert TLS_OPEN in state.locator('[data-via-proxy-tls]').inner_text()
     _shot(page, f'{layout}-reconfigure-no-admin')
     _flip_verify(page, layout)
     assert _wait(page, lambda: page.locator('[data-via-proxy-tls]').count() == 0)
-    assert state.count() == 1
+    assert state.count() == 1 and unsafe.count() == 1
     _flip_verify(page, layout)
     page.locator('[data-via-proxy-tls]').wait_for(timeout=3000)
     page.locator('input[type="password"][placeholder="Password"]').fill('cluster-pw')
@@ -446,6 +478,39 @@ def test_runtime_the_type_bar_of_the_redesign_is_a_row_of_toggle_buttons(open_ap
     page.keyboard.press('Enter')
     assert _wait(page, lambda: pressed()['pbs'] == 'true')
     assert [k for k, v in pressed().items() if v == 'true'] == ['pbs']
+    assert not app.errors, app.errors
+
+
+_IN_SIGHT = """() => {
+    const a = document.activeElement, b = document.querySelector('[data-cr-add-cluster] .cr-sb-dbody');
+    if (!b || !a || !b.contains(a)) return null;
+    // a switch of the kit hides its input: what shows is its label
+    const r = (a.closest('label') || a).getBoundingClientRect(), o = b.getBoundingClientRect();
+    return {what: a.getAttribute('placeholder') || a.getAttribute('data-add-tab') || a.tagName,
+            above: o.top - r.top, below: r.bottom - o.bottom};
+}"""
+
+
+def test_runtime_tab_brings_the_field_it_lands_on_into_sight(open_app):
+    """The redesign keeps Tab in the dialog (crKeepTab), which focuses without scrolling, and the
+    body of the dialog scrolls on its own: in a short window Tab went on into fields below the
+    fold, and one typed where one could not see. Each field Tab lands on is in the body's view."""
+    layout = 'corporate-redesigned'
+    app = _app(open_app, layout, size=(1280, 600))
+    page = _open_add(app, layout)
+    page.locator('[data-add-advanced]').click()
+    body = page.locator('[data-cr-add-cluster] .cr-sb-dbody')
+    assert body.evaluate('b => b.scrollHeight > b.clientHeight + 200'), 'the body has to scroll for this'
+    page.get_by_placeholder('Production Cluster').focus()
+    landed = []
+    for _ in range(80):
+        page.keyboard.press('Tab')
+        page.wait_for_timeout(30)
+        at = page.evaluate(_IN_SIGHT)
+        if at is not None:
+            landed.append(at)
+            assert at['above'] <= 1 and at['below'] <= 1, at
+    assert len(landed) > 20 and body.evaluate('b => b.scrollTop') > 0
     assert not app.errors, app.errors
 
 
@@ -492,6 +557,10 @@ def test_runtime_it_speaks_german(open_app):
     page.locator('[data-add-advanced]').click()
     page.locator('[data-cr-ew-switch="add-via-proxy"] label').click()
     assert 'TLS endet am Proxy' in page.locator('[data-via-proxy-tls]').inner_text()
+    assert page.locator('[data-via-proxy-unsafe]').count() == 1
+    assert page.locator('[data-via-proxy-unsafe]').inner_text().strip() == (
+        'Nicht empfohlen: Ein Reverse Proxy vor Proxmox VE gilt als unsicher. Nur verwenden, wenn der Cluster nicht '
+        'direkt erreichbar ist.')
     assert 'Über einen Reverse Proxy erreichbar' in page.locator('[data-via-proxy-block]').inner_text()
     assert not app.errors, app.errors
 

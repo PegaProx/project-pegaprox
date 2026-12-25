@@ -33,8 +33,9 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs, a task read refused,
 # and with the add dialog in four parts, which Corporate Redesigned draws in its own kit (CrAddClusterDialog), with
 # the reverse proxy switch of a Proxmox VE cluster (LW Dec 2026), its state told to who may not switch it and the
-# type bar of the redesign as toggle buttons; the create wizard before it is byte for byte as it was
-CLASSIC_SHA256 = 'be9156dcd398881e524c2c851c20431f65dad932078fd3a947fa09725f51cffd'
+# type bar of the redesign as toggle buttons, a Tab there that keeps the field in sight and the warning that the
+# switch is not recommended; the create wizard before it is byte for byte as it was
+CLASSIC_SHA256 = '00d6a4d41f4fb056e422ca0cb61fcddd741d750d68e4903c19b573aeec57b297'
 
 
 def _read(*parts):

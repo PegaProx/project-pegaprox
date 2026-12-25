@@ -218,3 +218,185 @@ def test_the_self_fence_agent_address_is_looked_up_towards_the_api_port(door, mo
     got = m._get_pegaprox_server_ip()
     monkeypatch.undo()
     assert got == '192.0.2.50' and dialled == [('127.0.0.1', 18443)]
+
+
+def test_the_endpoint_port_is_a_port_and_no_other_number():
+    """A port as node_endpoints takes one (endpoint_port): True is no port 1, 443.9 no 443."""
+    token = {'token_id': 'root@pam!x', 'token_value': 'v'}
+    plain = 'apitoken=PVEAPIToken=root@pam!x=v,host=h,fingerprint=AA'
+    for port in (True, False, 443.9, '443.9', [443]):
+        assert transfer_net.endpoint(token, 'h', 'AA', port) == plain, port
+    assert transfer_net.endpoint(token, 'h', 'AA', 443) == plain + ',port=443'
+
+
+# --- what was the door before -------------------------------------------------------------------
+
+@pytest.mark.parametrize('via_proxy', [True, False], ids=['behind-proxy', 'direct'])
+def test_the_fence_check_asks_no_connected_host_from_before(door, via_proxy):
+    """The host the API was connected to: behind the proxy one from before the switch (a node)
+    or before the proxy moved is no door, and a node answering there says nothing of the proxy.
+    Without the switch it is asked first, as before."""
+    m = _mgr(door, via_proxy, fallback_hosts=[])
+    m.current_host = '127.0.0.2'
+    assert sr_fence.answers(m, timeout=2) is (not via_proxy)
+    assert bool(door.fallback.hits) is (not via_proxy)
+
+
+def test_no_ssh_login_goes_to_the_host_the_api_is_connected_to(door):
+    """Behind the proxy the connected host is a proxy too (the old one after a move). A node's
+    own address goes on; without the switch nothing changes."""
+    m = _mgr(door, True, host='proxy-b.example.test')
+    m.current_host = 'proxy-a.example.test'
+    assert m.ssh_blocked_reason('proxy-a.example.test') == 'SSH_PROXY_HOST'
+    assert m.ssh_blocked_reason('proxy-b.example.test') == 'SSH_PROXY_HOST'
+    assert m.ssh_blocked_reason('10.0.0.1') is None
+    d = _mgr(door, False, host='proxy-b.example.test')
+    d.current_host = 'proxy-a.example.test'
+    assert d.ssh_blocked_reason('proxy-a.example.test') is None
+
+
+class _Answer:
+    def __init__(self, data):
+        self.status_code, self._data, self.text = 200, data, ''
+
+    def json(self):
+        return {'data': self._data}
+
+
+@pytest.mark.parametrize('token', [False, True], ids=['password', 'api-token'])
+@pytest.mark.parametrize('switched', [True, False], ids=['switched-meanwhile', 'as-before'])
+def test_a_login_on_its_way_when_the_proxy_is_switched_on_is_dropped(monkeypatch, token, switched):
+    """The registered host timed out and the login at a fallback node waits for its answer
+    while an admin switches the cluster behind a proxy (and names the proxy). That answer came
+    from a node past the proxy: kept, every call after it went there."""
+    import requests
+    asked = []
+    m = PegaProxManager('cmid', PegaProxConfig({
+        'name': 'mid', 'host': 'pve-old.example.test', 'user': 'root@pam!pp' if token else 'root@pam',
+        'pass': PASSWORD, 'ssl_verification': False, 'fallback_hosts': ['10.9.0.2']}))
+    monkeypatch.setattr(m, '_try_create_api_token', lambda *a, **k: None)
+    monkeypatch.setattr(m, '_note_pve_cluster_id', lambda *a, **k: None)
+
+    class _Login:
+        def __init__(self, *a, **k):
+            self.verify, self.headers, self.cookies = True, {}, {}
+
+        def mount(self, *a, **k):
+            pass
+
+        def post(self, url, data=None, timeout=None, **kw):
+            host = url.split('//')[1].split(':')[0]
+            asked.append(host)
+            if host != '10.9.0.2':
+                raise requests.exceptions.ConnectTimeout('no answer')
+            if switched:
+                m.config.via_proxy, m.config.host = True, 'proxy.example.test'
+            return _Answer({'ticket': 'PVE:root@pam:new', 'CSRFPreventionToken': 'csrf'})
+
+        def get(self, url, **kw):
+            return self.post(url)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(mgrmod.requests, 'Session', _Login)
+    got = m.connect_to_proxmox()
+    assert '10.9.0.2' in asked
+    if switched:
+        assert (got, m.is_connected, m.current_host, m._ticket) == (False, False, None, None)
+        assert m.host == 'proxy.example.test'
+    else:
+        assert (got, m.is_connected, m.current_host) == (True, True, '10.9.0.2')
+
+
+# --- the QDevice view ---------------------------------------------------------------------------
+
+QDEVICE = {'State': 'Connected', 'Model': 'Net', 'QNetd host': '10.0.0.9', 'Algorithm': 'Fifty-Fifty split',
+           'Tie-breaker': 'Node with lowest node ID', 'Last poll call': 'Wed Dec 25 10:00:00 2026',
+           'Echo reply': '1 ms'}
+
+
+@pytest.mark.parametrize('via_proxy', [True, False], ids=['behind-proxy', 'direct'])
+def test_the_qdevice_view_ties_no_answer_through_the_proxy_to_a_node(monkeypatch, via_proxy):
+    """The proxy may hand /cluster/status to pve1 and the QDevice read to pve2: pve2's daemon
+    would show as pve1's, in the view, the alert rule, the export and the quorum check of a
+    rolling update. Behind it the set-up is shown and no node counts as asked or connected."""
+    asked = []
+
+    def get(mgr, host, path):
+        asked.append((host, path))
+        if path == '/cluster/status':
+            return 200, [{'type': 'cluster', 'quorate': 1},
+                         {'type': 'node', 'name': 'pve1', 'local': 1, 'online': 1, 'ip': '10.0.0.1'},
+                         {'type': 'node', 'name': 'pve2', 'online': 1, 'ip': '10.0.0.2'}], None
+        return 200, dict(QDEVICE), None
+    monkeypatch.setattr(qdevice, '_get', get)
+    cid = f'cqd-{via_proxy}'
+    for cache in (qdevice._places, qdevice._views):
+        cache.pop(cid, None)
+    m = PegaProxManager(cid, PegaProxConfig({'name': 'q', 'host': NAME if via_proxy else '10.0.0.1',
+                                            'user': 'root@pam', 'pass': PASSWORD, 'via_proxy': via_proxy}))
+    v = qdevice.read(cid, m, now=1000.0)
+    qdevice._seen.discard(cid)
+    assert v['present'] is True and v['qnetd_host'] == '10.0.0.9' and v['algorithm'] == 'Fifty-Fifty split'
+    rows = {r['node']: (r['asked'], r['answered'], r['connected']) for r in v['nodes']}
+    if via_proxy:
+        assert rows == {'pve1': (False, False, None), 'pve2': (False, False, None)}
+        assert (v['answered_by'], v['state'], v['last_poll'], v['echo_reply']) == (None, None, None, None)
+        assert v['proxy_answered'] is True
+        assert asked == [(None, '/cluster/status'), (None, '/cluster/config/qdevice')]
+    else:
+        assert rows == {'pve1': (True, True, True), 'pve2': (False, False, None)}
+        assert (v['answered_by'], v['state']) == ('pve1', 'Connected') and 'proxy_answered' not in v
+
+
+def test_the_qdevice_route_says_there_is_none_when_the_proxy_said_so(api, seed, monkeypatch):
+    """No node answers as itself behind the proxy; the proxy's answer without a QDevice is one.
+    Where no node answered without the proxy the route says so, as before."""
+    import pegaprox.globals as ppglobals
+    from test_ha_api import _admin
+    admin = _admin(api, seed)
+    rows = [{'node': 'pve1', 'online': True, 'api_host': False, 'asked': True, 'answered': False,
+             'present': None, 'connected': None, 'error': 'timed out'}]
+    views = {'proxy': {'present': False, 'proxy_answered': True, 'nodes': [dict(rows[0], asked=False, error=None)]},
+             'direct': {'present': False, 'nodes': rows}}
+    monkeypatch.setattr(qdevice, 'view', lambda cid, mgr: views[cid])
+    for cid in views:
+        ppglobals.cluster_managers[cid] = types.SimpleNamespace(cluster_type='proxmox', is_connected=True,
+                                                                config=types.SimpleNamespace(name=cid))
+    try:
+        r = admin.get('/api/clusters/proxy/qdevice')
+        assert (r.status_code, r.get_json()) == (200, {'present': False})
+        r = admin.get('/api/clusters/direct/qdevice')
+        assert r.status_code == 503 and r.get_json()['error'] == 'No node answered'
+    finally:
+        for cid in views:
+            ppglobals.cluster_managers.pop(cid, None)
+
+
+# --- Site Recovery ------------------------------------------------------------------------------
+
+from test_a_paused_cluster_is_left_alone import _plan, _up, heartbeat, managers  # noqa: E402,F401 - fixtures by name
+
+
+def test_site_recovery_fails_over_from_no_source_behind_the_proxy(db, managers, heartbeat):
+    """The proxy is the source's only door: one that is away reads as a site that is down
+    while the guests there run on. Without the switch the same outage fails over as before."""
+    plan_id = _plan(db)
+    src = _up('prod', connected=False)
+    src.config.via_proxy = True
+    managers['prod'] = src
+    managers['dr'] = _up('dr')
+    heartbeat.sr._proxy_logged.clear()
+    heartbeat.sr._last_fail_times[plan_id] = 1.0
+    try:
+        heartbeat.sr._heartbeat_check()
+        heartbeat.sr._heartbeat_check()
+        assert heartbeat.fired == [] and plan_id not in heartbeat.sr._last_fail_times
+        assert plan_id in heartbeat.sr._proxy_logged
+        src.config.via_proxy = False
+        heartbeat.sr._heartbeat_check()
+        heartbeat.sr._last_fail_times[plan_id] = 1.0
+        heartbeat.sr._heartbeat_check()
+        assert heartbeat.fired, 'the outage of a source without the switch fails over as before'
+    finally:
+        heartbeat.sr._proxy_logged.clear()
