@@ -693,7 +693,7 @@ same as `blocks`, next to `live_ok` and `warnings`):
 |---|---|
 | `INCUS_HAS_BACKUPS` | The guest has backups: Incus moves no guest that has one. Delete them, or let them expire. |
 | `INCUS_DEVICE_PINNED` | A disk is on a local custom volume that does not move with the guest (not `dependent`, no `migration.follow_instance`). Incus itself would move the guest and leave the volume behind, and the guest would not start on the new member. |
-| `INCUS_NAME_ON_TARGET` | The guest runs, and a running guest of another project with the same name is on the target member on the same network: Incus does not start a second one there ("Instance DNS name already used on network"). A stopped guest moves, with this as a warning. |
+| `INCUS_NETWORK_CONFLICT` | The guest runs, and a running guest of another project with the same name is on the target member on the same network: Incus does not start a second one there ("Instance DNS name already used on network"). A stopped guest moves, with this as a warning. The text names no other guest and no project, the PegaProx log does. |
 | `INCUS_TARGET_MAINTENANCE` | The target member is Evacuated, Evacuating or Restoring, or in maintenance in PegaProx. Incus itself would take this move. |
 | `INCUS_TARGET_OFFLINE` | The target member is not online, as read at the moment of the move. |
 | `INCUS_SAME_MEMBER` | The guest is on that member already. |
@@ -840,6 +840,11 @@ The update manager of an Incus cluster is in its Settings (Modern), its Updates 
   went out, so the member is reported as rebooting for an update, not as down.
 - Unlike on Proxmox VE, the update does not take the member out of maintenance: the exit is a
   restore, made by the admin or by the rolling update. PegaProx never stops incus on a member.
+  While an update of the member runs, its exit is refused: its last commands and its reboot
+  would come after the guests are back. A rolling update that gives up on an update (its
+  timeout, a cancel) has it send nothing after the command that runs, and restores the member
+  once the update ended; the cancel of a run that no worker follows (after a restart) does not
+  wait for it, the member stays in maintenance until then.
 - **The rolling update** evacuates each member, updates it, reboots it when asked, restores it
   and waits for the restore before it goes to the next member. A member whose list could not be
   read is not skipped as up to date. It has no local-disk option, no Ceph gate, no OCFS2 step
@@ -939,8 +944,13 @@ the guests as Incus lists them at that moment, also one renamed outside PegaProx
 a backup imported next to the guest it was made of keeps
 that guest's uuid and is deleted for it: import it under the name of a guest that is gone, or
 delete the original first. A guest restored this way after its original was deleted outside
-PegaProx gets the VM ID the original had. The check runs when the import operation ends; a
-PegaProx that restarts before that leaves the guest unchecked and stopped, to check by hand.
+PegaProx gets the VM ID the original had. The check runs when the import operation ends. The
+hold on such a guest is stored (with its name and who imported it, nothing secret) and goes to a
+standby with the configuration: when PegaProx restarts, or the cluster is re-configured or paused,
+before the check ran, the guest still gets no VM ID, and PegaProx checks it once Incus has
+unpacked it. Then it is not deleted: one that is refused stays without a VM ID, and the audit log
+(`backup.import_refused`) says to delete it by hand. A hold goes when a guest list no longer has
+that guest.
 
 One import per cluster lasts until Incus unpacked the tarball and its guest was checked (Incus' own operations are
 asked as well, so a re-configure or a restart of PegaProx in between takes no second one), not only
@@ -1001,7 +1011,7 @@ checked.
 | Move a guest, check a move | `vm.migrate` on the guest; a confined user only to a member one of their guests runs on |
 | Maintenance of a member | `node.maintenance`, not for a confined user |
 | Update a member | `node.update` (`node.reboot` with a reboot), not for a confined user |
-| Rolling update (start, continue), update schedule | `node.update` and `node.maintenance` (it evacuates and restores each member), `node.reboot` with a reboot, not for a confined user; a schedule asks its creator again at run time |
+| Rolling update (start, continue, cancel), update schedule | `node.update` and `node.maintenance` (it evacuates and restores each member), `node.reboot` with a reboot, not for a confined user; a schedule asks its creator again at run time |
 | Package list, system log of a member | `node.view`, not for a confined user |
 | Refresh the package list | `node.update`, not for a confined user |
 | Shell of a member | `node.shell`, not for a confined user |
