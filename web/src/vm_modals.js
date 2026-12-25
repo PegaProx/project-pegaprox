@@ -471,6 +471,19 @@
             const [check, setCheck] = useState({ state: 'loading', body: null, error: '', target: '' });
             const [again, setAgain] = useState(0);
             const [busy, setBusy] = useState(false);
+            // LW Dec 2026 - nodes null: the guest is of another cluster than the one selected, its members are read
+            // from its own (GET .../nodes-status), as IncusCloneModal does
+            const [listed, setListed] = useState(Array.isArray(nodes) ? nodes : []);
+            useEffect(() => {
+                if (Array.isArray(nodes)) { setListed(nodes); return undefined; }
+                let stale = false;
+                setListed([]);
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes-status`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => { if (!stale && Array.isArray(rows)) setListed(rows.map(r => (r && typeof r.node === 'string' ? r.node : '')).filter(Boolean)); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, Array.isArray(nodes) ? nodes.join('|') : null]);
             const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/migrate-check`;
             useEffect(() => {
                 let stale = false;
@@ -499,7 +512,7 @@
             const liveOk = running && isQemu && !!body && body.live_ok === true && !notStateful;
             const goesLive = liveOk && live;
             const needsRestart = running && !goesLive;
-            const members = (nodes || []).filter(n => n && n !== vm.node && n !== 'error' && n !== 'offline');
+            const members = listed.filter(n => n && n !== vm.node && n !== 'error' && n !== 'offline');
             const can = !!target && !busy && check.state !== 'loading' && check.target === target && hard.length === 0
                 && (!needsRestart || restart);
             const go = async () => {
@@ -610,6 +623,9 @@
             const [importing, setImporting] = useState(false);
             const seq = useRef(0);
             const later = useRef(null);
+            // LW Dec 2026 - the guest shown, as in IncusSnapshotsPanel: a write that ends after the panel moved on
+            // reads nothing again (its rows would come under the new guest, and a delete would go to its namesake)
+            const gen = useRef(0);
             const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/backups`;
             const ask = (u, opts = {}) => fetch(u, { ...opts, credentials: 'include', headers: { ...(opts.headers || {}), ...getAuthHeaders() } });
             const load = async () => {
@@ -630,10 +646,12 @@
             useEffect(() => {
                 setRead({ state: 'loading', rows: null, error: '' });
                 setShowNew(false);
+                setBusy('');
                 load();
-                return () => { seq.current++; clearTimeout(later.current); };
+                return () => { gen.current++; seq.current++; clearTimeout(later.current); };
             }, [clusterId, vm.vmid, vm.node, vm.type]);
             const write = async (what, u, opts, okText) => {
+                const mine = gen.current;
                 setBusy(what);
                 try {
                     const r = await ask(u, opts);
@@ -641,16 +659,17 @@
                     if (r.ok) {
                         const said = body && typeof body.message === 'string' && body.message ? ` - ${body.message}` : '';
                         if (addToast) addToast(`${okText}${said}`);
+                        if (mine !== gen.current) return false;
                         load();
                         clearTimeout(later.current);
-                        later.current = setTimeout(load, 2500);
+                        later.current = setTimeout(() => { if (mine === gen.current) load(); }, 2500);
                         return true;
                     }
                     if (addToast) addToast(PegaProxApiErrors.coded(body, t, `HTTP ${r.status}`), 'error');
                 } catch (e) {
                     if (addToast) addToast(t('connectionError'), 'error');
                 } finally {
-                    setBusy('');
+                    if (mine === gen.current) setBusy('');
                 }
                 return false;
             };

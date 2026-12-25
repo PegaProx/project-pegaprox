@@ -2881,6 +2881,9 @@
                                             // Clear cache and re-check updates
                                             localStorage.removeItem(`updateCheck_${clusterId}`);
                                             setTimeout(() => checkUpdates(), 2000);
+                                        } else if (incus) {
+                                            // LW Dec 2026 - an Incus member's apt or reboot failure comes after the start, in the task
+                                            addToast(`${t('updateFailed')}: ${nodeName}${statusData.error ? ` - ${statusData.error}` : ''}`, 'error');
                                         }
                                     }
                                 }
@@ -3287,14 +3290,17 @@
                 if (cached) {
                     try {
                         const data = JSON.parse(cached);
+                        // LW Dec 2026 - an Incus cluster shows only a check this account ran, as crUpdBrowserCopy:
+                        // the next account of this browser does not get the hosts and packages of the one before
+                        const mine = !incus || (!!data.user && data.user === (user?.username || ''));
                         // Show cached data immediately
-                        if (data.summary) {
+                        if (data.summary && mine) {
                             setUpdateStatus({ summary: data.summary, nodes: data.nodes || {} });
                         }
                         // Check if cache is older than 24 hours
                         const lastCheck = new Date(data.time);
                         const hoursSince = (Date.now() - lastCheck.getTime()) / (1000 * 60 * 60);
-                        if (hoursSince > 24 && !haReadOnly) {
+                        if ((hoursSince > 24 || !mine) && !haReadOnly) {
                             checkUpdates();
                         }
                     } catch (e) {

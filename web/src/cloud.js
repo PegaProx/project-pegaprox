@@ -1229,7 +1229,8 @@
                                     ...(act.has('maintenanceToggle') ? [{ divider: true }, maint
                                         ? { label: t('disableMaintenance') || 'Disable maintenance', icon: 'Wrench', onClick: () => act.maintenanceToggle(name, false) }
                                         : { label: t('startingMaintenanceMode') || 'Maintenance mode', icon: 'Wrench', onClick: () => act.maintenanceToggle(name, true) }] : []),
-                                    ...(act.has('startUpdate') ? [{ label: t('cloud.update') || 'Update (apt)', icon: 'Download', onClick: () => act.startUpdate(name, false) }] : []),
+                                    // LW Dec 2026 - an Incus member is updated from its maintenance only, the route refuses it otherwise
+                                    ...(act.has('startUpdate') && maint ? [{ label: t('cloud.update') || 'Update (apt)', icon: 'Download', onClick: () => act.startUpdate(name, false) }] : []),
                                 ] : [
                                     { label: t('cloud.manageHost') || 'Manage host', icon: 'Cog', onClick: () => act.configNode(name) },
                                     { divider: true },
@@ -2951,7 +2952,7 @@
                             : <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
                         break;
                     case 'updates':
-                        body = <div className="cloud-mounted"><UpdateManagerSection clusterId={cid} clusterName={selectedCluster && (selectedCluster.display_name || selectedCluster.name)} addToast={addToast} kind={clusterKind(selectedCluster)} /></div>;
+                        body = <div className="cloud-mounted"><UpdateManagerSection key={cid} clusterId={cid} clusterName={selectedCluster && (selectedCluster.display_name || selectedCluster.name)} addToast={addToast} kind={clusterKind(selectedCluster)} /></div>;
                         break;
                     case 'plugins':
                         body = <CloudPlugins clusterId={cid} t={T} />;

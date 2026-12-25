@@ -491,6 +491,20 @@
                                     </div>
                                 )}
                                 
+                                {/* LW Dec 2026 - a failed Incus evacuation stays in place with the guests that moved: its
+                                    restore brings them back (#542) */}
+                                {maintActs && incusNode && maintenanceTask?.status === 'failed' && (
+                                    <div className="space-y-2 mt-2" data-incus-evac-failed={name}>
+                                        {typeof maintenanceTask.error === 'string' && maintenanceTask.error && (
+                                            <p className="text-xs text-red-400">{maintenanceTask.error}</p>
+                                        )}
+                                        <button onClick={() => onMaintenanceToggle(name, false)} data-incus-evac-restore={name}
+                                            className="w-full px-3 py-1.5 bg-green-500/20 hover:bg-green-500/30 border border-green-500/30 rounded-lg text-green-400 text-xs font-medium transition-colors">
+                                            {t('exitMaintenance')}
+                                        </button>
+                                    </div>
+                                )}
+
                                 {/* After acknowledging completed_with_errors OR normal completed - show full menu */}
                                 {maintActs && (maintenanceTask?.status === 'completed' || (maintenanceTask?.status === 'completed_with_errors' && metrics.maintenance_acknowledged)) && (
                                     <div className="space-y-2 mt-2">

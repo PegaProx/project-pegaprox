@@ -23581,8 +23581,8 @@
             // LW Dec 2026 - whether a guest of the dialogs below is an Incus one (#542, phase 2): its
             // configuration, clone and delete have dialogs of their own
             const incusGuest = (vm) => !!vm && clusterKind(allClusters.find(c => c.id === (vm._clusterId || selectedCluster?.id))) === 'incus';
-            // the members a clone may go to: those of the selected cluster are at hand, a guest of another one
-            // (its sidebar, a favorite) gets null and the dialog reads its own cluster's
+            // the members a clone (and since phase 3a a move) may go to: those of the selected cluster are at hand, a
+            // guest of another one (its sidebar, a favorite) gets null and the dialog reads its own cluster's
             const incusCloneNodes = (vm) => (!vm._clusterId || vm._clusterId === selectedCluster?.id ? Object.keys(clusterMetrics) : null);
 
             const handleCloseConfig = () => {
@@ -24160,7 +24160,7 @@
                             <NodeModal node={configNode} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} onClose={() => setConfigNode(null)} addToast={addToast} />
                         )}
                         {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
-                            <IncusMigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
+                            <IncusMigrateModal vm={dashMigrateVm} nodes={incusCloneNodes(dashMigrateVm)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         ) : (
                             <MigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
                         ))}
@@ -34900,7 +34900,7 @@
                     {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
                         <IncusMigrateModal
                             vm={dashMigrateVm}
-                            nodes={Object.keys(clusterMetrics)}
+                            nodes={incusCloneNodes(dashMigrateVm)}
                             clusterId={dashMigrateVm._clusterId || selectedCluster?.id}
                             onMigrate={handleMigrate}
                             onClose={() => setDashMigrateVm(null)}
