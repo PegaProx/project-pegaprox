@@ -30,7 +30,8 @@ from pegaprox.core.manager import PegaProxManager
 from pegaprox.models.tasks import PegaProxConfig
 from pegaprox.utils.realtime import create_ws_token
 from tests._pve_behind_a_proxy import (NAME, PASSWORD, RFB, NameProxy, ProxiedPVE, Recorder,
-                                       cert_pair, no_dns_for_the_node_names, serve_pve)
+                                       cert_pair, no_dns_for_the_node_names, recorders_on_one_port,
+                                       serve_pve)
 from test_console_one_port import held  # noqa: F401 - fixture by name
 
 CID = 'cproxy'
@@ -49,8 +50,7 @@ def rig(tmp_path, db, monkeypatch):
     srv = serve_pve(fake, *cert_pair(tmp_path, names=('pve1.fake.internal',), cn='pve1.fake.internal'))
     proxy_cert = cert_pair(tmp_path)
     proxy = NameProxy(srv.port, *proxy_cert)
-    ssh = Recorder('127.0.0.1')
-    ssh_nodes = [Recorder(ip, ssh.port) for ip in ('127.0.0.2', '127.0.0.3')]
+    ssh, *ssh_nodes = recorders_on_one_port(('127.0.0.1', '127.0.0.2', '127.0.0.3'))
     ns = types.SimpleNamespace(fake=fake, srv=srv, proxy=proxy, proxy_cert=proxy_cert, ssh=ssh,
                                ssh_port=ssh.port, tmp=tmp_path, extra=[])
     yield ns
@@ -316,3 +316,23 @@ def test_an_untrusted_proxy_certificate_is_said(adding, rig):
     assert r.status_code == 400
     assert r.get_json()['error'] == (f'Failed to connect: SSL error connecting to the reverse proxy at '
                                      f'{NAME}: its certificate is not trusted by this PegaProx')
+
+
+def test_the_ssh_recorders_pick_another_port_when_one_address_has_it_taken():
+    """The rig's port is free on 127.0.0.1 but taken on 127.0.0.2 (another worker's
+    socket): the recorders move to a port free on every address instead of the rig
+    failing with EADDRINUSE."""
+    hold = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    hold.bind(('127.0.0.2', 0))
+    hold.listen(1)
+    taken = hold.getsockname()[1]
+    try:
+        got = recorders_on_one_port(('127.0.0.1', '127.0.0.2'), first=taken)
+        try:
+            assert len({r.port for r in got}) == 1
+            assert got[0].port != taken
+        finally:
+            for r in got:
+                r.stop()
+    finally:
+        hold.close()

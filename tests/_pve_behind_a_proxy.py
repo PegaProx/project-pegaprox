@@ -14,6 +14,7 @@ MK Dec 2026
 """
 import base64
 import datetime
+import errno
 import hashlib
 import json
 import socket
@@ -366,6 +367,26 @@ class Recorder:
 
 
 NODE_NAMES = ('pve1', 'pve2')
+
+
+def recorders_on_one_port(ips, first=0, tries=20):
+    """Recorders on `ips` that share one port. The port the first address got may be taken
+    on another loopback address (a socket of another test worker); then all of them are
+    closed and another port is picked, rather than the rig failing with EADDRINUSE."""
+    port = first
+    for _ in range(tries):
+        made = []
+        try:
+            for ip in ips:
+                made.append(Recorder(ip, made[0].port if made else port))
+            return made
+        except OSError as e:
+            for r in made:
+                r.stop()
+            if e.errno != errno.EADDRINUSE:
+                raise
+            port = 0
+    raise OSError(errno.EADDRINUSE, 'no port free on all of ' + ', '.join(ips))
 
 
 def no_dns_for_the_node_names(monkeypatch):
