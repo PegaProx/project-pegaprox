@@ -11165,9 +11165,18 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
                     capture_output=True, timeout=15, host=str(ssh_host), cluster_id=getattr(self, 'id', None)
                 )
                 
-                # SSH might fail if node is really dead, that's OK
                 time.sleep(10)  # Wait for shutdown
-                return True
+                # MK Dec 2026 - only a poweroff the node took counts: 0, or the session it closed while
+                # it went down (ssh says 255 then). A login that never happened (refused, timed out, a
+                # host key that does not match) fences nothing, and the recovery's log said it did
+                err = result.stderr or b''
+                err = err.decode(errors='replace') if isinstance(err, bytes) else str(err)
+                if result.returncode == 0 or (result.returncode == 255
+                                              and 'closed by remote host' in err):
+                    return True
+                self.logger.warning(f"[HA] SSH fence of {node} not confirmed (ssh exit {result.returncode}): "
+                                    f"{err.strip()[:200]}")
+                return False
                 
             elif fence_type == 'proxmox':
                 # Use Proxmox's built-in HA fencing
