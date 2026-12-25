@@ -278,11 +278,16 @@ PATCH /api/clusters/<id>/config    {"via_proxy": false}
 read back in `GET /api/clusters`, in `GET /api/clusters/<id>/config/export` and in the
 report of the connection check. When it is switched, or the host changes while it is on,
 PegaProx logs in to the cluster afresh; a login that was on its way then is dropped. Such
-an edit is stored before it is answered: one that cannot be stored answers 500 and changes
-nothing. Such an edit and a re-configure of the same cluster do not undo each other: a
+an edit, an add with the switch on and a re-configure that switches it or moves the proxy
+are stored before they are answered or audited: one that cannot be stored answers 500 and
+changes nothing. The own root passwords of nodes it clears are put back then (an answer
+names any it could not put back, under `node_passwords_cleared`), and the login stays. Such
+an edit and a re-configure of the same cluster do not undo each other: a
 re-configure during which such an edit landed answers 409 `CLUSTER_CHANGED`, and so does
 such an edit that lands while a re-configure puts its new connection in place; neither
-changes anything then.
+changes anything then. An edit that sends `via_proxy` is checked again as the cluster is
+when it is made, so a value that was the old one is a switch, an administrator's, once an
+administrator switched the cluster meanwhile.
 With certificate checking off the answers of the add, the re-configure and an
 edit that touches `via_proxy`, `host` or `ssl_verification` carry
 

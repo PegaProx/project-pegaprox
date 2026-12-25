@@ -199,8 +199,10 @@ clusters the same way, whatever their flags say. A replication run the outage it
 promises) does not hold the failover; one that failed before, or a replica older than its
 schedule allows, does. A source cluster reached through a reverse proxy
 ([clusters.md](clusters.md#a-cluster-behind-a-reverse-proxy)) holds the auto-failover: the
-proxy is its only door, and a proxy that is away is no sign that the site is down. An
-emergency failover by hand stays.
+proxy is its only door, and a proxy that is away is no sign that the site is down. That is
+looked at again right before the plan is claimed, and when the run begins: a source switched
+behind the proxy after the claim ends the automatic run before it asks the source or starts
+a guest (the plan is then failed, re-arm it). An emergency failover by hand stays.
 
 ## Restarts and a new active instance
 
