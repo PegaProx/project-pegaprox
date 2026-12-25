@@ -1438,13 +1438,14 @@ def _scoped_task_denied(manager, cluster_id, upid, user, receipt=False):
     vmid = _task_guest(manager, upid)
     incus = getattr(manager, 'cluster_type', None) == 'incus'
     me = request.session.get('user')
-    if vmid is not None:
-        if user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
-            return False
-        starter = manager.new_task_starter(upid) if receipt and incus \
-            and callable(getattr(manager, 'new_task_starter', None)) else None
+    if vmid is not None and user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
+        return False
+    if receipt and incus and callable(getattr(manager, 'new_task_starter', None)):
+        # MK Dec 2026 - the starter is asked apart from the vmid read above: a create that gets
+        # its vmid between the two reads still answers the account that started it
+        starter = manager.new_task_starter(upid)
         return not (isinstance(starter, str) and starter and starter == me)
-    if not incus or not callable(getattr(manager, 'new_task_owner', None)):
+    if vmid is not None or not incus or not callable(getattr(manager, 'new_task_owner', None)):
         return True
     new, starter = manager.new_task_owner(upid)
     return not (new and isinstance(starter, str) and starter and starter == me)

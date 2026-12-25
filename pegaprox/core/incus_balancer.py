@@ -19,6 +19,8 @@ MK Dec 2026 - Incus support, phase 3b (#542). Mixed into IncusManager:
                                    busiest member, and the refresh of the loop does not
                                    wait on them. A move is a task, never waited for either;
                                    no check runs while a move of the balancer still runs
+                                   (MOVE_WAIT_MAX at most; one that runs longer gets its
+                                   history row once it ended all the same)
   run_balance_check(force=False)   one check; force is Balance Now (auto_migrate and
                                    enabled are not asked, dry_run is). A summary {checked,
                                    reason, text, proposal, moved, skipped}
@@ -32,10 +34,11 @@ MK Dec 2026 - Incus support, phase 3b (#542). Mixed into IncusManager:
 What moves (D12): one running VM per check, live, through migrate_vm_manual (incus_migrate)
 as Caller(ADMIN, 'balancer'), with no restart. Never a container, never one that is not
 stateful, has a backup, sits in a project that was not read for a while or is excluded;
-never to or from a member in maintenance, being updated or excluded; only when the move
-brings the two members' scores closer and leaves the target no more than the threshold
-above the source (the loads of the cache, worked out ahead). A disk on a local pool moves
-with the VM: Incus copies it while the VM runs, the proposal and the log name it (copies).
+never to or from a member in maintenance, being updated or excluded (asked once more right
+before the move goes out); only when the move brings the two members' scores closer and
+leaves the target no more than the threshold above the source (the loads of the cache,
+worked out ahead). A disk on a local pool moves with the VM: Incus copies it while the VM
+runs, the proposal and the log name it (copies).
 migration_check says no before any write goes out. dry_run (on for every Incus cluster
 until an admin turns it off, the _incus_config setdefault) puts the proposal into the
 history and the log and sends nothing. Nothing moves while Incus balances itself (cluster.rebalance.interval above 0, or
@@ -60,6 +63,7 @@ BALANCER_USER = 'balancer'
 CANDIDATES_MAX = 6              # guests read per check before it gives up (a few GETs each)
 CHECK_DEADLINE = 30.0           # seconds a check reads candidates
 MOVE_WAIT_MAX = 2 * 3600.0      # a move of the balancer holds the next check this long at most
+LATE_MAX = 8                    # moves past that limit whose end is still waited for (their rows)
 SKIPPED_MAX = 20
 _UP = ('Running', 'Ready')
 
@@ -362,6 +366,17 @@ class IncusBalancerMixin:
         # now decides, not the one the check began with
         if _dry(self.config):
             return self._bal_propose(vm, target, why, proposal, skipped)
+        # MK Dec 2026 - and a maintenance (one without evacuation too), an update or an exclusion
+        # that came meanwhile: the two members as they are now decide (a manual move has no such check)
+        active, _unread = self._bal_members(self.get_node_status())
+        with self.maintenance_lock:
+            entering = set(self.__dict__.get('_mnt_entering', ()))
+        held = [n for n in (source, target) if n not in active or n in entering]
+        if held:
+            self.logger.info(f'[BALANCE] VM {vmid} stays on {source}: {named(held)} went into maintenance, is '
+                             f'being updated or was excluded while the check read its candidates')
+            return _summary('member_held', f'{named(held)} no longer takes part in balancing: nothing moved',
+                            checked=True, proposal=proposal, skipped=skipped)
         started = time.time()
         # live_from: the executor reads the VM once more and sends a live move from source or nothing
         got = self.migrate_vm_manual(source, vmid, 'qemu', target, online=True, options={'restart': False},
@@ -391,21 +406,43 @@ class IncusBalancerMixin:
     def _bal_settle(self):
         """True while the last move of the balancer runs. Once its task ended its history
         row is written (success or failed, as the task says); a task that is not known any
-        more is read back from where the guest is now. Memory only, no call to Incus."""
+        more is read back from where the guest is now. Memory only, no call to Incus.
+        MK Dec 2026 - a move still running after MOVE_WAIT_MAX holds the next check no
+        longer, and its row is still written once it ended (_bal_late)."""
+        late = self.__dict__.get('_bal_late') or {}
+        for upid in list(late):
+            state = self._bal_state(upid)
+            if state is None or state[0] != 'running':
+                self._bal_record(late.pop(upid), state)
         moving = self.__dict__.get('_bal_moving')
         if not moving:
             return False
-        with self._task_lock:
-            ent = self._ops.get(moving['upid'])
-            state = (ent['status'], ent.get('error')) if ent is not None else None
+        state = self._bal_state(moving['upid'])
         if state is not None and state[0] == 'running':
             if self._mono() - moving['at'] < MOVE_WAIT_MAX:
                 return True
             self.logger.warning(f"[BALANCE] the move of VM {moving['vm']['vmid']} still runs after "
-                                f"{int(MOVE_WAIT_MAX)} s, the balancer goes on")
+                                f"{int(MOVE_WAIT_MAX)} s, the balancer goes on (its row comes once it ended)")
+            late = self.__dict__.setdefault('_bal_late', {})
+            late[moving['upid']] = moving
+            while len(late) > LATE_MAX:
+                gone = late.pop(next(iter(late)))
+                self.logger.warning(f"[BALANCE] the end of the move of VM {gone['vm']['vmid']} is not waited for "
+                                    f"any more: {LATE_MAX} later ones run past the limit too")
             self.__dict__.pop('_bal_moving', None)
             return False
         self.__dict__.pop('_bal_moving', None)
+        self._bal_record(moving, state)
+        return False
+
+    def _bal_state(self, upid):
+        """(status, error) of the task of a move, None when it is not kept any more."""
+        with self._task_lock:
+            ent = self._ops.get(upid)
+            return (ent['status'], ent.get('error')) if ent is not None else None
+
+    def _bal_record(self, moving, state):
+        """The history row and the log line of a move whose task ended (state None: no longer kept)."""
         vm, target, why = moving['vm'], moving['target'], moving['why'] or {}
         note = ''
         if state is None:
@@ -426,7 +463,6 @@ class IncusBalancerMixin:
         record_balance_move(self.id, vm, target, why, 'success' if ok else 'failed',
                             duration=time.time() - moving['started'], note=note)
         self._bal_note(vm, target, why, success=ok, error=error)
-        return False
 
     def _bal_note(self, vm, target, why, dry_run=False, success=True, error=''):
         """A line of the in-memory "last migrations" list (the migrations route)."""
