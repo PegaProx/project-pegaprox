@@ -17577,7 +17577,7 @@
           }
         },
         "summary": "Get list of nodes with status info - LW: alternative endpoint with more details",
-        "description": "Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null\nunknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).",
+        "description": "Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null\nunknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).\nA member of an Incus cluster a tenant sees only because it may create guests there (none\nof its guests runs on it) is node and status alone.",
         "parameters": [
           {
             "name": "cluster_id",

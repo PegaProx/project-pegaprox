@@ -807,7 +807,9 @@ set a remote past that check.
 (users and directory groups, no schema change); a grant on one confines its holder
 (`caller_is_scoped`). Which project a guest belongs to comes from the guest list, by the
 guest's vmid, never from its name (two projects may hold the same one), and the pool cache is
-dropped whenever a read of the list shows a guest that came, went or changed its project. A
+dropped whenever a read of the list shows a guest that came, went or changed its project. Until
+the guest rows are made of that read, a guest whose project changed is refused (`409`): the
+grant checked and the project acted on come from the same read. A
 project that was not read is no empty one: its grant reaches nothing, and a cache built over
 it is kept for 25 s only. The project of a create or a pull is checked against the caller's
 grants (`vm.create` or `pool.admin`) and the certificate before any request goes to Incus,

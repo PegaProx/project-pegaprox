@@ -104,11 +104,17 @@ its own; a tenant's users get the grant.
 - **What a grant carries.** The permissions of a pool, and on an Incus cluster `vm.create`
   besides: the making of guests in that project. `pool.admin` carries it too.
 - **A guest that changes project** (`incus move --target-project`) takes the grants of its
-  new project with the next read of the guest list (8 s).
+  new project with the next read of the guest list (8 s). Until the guest rows are made of
+  that read, a route on that guest answers `409`: a grant on its old project acts on nothing
+  in the new one.
 - **Not read is not empty.** A project whose guests cannot be told (the guest list was not
-  read, or the list of that project keeps failing) is no empty project: the pool routes
-  answer `503`, and the grants on it reach nothing until it answers again. A project whose
-  list Incus refuses the certificate is listed with no guests and `refused: true`.
+  read, or the list of that project keeps failing) is no empty project: the routes of that
+  one pool answer `503`, and the grants on it reach nothing until it answers again. The
+  list of the pools (`GET /api/clusters/<id>/pools`) still answers `200` and marks that
+  project `members_unread: true`, its counts `0` as placeholders: check `members_unread`
+  before reading them. When the list of the projects itself was not read, that route is a
+  `503`. A project whose list Incus refuses the certificate is listed with no guests and
+  `refused: true`.
 - **In the page.** The guest lists of an Incus cluster have a **Project** column (the
   Resources list in Modern and Corporate Redesigned, the VM and container lists in Cloud),
   with a filter for one project where the list holds guests of more than one. The grant tab
@@ -150,14 +156,17 @@ create in, whose images each of them takes, and where the caller may pull.
 - It lists the local images of the picked project (those of `default` for a project without
   images of its own), pulls a catalogue image into that project and makes the guest there.
   Where the account may not pull, it says so and offers the local images only. A confined
-  account is listed the local images of `default`, of the projects of its grants and of its
-  guests, as its ISOs; not those of another tenant's project.
+  account is listed the local images of `default`, of the projects it may make guests in (a
+  grant there carrying `vm.create` or `pool.admin`, and `vm.create` on the account) and of its
+  guests, as its ISOs; not those of another tenant's project, nor of a project whose grant
+  lets it make no guest.
 - Projects that could not be read are said, and the wizard sends no project: the server then
   takes the one of the table above.
 - A confined account that may create guests (`vm.create`, and a grant on a project that carries
   `vm.create` or `pool.admin`) sees every member in the wizard, with the pools, networks and ISOs
-  of each, also before its project holds a guest: a create may go to any member. Otherwise a
-  confined account sees the members its guests run on.
+  of each, also before its project holds a guest: a create may go to any member. Of a member
+  none of its guests runs on, `nodes-status` gives the name and whether it is online, no load
+  or hardware figures. Otherwise a confined account sees the members its guests run on.
 
 ### Limits of a project
 
@@ -1052,14 +1061,19 @@ balancing; its moves and dry-run proposals are in the balancer history
 - **Only running VMs with `migration.stateful=true` move, and only live.** A container is
   never balanced, nor a VM that would have to stop. A disk on a local pool goes along: Incus
   copies it to the new member while the VM runs, which takes as long as the disk is big. The
-  proposal and the log name the disks that are copied.
+  proposal and the log name the disks that are copied. The move reads the VM once more as it
+  is sent: one that stopped or left its member since the check is not moved (`INCUS_NOT_LIVE`,
+  a failed row), and a dry run switched on while a check reads its candidates holds for that
+  check as well.
 - **Dry run is on** for every Incus cluster until an admin turns it off. A dry run writes its
   proposal into the balancer history (status `dry_run`) and the log, and moves nothing.
   `auto_migrate` has to be on as well for the checks of the loop; *Balance now* runs one
   check whatever `auto_migrate` says, still honours the dry run, and shows the answer of the
   server.
 - **One move at a time.** A check waits until the last move of the balancer has ended; its
-  history row (success or failed) is written once Incus says how it ended. A check of the
+  history row (success or failed) is written once Incus says how it ended. That wait is held
+  by the instance that sent the move: after a restart or a change of leader the move of
+  before has no row, and the next check does not wait for it. A check of the
   loop runs beside the refresh of the cluster, one at a time, so a member slow to answer it
   does not hold the guest list.
 - A move is made only when it brings the two members closer and does not make the target
@@ -1354,9 +1368,12 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 
 The identity and the guest IDs are synced to a standby, which builds its own manager of
 the cluster and reads from it; actions go through the active instance. A standby hands out
-no new guest IDs, and it refuses the console, the shell, the graphical console, the member shell
-and the download of a backup before it calls Incus. The balancer runs on the active instance
-only; a standby moves nothing.
+no new guest IDs. A standby that serves no users refuses the console, the shell, the
+graphical console, the member shell and the download of a backup before it calls Incus. One
+that serves users opens them itself: the session of a graphical console is made there and its
+channels come back to that instance, but a request with an API token gets the standby answer
+for that session as for any change. The balancer runs on the active instance only; a standby
+moves nothing.
 
 After *Force leader*, the new active switches autostart (`boot.autostart`) off on the VMs
 an admin named for the members it cut out, on an Incus cluster as on Proxmox VE. It writes
