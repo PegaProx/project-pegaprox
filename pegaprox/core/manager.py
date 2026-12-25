@@ -19,6 +19,7 @@ import re
 import html
 import shlex
 from pegaprox.utils.ssh_security import cli_hostkey_opts  # secure host-key opts for subprocess ssh/scp
+from pegaprox.utils.ssh_security import host_key_pinned
 from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import validate_snapshot_name, validate_hostname, validate_ssh_user, redact_secrets
 from pegaprox.utils.sanitization import validate_storage_name
@@ -15870,18 +15871,22 @@ echo "AGENT_INSTALLED_OK"
                     # Use getaddrinfo instead of gethostbyname (supports both IPv4+IPv6)
                     import socket
                     addrs = socket.getaddrinfo(node_name, 8006, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                    # MK Dec 2026 - this box's resolver is not the cluster's: a mesh VPN, a
+                    # search domain or a name as common as pve1 can answer with another
+                    # machine, and a key nobody pinned is taken on first use. So an answer
+                    # needs a host key pinned for it on the port the connect dials (that
+                    # connect checks the pin) and has to answer the probe. Checked in that
+                    # order, so no stranger gets a knock. Nothing is taken unprobed any
+                    # more; node_endpoints name an address otherwise.
                     for af, socktype, proto, canonname, sa in addrs:
                         ip = sa[0]
-                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                            if _quick_probe(ip, port=probe_port):
-                                self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'})")
-                                return ip
-                    # If probe failed, return first result anyway - but not the connected
-                    # host's address either, same as the loop above
-                    for af, socktype, proto, canonname, sa in addrs:
-                        ip = sa[0]
-                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, no probe)")
+                        if not ip or _is_connected(ip) or ip.startswith('127.') or ip == '::1':
+                            continue
+                        if not host_key_pinned(ip, ssh_port_of(self.config, node_name, ip)):
+                            self.logger.info(f"[NodeIP] {node_name}: DNS answers {ip}, no host key pinned for it, not using it")
+                            continue
+                        if _quick_probe(ip, port=probe_port):
+                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'}, host key pinned)")
                             return ip
                 except (socket.gaierror, OSError):
                     pass

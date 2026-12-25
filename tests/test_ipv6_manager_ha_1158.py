@@ -155,16 +155,29 @@ def test_no_other_node_resolves_to_the_connected_host(fake_net, listed):
     ('[2001:db8::10]', '2001:db8::10', socket.AF_INET6),
     ('192.168.1.2', '192.168.1.2', socket.AF_INET),
 ])
-def test_the_dns_fallback_never_hands_out_the_connected_host(fake_net, monkeypatch,
+def test_the_dns_fallback_never_hands_out_the_connected_host(fake_net, monkeypatch, tmp_path,
                                                               connected, resolved, af):
     """A node the cluster does not list, whose name resolves to the connected host: the
     probing DNS loop skipped that address, the "return the first anyway" loop after it did
-    not, and the node got the connected host's address with its own password."""
+    not, and the node got the connected host's address with its own password.
+
+    The DNS step asks for a host key pinned for the answer since Dec 2026, and the
+    connected host's key is the one pinned for sure: pinned here too, so the filter is what
+    holds. The node is in the node list, else DNS is not asked at all."""
+    import paramiko
+    import pegaprox.utils.ssh_security as sshsec
+    monkeypatch.setattr(sshsec, '_KNOWN_HOSTS', str(tmp_path / 'known_hosts'))
+    pins, key = paramiko.hostkeys.HostKeys(), paramiko.ECDSAKey.generate()
+    pins.add(resolved, key.get_name(), key)
+    pins.save(sshsec._KNOWN_HOSTS)
     rows = [r for r in STATUS if r['name'] != 'pve3']
-    monkeypatch.setattr(socket, 'getaddrinfo',
-                        lambda *a, **k: [(af, socket.SOCK_STREAM, 6, '', (resolved, 8006))])
+    asked = []
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda name, *a, **k: (
+        asked.append(name) or [(af, socket.SOCK_STREAM, 6, '', (resolved, 8006))]))
     m = _lookup_manager(connected, rows=rows)
+    m.nodes = {'pve1': {}, 'pve2': {}, 'pve3': {}}
     got = PegaProxManager._get_node_ip_impl(m, 'pve3')
+    assert asked == ['pve3']
     assert got is None or ipaddress.ip_address(got) != ipaddress.ip_address(resolved), got
 
 
