@@ -1009,7 +1009,7 @@ reads the healing status, `GET /api/clusters/<id>/ha/status` (also `.../ha`):
 
 | Field | What it is |
 |---|---|
-| `enabled` | Healing is on: the threshold is above 0 on a cluster (a standalone server never heals). |
+| `enabled` | Healing is on: the threshold is above 0 on a cluster (a standalone server never heals). The card and the Datacenter line say on or off by it; by the threshold only for a status without it. |
 | `healing_threshold` | `cluster.healing_threshold` as set, in seconds. 0 is off. |
 | `effective_threshold` | What Incus waits: a threshold below `cluster.offline_threshold` is raised to it. |
 | `offline_threshold` | `cluster.offline_threshold` (20 s unless set): when Incus takes a member for down. |
@@ -1070,10 +1070,11 @@ balancing; its moves and dry-run proposals are in the balancer history
   `auto_migrate` has to be on as well for the checks of the loop; *Balance now* runs one
   check whatever `auto_migrate` says, still honours the dry run, and shows the answer of the
   server.
-- **One move at a time.** A check waits until the last move of the balancer has ended; its
-  history row (success or failed) is written once Incus says how it ended. That wait is held
-  by the instance that sent the move: after a restart or a change of leader the move of
-  before has no row, and the next check does not wait for it. A check of the
+- **One move at a time.** A check waits until the last move of the balancer has ended, two
+  hours at most: a move that runs longer no longer holds the next check. Its history row
+  (success or failed) is written once Incus says how it ended, also after those two hours.
+  That wait is held by the instance that sent the move: after a restart or a change of leader
+  the move of before has no row, and the next check does not wait for it. A check of the
   loop runs beside the refresh of the cluster, one at a time, so a member slow to answer it
   does not hold the guest list.
 - A move is made only when it brings the two members closer and does not make the target
@@ -1088,7 +1089,9 @@ A guest is never moved when:
 and no guest is moved:
 
 - to or from a member in maintenance (in Incus or in PegaProx), being updated, or excluded
-  from balancing;
+  from balancing, asked again right before the move is sent: a maintenance (also one without
+  evacuation), an update or an exclusion that came while a check read its candidates holds as
+  well. A move an admin starts by hand is not held by this;
 - while the load of a member was not read (PegaProx does not move on a guess);
 - while Incus balances the cluster itself: `cluster.rebalance.interval` above 0, or
   `cluster.rebalance.threshold` set (Incus' balancer runs once the interval is above 0).
