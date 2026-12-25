@@ -477,3 +477,15 @@ def test_the_app_takes_the_raw_tarball(app_lab, seed):
                        headers={'Content-Type': 'application/octet-stream'})
     assert other.status_code == 415
     assert (r.status_code, r.get_json().get('code')) == (409, 'INCUS_NAME_TAKEN'), r.get_json()
+
+
+def test_a_body_of_another_type_is_refused_after_the_caller_was_looked_at(app_lab, seed):
+    """The app lets any body type through to the import route, which refuses all but the raw
+    tarball itself: one who is not signed in gets the 401, not a 415 that answers before."""
+    from test_ha_api import _admin
+    api, m, lab = app_lab
+    r = api.anon().post(_url(name='imp1', node='incus-2'), json={'name': 'imp1'})
+    assert r.status_code == 401
+    r = _admin(api, seed).post(_url(name='imp1', node='incus-2'), json={'name': 'imp1'})
+    assert (r.status_code, r.get_json().get('code')) == (415, 'INVALID_BODY')
+    assert lab.backup_uploads == []

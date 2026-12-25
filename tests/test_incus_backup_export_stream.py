@@ -250,3 +250,21 @@ def test_a_cluster_that_is_no_incus_cluster_gets_only_on_incus(api, seed):
     seed.db.save_cluster('pve1', {'name': 'pve1', 'host': '10.0.0.1', 'user': 'root@pam', 'pass': 'x'})
     r = _admin(api, seed).get('/api/clusters/pve1/incus/vms/100/backups/b0/export')
     assert (r.status_code, r.get_json().get('code')) == (400, 'ONLY_ON_INCUS'), r.get_json()
+
+
+def test_the_route_asks_the_guest_itself_as_every_guest_route_does(app_lab, seed, monkeypatch):
+    """An admin's API token may be held to other guests: the export asks the per-guest check
+    with vm.backup, and a refusal there asks the manager nothing."""
+    from test_ha_api import _admin
+    from pegaprox.api import incus_backups_api
+    api, m, lab = app_lab
+    lab.add_backup('web1', 'nightly')
+    vmid = vmid_of(m, 'web1')
+    seen = []
+    monkeypatch.setattr(incus_backups_api, 'user_can_access_vm',
+                        lambda user, cid, vid, perm, *a: seen.append((cid, vid, perm)) or False)
+    lab.clear_calls()
+    r = _admin(api, seed).get(_url(vmid))
+    assert r.status_code == 403 and 'vm.backup' in r.get_json()['error']
+    assert seen == [(CID, vmid, 'vm.backup')]
+    assert lab.exports == [] and lab.calls == []
