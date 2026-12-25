@@ -153,12 +153,27 @@ another guest.
   members were not read yet, or a project of a restricted certificate whose list keeps
   failing (its guests stay listed, with status unknown). The same holds for every list
   below: one that PegaProx could not read shows `-` and the reason, never "none".
+- Moving a guest to another member (cold, live, or stopped, moved and started again), also
+  several at once; maintenance of a member as an Incus evacuation and restore; package
+  updates of a member and the rolling update over SSH, with their schedule; the system log
+  and the shell of a member; backups of a guest, their download and their import as a new
+  guest. Each has a section below.
 
-Not in this release: migration, maintenance mode, backups (scheduled ones included), the
-balancer and HA of guests, SPICE, moving a disk to another pool, profile management, a
-project or profile choice for anyone but an admin, snapshots and backups of custom
-volumes, and publishing, deleting or aliasing images. Where one of them has a route, it
-answers `NOT_ON_INCUS`.
+Not in this release:
+- a restore of a backup over its guest, a file restore from a backup, backups to another
+  target, and an export or import for anyone but an admin;
+- moves to or from another cluster, `targetstorage` (a guest always moves with its
+  storage), a live move of a container, the migration preflight of Proxmox VE, the
+  evacuation mode `refresh-migrate` and cancelling an evacuation under way;
+- members without apt, and the DNS, hosts and time settings of a member;
+- the balancer and HA of guests, and SPICE;
+- moving a disk to another pool, profile management, a project or profile choice for
+  anyone but an admin, snapshots and backups of custom volumes, and publishing, deleting or
+  aliasing images.
+
+Where one of them has a route, it answers `NOT_ON_INCUS`. The updates overview of all
+clusters does not list Incus clusters in this release; each Incus cluster has its own
+update manager (below).
 
 ### Who a write is made for
 
@@ -647,6 +662,283 @@ CLI. Polling still decides what PegaProx shows, events only make it come sooner:
 
 `PEGAPROX_INCUS_EVENTS=0` turns the listener off.
 
+## Moving a guest
+
+A guest moves to another member of its cluster with the Migrate button (guest list, guest
+view), the tree menu (Corporate Redesigned) or the Actions menu of a row (Cloud); the bulk bar
+moves several guests as one run. The dialog asks Incus first what it would refuse
+(`migrate-check`), for the guest and then for the member you pick, and reads no Proxmox VE
+configuration.
+
+How a guest moves:
+
+- **Stopped:** cold, and it stays stopped on the new member.
+- **A running VM with `migration.stateful=true`:** live, when `online` is asked (the dialog
+  ticks it; you can untick it).
+- **Any other running guest:** only with `restart` ("Stop it, move it and start it again" in
+  the dialog). PegaProx shuts it down cleanly and waits up to 120 seconds; if it does not stop
+  in that time, nothing moves and it runs on. It then moves cold and starts again on the new
+  member, or where it was when the move fails; the answer comes once the guest stopped, so
+  it can take up to about two minutes. Without `restart` the move is refused (`409
+  INCUS_RUNNING`, or `INCUS_NOT_STATEFUL` for a VM without `migration.stateful`).
+- **A container** never moves live. **A paused guest** does not move: resume or stop it first.
+
+The answer carries the Incus operation as the task. When it ends, PegaProx reads the guest
+back: the member it is on shows in the guest list, and it keeps its VM ID.
+
+What PegaProx refuses before anything is sent, each with a code (`migrate-check` lists the
+same as `blocks`, next to `live_ok` and `warnings`):
+
+| Code | Why |
+|---|---|
+| `INCUS_HAS_BACKUPS` | The guest has backups: Incus moves no guest that has one. Delete them, or let them expire. |
+| `INCUS_DEVICE_PINNED` | A disk is on a local custom volume that does not move with the guest (not `dependent`, no `migration.follow_instance`). Incus itself would move the guest and leave the volume behind, and the guest would not start on the new member. |
+| `INCUS_NAME_ON_TARGET` | The guest runs, and a running guest of another project with the same name is on the target member on the same network: Incus does not start a second one there ("Instance DNS name already used on network"). A stopped guest moves, with this as a warning. |
+| `INCUS_TARGET_MAINTENANCE` | The target member is Evacuated, Evacuating or Restoring, or in maintenance in PegaProx. Incus itself would take this move. |
+| `INCUS_TARGET_OFFLINE` | The target member is not online, as read at the moment of the move. |
+| `INCUS_SAME_MEMBER` | The guest is on that member already. |
+| `INCUS_NOT_A_MEMBER` | The target is no member of the cluster (`400`). |
+| `INCUS_SOURCE_OFFLINE` | The guest's member is offline and its disk is on local storage. |
+| `INCUS_RUNNING`, `INCUS_NOT_STATEFUL` | The guest is running; a move with restart lifts these two. |
+
+`targetstorage` is refused (`400 INCUS_NO_TARGETSTORAGE`): an Incus guest takes its storage
+along. Backups or a volume that could not be read are an error, not "none". The affinity rules
+of PegaProx are not asked here.
+
+The bulk move (`POST .../vms/bulk-migrate`) runs as a bulk run (sequential, parallel or all),
+each row following its Incus operation; `with_local_disks` is refused and `restart` is taken.
+Its dialog has no local-disk option and no Check step.
+
+A move whose answer was lost is never sent again. PegaProx reads where the guest is and what
+the operation list says: a move under way becomes the task, a guest on the target already is
+done, and otherwise the answer is `504 INCUS_MOVE_LOST`; look before you try again. A lost
+answer is matched only to an operation Incus made after the move was sent: the ended operation
+of the move before (Incus lists an ended operation 5 s longer) is not taken for it, and the same
+holds for a lost evacuation and a lost restore. A row of a bulk run whose move answered without
+a task is read back from the guest list: done when the guest is on the target, failed with where
+it is otherwise, `unknown` only while the list cannot be read.
+
+A move with restart (a running guest that does not move live) shuts the guest down, so it needs
+`vm.stop` on the guest as well as `vm.migrate`: the move route answers 403 without it, a bulk run
+skips the guest ("Permission denied: vm.stop"). From the page the request waits 20 seconds at
+most for that shutdown; a guest that takes longer is still moved, the answer is the task of the
+shutdown and the move (then the start where it ended) follows once the guest is down. Nothing
+moves when it does not stop within 120 seconds. A bulk run waits for each shutdown itself.
+
+Moves to or from another cluster (`/api/cross-cluster-migrate`, its preflight, and
+`/api/federation/migrate` for a guest of an Incus cluster at this site) answer `400
+NOT_ON_INCUS`.
+
+## Maintenance of a member
+
+Maintenance of an Incus member is an evacuation by Incus (`POST
+/1.0/cluster/members/<member>/state`), from the wrench of a node card (Modern), the Actions
+menu of the member page and the tree menu (Corporate Redesigned) or the host menu (Cloud).
+PegaProx runs no what-if for it; the dialog shows the capacity preview of the other members
+(`.../maintenance-preview`, a hint: Incus picks the targets itself) and offers the evacuation
+mode:
+
+- without a mode, each guest follows its own `cluster.evacuate` (auto unless set);
+- `auto`, `live-migrate`, `migrate`, `stop`, `stateful-stop` or `force-stop` for all of them
+  (`refresh-migrate` is not offered; another value is a `400 INCUS_BAD_MODE`);
+- "Do not evacuate" (`skip_evacuation`): the member is in maintenance in PegaProx only. Incus is
+  not asked, the member stays online there and may get new guests. This mark lives in memory
+  and does not survive a restart of PegaProx.
+
+PegaProx refuses before anything is sent, and the member does not show as in maintenance
+(`409` with the code), when it is the last online member, when Incus is evacuating or restoring
+it already, when it is offline, or when a guest Incus would move has backups: Incus moves that
+guest off, but its restore would not bring it back. Delete the backups first, or evacuate with
+mode `stop`.
+
+The counters come from the guests once the evacuation has ended:
+
+- **Moved:** the guests no longer on the member that run again where Incus put them.
+- **Failed:** each running guest still there. Incus stops a guest in place when it cannot move
+  it (a device bound to the member, no member to go to) and still reports the evacuation as a
+  success; PegaProx shows it as `completed_with_errors`. A guest Incus moved and could not start
+  on its new member is failed too, with Incus' reason: a running guest of another project with
+  the same name on that member and network keeps it from starting ("Instance DNS name already
+  used on network"), and Incus does not look at that when it picks the member. The evacuation
+  then fails, and that guest stays stopped where it is, also after the exit.
+- **Not counted:** the guests that stop by the mode or their `cluster.evacuate`; the task notes
+  how many.
+
+A failed evacuation puts the member back online in Incus; the guests that moved stay moved, and
+leaving maintenance brings them back. There is no cancel of an evacuation under way: Incus
+offers none.
+
+Leaving maintenance (`DELETE .../maintenance`, or `PUT` with `enable: false`) restores the
+member in full: the guests that left come back and the ones the evacuation stopped start again.
+With `restore_mode=skip` ("Leave the guests where they are", in the body or the query string)
+the member takes guests again and nothing moves or starts. This differs from Proxmox VE, whose
+exit moves nothing back. An exit while the evacuation still runs, or one Incus refuses, is a
+`409 INCUS_NOT_RESTORED` with the reason. A restore that fails (a guest got a backup in the
+meantime, say) leaves the member evacuated, and the task names the guests that did not come
+back.
+
+A member evacuated with `incus cluster evacuate` shows as in maintenance, also after a restart of
+PegaProx, and one restored with `incus cluster restore` leaves it. `.../maintenance-plan`
+answers `supported: false` (no templates, no HA rules).
+
+`enable` of `PUT .../maintenance` is true or false: anything else (the string "false", 0) is a
+400 and evacuates nothing. On the node card, guests Incus could not move are said as stopped by
+Incus on the member, not as guests a reboot will stop.
+
+## SSH to the members
+
+The API of Incus has no packages, no reboot and no log of a member. For these PegaProx logs in
+to the member over SSH with the key stored for the cluster, as its SSH user (`ssh_user`, root
+when none is set):
+
+- The key is set in Re-configure or the settings of the cluster (`ssh_key`: a private key in
+  PEM or OpenSSH form, Ed25519, ECDSA or RSA, without a passphrase, at most 16 KiB). An empty
+  field keeps the stored key, `ssh_key_remove: true` takes it away (both at once is a `400`).
+  It is never read back: the settings, the export and the audit log say whether one is stored,
+  not what it is. Without a key the routes below answer `409 INCUS_NO_SSH_KEY` and dial nothing.
+- There is no password login. A user other than root runs what needs root with `sudo -n`, so
+  it needs sudo without a password (the Debian cloud images give their default user that).
+  `apt-get` runs under `env` and `timeout` (for its environment and its time limit), so a sudo
+  rule for single commands has to allow `/usr/bin/env` next to `journalctl` and `systemctl`,
+  which is as much as root. A sudo that asks for a password is refused at once
+  (`409 INCUS_SSH_SUDO`).
+- The address is the one Incus names for the member, the port the cluster's SSH port or the
+  member's own in the node endpoints. A member Incus reports at a link-local or metadata
+  address is not dialled, nor at a loopback address unless the cluster was added at one.
+- The host key is pinned on the first login (`config/.ssh_known_hosts`, as for Proxmox VE
+  nodes); a changed key is refused before any credential goes out (`502 INCUS_SSH_HOST_KEY`).
+  With `PEGAPROX_SSH_STRICT_HOST_KEYS=1`, and on a standby, an unknown key is refused too. SSH
+  switched off for the cluster, or a paused cluster, dials nothing.
+
+## Updates of members
+
+The update manager of an Incus cluster is in its Settings (Modern), its Updates tab
+(Corporate Redesigned) and the Update Manager page (Cloud).
+
+- **The package list** of a member is what `apt-get -s dist-upgrade` would install (Package,
+  OldVersion, Version, Origin, Section as the suite, Arch). The refresh (`POST
+  .../nodes/<member>/apt/refresh`) is `apt-get update` and is over when it answers. A mirror
+  that does not answer is an error (`502 INCUS_APT_FAILED`); an `apt-get update` that has not
+  ended after 135 seconds (a member without internet waits minutes on DNS) is ended on the
+  member as well, so it holds no lock for the next one. Until a refresh goes through
+  the list of that member reads as not read, never as up to date. A member without apt-get is
+  refused (`409 INCUS_NOT_APT`).
+- **The update check** (`POST .../updates/check`) runs on every member; one whose list could
+  not be read counts as a failed check (`count: -1`), never as up to date.
+- **One member** in maintenance (or with `force`) is updated from its node card or Actions menu
+  (`POST .../nodes/<member>/update`): `apt-get update`, then `apt-get -y dist-upgrade`, keeping
+  changed config files. With `reboot` it is rebooted when it asks for one
+  (`/run/reboot-required` or needrestart) or cannot tell (no needrestart), as on Proxmox VE. The
+  reboot counts as done only once the member answers with a new boot id and Incus serves it
+  again; an uptime alone proves nothing. The update waits 10 minutes for that, or the reboot
+  timeout of the rolling update it is part of. The node watcher is told when the reboot command
+  went out, so the member is reported as rebooting for an update, not as down.
+- Unlike on Proxmox VE, the update does not take the member out of maintenance: the exit is a
+  restore, made by the admin or by the rolling update. PegaProx never stops incus on a member.
+- **The rolling update** evacuates each member, updates it, reboots it when asked, restores it
+  and waits for the restore before it goes to the next member. A member whose list could not be
+  read is not skipped as up to date. It has no local-disk option, no Ceph gate, no OCFS2 step
+  and no Proxmox VE HA step. A member left in maintenance at its end is named with `incus
+  cluster restore <member>`. Update schedules work as on Proxmox VE.
+- The node status of a member carries its update task as on Proxmox VE: the node card shows the
+  phase of the update, its last lines and why it failed. The update question of a member
+  (Corporate Redesigned) reads the member's own update list (`GET .../nodes/<member>/apt/updates`):
+  the count, and a kernel among them ticks the reboot.
+
+## System log and shell of a member
+
+- **Syslog** (`GET .../nodes/<member>/syslog?limit=&start=`, a Syslog tab in the member views)
+  is the journal of the member (`journalctl -o short-iso`), newest line first, at most 5000
+  lines. A journal that could not be read (no SSH, a changed host key, sudo refused) is an error
+  with its reason and a retry, not an empty log.
+- **Shell** (a Shell tab of the member dialog and the member page) is the node shell of Proxmox
+  VE: it logs in over SSH at the member's address with the login you type.
+- Both take a member only: a name that is no member is a `404` and dials nothing.
+
+## Backups
+
+Incus keeps the backups of a guest with the guest itself, on its member. There is no storage
+to pick and no backup job: the Backups tab of a guest (the guest view in Corporate Redesigned,
+the configuration dialog in Modern and Cloud) lists, makes and deletes the backups Incus has of
+it.
+
+- `GET .../vms/<node>/<type>/<vmid>/backups` lists them newest first, in the rows of the Proxmox
+  VE list: `volid` is the name, `ctime` when it was made, `expires_at` when Incus deletes it
+  (Unix seconds, `null` for never), `instance_only` and `optimized_storage`. Incus says no size,
+  so `size` is `null`. A list Incus did not answer is an error, never an empty list.
+- `POST .../backups/create` takes `name` (letters, digits, `.`, `-` and `_`; without one PegaProx
+  names it `backup<n>` after the highest one), `expires_in` (seconds, 3600 to 366 days, 7 days by
+  default; the dialog offers 1 to 90 days), `instance_only` (no snapshots) and `optimized` (only
+  on a btrfs or zfs pool; elsewhere Incus makes a plain one and the answer says so). A `storage`
+  is taken and ignored, and the answer says that too. A project with `restricted.backups=block`
+  is a `403 INCUS_BACKUPS_BLOCKED`, a name in use a `409 INCUS_BACKUP_EXISTS`.
+- `DELETE .../backups/<name>` deletes one.
+- A lost answer is read back by the name of the backup and its operation; nothing is sent
+  twice. When nothing tells whether it was made, the answer is `504 INCUS_BACKUP_UNKNOWN`: look
+  at the list before you try again.
+- A backup task of Settings (scheduled tasks, made by an admin) runs as the scheduler; its
+  backup expires after 3 days.
+
+A backup name follows the rule of Incus: 1 to 64 characters with a letter or digit at both
+ends, no blanks and none of `` $ ? & + " ' ` * / ``; PegaProx also leaves out `%`, `#` and `\`,
+which it puts into no path. The list, the create, the delete and the export use this one rule,
+so a backup made with the CLI (`nightly:1`, `pre@upgrade`) is listed and can be deleted and
+exported.
+
+**Incus moves no guest that has a backup**: a migration of it is refused, and the restore after
+an evacuation leaves it where the evacuation moved it. Delete the backups (or let them expire)
+before a guest has to move.
+
+### Download a backup (export)
+
+`GET /api/clusters/<id>/incus/vms/<vmid>/backups/<name>/export`, admins only. The tarball goes
+to the browser as Incus sends it, never held in PegaProx's memory, as
+`incus-<vmid>-<guest>-<backup>.tar.gz` (the ending follows the compression Incus used). It is
+the file `incus export` writes and `incus import` takes.
+
+- One download per user at a time (`409 INCUS_EXPORT_RUNNING`), `PEGAPROX_INCUS_EXPORTS_MAX` at
+  once (4 by default, `429 INCUS_EXPORTS_BUSY`).
+- A download that gets nothing from Incus for 60 seconds, or takes longer than its size allows
+  (2 MiB/s, at least 5 minutes, at most 6 hours), ends short: the browser reports it as failed,
+  it is never a whole file.
+- On an HA standby that serves no users it is refused (`409 HA_STANDBY`).
+- The file name has plain characters only. A refusal (one export per user, four at once, a
+  standby) is said in the page with its reason.
+
+### Restore a backup as a new guest (import)
+
+`POST /api/clusters/<id>/incus/backups/upload?name=<guest>&node=<member>[&project=<p>][&storage=<pool>]`,
+admins only. The body is the tarball as it is (`Content-Type: application/octet-stream`, which
+this route alone takes) with its `Content-Length`. The guest is made on the member named by
+`node`: Incus puts an import on the member that receives it, so PegaProx sends it to that
+member's own address. Without `storage` it goes to the pool of the root disk of the project's
+default profile. The dialog takes the name from the file name until you type one.
+
+Refused before a byte of the body is read: no length (`411`), more than
+`PEGAPROX_INCUS_BACKUP_MAX_GB` (32 GiB by default, at most 100; `413 INCUS_IMPORT_TOO_LARGE`),
+another import on the cluster (`409 INCUS_IMPORT_RUNNING`, one at a time), a name in use (`409
+INCUS_NAME_TAKEN`), a member in maintenance (`409 INCUS_MEMBER_EVACUATED`), less than twice the
+size free on the pool (`507 INCUS_NO_SPACE`). An upload that breaks off, or sends nothing for 60
+seconds, makes no guest.
+
+The guest keeps what the backup holds: its uuid, its MAC addresses and its config. Once Incus
+made it, PegaProx checks it as a create of yours: a config PegaProx does not write (`raw.*`) or
+a uuid another guest of the cluster has makes PegaProx delete it again before anyone starts it
+(the task says why). On Incus 7.0.2 a backup imported next to the guest it was made of keeps
+that guest's uuid and is deleted for it: import it under the name of a guest that is gone, or
+delete the original first. A guest restored this way after its original was deleted outside
+PegaProx gets the VM ID the original had. The check runs when the import operation ends; a
+PegaProx that restarts before that leaves the guest unchecked and stopped, to check by hand.
+
+One import per cluster lasts until Incus unpacked the tarball and its guest was checked, not only
+while the file is uploaded: a second import meanwhile is a `409 INCUS_IMPORT_RUNNING` with the
+task of the first. An answer Incus gives before it read the whole body (a member evacuated since
+the list was read, a name it refuses) is said with Incus' reason, not as a cut upload. The import
+dialog offers every online member of the cluster, and the Storage pools page of an Incus cluster
+has "Import backup" for an admin, for a cluster with no guest yet. The dialog says what an import
+takes (32 GB unless `PEGAPROX_INCUS_BACKUP_MAX_GB` allows more, never more than 100 GB): a file
+over 100 GB is not sent, one over 32 GB is warned of.
+
 ## Scheduled actions
 
 Scheduled start, stop, shutdown and reboot run on Incus clusters, and so do the scheduled
@@ -654,7 +946,8 @@ tasks start, stop, shutdown, restart and snapshot. Each goes through the same ch
 buttons, and Incus shows the result as a task. A stop is a hard stop and a shutdown waits for
 the guest. A scheduled snapshot of `/api/schedules` is made for the schedule's creator,
 checked again at run time; a snapshot task of Settings (made by an admin only) runs as an
-admin. Scheduled backups are refused on Incus.
+admin. A backup task of Settings runs as the scheduler too, and its backup expires after 3
+days ([Backups](#backups)).
 
 ## Connection check
 
@@ -692,6 +985,15 @@ checked.
 | Disks of a member | `node.view`, not for a confined user |
 | Pull an image by the template download | `storage.download`, not for a confined user |
 | Connection check | `cluster.config`, not for a confined user |
+| Move a guest, check a move | `vm.migrate` on the guest; a confined user only to a member one of their guests runs on |
+| Maintenance of a member | `node.maintenance`, not for a confined user |
+| Update a member, rolling update, update schedule | `node.update` (`node.reboot` with a reboot), not for a confined user |
+| Package list, system log of a member | `node.view`, not for a confined user |
+| Refresh the package list | `node.update`, not for a confined user |
+| Shell of a member | `node.shell`, not for a confined user |
+| List backups | `backup.view`, and `vm.view` on the guest |
+| Create, delete a backup | `vm.backup` on the guest, and `backup.create` or `backup.delete` of the role unless a grant carries `vm.backup` on the guest |
+| Download or import a backup | admin |
 
 `vm.exec` opens a root shell inside the guest without its password. Admins have it; it is in
 no other built-in role and no role template, a VM permission row that inherits the role never
@@ -715,7 +1017,8 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 
 The identity and the guest IDs are synced to a standby, which builds its own manager of
 the cluster and reads from it; actions go through the active instance. A standby hands out
-no new guest IDs, and it refuses the console and the shell before it calls Incus.
+no new guest IDs, and it refuses the console, the shell, the member shell and the download of
+a backup before it calls Incus.
 
 After *Force leader*, the new active switches autostart (`boot.autostart`) off on the VMs
 an admin named for the members it cut out, on an Incus cluster as on Proxmox VE. It writes

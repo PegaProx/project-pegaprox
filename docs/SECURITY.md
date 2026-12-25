@@ -809,9 +809,10 @@ reads and sends nothing (`403 INCUS_NO_CALLER`). A caller confined to some guest
 new guest, no clone, no pull, no pool, no network and no upload (`403`): the routes refuse
 them, and the manager again.
 
-Two writes go out without a route, each as an admin: a snapshot task of Settings (made by an
-admin only), and after Force leader the switch of `boot.autostart` off on the VMs an admin
-named for the members cut out. A power action takes no caller: it changes no config, device
+Three writes go out without a route, each as an admin: a snapshot task and a backup task of
+Settings (made by an admin only; the backup goes out as `Caller(ADMIN, 'scheduler', <cluster>)`
+and expires after 3 days), and after Force leader the switch of `boot.autostart` off on the
+VMs an admin named for the members cut out. A power action takes no caller: it changes no config, device
 or profile, so the policy has nothing to ask, and the power route checks the right of the
 action on the guest (`vm.start`, `vm.stop`, `vm.restart`) before anything goes out.
 
@@ -944,13 +945,92 @@ open through another site in this release.
   cluster at a time, claimed in one locked step. The network and pool overview is read in
   two calls and kept for 30 seconds.
 
+**Moves and maintenance.**
+
+- A move needs a caller (`403 INCUS_NO_CALLER` without one) and `vm.migrate` on the guest; a
+  confined caller moves only to a member one of their guests runs on, read fresh. A bulk run
+  asks again before each guest whether its starter may still move it, and moves for them.
+  Every route that names a member checks it against the members Incus listed before the
+  manager acts: a name that is no member reaches nothing, and members that were not read are
+  an error, not "no member".
+- The answer reports the member PegaProx read back from Incus. A lost answer is resolved by
+  reading the guest and the operation list back, never by sending again; the same holds for
+  an evacuation, a restore and a backup.
+- Maintenance and node updates take no caller, as on Proxmox VE: `node.maintenance` or
+  `node.update` (plus `node.reboot` for a reboot) and `require_unconfined` decide in the route
+  (`tests/test_incus_maintenance_takes_no_caller.py` pins every call). The evacuation mode
+  comes from an allowlist (no `refresh-migrate`), and the last online member is not evacuated.
+  A maintenance task names guests only in `failed_vms`, `pending_vms` and `current_vm`, which a
+  confined caller does not get; its `error` and `note` give counts only.
+- `/api/cross-cluster-migrate*` and `/api/federation/migrate` lie outside the route gate (no
+  `/api/clusters/<id>` path). The first two refuse an Incus source or target with `400
+  NOT_ON_INCUS` after their access checks; the federation move refuses a guest of an Incus
+  cluster of this site the same way, after the checks of the source and before the target site
+  is asked for a token, and an Incus cluster of this site takes no guest from another site
+  (`400`, as any cluster that is not Proxmox VE).
+
+**SSH to the members.**
+
+- Only to the address Incus names for that member (`member_node_ip`: no loopback unless the
+  cluster itself was added at one, no link-local or metadata address) and its port
+  (`node_ssh_port`); a URL node name that is no member dials nothing. `ssh_disabled` and a
+  paused cluster stop it before any socket opens.
+- Only the stored key logs in: no password, no agent, no key files of the host. The key is an
+  encrypted column (`clusters.ssh_key_encrypted`, covered by the key rotation), editable but
+  never in an answer, an export, the audit log, the server log or an error text
+  (`tests/test_incus_ssh_exec.py`, `tests/test_incus_ssh_key_setting.py`).
+- Host keys: trust on first use into `config/.ssh_known_hosts` with reject-on-change, strict by
+  env or on a standby, checked before authentication. Every command asks the HA guard and the
+  federation lease (`ha_transport.guard_client`); a refusal is raised as such.
+- Commands are constants with integers only (journal line counts); nothing of a request goes
+  into a command line. Root commands go through `sudo -n`. `incus.socket` and `incus.service`
+  are never stopped: that would stop the member's guests.
+- A reboot is proven by a changed boot id plus Incus answering for the member. The boot id of
+  before is kept in memory only: after a restart of PegaProx in the middle of a reboot, the
+  rolling update falls back to the uptime check of the other cluster kinds.
+- The member shell is the node shell as it is: consoles on a standby first, then `node.shell`,
+  not for a confined caller, at the member's address only, with the login the operator types.
+
+**Backups.**
+
+- List, create and delete need the rights of Proxmox VE (`backup.view`, `backup.create` or
+  `backup.delete`, or `vm.backup` through a grant on the guest) and go out with the caller the
+  route checked; the manager refuses a write without one (`403`, fail closed).
+- **Export.** A backup is the whole guest, its disks and its secrets: an admin's only (the role
+  and the Caller), and only where consoles open (`ha.consoles_here`). The tarball is streamed
+  with an idle and a total deadline and never read into memory, the answer says
+  `Cache-Control: no-store`, and every export is audited (`backup.exported`). One per user and
+  `PEGAPROX_INCUS_EXPORTS_MAX` at once bound what a signed-in admin can hold open.
+- **Import.** An admin's only. The size cap, the one import per cluster and the checks of name,
+  member and space hold before the body is read; `application/octet-stream` is taken by this
+  route alone. The body goes to the member as it arrives, the page may stall it for 60 s at
+  most, and a short body is cut so Incus never takes it for a whole one. The guest Incus made
+  is checked by the write policy as a create (`volatile.*` aside, which every backup carries)
+  and for a uuid another guest has: a refused one is deleted before it is started, protection
+  against delete taken off first, and audited (`backup.import_refused`). The check runs when the
+  operation of the import ends: a PegaProx that stops or restarts before that leaves the guest
+  unchecked. It stays stopped, gets its VM ID at the next refresh like a guest made outside
+  PegaProx, and its task says PegaProx stopped following it; check it by hand.
+
 **The UI follows the gate.** The UI offers an Incus feature only while every route it needs
 is one the gate of the server lets through (`web/src/constants.js` `INCUS_FEATURES`,
 `incusCan()`; the gate is `pegaprox/core/incus_routes.py`), and
 `tests/test_incus_ui_flags_match_the_gate.py` holds the two together. The checks that matter
 stay on the server: the policy, the unconfined rule of the create, the pull, the pool, the
 network and the upload, and the permission of each route. The UI hides what a caller may not
-do and shows the refusal the server gives.
+do and shows the refusal the server gives. A list or check that was not read (the move check,
+backups, a journal, the capacity preview) is shown as an error with its reason, never as "none"
+or "nothing blocks"; no move goes out that a block of the check refuses, and no cold move of a
+running guest without the operator's restart tick. The backup file of an import is sent as the
+raw body, so the server reads its length and enforces the cap before the body.
+
+**Moves, maintenance and the update rows.** A move with restart needs `vm.stop` on the guest as
+well as `vm.migrate` (route, bulk run, bulk request), as the shutdown it makes is what `vm.stop`
+gates on the power route. `enable` of the maintenance route is a boolean; a string is refused
+before anything is sent. The rows of an update task reach a caller confined to the guests of a
+member (the node progress and status), so they name neither the SSH login nor the member's
+address ("SSH connection established", "<member> refused the login with the stored SSH key");
+the detail is in the server log. The apt routes, which are unconfined only, keep it.
 
 ---
 
