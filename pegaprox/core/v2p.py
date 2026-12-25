@@ -4289,7 +4289,8 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
     # a password ESXi refused in this run is not sent again
     if _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
         return 255, '', f'{esxi_user}@{esxi_host} refused this password a moment ago (authentication failed)'
-    _hkc, _kh = cli_hostkey_opts()
+    # MK Dec 2026 - `yes` where the ESXi host has a pin in that file (no -p: port 22)
+    _hkc, _kh = cli_hostkey_opts(esxi_host, 22)
     # MK Jul 2026 — feed the ESXi password via SSHPASS env (`sshpass -e`), never
     # `-p <pw>` on argv: the argv of a running process is world-readable in
     # /proc/<pid>/cmdline, so any local user could scrape the ESXi root password

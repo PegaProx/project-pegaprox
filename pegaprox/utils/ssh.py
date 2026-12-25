@@ -640,8 +640,9 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         env['SSHPASS'] = password
         # accept-new = TOFU (accept unknown, REJECT a changed key). strict mode and a
         # standby upgrade to `yes` (reject unknown too). Keeps the system-ssh fallback's
-        # host-key behaviour in lock-step with the paramiko paths.
-        _hkc = cli_hostkey_opts()[0]
+        # host-key behaviour in lock-step with the paramiko paths. MK Dec 2026 - `yes` also
+        # where a key is pinned for host:port in the file this ssh reads
+        _hkc = cli_hostkey_opts(host, port, known_hosts=_known_hosts)[0]
         ssh_args = ['sshpass', '-e', 'ssh',
              '-o', f'StrictHostKeyChecking={_hkc}',
              '-o', f'UserKnownHostsFile={_known_hosts}',
