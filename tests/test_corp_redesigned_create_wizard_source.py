@@ -30,8 +30,11 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026), and with the wizard of an Incus
 # cluster at its end, which CreateVmModal hands an Incus cluster to (LW Dec 2026, #542 phase 2), which tells
 # the dashboard once it made its guest (onCreated), and that wizard again: the labels of its fields, the warnings of a
-# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs, a task read refused
-CLASSIC_SHA256 = '99f5bff70c237e5a3d08d467ff735591a341916df4e6e1db2e1a205791566d1a'
+# create, the remote of a catalogue row, a pull Incus answers at once, a task read that hangs, a task read refused,
+# and with the add dialog in four parts, which Corporate Redesigned draws in its own kit (CrAddClusterDialog), with
+# the reverse proxy switch of a Proxmox VE cluster (LW Dec 2026), its state told to who may not switch it and the
+# type bar of the redesign as toggle buttons; the create wizard before it is byte for byte as it was
+CLASSIC_SHA256 = 'be9156dcd398881e524c2c851c20431f65dad932078fd3a947fa09725f51cffd'
 
 
 def _read(*parts):
