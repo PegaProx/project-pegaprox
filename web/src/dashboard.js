@@ -22608,6 +22608,8 @@
                             addToast(t('incusAddedRestricted').replace('{projects}', (data.projects || []).join(', ') || '-'), 'info');
                         }
                         if (data.node_check && data.id) setNodeLoginsAfterAdd({ id: data.id, name: config.name });
+                        // LW Dec 2026 - through a reverse proxy without the certificate check: TLS ends at the proxy
+                        if (clusterProxyUnverified(data)) addToast(t('clusterProxyTlsUnverified'), { type: 'warning', sticky: true });
                         // LW: show extra toast when API token was auto-created (#110)
                         if (data.api_token_created) {
                             addToast(t('apiTokenCreated') || 'API token created on PVE', 'success');
@@ -22627,7 +22629,8 @@
                         } else if (config.cluster_type === 'incus') {
                             setError(incusErrorText(t, err));
                         } else {
-                            setError(err.error || t('connectionFailed'));
+                            // the reverse proxy switch: admins only, Proxmox VE only (PROXY_NEEDS_ADMIN, PROXY_PVE_ONLY)
+                            setError(clusterProxyRefusal(t, err) || err.error || t('connectionFailed'));
                         }
                     }
                 } catch (error) {
@@ -36483,12 +36486,13 @@
                                     }
                                     // LW Dec 2026 (#542) - enrolled anew, the old certificate of an Incus cluster could not be taken out
                                     if (data.re_enrolled && data.old_certificate_removed === false) addToast(t('incusOldCertStays'), 'warning');
+                                    if (clusterProxyUnverified(data)) addToast(t('clusterProxyTlsUnverified'), { type: 'warning', sticky: true });
                                     setShowAddModal(false); setReconfigureConfig(null);
                                     fetchClusters();
                                 } else if (config.cluster_type === 'incus') {
                                     setError(incusErrorText(t, data));
                                 } else {
-                                    setError(data?.error || 'Re-configure failed');
+                                    setError(clusterProxyRefusal(t, data) || data?.error || 'Re-configure failed');
                                 }
                             } catch(e) { setError('Connection error'); }
                             setLoading(false);
