@@ -1199,15 +1199,13 @@ def _incus_caller_projects(cluster_id, manager):
     rows = manager.get_vm_resources()
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of {cluster_id} did not answer')
-    # MK Dec 2026 - phase 3b: and the projects they hold a grant on (a project is a pool), where
-    # they make guests whose ISOs come from there; a grant that cannot be read adds none
-    from pegaprox.utils.rbac import _pool_perms_for
-    try:
-        _granted = {p for p, held in (_pool_perms_for(cluster_id, _user.get('username', ''),
-                                                      _user.get('groups', [])) or {}).items() if held}
-    except Exception as e:
-        logging.warning(f"[datastore] the grants on {_sl(cluster_id)} unread, only the guests' projects: {e}")
-        _granted = set()
+    # MK Dec 2026 - phase 3b: and the projects they make guests in (a project is a pool), whose
+    # ISOs and images a new guest takes: a grant there carrying vm.create or pool.admin, for an
+    # account with vm.create (incus_policy.create_grants, the projects of the create). A grant
+    # without either names no project here; one that cannot be read adds none
+    from pegaprox.core.incus_policy import create_grants
+    from pegaprox.utils.rbac import has_permission
+    _granted = create_grants(_user, cluster_id) if has_permission(_user, 'vm.create') else frozenset()
     return {'default'} | _granted | {r.get('project') or 'default'
                                      for r in scope_vm_rows(cluster_id, [r for r in rows or () if isinstance(r, dict)])}
 
@@ -13255,6 +13253,21 @@ def _hardware_options_of(cluster_id):
 # THIS cluster AND VM. Works without request.session (the async/standalone
 # handlers don't have one) by taking the resolved user dict directly. by_session: the
 # socket came with ?session= rather than a ws token.
+def _incus_project_reach(cluster_id, username, groups):
+    """True when a grant on a project of the Incus cluster `cluster_id` reaches it, as the
+    pool fallback of check_cluster_access (#555) lets that caller in. MK Dec 2026 - phase 3b:
+    a tenant with no cluster of its own and a grant on a project carrying vm.console got its
+    SPICE session refused here although every other route let it in. Not on any other
+    cluster type; the per-VM gate decides the guest either way."""
+    if getattr(cluster_managers.get(cluster_id), 'cluster_type', None) != 'incus' or not username:
+        return False
+    try:
+        return any(p for p in (get_db().get_user_pool_permissions(cluster_id, username, groups or []) or {}).values())
+    except Exception as e:
+        logging.error(f"[CONSOLE] project grants of '{username}' unread for {cluster_id}: {e}")
+        return False
+
+
 def _console_authz(user, cluster_id, vmid, vm_type=None, by_session=False):
     """Return (ok, reason) — user must have cluster access AND per-VM console access."""
     from pegaprox.utils.rbac import get_user_clusters, load_vm_acls, user_can_access_vm, portal_only_holds
@@ -13292,7 +13305,8 @@ def _console_authz(user, cluster_id, vmid, vm_type=None, by_session=False):
         except Exception as e:
             logging.error(f"[CONSOLE] directory groups of '{username}' unread for {cluster_id}: {e}")
             gkeys = frozenset()
-        if not any(acl_grants_user(a, username, gkeys) for a in cluster_acls.values()):
+        if not any(acl_grants_user(a, username, gkeys) for a in cluster_acls.values()) \
+                and not _incus_project_reach(cluster_id, username, user.get('groups', [])):
             return False, 'no cluster access'
     # per-VM gate
     try:
@@ -16171,7 +16185,9 @@ def get_cluster_nodes_status_api(cluster_id):
     """Get list of nodes with status info - LW: alternative endpoint with more details
 
     Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null
-    unknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none)."""
+    unknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).
+    A member of an Incus cluster a tenant sees only because it may create guests there (none
+    of its guests runs on it) is node and status alone."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -16185,9 +16201,13 @@ def get_cluster_nodes_status_api(cluster_id):
         logging.error(f"[NODES] cannot read the caller's guests on {cluster_id}: {e}")
         return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
     # MK Dec 2026 - and a tenant that makes guests on an Incus cluster the members its create
-    # may go to, also before it has a guest there (incus_create_members)
+    # may go to, also before it has a guest there (incus_create_members): their names and
+    # whether they are online, which is what the wizard places a guest by. CPU, memory and
+    # the rest are of the members its own guests run on only
+    create_only = frozenset()
     if mine is not None:
-        mine = set(mine) | incus_create_members(cluster_id)
+        create_only = incus_create_members(cluster_id) - set(mine)
+        mine = set(mine) | create_only
     manager = cluster_managers[cluster_id]
     node_status = manager.get_node_status()
     
@@ -16195,6 +16215,9 @@ def get_cluster_nodes_status_api(cluster_id):
     nodes = []
     for node_name, status in node_status.items():
         if mine is not None and node_name not in mine:
+            continue
+        if node_name in create_only:
+            nodes.append({'node': node_name, 'status': status.get('status', 'unknown')})
             continue
         nodes.append({
             'node': node_name,

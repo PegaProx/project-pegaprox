@@ -64,6 +64,11 @@ SKIPPED_MAX = 20
 _UP = ('Running', 'Ready')
 
 
+def _dry(cfg):
+    """Anything but an explicit off is a dry run (D12)."""
+    return getattr(cfg, 'dry_run', True) not in (False, 0)
+
+
 def _summary(reason, text='', **more):
     out = {'checked': False, 'reason': reason, 'text': text, 'proposal': None, 'moved': None, 'skipped': []}
     out.update(more)
@@ -222,8 +227,7 @@ class IncusBalancerMixin:
 
     def _bal_check(self, force):
         cfg = self.config
-        # anything but an explicit off is a dry run (D12)
-        dry = getattr(cfg, 'dry_run', True) not in (False, 0)
+        dry = _dry(cfg)
         if self._bal_settle():
             return _summary('moving', 'A move of the balancer still runs')
         why = self.balance_refusal()
@@ -271,7 +275,7 @@ class IncusBalancerMixin:
             if looked >= CANDIDATES_MAX or time.monotonic() > deadline:
                 break
             looked += 1
-            why, copies = self._bal_eligible(row, target)
+            why, copies = self._bal_eligible(row, source, target)
             if why:
                 if len(skipped) < SKIPPED_MAX:
                     skipped.append({'vmid': row['vmid'], 'why': why})
@@ -282,10 +286,10 @@ class IncusBalancerMixin:
                          f'moves live to {target}{said}')
         return _summary('no_candidate', f'No VM of {source} moves live to {target}', checked=True, skipped=skipped)
 
-    def _bal_eligible(self, row, target):
-        """(None, the disks it has on a local pool) when the VM of `row` moves live to
-        target now, else (why not, None). Read now: the guest, then migration_check (its
-        backups, the target, its devices)."""
+    def _bal_eligible(self, row, source, target):
+        """(None, the disks it has on a local pool) when the VM of `row` moves live from
+        source to target now, else (why not, None). Read now: the guest, then
+        migration_check (its backups, the target, its devices)."""
         vmid = row['vmid']
         inst, _etag, _ref, err = self._fetch_guest(vmid, 'qemu')
         if err:
@@ -293,6 +297,9 @@ class IncusBalancerMixin:
         cfg = inst.get('expanded_config') if isinstance(inst.get('expanded_config'), dict) else {}
         if inst.get('status') not in _UP:
             return 'not running', None
+        # MK Dec 2026 - moved off the member the loads were worked out for: no longer this move
+        if self.node_of(inst.get('location')) != source:
+            return f'not on {source} now', None
         if not is_on(cfg.get('migration.stateful')):
             return 'INCUS_NOT_STATEFUL', None
         look = self.migration_check(vmid, 'qemu', target)
@@ -316,7 +323,7 @@ class IncusBalancerMixin:
                       and drivers.get(d['pool']) not in remote)
 
     def _bal_go(self, row, source, target, node_status, force, dry, skipped, copies):
-        from pegaprox.core.manager import BALANCE_WHY, balance_reason, record_balance_move
+        from pegaprox.core.manager import BALANCE_WHY, balance_reason
         cfg = self.config
         why = balance_reason('balance', source, target, node_status,
                              threshold=_num(getattr(cfg, 'migration_threshold', 20), 20),
@@ -325,16 +332,22 @@ class IncusBalancerMixin:
         # a disk on a local pool goes along: Incus copies it to the target while the VM runs
         proposal = dict(vm, target=target, reason=why['reason'], copies=list(copies or ()))
         if dry:
-            self.logger.info(f"[BALANCE] [DRY RUN] would move VM {vm['vmid']} ({vm['name']}) live {source} -> "
-                             f"{target}" + (f" (copying {named(copies)})" if copies else '') + f": {why['reason']}")
-            record_balance_move(self.id, vm, target, why, 'dry_run')
-            self._bal_note(vm, target, why, dry_run=True)
-            # proposed once per cooldown, as a dry run of PegaProxManager does
-            self._vm_migration_cooldown[vm['vmid']] = time.time()
-            return _summary('dry_run', f"Dry run: VM {vm['vmid']} would move live from {source} to {target}",
-                            checked=True, proposal=proposal, skipped=skipped)
+            return self._bal_propose(vm, target, why, proposal, skipped)
         vm[BALANCE_WHY] = why
         return self._bal_move(vm, target, proposal, skipped)
+
+    def _bal_propose(self, vm, target, why, proposal, skipped):
+        """The dry run of a move: its proposal in the history and the log, nothing sent."""
+        from pegaprox.core.manager import record_balance_move
+        source, copies = vm['node'], proposal.get('copies')
+        self.logger.info(f"[BALANCE] [DRY RUN] would move VM {vm['vmid']} ({vm['name']}) live {source} -> "
+                         f"{target}" + (f" (copying {named(copies)})" if copies else '') + f": {why['reason']}")
+        record_balance_move(self.id, vm, target, why, 'dry_run')
+        self._bal_note(vm, target, why, dry_run=True)
+        # proposed once per cooldown, as a dry run of PegaProxManager does
+        self._vm_migration_cooldown[vm['vmid']] = time.time()
+        return _summary('dry_run', f"Dry run: VM {vm['vmid']} would move live from {source} to {target}",
+                        checked=True, proposal=proposal, skipped=skipped)
 
     def _bal_move(self, vm, target, proposal, skipped):
         """Send the move of one VM, right after the lease was confirmed for it."""
@@ -345,9 +358,14 @@ class IncusBalancerMixin:
         if self.stop_event.is_set() or not ha.confirm_step(f"balancing VM {vmid} ({vm['name']})"):
             return _summary('lease', 'The lease of this instance was not confirmed: nothing moved', checked=True,
                             proposal=proposal, skipped=skipped)
+        # MK Dec 2026 - dry run switched on while the check read its candidates: the setting of
+        # now decides, not the one the check began with
+        if _dry(self.config):
+            return self._bal_propose(vm, target, why, proposal, skipped)
         started = time.time()
+        # live_from: the executor reads the VM once more and sends a live move from source or nothing
         got = self.migrate_vm_manual(source, vmid, 'qemu', target, online=True, options={'restart': False},
-                                     caller=pol.Caller(pol.ADMIN, BALANCER_USER, self.id))
+                                     caller=pol.Caller(pol.ADMIN, BALANCER_USER, self.id), live_from=source)
         if not isinstance(got, dict) or not got.get('success'):
             error = str(got.get('error') or 'refused')[:300] if isinstance(got, dict) else 'refused'
             self.logger.warning(f'[BALANCE] the move of VM {vmid} {source} -> {target} did not start: {error}')

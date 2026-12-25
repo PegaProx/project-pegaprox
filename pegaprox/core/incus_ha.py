@@ -95,15 +95,20 @@ class IncusHaMixin:
         client = self._client
         if client is None or not self.is_connected:
             raise IncusError('The Incus cluster is not connected', code='INCUS_UNREACHABLE')
+        gen = self.__dict__.get('_ha_gen', 0)
         info, etag = client.get_etag(api_path())
         cfg = info.get('config') if isinstance(info, dict) else None
         if not isinstance(cfg, dict) or not etag:
             raise _restricted_error()
         cfg = {str(k): v for k, v in cfg.items() if isinstance(v, str)}
-        self.__dict__['_ha_conf'] = (now, cfg, etag)
+        # MK Dec 2026 - a read a write of ours overtook is the caller's answer, not the cache's:
+        # kept, it said the threshold of before the write for SERVER_TTL
+        if self.__dict__.get('_ha_gen', 0) == gen:
+            self.__dict__['_ha_conf'] = (now, cfg, etag)
         return dict(cfg), etag
 
     def _ha_forget(self):
+        self.__dict__['_ha_gen'] = self.__dict__.get('_ha_gen', 0) + 1
         self.__dict__.pop('_ha_conf', None)
         self.__dict__.pop('_ha_prot', None)
 
@@ -265,6 +270,11 @@ class IncusHaMixin:
             if 'storage' not in self._step_ok:
                 # not read is no "there is none"
                 return dict(_failure('The storage pools of this cluster were not read yet', 503), code='INCUS_UNREAD')
+            # MK Dec 2026 - the pools of now: an earlier read whose refreshes fail since still had a
+            # remote pool that is gone, and healing went on without the local-only consent
+            if not self.refresh_now('storage') or 'storage' in self._step_errors:
+                return dict(_failure('The storage pools of this cluster could not be read now: whether one is remote '
+                                     'is not known', 503), code='INCUS_UNREAD')
             if not self._ha_remote_pools():
                 if not accept_local:
                     return dict(_failure('No storage pool of this cluster is remote: Incus would evacuate a member '
@@ -301,7 +311,7 @@ class IncusHaMixin:
                     return dict(_failure('The cluster settings changed twice while the healing threshold was set: '
                                          'read them again and retry', 409), code='INCUS_CHANGED')
                 if e.status is None and e.code in LOST_CODES:
-                    return self._ha_set_lost(wanted, previous, offline, warnings, e)
+                    return self._ha_set_lost(wanted, previous, warnings, e)
                 status = e.status if e.status in (400, 403) else 502
                 return dict(_failure(f'Incus refused the healing threshold: {e.message}', status),
                             code='INCUS_REFUSED')
@@ -310,7 +320,7 @@ class IncusHaMixin:
             return self._ha_set_answer(wanted, previous, offline, True, warnings)
         return dict(_failure('The healing threshold was not set', 502), code='INCUS_REFUSED')
 
-    def _ha_set_lost(self, wanted, previous, offline, warnings, e):
+    def _ha_set_lost(self, wanted, previous, warnings, e):
         """The answer of the PATCH did not come: what Incus has now, read back. Never sent again."""
         try:
             cfg, _etag = self._ha_server(fresh=True)
@@ -323,7 +333,8 @@ class IncusHaMixin:
             return dict(_failure(f'Incus did not answer ({e.message}) and has the healing threshold at {now} s: '
                                  'it was not set', 502), code='INCUS_LOST')
         self.logger.info(f'cluster.healing_threshold set from {previous} to {wanted} s (read back after a lost answer)')
-        return self._ha_set_answer(wanted, previous, offline, True, warnings)
+        # the offline threshold of the read back too: another admin may have changed it meanwhile
+        return self._ha_set_answer(wanted, previous, config_int(cfg, OFFLINE_KEY, OFFLINE_DEFAULT), True, warnings)
 
     def _ha_set_answer(self, wanted, previous, offline, changed, warnings):
         effective = effective_threshold(wanted, offline)

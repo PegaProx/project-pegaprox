@@ -663,6 +663,9 @@ def _leave(session, ws, chan, main):
     if session.console is not None:
         # a session that was hung up has its sockets shut down, not closed yet
         session.console.close()
+    # MK Dec 2026 - a main channel killed in its relay (shutdown) never reached the close of
+    # _relay: its page got no close frame. Closed here as well, a second close is a no-op
+    _refuse(ws, *(session.ended or (CLOSE_ENDED, 'The console ended')))
     end = time.monotonic() + PAGES_SETTLE
     while session.pages and time.monotonic() < end:
         gevent.sleep(0.05)

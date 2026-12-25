@@ -603,6 +603,13 @@ class IncusGuestsMixin:
             return None, (f'VM {vmid} is no {vm_type} guest', 400)
         if not valid_instance_name(ref['name']) or not valid_project(ref['project']):
             return None, (f'VM {vmid} not found', 404)
+        # MK Dec 2026 - phase 3b: the map follows a guest into another project during the instance
+        # pass, the rows and the pool cache built from them at its end. In between a grant on the
+        # old project was checked and the new one acted on: until they agree, a 409
+        seen = getattr(self, '_pj_row_project', None)
+        was = seen(ref['vmid']) if seen is not None else None
+        if was is not None and was != ref['project']:
+            return None, (f'VM {vmid} changed its project a moment ago: retry in a few seconds', 409)
         return ref, None
 
     def _fetch_guest(self, vmid, vm_type, recursion=0):

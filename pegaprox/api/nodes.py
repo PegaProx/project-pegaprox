@@ -1426,20 +1426,27 @@ def _task_guest(manager, upid):
     return int(_p[6]) if len(_p) > 6 and _p[6].isdigit() else None
 
 
-def _scoped_task_denied(manager, cluster_id, upid, user):
+def _scoped_task_denied(manager, cluster_id, upid, user, receipt=False):
     """True when a confined caller may not read this task: one of a guest without vm.view on
     that guest, or one of no guest. MK Dec 2026 - except an Incus create, clone, pull or import
     of ours that has no vmid yet: the account that started it follows it, as it may cancel it
     (clusters.py). A tenant making a guest in its granted project lost its own create in the
-    wizard, refused from the first poll on (seen on Incus 7.0.2)."""
+    wizard, refused from the first poll on (seen on Incus 7.0.2). receipt (the status route):
+    its starter reads how it ended once it has its vmid too, before the guest is in the pool
+    its grant reaches; the log is the guest's from then on."""
     from pegaprox.utils.rbac import user_can_access_vm
     vmid = _task_guest(manager, upid)
+    incus = getattr(manager, 'cluster_type', None) == 'incus'
+    me = request.session.get('user')
     if vmid is not None:
-        return not user_can_access_vm(user, cluster_id, vmid, 'vm.view')
-    if getattr(manager, 'cluster_type', None) != 'incus' or not callable(getattr(manager, 'new_task_owner', None)):
+        if user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
+            return False
+        starter = manager.new_task_starter(upid) if receipt and incus \
+            and callable(getattr(manager, 'new_task_starter', None)) else None
+        return not (isinstance(starter, str) and starter and starter == me)
+    if not incus or not callable(getattr(manager, 'new_task_owner', None)):
         return True
     new, starter = manager.new_task_owner(upid)
-    me = request.session.get('user')
     return not (new and isinstance(starter, str) and starter and starter == me)
 
 
@@ -1502,7 +1509,7 @@ def get_node_task_status_api(cluster_id, node, upid):
 
     from pegaprox.utils.auth import build_authz_user as _bau
     _au = _bau(request.session.get('user', ''), request.session)
-    if caller_is_scoped(_au, cluster_id) and _scoped_task_denied(manager, cluster_id, upid, _au):
+    if caller_is_scoped(_au, cluster_id) and _scoped_task_denied(manager, cluster_id, upid, _au, receipt=True):
         return jsonify({'error': 'Access denied to this task'}), 403
 
     read = getattr(manager, 'get_task_status', None)

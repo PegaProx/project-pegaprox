@@ -159,6 +159,19 @@ class IncusProjectsMixin:
             return
         self.__dict__['_pools_moved'] = True
 
+    def _pj_row_project(self, vmid):
+        """The project of a vmid in the guest rows the pool cache is built from (the last
+        composed ones), None when they hold no such guest or none were composed."""
+        held = self._vm_resources_cache
+        rows = held[1] if held else None
+        if not isinstance(rows, list):
+            return None
+        index = self.__dict__.get('_pj_vmids_held')
+        if index is None or index[0] is not rows:
+            index = (rows, {r.get('vmid'): r.get('project') or 'default' for r in rows if isinstance(r, dict)})
+            self.__dict__['_pj_vmids_held'] = index
+        return index[1].get(vmid)
+
     def _pools_composed(self):
         """IncusCore._compose, once the guest rows are those of the last instance list: the
         pool cache goes when that list changed what a project holds. A rebuild that began
@@ -329,7 +342,10 @@ class IncusProjectsMixin:
         extensions = (self.server or {}).get('api_extensions') or ()
         if not self.restricted and 'storage_volumes_all_projects' in extensions:
             rows = client.get(path, all_projects=True, recursion=1, max_bytes=LIST_CAP)
-            return ([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []), True
+            # MK Dec 2026 - an answer that is no list is no pool without volumes: not whole
+            if not isinstance(rows, list):
+                return [], False
+            return [r for r in rows if isinstance(r, dict)], True
         out, whole = [], True
         for project in self._cache.get('projects') or ():
             try:
@@ -340,7 +356,10 @@ class IncusProjectsMixin:
                 if e.status != 403:
                     whole = False
                 continue
-            for r in rows if isinstance(rows, list) else ():
+            if not isinstance(rows, list):
+                whole = False
+                continue
+            for r in rows:
                 if isinstance(r, dict):
                     out.append(dict(r, project=r.get('project') or project))
             if len(out) > VOLUMES_MAX:

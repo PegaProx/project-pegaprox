@@ -6320,6 +6320,11 @@ def ha_status_answer(cluster_id, mgr):
         out['recovery_in_progress'] = [n for n in status['recovery_in_progress'] if n in mine]
     if isinstance(status.get('protected_vms'), list):
         out['protected_vms'] = scope_vm_rows(cluster_id, status['protected_vms'])
+    elif getattr(mgr, 'cluster_type', None) == 'incus' and status.get('protected_error'):
+        # MK Dec 2026 - unread stays unread for a confined caller too, with a reason of no pool or
+        # project name (the manager's text names those of the whole cluster)
+        out['protected_vms'] = None
+        out['protected_error'] = 'The guests on the remote pools could not be read'
     if getattr(mgr, 'cluster_type', None) == 'incus' and isinstance(out.get('nodes'), dict):
         out['nodes'] = _incus_ha_nodes_of_caller(cluster_id, mgr, out['nodes'], out.get('protected_vms'))
     return jsonify(out)

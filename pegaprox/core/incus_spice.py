@@ -100,6 +100,43 @@ def _close_ws(ws, lock):
             pass
 
 
+class _FrameTooBig(Exception):
+    pass
+
+
+def _bounded_frames(ws):
+    """Put a frame reader on a websocket-client socket that refuses a frame, or a message of
+    several, longer than FRAME_MAX from its header, before its payload is read. MK Dec 2026 -
+    recv_data reads a whole message first (up to the 2^63 bytes a header may say) and the
+    check of recv came after it. False when the socket has no reader of that shape."""
+    try:
+        from websocket import ABNF
+        from websocket._abnf import frame_buffer
+    except ImportError:
+        return False
+    held = getattr(ws, 'frame_buffer', None)
+    if not isinstance(held, frame_buffer):
+        return False
+    data = (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY, ABNF.OPCODE_CONT)
+
+    class Bounded(frame_buffer):
+        message = 0             # bytes of the message so far, while it has more frames
+
+        def recv_length(self):
+            super().recv_length()
+            fin, opcode = self.header[0], self.header[4]
+            total = self.length + (self.message if opcode == ABNF.OPCODE_CONT else 0)
+            if total > FRAME_MAX:
+                raise _FrameTooBig()
+            if opcode in data:
+                self.message = 0 if fin else total
+
+    bounded = Bounded(held.recv, held.skip_utf8_validation)
+    bounded.recv_buffer = held.recv_buffer
+    ws.frame_buffer = bounded
+    return True
+
+
 class SpiceChannel:
     """The socket to fd 0 of one SPICE channel. recv() hands out what QEMU sent, send() what
     the page sent, close() ends it. One SSL object: every read and write holds its lock, a
@@ -111,6 +148,7 @@ class SpiceChannel:
         self._lock = threading.Lock()
         self.ended = None           # why it ended, None while it runs
         self.received = 0           # bytes QEMU sent on it
+        _bounded_frames(ws)
         try:
             ws.settimeout(VNC_PVE_RECV_SLICE)
         except Exception:
@@ -145,6 +183,8 @@ class SpiceChannel:
         except websocket.WebSocketTimeoutException:
             # a frame still arriving: websocket-client keeps its start for the next read
             return b''
+        except _FrameTooBig:
+            self._gone(f'Incus sent a frame of more than {FRAME_MAX >> 20} MiB')
         except Exception as e:
             self._gone(f'the channel socket failed ({type(e).__name__})')
         if opcode not in (websocket.ABNF.OPCODE_BINARY, websocket.ABNF.OPCODE_CONT):

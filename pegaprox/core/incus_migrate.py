@@ -406,14 +406,17 @@ class IncusMigrateMixin:
 
     # -- the move ------------------------------------------------------------------------
 
-    def migrate_vm_manual(self, node, vmid, vm_type, target_node, online=True, options=None, *, caller=None):
+    def migrate_vm_manual(self, node, vmid, vm_type, target_node, online=True, options=None, *, caller=None,
+                          live_from=None):
         """Move the guest of vmid to the member target_node (module docstring). online: live
         where it goes live; options: {'restart': bool} (a running guest that does not move
         live is shut down, moved and started), with_local_disks is taken and changes nothing
         (Incus copies a local disk anyway), a targetstorage is refused. `node` is the URL's
         and is not looked at, the guest is found by its vmid. {'success': True, 'task', 'data'
         (the operation), 'target', 'message', 'warnings'} or {'success': False, 'error',
-        'http_status', 'code'}."""
+        'http_status', 'code'}. live_from (the balancer): the move goes live from that member
+        or not at all, as the fresh read of the guest here finds it; a guest that stopped or
+        left it meanwhile is INCUS_NOT_LIVE and nothing is sent."""
         why = pol.caller_refusal(caller, self.id)
         if why:
             return why.result()
@@ -461,6 +464,12 @@ class IncusMigrateMixin:
                                                                          f'moved, started)'))
         elif look['state'] is not None:
             return _refusal(look['state'])
+        # MK Dec 2026 - a VM of the balancer that stopped after its check moved cold and stayed
+        # stopped: the balancer moves only live, and only from the member its check saw
+        if live_from is not None and (how != 'live' or look['source'] != live_from):
+            where = '' if look['source'] == live_from else f' (it is on {look["source"] or "no member"} now)'
+            return _refusal(_block('INCUS_NOT_LIVE', f'{kind} {vmid} does not move live from {live_from} now{where}: '
+                                                     f'nothing was sent'))
         user, ip = _requester()
         if how == 'restart':
             return self._mig_restart(client, ref, look, warnings, user, ip)
