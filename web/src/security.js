@@ -2686,6 +2686,9 @@
             const [rebootTimeout, setRebootTimeout] = useState(600);  // NS Apr 2026 (#328): 10 min default, extend for Ceph/slow-boot nodes
             const [allowLocalDisks, setAllowLocalDisks] = useState(false);  // #330
             const incus = kind === 'incus';
+            // LW Dec 2026 - the packages of the members are for an account that may read them (node.view): an Incus
+            // section shows neither a check's answer nor a copy of one without it, and so starts none (#542)
+            const mayReadUpdates = !incus || hasPerm('node.view');
             const [cephHealthGate, setCephHealthGate] = useState('off');  // NS #403 part 2 — 'off' | 'degraded' | 'strict'
             const [migrateTemplates, setMigrateTemplates] = useState(false);  // #763
             const [relaxAntiAffinity, setRelaxAntiAffinity] = useState(false);  // #954
@@ -2933,7 +2936,9 @@
                     
                     const json = await res.json();
                     
-                    if (json.success) {
+                    if (json.success && !mayReadUpdates) {
+                        // what the check route gave to node.update is not shown here (see mayReadUpdates)
+                    } else if (json.success) {
                         setUpdateStatus(json);
                         localStorage.setItem(`updateCheck_${clusterId}`, JSON.stringify({
                             time: new Date().toISOString(),
@@ -3294,8 +3299,8 @@
                         const data = JSON.parse(cached);
                         // LW Dec 2026 - an Incus cluster shows only a check this account ran, as crUpdBrowserCopy:
                         // the next account of this browser does not get the hosts and packages of the one before,
-                        // nor this one once it may no longer read them (node.view, what the check route asks)
-                        const mine = !incus || (!!data.user && data.user === (user?.username || '') && hasPerm('node.view'));
+                        // nor this one once it may no longer read them (node.view, what the status route asks)
+                        const mine = !incus || (!!data.user && data.user === (user?.username || '') && mayReadUpdates);
                         // Show cached data immediately
                         if (data.summary && mine) {
                             setUpdateStatus({ summary: data.summary, nodes: data.nodes || {} });
@@ -3303,13 +3308,13 @@
                         // Check if cache is older than 24 hours
                         const lastCheck = new Date(data.time);
                         const hoursSince = (Date.now() - lastCheck.getTime()) / (1000 * 60 * 60);
-                        if ((hoursSince > 24 || !mine) && !haReadOnly) {
+                        if ((hoursSince > 24 || !mine) && !haReadOnly && mayReadUpdates) {
                             checkUpdates();
                         }
                     } catch (e) {
-                        if (!haReadOnly) checkUpdates();
+                        if (!haReadOnly && mayReadUpdates) checkUpdates();
                     }
-                } else if (!haReadOnly) {
+                } else if (!haReadOnly && mayReadUpdates) {
                     // No cache - do initial check
                     checkUpdates();
                 }
@@ -3323,7 +3328,7 @@
 
             // #183: auto-refresh update counts when rolling update finishes
             useEffect(() => {
-                if (haReadOnly) return;
+                if (haReadOnly || !mayReadUpdates) return;
                 if (rollingUpdate && ['completed', 'failed', 'cancelled'].includes(rollingUpdate.status)) {
                     localStorage.removeItem(`updateCheck_${clusterId}`);
                     checkUpdates();
@@ -3413,7 +3418,7 @@
                         <div className="border-t border-proxmox-border p-4 space-y-4">
                             {/* Actions */}
                             <div className="flex items-center gap-3">
-                                {!haReadOnly && <button
+                                {!haReadOnly && mayReadUpdates && <button
                                     onClick={(e) => { e.stopPropagation(); checkUpdates(true); }}
                                     disabled={checking}
                                     className="px-4 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-sm hover:border-proxmox-orange transition-colors flex items-center gap-2 disabled:opacity-50"
@@ -3440,8 +3445,10 @@
                                 </button>
 
                                 {/* MK: Schedule button */}
-                                {hasPerm('backup.schedule') && (
+                                {/* LW Dec 2026 - an Incus one asks what its route asks (node.update, node.maintenance to arm a run that evacuates), not backup.schedule */}
+                                {(incus ? hasPerm('node.update') && hasPerm('node.maintenance') : hasPerm('backup.schedule')) && (
                                     <button
+                                        data-update-schedule=""
                                         onClick={(e) => { e.stopPropagation(); setShowScheduleModal(true); }}
                                         className={`px-4 py-2 rounded-lg text-sm transition-colors flex items-center gap-2 ${
                                             scheduleEnabled 

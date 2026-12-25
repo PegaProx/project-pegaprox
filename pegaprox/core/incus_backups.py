@@ -33,8 +33,9 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
                    would be (volatile.* aside, which every backup carries) and for a uuid
                    another guest has. A refused one is deleted before anyone starts it and
                    gets no vmid. Until it was checked (and while a refused one could not be
-                   deleted) the refresh gives it no vmid either (_bk_held), and its task
-                   says running
+                   deleted) the refresh gives it no vmid either (_bk_held, stored: a restart
+                   and a manager in the place of this one hold it too, and check it once
+                   Incus unpacked it), and its task says running
 
 Every write is refused without a Caller (403, fail closed). A write whose answer got lost
 is read back (the backup by its name, the guest by its name, the operation list), never
@@ -44,6 +45,7 @@ api/incus_backups_api.py; list, create and delete go through the PVE routes (api
 """
 
 import errno
+import itertools
 import os
 import re
 import threading
@@ -57,7 +59,8 @@ from pegaprox.core.incus_client import (
     UPLOAD_TOTAL_MAX, IncusError, IncusResponse, _sockets_yield, api_path, instance_path, parse_address, pool_path,
     valid_instance_name, valid_name, valid_operation_id, valid_project,
 )
-from pegaprox.core.incus_guests import _epoch, _failure, _requester, _text
+from pegaprox.core.incus_guests import _epoch, _failure, _held_import, _requester, _text
+from pegaprox.core.incus_migrate import op_code
 from pegaprox.core.incus_storage import claim, failure_of, release
 
 GIB = 1 << 30
@@ -99,12 +102,22 @@ _NEXT_RE = re.compile(r'^backup(\d{1,9})\Z')
 _BACKUP_NAME_RE = re.compile(r'^[A-Za-z0-9](?:[^\s$?&+"\'`*/%#\\\x00-\x1f\x7f]{0,62}[A-Za-z0-9])?\Z')
 _FILE_SAFE = re.compile(r'[^A-Za-z0-9_.-]')
 _unpacking = {}                         # cluster id -> WeakMethod of the manager's _bk_unpacking
+# MK Dec 2026 - the import holds of each cluster as this process wrote and last read them (_bk_held):
+# per cluster, so a manager in the place of another one shares them
+_holds_lock = threading.RLock()
+_hold_gen = itertools.count(1)
+_holds = {}
 BACKUP_NAME_RULE = ('A backup name is 1 to 64 characters with a letter or digit at both ends, without blanks '
                     'and without $ ? & + " \' ` * / % # \\')
 # the compression of a tarball by its first bytes, for the file name of an export
 _MAGIC = ((b'\x1f\x8b', '.tar.gz'), (b'\x28\xb5\x2f\xfd', '.tar.zst'), (b'\xfd7zXZ\x00', '.tar.xz'),
           (b'BZh', '.tar.bz2'), (b'\x04\x22\x4d\x18', '.tar.lz4'), (b'\x5d\x00\x00', '.tar.lzma'),
           (b'hsqs', '.squashfs'))
+
+
+class _Unread(str):
+    """Why a check refused what it could not read: a refusal of the import that asked, a check to
+    try again for a hold nobody checks any more (_bk_recheck)."""
 
 
 def valid_backup_name(name):
@@ -132,6 +145,13 @@ def exports_max():
     except ValueError:
         n = EXPORTS_MAX_DEFAULT
     return max(1, min(n, 64))
+
+
+def forget_holds():
+    """What this process read and wrote of the import holds of every cluster, as at its start
+    (the table keeps them)."""
+    with _holds_lock:
+        _holds.clear()
 
 
 def import_busy(cluster_id):
@@ -749,7 +769,7 @@ class IncusBackupsMixin:
                             'imported']}
         self._bk_hooks()
         # no vmid for what this makes until it was checked: the refresh would hand one out
-        self._bk_held()[(project, name)] = None
+        self._bk_hold((project, name), None, by_user=user, owner=True)
         try:
             resp = target.upload(api_path('instances'), body, length=length,
                                  headers={'X-Incus-name': name, 'X-Incus-pool': pool}, project=project)
@@ -818,35 +838,222 @@ class IncusBackupsMixin:
     def _bk_held(self):
         """{(project, name): uuid or None} of what an import made that gets no vmid yet: None
         while it is made and checked, the uuid of a refused one that could not be deleted (''
-        when it was not read).
-        The refresh leaves them out (incus_guests), so nobody starts them through PegaProx.
-        Kept in memory: after a restart the operator checks such a guest (docs/incus.md)."""
-        return self.__dict__.setdefault('_bk_held_imports', {})
+        when it was not read). The refresh leaves them out (incus_guests), so nobody starts them
+        through PegaProx. MK Dec 2026 - kept in incus_import_holds (names and who imported, nothing
+        secret): a manager in the place of this one, a restart and a standby that takes over hold
+        them as well. A hold this process could not store is kept beside the table, and one that
+        could not be read is the last one read (fail closed)."""
+        from pegaprox.core.db import get_db
+        st = self._bk_holds()
+        try:
+            rows = get_db().incus_import_holds(self.id)
+        except Exception as e:
+            self.logger.warning(f'The import holds could not be read, the last ones read are kept: {type(e).__name__}')
+            rows = None
+        with _holds_lock:
+            if rows is not None:
+                st['last'] = {k: r['uuid'] for k, r in rows.items()}
+                st['by'].update({k: r['by_user'] for k, r in rows.items()})
+            out = dict(st['last'])
+            out.update(st['unsaved'])
+            return out
+
+    def _bk_holds(self):
+        with _holds_lock:
+            return _holds.setdefault(self.id, {'last': {}, 'unsaved': {}, 'gens': {}, 'owners': {}, 'by': {}})
+
+    def _bk_hold(self, key, uuid, *, by_user=None, owner=False):
+        """Hold the guest of key (uuid as _bk_held has it). owner: this manager checks it now.
+        Written by the active only: a standby writes no table it is handed (core/ha.py)."""
+        from pegaprox.core import ha
+        from pegaprox.core.db import get_db
+        st = self._bk_holds()
+        with _holds_lock:
+            # MK Dec 2026 - the generation of this hold: a list asked for before it is no news of it
+            st['gens'][key] = next(_hold_gen)
+            if owner:
+                st['owners'][key] = weakref.ref(self)
+            if by_user is not None:
+                st['by'][key] = by_user
+            saved = False
+            if ha.is_active():
+                try:
+                    get_db().incus_hold_import(self.id, key[0], key[1], uuid, by_user=st['by'].get(key) or '')
+                    saved = True
+                except Exception as e:
+                    self.logger.error(f'The hold of the import {key[0]}/{key[1]} was not stored, it is held in this '
+                                      f'process only: {type(e).__name__}')
+            if saved:
+                st['unsaved'].pop(key, None)
+                st['last'][key] = uuid
+            else:
+                st['unsaved'][key] = uuid
+
+    def _bk_release(self, key, uuid, mark=None):
+        """Drop the hold of key while it is the one of uuid. mark: only a hold written before the
+        generation `mark` (_bk_hold_mark): the list that tells it may go was asked for after it.
+        True when it went."""
+        from pegaprox.core import ha
+        from pegaprox.core.db import get_db
+        st = self._bk_holds()
+        with _holds_lock:
+            if mark is not None and st['gens'].get(key, 0) >= mark:
+                return False
+            now = dict(st['last'])
+            now.update(st['unsaved'])
+            if key in now and now[key] != uuid:
+                return False
+            if key in st['last']:
+                if not ha.is_active():
+                    # the active drops it, the sync brings that here
+                    return False
+                try:
+                    get_db().incus_release_import(self.id, key[0], key[1], uuid)
+                except Exception as e:
+                    self.logger.error(f'The hold of the import {key[0]}/{key[1]} could not be dropped, it stays: '
+                                      f'{type(e).__name__}')
+                    return False
+                st['last'].pop(key, None)
+            st['unsaved'].pop(key, None)
+            st['gens'].pop(key, None)
+            st['owners'].pop(key, None)
+            return True
 
     def _bk_free(self, key, refused=False):
         """The guest of key is no import being checked any more. refused: also one that was
         refused and could not be deleted."""
         held = self._bk_held()
-        if key in held and (refused or held.get(key) is None):
-            held.pop(key, None)
+        if key in held and (refused or held[key] is None):
+            self._bk_release(key, held[key])
 
-    def _bk_unpacking_in_incus(self, client):
-        """(the id of an import Incus unpacks in this cluster now or None, None), or (None, the
-        failure when the operations could not be read). MK Dec 2026 - asked of Incus as well:
-        a manager that took the place of the one that sent the last import (a re-configure,
-        a restart) has no task of it."""
+    def _bk_followed(self, key):
+        """Whether a manager of this process that runs checks the import of key."""
+        ref = self._bk_holds()['owners'].get(key)
+        mgr = ref() if ref is not None else None
+        return mgr is not None and not mgr.stop_event.is_set()
+
+    def _bk_hold_mark(self, client):
+        """Before the instance list of a refresh is asked for: {'mark': the generation it is read
+        at, 'orphans': the holds being checked that nobody checks any more (the manager that
+        imported stopped: a re-configure, a pause, a restart), 'busy': {(project, name)} of the
+        imports Incus unpacks now, None when that was not read}. Read from what was last read,
+        the table is read after the list (_bk_hold_rows)."""
+        st = self._bk_holds()
+        with _holds_lock:
+            mark = next(_hold_gen)
+            held = dict(st['last'])
+            held.update(st['unsaved'])
+        orphans = {k for k, v in held.items() if v is None and not self._bk_followed(k)}
+        busy = self._bk_unpacked_now(client) if orphans else set()
+        return {'mark': mark, 'orphans': orphans, 'busy': busy}
+
+    def _bk_hold_rows(self, client, rows, kept, pass_):
+        """The instance list of a refresh without what an import made that gets no vmid yet. A
+        hold whose guest a whole list asked for after it no longer has goes; a hold nobody checks
+        is checked now (_bk_recheck), once Incus no longer unpacks it."""
+        held = self._bk_held()
+        if not held:
+            return rows
+        there = {(i.get('project') or 'default', i.get('name')): i for i in rows if isinstance(i, dict)}
+        busy, changed = pass_['busy'], False
+        for key, uid in held.items():
+            orphan = uid is None and key in pass_['orphans']
+            if key[0] in kept or (uid is None and not orphan) or (orphan and (busy is None or key in busy)):
+                continue
+            inst = there.get(key)
+            cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else None
+            if inst is None or (uid and cfg is not None and str(cfg.get('volatile.uuid') or '').lower() != uid):
+                # not there (deleted, or never made), or another guest under its name now
+                if self._bk_release(key, uid, mark=pass_['mark']):
+                    changed = True
+                    self.logger.info(f'The held import {key[0]}/{key[1]} is gone, its hold with it')
+            elif orphan and cfg is not None:
+                changed = self._bk_recheck(client, key) or changed
+        if changed:
+            held = self._bk_held()
+        return [i for i in rows if not _held_import(i, held)]
+
+    def _bk_recheck(self, client, key):
+        """An import nobody checks any more, made by Incus: checked now as its done-hook would
+        have, as an import of the admin who sent it (D6), without the delete. Accepted, its hold
+        goes and the guest gets its vmid; refused, it stays held by its uuid and the audit log
+        says to delete it; what was not read is asked again at the next pass. On the active only.
+        True when its hold changed."""
+        from pegaprox.core import ha
+        if not ha.is_active():
+            return False
+        project, name = key
+        by = self._bk_holds()['by'].get(key) or 'system'
+        inst, why = self._bk_refusal(client, project, name, pol.Caller(pol.ADMIN, by, self.id))
+        if isinstance(why, _Unread):
+            self.logger.info(f'The import {project}/{name} could not be checked yet, it stays held: {why}')
+            return False
+        if why is None:
+            if not self._bk_release(key, None):
+                return False
+            self.logger.info(f'The import {project}/{name}, which PegaProx stopped following, was checked and stays')
+            return True
+        cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
+        self._bk_hold(key, str(cfg.get('volatile.uuid') or '').lower(), by_user=by)
+        text = (f'{project}/{name} was imported while PegaProx did not follow it and is refused ({why}). It was not '
+                f'deleted and gets no vmid: delete it before anyone starts it')
+        self.logger.error(text)
+        try:
+            from pegaprox.utils.audit import log_audit
+            log_audit(by, 'backup.import_refused', text[:500], cluster=getattr(self.config, 'name', None) or self.id,
+                      cluster_id=self.id, severity='warning')
+        except Exception as e:
+            self.logger.warning(f'The refused import of {project}/{name} was not audited: {type(e).__name__}')
+        return True
+
+    def _bk_restoring(self, client):
+        """([operation, ...] of the imports Incus unpacks in this cluster now, None), or (None, the
+        failure when the operations could not be read). MK Dec 2026 - a list of another shape
+        tells nothing of a running import either ({} is none), and one whose status is no number
+        may still run."""
+        out = []
         for p in (self._cache.get('projects') or ['default']) if self.restricted else [None]:
             try:
                 groups = client.get(api_path('operations'), recursion=1,
                                     **({'project': p} if p else {'all_projects': True}))
             except IncusError as e:
                 return None, failure_of(e, 'The operations of the cluster could not be read, no import was sent: ')
-            for ops in groups.values() if isinstance(groups, dict) else ():
-                for op in ops if isinstance(ops, list) else ():
+            if not isinstance(groups, dict) or any(not isinstance(ops, list) for ops in groups.values()):
+                return None, dict(_failure('Incus answered the operations of the cluster with something else, no '
+                                           'import was sent', 502), code='INCUS_UNREAD')
+            for ops in groups.values():
+                for op in ops:
+                    code = op_code(op) if isinstance(op, dict) else 0
                     if isinstance(op, dict) and op.get('description') == 'Restoring backup' \
-                            and int(op.get('status_code') or 0) < 200 and valid_operation_id(op.get('id')):
-                        return op['id'], None
-        return None, None
+                            and (code is None or code < 200) and valid_operation_id(op.get('id')):
+                        out.append(op)
+        return out, None
+
+    def _bk_unpacking_in_incus(self, client):
+        """(the id of an import Incus unpacks in this cluster now or None, None), or (None, the
+        failure when the operations could not be read). MK Dec 2026 - asked of Incus as well:
+        a manager that took the place of the one that sent the last import (a re-configure,
+        a restart) has no task of it."""
+        ops, bad = self._bk_restoring(client)
+        if bad:
+            return None, bad
+        return (ops[0]['id'] if ops else None), None
+
+    def _bk_unpacked_now(self, client):
+        """{(project, name)} of the guests Incus unpacks an import of now, None when that was not
+        read or an import names none (any may be it then)."""
+        from pegaprox.core.incus_tasks import instance_of
+        ops, bad = self._bk_restoring(client)
+        if bad:
+            return None
+        out = set()
+        for op in ops:
+            urls = (op.get('resources') or {}).get('instances') if isinstance(op.get('resources'), dict) else None
+            hits = [instance_of(u) for u in urls] if isinstance(urls, list) else []
+            if not hits or None in hits:
+                return None
+            out.update((hit[1] or 'default', hit[0]) for hit in hits)
+        return out
 
     def _bk_unpacks(self, upid):
         """upid is the import Incus unpacks now: the next one waits for it (_bk_unpacking)."""
@@ -916,7 +1123,7 @@ class IncusBackupsMixin:
         try:
             inst = client.get(instance_path(name), project=project)
         except IncusError as e:
-            return None, f'it could not be read to be checked: {e.message}'
+            return None, _Unread(f'it could not be read to be checked: {e.message}')
         if not isinstance(inst, dict) or inst.get('type') not in pol.INSTANCE_TYPES:
             return None, 'Incus shows it as no guest'
         cfg = inst.get('config') if isinstance(inst.get('config'), dict) else {}
@@ -942,37 +1149,32 @@ class IncusBackupsMixin:
             if self.restricted:
                 rows, kept = self._instances_per_project(client)
                 if kept:
-                    return f'the guests of {", ".join(sorted(kept))} could not be read to check its uuid'
+                    return _Unread(f'the guests of {", ".join(sorted(kept))} could not be read to check its uuid')
             else:
                 rows = client.get(api_path('instances'), all_projects=True, recursion=1, max_bytes=LIST_CAP)
         except IncusError as e:
-            return f'the guests of the cluster could not be read to check its uuid: {e.message}'
+            return _Unread(f'the guests of the cluster could not be read to check its uuid: {e.message}')
         if not isinstance(rows, list):
-            return 'Incus answered the guest list with something else: its uuid was not checked'
-        mapped = None
+            return _Unread('Incus answered the guest list with something else: its uuid was not checked')
+        unread = []
         for inst in rows:
             other = (inst.get('project') or 'default', inst.get('name')) if isinstance(inst, dict) else None
             if not other or other == (project, name):
                 continue
             cfg = inst.get('config')
-            if isinstance(cfg, dict):
-                have = str(cfg.get('volatile.uuid') or '').lower()
-            else:
-                # MK Dec 2026 - a guest whose member does not answer is listed without its config: the
-                # uuid the vmid map has for it, and one PegaProx never mapped is no "not this uuid"
-                if mapped is None:
-                    from pegaprox.core.db import get_db
-                    try:
-                        mapped = {(r['project'], r['name']): r['uuid'] for r in get_db().incus_vmid_rows(self.id)}
-                    except Exception as e:
-                        return f'the vmid map could not be read to check its uuid ({type(e).__name__})'
-                have = mapped.get(other)
-                if have is None:
-                    return (f'the uuid of {_text(other[0], 64)}/{_text(other[1], 64)} could not be read (its member '
-                            f'does not answer), so its own was not checked')
-            if have == uid:
+            if not isinstance(cfg, dict):
+                # MK Dec 2026 - a guest whose member does not answer is listed without its config. The uuid
+                # the vmid map has under its name is no proof: renamed outside PegaProx, that name may be
+                # another guest's now. Not read is no "not this uuid" (fail closed)
+                unread.append(f'{_text(other[0], 64)}/{_text(other[1], 64)}')
+                continue
+            if str(cfg.get('volatile.uuid') or '').lower() == uid:
                 return (f'it has the uuid of {_text(other[0], 64)}/{_text(other[1], 64)} ({uid}), which is still '
                         f'there: two guests of one uuid would share a vmid')
+        if unread:
+            more = f' and {len(unread) - 5} more' if len(unread) > 5 else ''
+            return _Unread(f'the uuid of {", ".join(sorted(unread)[:5])}{more} could not be read (its member does '
+                           f'not answer), so its own was not checked')
         return None
 
     def _bk_landed(self, project, name, inst, upid):
@@ -1025,7 +1227,7 @@ class IncusBackupsMixin:
         else:
             # it stays without a vmid: nobody starts it through PegaProx
             cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
-            self._bk_held()[(project, name)] = str(cfg.get('volatile.uuid') or '').lower()
+            self._bk_hold((project, name), str(cfg.get('volatile.uuid') or '').lower(), by_user=user)
             text = (f'{project}/{name} was imported and is refused ({why}), but it could not be deleted: {err}. '
                     f'Delete it before anyone starts it')
             self.logger.error(text)

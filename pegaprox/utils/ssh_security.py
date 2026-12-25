@@ -34,6 +34,7 @@ import it lazily).
 import os
 import stat
 import errno
+import hashlib
 import logging
 import tempfile
 import threading
@@ -156,7 +157,7 @@ def _unpinned_type_refusal(paramiko, hostname, keytype):
         "config/.ssh_known_hosts entry to re-pin.")
 
 
-def cli_hostkey_opts():
+def cli_hostkey_opts(host=None, port=22, known_hosts=None):
     """Host-key options for subprocess ``ssh``/``scp``/``sshfs`` commands.
 
     Returns ``(strict_value, known_hosts_path)`` to replace the insecure
@@ -166,9 +167,21 @@ def cli_hostkey_opts():
     * pinned to the SAME known_hosts file the paramiko paths use, so a key learned
       by one path is verified by the other.
     ``yes`` on a standby as well, which pins nothing (pins_host_keys_here).
+
+    MK Dec 2026 - ``host`` and ``port``: what the command dials. ``yes`` where
+    ``known_hosts`` (the file it reads, ours by default) already pins a key there
+    (host_key_pinned), as the paramiko paths take no new key for a known host. OpenSSH
+    refuses a key that is not the pinned one either way; ``yes`` keeps it from trusting
+    one on first use where it does not find that pin under the name it looks up (it
+    lowercases the host, so a hashed entry of a mixed-case name is none to it).
+    Without a host, as before.
     """
-    hkc = 'yes' if strict_host_keys_enabled() or not pins_host_keys_here() else 'accept-new'
-    return hkc, _KNOWN_HOSTS
+    kh = known_hosts or _KNOWN_HOSTS
+    if strict_host_keys_enabled() or not pins_host_keys_here():
+        return 'yes', kh
+    if host and host_key_pinned(host, port, known_hosts=kh):
+        return 'yes', kh
+    return 'accept-new', kh
 
 
 def _make_policy(paramiko, unreadable=False):
@@ -276,7 +289,48 @@ def pin_as(client, paramiko, hostname, pinned_as, port=22):
     return True
 
 
-def host_key_pinned(hostname, port=22):
+# path -> (sha256 of the file, the HostKeys read from it), for host_key_pinned
+_pins_read = {}
+
+
+def _pins_in(path):
+    """paramiko's HostKeys of ``path``, read again only when the file changed. Only
+    looked things up in, never changed.
+
+    MK Dec 2026 - load() checks every line against the ones before it: about 120 ms for
+    the 600 lines of 200 nodes, and cli_hostkey_opts asks for each command of the HA
+    checks and node reads. Keyed by the content, so a rewrite within one timestamp tick
+    is read again too."""
+    import paramiko as _pk
+
+    def digest():
+        try:
+            with open(path, 'rb') as f:
+                return hashlib.sha256(f.read()).digest()
+        except FileNotFoundError:
+            return None
+
+    seen = digest()
+    if seen is None:
+        return _pk.hostkeys.HostKeys()
+    hit = _pins_read.get(path)
+    if hit is not None and hit[0] == seen:
+        return hit[1]
+    pins = _pk.hostkeys.HostKeys()
+    try:
+        pins.load(path)
+    except Exception as e:
+        # load() keeps what it read before the bad line, and so does the connect's
+        _log.warning("known_hosts %s unreadable (%s) - only the pins before the damage count", path, e)
+    # replaced while it was read: not kept, read again next time
+    if digest() == seen:
+        if len(_pins_read) >= 8:
+            _pins_read.clear()
+        _pins_read[path] = (seen, pins)
+    return pins
+
+
+def host_key_pinned(hostname, port=22, known_hosts=None):
     """Whether known_hosts holds a key for ``hostname`` on ``port``.
 
     Looked up under the name a connect looks it up by: the bare host on port 22,
@@ -285,8 +339,10 @@ def host_key_pinned(hostname, port=22):
     it is shown against that pin and takes no new one on first use.
 
     MK Dec 2026 - for an address PegaProx came up with itself (the DNS step of the node
-    lookup) rather than one the cluster or an operator named. Pins read before a damaged
-    line count, as they do for the connect; a file that cannot be read at all is no pin."""
+    lookup) rather than one the cluster or an operator named, and for the strictness of
+    the command-line ssh (cli_hostkey_opts). ``known_hosts``: the file to look in, ours
+    by default. Pins read before a damaged line count, as they do for the connect; a
+    file that cannot be read at all is no pin."""
     if not hostname or not isinstance(hostname, str):
         return False
     try:
@@ -295,16 +351,10 @@ def host_key_pinned(hostname, port=22):
         _port = 22
     name = hostname if _port == 22 else '[%s]:%d' % (hostname, _port)
     try:
-        import paramiko as _pk
-    except Exception:
-        return False
-    pins = _pk.hostkeys.HostKeys()
-    try:
-        if os.path.exists(_KNOWN_HOSTS):
-            pins.load(_KNOWN_HOSTS)
+        pins = _pins_in(known_hosts or _KNOWN_HOSTS)
     except Exception as e:
-        # load() keeps what it read before the bad line, and so does the connect's
-        _log.warning("known_hosts unreadable (%s) - only the pins before the damage count for %s", e, name)
+        _log.warning("known_hosts unreadable (%s) - no pin counts for %s", e, name)
+        return False
     try:
         return pins.lookup(name) is not None
     except Exception:

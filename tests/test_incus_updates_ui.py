@@ -206,10 +206,18 @@ def _cached(page, user):
         nodes: {'incus-9': {success: true, count: 1, updates: [{Package: 'old-pkg', Version: '1'}]}}}))""", user)
 
 
+# what the check route answers from its own cache (cached: true), for nodes the copy of the browser does not have
+CACHED_CHECK = {'success': True, 'cached': True, 'cached_age_sec': 600,
+                'summary': {'total_nodes': 1, 'nodes_with_updates': 1, 'nodes_failed': 0, 'total_updates': 1},
+                'nodes': {'incus-7': {'success': True, 'count': 1, 'updates': [{'Package': 'cached-pkg', 'Version': '2'}]}}}
+
+
 @pytest.mark.parametrize('may_read', [True, False])
 def test_runtime_a_check_of_this_account_is_shown_while_it_may_read_it(open_app, may_read):
-    """The same account's copy is shown at once, but not once it may no longer read the update
-    status (node.view): it checks for itself then."""
+    """The same account's copy is shown at once, and the answer of a check once it came. Not for an
+    account that may no longer read the update status (node.view): neither the copy nor an answer the
+    check route gave from its cache is shown, and no check is started for it (LW Dec 2026)."""
+    import json
     perms = ['node.update', 'cluster.config'] + (['node.view'] if may_read else [])
     app = open_app(layout='modern', admin=False, permissions=perms)
     page = _modern_cluster(app)
@@ -221,10 +229,48 @@ def test_runtime_a_check_of_this_account_is_shown_while_it_may_read_it(open_app,
     sec.wait_for(timeout=8000)
     sec.locator('h3', has_text='Update Manager').first.click()
     page.wait_for_timeout(1200)
-    assert ('incus-9' in sec.inner_text()) is may_read, sec.inner_text()
-    assert bool(held) is not may_read
+    sent = len(held)
     for route in held:
-        route.fallback()
+        route.fulfill(status=200, headers={'Content-Type': 'application/json'}, body=json.dumps(CACHED_CHECK))
+    page.wait_for_timeout(1000)
+    text = sec.inner_text()
+    assert ('incus-9' in text) is may_read and 'incus-7' not in text, text
+    assert sent == 0
+    check = sec.locator('button', has_text=say3a('checkForUpdates'))
+    assert check.count() == (1 if may_read else 0)
+    if may_read:
+        check.first.click()
+        assert _wait(page, lambda: len(held) == 1)
+        held[0].fulfill(status=200, headers={'Content-Type': 'application/json'}, body=json.dumps(CACHED_CHECK))
+        assert _wait(page, lambda: not sec.locator('button', has_text=say3a('checkForUpdates')).first.is_disabled()
+                     if check.count() else True)
+        if 'incus-7' not in sec.inner_text():
+            sec.locator('h3', has_text='Update Manager').first.click()    # a check folds the section
+        sec.get_by_text('incus-7').first.wait_for(timeout=5000)
+        assert 'incus-9' not in sec.inner_text()
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('perms, offered', [
+    (['node.view', 'node.update', 'node.maintenance', 'cluster.config'], True),
+    (['node.view', 'node.update', 'cluster.config', 'backup.schedule'], False),
+], ids=['maintenance', 'backup-schedule'])
+def test_runtime_the_schedule_button_asks_what_the_schedule_of_the_cluster_asks(open_app, perms, offered):
+    """The schedule of a rolling update is armed with node.update, and node.maintenance on an Incus
+    cluster (each member is evacuated): the button of the Incus section goes by those, not by
+    backup.schedule. The Proxmox VE section keeps backup.schedule (counterproof). LW Dec 2026"""
+    app = open_app(layout='modern', admin=False, permissions=perms)
+    page, sec = _settings(app)
+    sec.locator('h3', has_text='Update Manager').first.click()
+    sec.locator('button', has_text=say3a('checkForUpdates')).first.wait_for(timeout=5000)
+    assert (sec.locator('[data-update-schedule]').count() == 1) is offered
+    assert not app.errors, app.errors
+    app = open_app(layout='modern', admin=False, permissions=perms)
+    page, sec = _settings(app, 'Testi')
+    assert sec.get_attribute('data-update-kind') == 'proxmox'
+    sec.locator('h3', has_text='Update Manager').first.click()
+    sec.locator('button', has_text=say3a('checkForUpdates')).first.wait_for(timeout=5000)
+    assert (sec.locator('[data-update-schedule]').count() == 1) is ('backup.schedule' in perms)
     assert not app.errors, app.errors
 
 

@@ -2991,7 +2991,9 @@ def _run_esxi_to_xcpng(task):
                 _remote_path = '/vmfs/volumes/' + datastore_name + '/' + flat_path
                 _q_remote_path = "'" + _remote_path.replace("'", "'\"'\"'") + "'"
                 from pegaprox.utils.ssh_security import cli_hostkey_opts
-                _hkc, _kh = cli_hostkey_opts()
+                # MK Dec 2026 - `yes` where the ESXi host has a pin in that file; scp dials
+                # the address without its brackets, on 22 (no -P)
+                _hkc, _kh = cli_hostkey_opts(bare_host(esxi_host), 22)
                 # MK Jul 2026 — SSHPASS env (`-e`), not `-p <pw>` on argv: the
                 # ESXi password would otherwise sit in /proc/<pid>/cmdline for
                 # any local user to read during the (up to 2h) transfer.

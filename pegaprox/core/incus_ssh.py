@@ -463,9 +463,12 @@ class IncusSshMixin:
                     if client is None:
                         raise RuntimeError(f'The reboot could not be sent, no SSH connection to {node}: '
                                            f'{self._ssh_failed(failure, plain=True)[2]}')
+                    # MK Dec 2026 - the login took a while: a pause meanwhile sends nothing more
+                    self._ssh_go_on(node, 'The look whether a reboot is due')
                 if self._ssh_run(client, REBOOT_DUE.format(sudo=sudo), 60)[0] == 0:
                     task.add_output(f"{node} needs no reboot")
                 else:
+                    self._ssh_go_on(node, 'The look at the boot id')
                     self._ssh_reboot_member(node, task, client, self._ssh_boot_id(client), sudo)
                     if task.status == 'failed':
                         return
@@ -490,11 +493,15 @@ class IncusSshMixin:
     def _ssh_go_on(self, node, what):
         """MK Dec 2026 - between two commands of an update: a command that runs is let end, none
         goes out after the cluster was paused, re-configured or deleted (its manager stopped)
-        or SSH was switched off meanwhile."""
+        or SSH was switched off meanwhile, nor once the maintenance of the member is ending
+        (_halt, set by incus_maintenance._mnt_update_over)."""
         blocked = ssh_blocked_for(self, self.member_node_ip(node))
         if self.stop_event.is_set() or blocked:
             why = 'SSH was switched off' if blocked == 'SSH_DISABLED' else 'the cluster was paused or re-configured'
             raise RuntimeError(f'{what} was not sent to {node}: {why} while it was updated')
+        halt = getattr(self.nodes_updating.get(node), '_halt', None)
+        if halt:
+            raise RuntimeError(f'{what} was not sent to {node}: {halt}')
 
     def _ssh_boot_id(self, client):
         rc, out, _ = self._ssh_run(client, BOOT_LOOK, LOOK_TIMEOUT)

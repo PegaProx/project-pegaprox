@@ -193,3 +193,17 @@ def test_the_import_and_evacuation_texts_say_what_the_server_does():
     assert 'lowers or raises' in caps[en] and 'senkt oder erhöht' in caps[de], caps[:2]
     assert 'by hand' in notes[en] and 'von Hand' in notes[de], notes[:2]
     assert 'stopped them' not in stay[en] and 'gestoppt' not in stay[de], stay[:2]
+
+
+def test_the_texts_of_the_third_round_are_in_every_language():
+    """The outcome of a delete whose task could not be read is said in all ten languages, and the
+    Chinese text of guests whose place was not read after a cancel names guests (containers too),
+    not virtual machines. LW Dec 2026"""
+    src = _src('translations.js')
+
+    def all_of(key):
+        return re.findall(r"^ {16}%s: '((?:[^'\\]|\\.)*)',$" % key, src, re.M)
+    unseen, unread = all_of('incusBackupDeleteUnseen'), all_of('rollRunUndoneGuestsUnread')
+    assert len(unseen) == len(set(unseen)) == len(unread) == 10
+    zh = unread[2]                       # the order of the blocks: de, en, zh, ...
+    assert '\u5ba2\u6237\u673a' in zh and '\u865a\u62df\u673a' not in zh, zh

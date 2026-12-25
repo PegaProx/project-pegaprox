@@ -11149,7 +11149,7 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
                 
                 self.logger.info(f"[HA] Fencing node {node} via SSH shutdown")
 
-                _hkc, _kh = cli_hostkey_opts()
+                _hkc, _kh = self._cli_hostkey_opts(node, ssh_host)
                 result = node_cmd(
                     ['ssh', '-o', 'ConnectTimeout=5', '-o', f'StrictHostKeyChecking={_hkc}',
                      '-o', f'UserKnownHostsFile={_kh}', *self._ssh_port_args(node, ssh_host),
@@ -13454,6 +13454,13 @@ echo "AGENT_INSTALLED_OK"
         port = node_ssh_port(self.config, node, host)
         return [] if port == 22 else ['-p', str(port)]
 
+    def _cli_hostkey_opts(self, node=None, host=None):
+        """cli_hostkey_opts() for `host` on the port _ssh_port_args gives the same argv.
+
+        MK Dec 2026 - StrictHostKeyChecking=yes where a key is pinned for it there, so
+        OpenSSH takes no new one for a node we know, as paramiko takes none."""
+        return cli_hostkey_opts(host, node_ssh_port(self.config, node, host))
+
     def _ssh_run_command_output(self, host: str, user: str, command: str, timeout: int = 30,
                                 node: str = None) -> str:
         """Run SSH command and return output - HA PRIORITY (no rate limiting)
@@ -13482,7 +13489,7 @@ echo "AGENT_INSTALLED_OK"
 
         try:
             ct = self.ha_config.get('ssh_connect_timeout', 10)
-            _hkc, _kh = cli_hostkey_opts()
+            _hkc, _kh = self._cli_hostkey_opts(node, host)
             result = node_cmd(
                 ['ssh', '-o', f'ConnectTimeout={ct}', '-o', f'StrictHostKeyChecking={_hkc}',
                  '-o', f'UserKnownHostsFile={_kh}',
@@ -13548,7 +13555,7 @@ echo "AGENT_INSTALLED_OK"
             
             ct = self.ha_config.get('ssh_connect_timeout', 10)
             try:
-                _hkc, _kh = cli_hostkey_opts()
+                _hkc, _kh = self._cli_hostkey_opts(node, host)
                 result = node_cmd(
                     ['ssh', '-o', f'ConnectTimeout={ct}', '-o', f'StrictHostKeyChecking={_hkc}',
                      '-o', f'UserKnownHostsFile={_kh}',
@@ -13610,7 +13617,7 @@ echo "AGENT_INSTALLED_OK"
             env['SSHPASS'] = password
 
             ct = self.ha_config.get('ssh_connect_timeout', 10)
-            _hkc, _kh = cli_hostkey_opts()
+            _hkc, _kh = self._cli_hostkey_opts(node, host)
             result = node_cmd(
                 ['sshpass', '-e', 'ssh', '-o', f'ConnectTimeout={ct}', '-o', f'StrictHostKeyChecking={_hkc}',
                  '-o', f'UserKnownHostsFile={_kh}',
@@ -14697,7 +14704,7 @@ echo "AGENT_INSTALLED_OK"
 
         try:
             ct = self.ha_config.get('ssh_connect_timeout', 10)
-            _hkc, _kh = cli_hostkey_opts()
+            _hkc, _kh = self._cli_hostkey_opts(node, host)
             ssh_cmd = ['ssh', '-o', f'StrictHostKeyChecking={_hkc}', '-o', f'UserKnownHostsFile={_kh}', '-o', f'ConnectTimeout={ct}', '-o', 'BatchMode=yes']
             if key_file:
                 ssh_cmd.extend(['-i', key_file])
@@ -14834,7 +14841,7 @@ echo "AGENT_INSTALLED_OK"
                 return self._ssh_run_command(host, user, command, need=need, node=node)
             
             ct = self.ha_config.get('ssh_connect_timeout', 10)
-            _hkc, _kh = cli_hostkey_opts()
+            _hkc, _kh = self._cli_hostkey_opts(node, host)
             ssh_cmd = [
                 'sshpass', '-e',
                 'ssh', '-o', f'StrictHostKeyChecking={_hkc}', '-o', f'UserKnownHostsFile={_kh}', '-o', f'ConnectTimeout={ct}',

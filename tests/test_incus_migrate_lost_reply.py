@@ -234,3 +234,26 @@ def test_a_lost_answer_takes_this_moves_operation_not_the_one_of_the_move_before
     (this,) = [o for o in fake.operations.values() if o.description == 'Migrating instance' and o is not before]
     assert got['success'] and got['task'] == this.id != first['task'], got
     assert fake.instance('web1')['location'] == 'incus-3'
+
+
+def test_a_move_of_the_cli_that_still_runs_is_not_taken_for_the_lost_one(mgr, fake):
+    """A move of web1 made with the CLI still runs (PegaProx follows nothing of it) while web1 reads
+    as stopped on incus-1. A move to incus-3 through PegaProx never arrived: the running operation
+    was there before it went out, so it is no answer to it (504, not sent again). Then one whose
+    answer is lost while the CLI move still runs: its own operation is its task."""
+    _stopped(fake, 'web1')
+    cli = fake._new_op('default', 'Migrating instance', {'instances': ['/1.0/instances/web1']}, 'incus-1', None,
+                       hold=True)
+    vmid = _vmid(mgr, 'web1')
+    fake.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    got = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-3', caller=ADMIN)
+    assert (got['success'], got.get('http_status'), got.get('code')) == (False, 504, 'INCUS_MOVE_LOST'), got
+    assert cli.id not in mgr._ops and len(_moves_sent(fake)) == 1
+    fake.plan_operation(hold=True)
+    fake.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    got = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-3', caller=ADMIN)
+    (this,) = [o for o in fake.operations.values() if o.description == 'Migrating instance' and o is not cli]
+    assert got['success'] and got['task'] == this.id, got
+    fake.finish_operation(this.id)
+    fake.finish_operation(cli.id, outcome='cancelled')
+    assert _ended(mgr, got['task'])

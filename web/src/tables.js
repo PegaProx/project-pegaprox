@@ -3532,7 +3532,7 @@
                     {showMigrateModal && (incusHere ? (
                         <IncusMigrateModal
                             vm={showMigrateModal}
-                            nodes={nodes}
+                            nodes={Array.isArray(nodes) && nodes.length ? nodes : null /* LW Dec 2026 - no metrics: it reads nodes-status */}
                             clusterId={clusterId}
                             onMigrate={onMigrate}
                             onClose={() => setShowMigrateModal(null)}

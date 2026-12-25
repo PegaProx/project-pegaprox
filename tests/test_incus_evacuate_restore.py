@@ -512,3 +512,113 @@ def test_a_follower_of_a_failed_restore_wakes_its_own_exit_not_a_later_one(mgr, 
     assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is False
     assert time.monotonic() - began < 6 and not later['done'].is_set()
     assert task.status == 'completed_with_errors'
+
+
+def test_the_restore_before_that_just_ended_is_not_taken_for_one_that_never_arrived(mgr, fake):
+    """Restore, evacuate and restore again within a few seconds: the operation of the first restore
+    is still listed, ended a moment ago. The second restore never arrived and the member stays
+    evacuated: that operation is not this one's, the exit is false and the maintenance stays."""
+    fake.op_linger = 120.0
+    _evacuated(mgr, fake)
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is True
+    task = _evacuated(mgr, fake)
+    (first,) = [o for o in fake.operations.values() if o.description == 'Restoring cluster member']
+    assert first.status_code == 200
+    fake.clear_calls()
+    fake.fail('/1.0/cluster/members/incus-2/state', kind='reset', method='POST', exact=True)
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is False
+    assert mgr.nodes_in_maintenance.get('incus-2') is task and 'not sent again' in task.error, task.to_dict()
+    assert fake.members['incus-2']['status'] == 'Evacuated' and len(_state_posts(fake)) == 1
+
+
+def test_the_evacuation_before_that_just_ended_is_not_taken_for_one_that_never_arrived(mgr, fake):
+    """The same for an evacuation within the clock skew of the one before: it is not this one."""
+    fake.op_linger = 120.0
+    _evacuated(mgr, fake)
+    assert mgr.exit_maintenance_mode('incus-2', who='root', wait=True) is True
+    fake.fail('/1.0/cluster/members/incus-2/state', kind='reset', method='POST', exact=True)
+    task = mgr.enter_maintenance_mode('incus-2', who='root')
+    assert (task.status, task.code) == ('failed', 'INCUS_EVACUATE_LOST'), task.to_dict()
+    assert 'incus-2' not in mgr.nodes_in_maintenance and fake.members['incus-2']['status'] == 'Online'
+
+
+def test_a_lost_restore_whose_read_back_breaks_off_wakes_the_exit_that_follows_it(mgr, fake, monkeypatch):
+    """Two exits read the member before either sent the restore; its answer is lost and the read back
+    raises. The outcome stays unknown, nothing is sent again, and the exit that follows that attempt
+    hears it at once."""
+    import threading
+    import time
+    monkeypatch.setattr(imn, 'OP_MAX_S', 8)
+    task = _evacuated(mgr, fake)
+    fake.clear_calls()
+    fake.fail('/1.0/cluster/members/incus-2/state', kind='reset', method='POST', exact=True)
+    both, seen = threading.Barrier(2, timeout=10), []
+    real = mgr._mnt_member
+
+    def member(client, name):
+        seen.append(name)
+        if len(seen) > 2:
+            raise ValueError("invalid literal for int() with base 10: 'soon'")
+        got = real(client, name)
+        both.wait()
+        return got
+    monkeypatch.setattr(mgr, '_mnt_member', member)
+    out, began = [], time.monotonic()
+    t = threading.Thread(target=lambda: out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True)))
+    t.start()
+    out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True))
+    t.join(20)
+    assert out == [False, False] and len(_state_posts(fake)) == 1, (out, _state_posts(fake))
+    assert time.monotonic() - began < 6, 'the follower waited for its wait to run out'
+    assert task.status == 'completed' and 'could not be read' in task.error, task.to_dict()
+
+
+def test_an_exit_follows_the_restore_it_read_not_a_retry_made_right_after(mgr, fake, monkeypatch):
+    """An exit reads the member's maintenance while a restore runs. Right after it let go of the lock,
+    that restore fails and another exit sends the next one: this exit follows the restore it read,
+    which failed, not the retry."""
+    import threading
+    import time
+    monkeypatch.setattr(imn, 'OP_MAX_S', 8)
+    task = _evacuated(mgr, fake)
+    fake.plan_operation(hold=True)
+    assert mgr.exit_maintenance_mode('incus-2', who='root') is True
+    first, first_op = task._restore_try, task.operation
+    real, me = mgr.maintenance_lock, {}
+
+    class Lock:
+        def __enter__(self):
+            real.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real.release()
+            if me.get('exit') == threading.get_ident() and not me.get('done'):
+                me['done'] = True
+                fake.finish_operation(first_op, outcome='failure', err='Failed to restore instances:\n - x')
+                assert first['done'].wait(5)
+                fake.plan_operation(hold=True)
+                assert mgr.exit_maintenance_mode('incus-2', who='root') is True
+                me['retry'] = task._restore_try
+            return False
+
+        def acquire(self, *a, **k):
+            return real.acquire(*a, **k)
+
+        def release(self):
+            real.release()
+    monkeypatch.setattr(mgr, 'maintenance_lock', Lock())
+    out = []
+
+    def leave():
+        me['exit'] = threading.get_ident()
+        out.append(mgr.exit_maintenance_mode('incus-2', who='root', wait=True))
+    began = time.monotonic()
+    t = threading.Thread(target=leave)
+    t.start()
+    t.join(20)
+    assert me.get('retry') is not None and me['retry'] is not first, me
+    assert out == [False] and time.monotonic() - began < 5, (out, time.monotonic() - began)
+    assert not me['retry']['done'].is_set()
+    fake.finish_operation(task.operation)
+    assert me['retry']['done'].wait(10) and me['retry']['ok'] is True

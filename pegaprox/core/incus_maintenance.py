@@ -47,13 +47,14 @@ from pegaprox.core.incus_client import (
     IncusError, IncusNameError, api_path, instance_path, member_path, scrub, valid_member, valid_operation_id,
 )
 from pegaprox.core.incus_guests import _text
-from pegaprox.core.incus_migrate import MAINTENANCE_STATES, device_kind, is_on, made_since, named
+from pegaprox.core.incus_migrate import MAINTENANCE_STATES, _in_request, device_kind, is_on, named, op_code, op_ids
 from pegaprox.models.tasks import MaintenanceTask
 
 EVACUATION_MODES = ('auto', 'migrate', 'live-migrate', 'stop', 'stateful-stop', 'force-stop')
 STOP_MODES = ('stop', 'stateful-stop', 'force-stop')
 RESTORE_MODES = ('skip',)
 OP_MAX_S = 6 * 3600             # an evacuation or restore followed this long at most
+UPDATE_END_WAIT = 3600 + 600    # what an exit waits for an update of the member: the upgrade's deadline and a reboot
 PROGRESS_EVERY = 5.0
 FOLLOW_MISSES = 5
 LOST_CODES = ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
@@ -123,10 +124,14 @@ class IncusMaintenanceMixin:
             return (None, None) if e.status == 404 else (None, e.message)
         return _text((got or {}).get('status') if isinstance(got, dict) else '', 32) or 'Unknown', None
 
-    def _mnt_find_op(self, client, node, description, since):
+    def _mnt_find_op(self, client, node, description, before):
         """The id of the operation `description` on the member `node` Incus lists (a running
-        one first), None. A member state operation has no project: every list has it. One
-        that ended counts only when it was made after `since` (incus_migrate.made_since)."""
+        one first), None. A member state operation has no project: every list has it. MK Dec
+        2026 - only one that was not listed right before the write went out (`before`, the ids
+        then, incus_migrate.op_ids): the restore or evacuation before, however recent, is not
+        this one. None when that list was not read: then the member state alone tells."""
+        if before is None:
+            return None
         try:
             groups = client.get(api_path('operations'), recursion=1)
         except IncusError:
@@ -136,9 +141,9 @@ class IncusMaintenanceMixin:
             for op in ops if isinstance(ops, list) else ():
                 if not isinstance(op, dict) or op.get('description') != description \
                         or op.get('location') != node or not valid_operation_id(op.get('id')) \
-                        or not made_since(op, since):
+                        or op['id'] in before or op_code(op) is None:
                     continue
-                now_running = int(op.get('status_code') or 0) < 200
+                now_running = op_code(op) < 200
                 if found is None or (now_running and not running):
                     found, running = op['id'], now_running
         return found
@@ -309,14 +314,14 @@ class IncusMaintenanceMixin:
         body = {'action': 'evacuate'}
         if task.mode:
             body['mode'] = task.mode
-        op_id, since = None, time.time()
+        op_id, before = None, op_ids(client)
         try:
             resp = client.post(member_path(self._target(node) or node, 'state'), body)
         except IncusError as e:
             if not (e.status is None and e.code in LOST_CODES):
                 return task.refused(f'Incus refused the evacuation of {node}: {e.message}', 'INCUS_MAINTENANCE_REFUSED')
             # no answer: what Incus does now says whether it took it, it is not sent again
-            op_id = self._mnt_find_op(client, node, EVACUATE_OP, since)
+            op_id = self._mnt_find_op(client, node, EVACUATE_OP, before)
             now, _why = self._mnt_member(client, node)
             if op_id is None and now != 'Evacuated':
                 return task.refused(f'Incus did not answer the evacuation of {node}, and it is {str(now).lower()}: it '
@@ -509,6 +514,9 @@ class IncusMaintenanceMixin:
         with self.maintenance_lock:
             task = self.nodes_in_maintenance.get(node_name)
             state = getattr(task, 'status', None)
+            # MK Dec 2026 - the restore this exit follows, read with the state: one that failed may have a
+            # retry the moment the lock is let go, and that one is not this exit's
+            joined = task._restore_try if state == 'restoring' and isinstance(task, IncusMaintenanceTask) else None
         if asked_for is not None and task is not asked_for:
             self.logger.warning(f'[MAINT] {node_name}: the exit is for a maintenance that ended, the one in place '
                                 f'stays')
@@ -517,8 +525,10 @@ class IncusMaintenanceMixin:
             task.error = f'{node_name} is still being evacuated: it leaves maintenance once that ended'
             self.logger.warning(f'[MAINT] {task.error}')
             return False
-        if state == 'restoring' and isinstance(task, IncusMaintenanceTask) and task._restore_try is not None:
-            return self._mnt_wait_restore(task, task._restore_try) if wait else True
+        if joined is not None:
+            return self._mnt_wait_restore(task, joined) if wait else True
+        if not self._mnt_update_over(node_name, task, wait):
+            return False
         client = self._client
         if client is None or not self.is_connected:
             return False
@@ -549,6 +559,36 @@ class IncusMaintenanceMixin:
             return False
         return self._mnt_restore(client, task, who, restore_mode, wait)
 
+    def _mnt_update_over(self, node, task, wait):
+        """True when no update of the member runs (incus_ssh), or the one that ran has ended. MK
+        Dec 2026 - one that runs may still send a command or its reboot once the guests are back:
+        a manual exit is refused meanwhile. A rolling run that gave up on it (wait) has it send
+        nothing after the command that runs, then waits until it ended (UPDATE_END_WAIT); in a
+        request, which is not held that long, the exit is refused instead."""
+        upd = (getattr(self, 'nodes_updating', None) or {}).get(node)
+        if upd is None or getattr(upd, 'status', None) in ('completed', 'failed'):
+            return True
+        if wait:
+            upd._halt = f'the maintenance of {node} ends'
+            if not _in_request() and self._mnt_wait_update(upd):
+                return True
+        why = f'{node} is being updated ({getattr(upd, "phase", None) or "starting"}): it leaves maintenance ' \
+              f'once the update ended'
+        if task is not None:
+            task.error = why
+        self.logger.warning(f'[MAINT] {why}')
+        return False
+
+    def _mnt_wait_update(self, upd):
+        """Whether the update `upd` ended within UPDATE_END_WAIT."""
+        from pegaprox.utils.concurrent import clock_now
+        end = time.monotonic() + UPDATE_END_WAIT
+        while getattr(upd, 'status', None) not in ('completed', 'failed'):
+            clock_now()
+            if time.monotonic() >= end or self.stop_event.wait(1.0):
+                return False
+        return True
+
     def _mnt_restore(self, client, task, who, restore_mode, wait):
         node, was = task.node, task.incus_status
         body = {'action': 'restore'}
@@ -572,15 +612,22 @@ class IncusMaintenanceMixin:
             attempt['done'].set()
             self.logger.warning(f'[MAINT] {text}')
             return False
-        since = time.time()
+        listed = op_ids(client)
         try:
             resp = client.post(member_path(self._target(node) or node, 'state'), body)
         except IncusError as e:
             if not (e.status is None and e.code in LOST_CODES):
                 return not_sent(f'Incus refused the restore of {node}: {e.message}')
             # no answer: what Incus does now says whether it took it, it is not sent again
-            op_id = self._mnt_find_op(client, node, RESTORE_OP, since)
-            now, _why = self._mnt_member(client, node)
+            try:
+                op_id = self._mnt_find_op(client, node, RESTORE_OP, listed)
+                now, _why = self._mnt_member(client, node)
+            except Exception as broke:
+                # MK Dec 2026 - the read back broke off: not known whether Incus took it, and what waits for this
+                # attempt hears it now instead of after hours
+                return not_sent(f'Incus did not answer the restore of {node}, and what it does now could not be read '
+                                f'({type(broke).__name__}): it was not sent again, look at the member before you try '
+                                f'once more')
             # a member that was online before (a failed evacuation) says nothing by being online now
             if op_id is None and (now != 'Online' or was == 'Online'):
                 return not_sent(f'Incus did not answer the restore of {node}, and it is {str(now).lower()}'
