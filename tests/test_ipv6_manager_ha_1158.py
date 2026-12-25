@@ -155,16 +155,29 @@ def test_no_other_node_resolves_to_the_connected_host(fake_net, listed):
     ('[2001:db8::10]', '2001:db8::10', socket.AF_INET6),
     ('192.168.1.2', '192.168.1.2', socket.AF_INET),
 ])
-def test_the_dns_fallback_never_hands_out_the_connected_host(fake_net, monkeypatch,
+def test_the_dns_fallback_never_hands_out_the_connected_host(fake_net, monkeypatch, tmp_path,
                                                               connected, resolved, af):
     """A node the cluster does not list, whose name resolves to the connected host: the
     probing DNS loop skipped that address, the "return the first anyway" loop after it did
-    not, and the node got the connected host's address with its own password."""
+    not, and the node got the connected host's address with its own password.
+
+    The DNS step asks for a host key pinned for the answer since Dec 2026, and the
+    connected host's key is the one pinned for sure: pinned here too, so the filter is what
+    holds. The node is in the node list, else DNS is not asked at all."""
+    import paramiko
+    import pegaprox.utils.ssh_security as sshsec
+    monkeypatch.setattr(sshsec, '_KNOWN_HOSTS', str(tmp_path / 'known_hosts'))
+    pins, key = paramiko.hostkeys.HostKeys(), paramiko.ECDSAKey.generate()
+    pins.add(resolved, key.get_name(), key)
+    pins.save(sshsec._KNOWN_HOSTS)
     rows = [r for r in STATUS if r['name'] != 'pve3']
-    monkeypatch.setattr(socket, 'getaddrinfo',
-                        lambda *a, **k: [(af, socket.SOCK_STREAM, 6, '', (resolved, 8006))])
+    asked = []
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda name, *a, **k: (
+        asked.append(name) or [(af, socket.SOCK_STREAM, 6, '', (resolved, 8006))]))
     m = _lookup_manager(connected, rows=rows)
+    m.nodes = {'pve1': {}, 'pve2': {}, 'pve3': {}}
     got = PegaProxManager._get_node_ip_impl(m, 'pve3')
+    assert asked == ['pve3']
     assert got is None or ipaddress.ip_address(got) != ipaddress.ip_address(resolved), got
 
 
@@ -215,7 +228,22 @@ def _ha_manager(networks=None):
     sess.get.side_effect = get
     return types.SimpleNamespace(
         id=None, host='[2001:db8::10]', api_port=8006, ha_config={}, logger=logging.getLogger('test'),
+        config=types.SimpleNamespace(ssh_port=22, ssh_disabled=False),
         _get_node_ip=lambda n: None, _create_session=lambda: sess)
+
+
+def _pinned(tmp_path, monkeypatch, *addresses):
+    """A host key pinned for each address, in a known_hosts of the test's own. A DNS answer
+    of the HA fallback counts only with one since Dec 2026 (and with an answer on the
+    probe, which fake_net gives)."""
+    import paramiko
+    import pegaprox.utils.ssh_security as sshsec
+    monkeypatch.setattr(sshsec, '_KNOWN_HOSTS', str(tmp_path / 'known_hosts'))
+    pins = paramiko.hostkeys.HostKeys()
+    for a in addresses:
+        key = paramiko.ECDSAKey.generate()
+        pins.add(a, key.get_name(), key)
+    pins.save(sshsec._KNOWN_HOSTS)
 
 
 def test_all_node_ips_read_the_ipv6_fields(fake_net):
@@ -228,7 +256,9 @@ def test_all_node_ips_read_the_ipv6_fields(fake_net):
     assert not [ip for ip in ips if ip.startswith('fe80')]
 
 
-def test_the_dns_fallback_knows_aaaa_records(monkeypatch):
+def test_the_dns_fallback_knows_aaaa_records(fake_net, monkeypatch, tmp_path):
+    _pinned(tmp_path, monkeypatch, '2001:db8::30')
+
     def gai(name, port, family=0, type=0, proto=0, flags=0):
         if name == 'pve2':
             return [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('2001:db8::30', 0, 0, 0))]
@@ -241,7 +271,9 @@ def test_the_dns_fallback_knows_aaaa_records(monkeypatch):
     assert PegaProxManager._ha_get_all_node_ips(_ha_manager(), 'pve2') == ['2001:db8::30']
 
 
-def test_the_dns_fallback_keeps_the_ipv4_address_first(monkeypatch):
+def test_the_dns_fallback_keeps_the_ipv4_address_first(fake_net, monkeypatch, tmp_path):
+    _pinned(tmp_path, monkeypatch, '192.0.2.30', '2001:db8::30')
+
     def gai(name, port, family=0, type=0, proto=0, flags=0):
         if name == 'pve2':
             return [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('2001:db8::30', 0, 0, 0)),
@@ -255,7 +287,7 @@ def test_the_dns_fallback_keeps_the_ipv4_address_first(monkeypatch):
     monkeypatch.setattr(socket, 'getaddrinfo', gai)
     monkeypatch.setattr(socket, 'gethostbyname', ghbn)
     ips = PegaProxManager._ha_get_all_node_ips(_ha_manager(), 'pve2')
-    assert ips[0] == '192.0.2.30' and '2001:db8::30' in ips
+    assert ips[:1] == ['192.0.2.30'] and '2001:db8::30' in ips
 
 
 @pytest.mark.parametrize('typed', ['2001:db8::40', '[2001:db8::40]'])

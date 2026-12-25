@@ -25,7 +25,7 @@ from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_rows, caller_is_scoped, require_unconfined,
                                   bounded_limit, upstream_failure, UPSTREAM_AUTH_STATUSES, parse_pve_error,
                                   require_guest_node, caller_guest_nodes)
-from pegaprox.api.helpers import unread_failure, is_incus, incus_read
+from pegaprox.api.helpers import unread_failure, is_incus, incus_read, incus_member_refusal
 
 bp = Blueprint('nodes', __name__)
 
@@ -1231,6 +1231,15 @@ def get_node_syslog_api(cluster_id, node):
     manager = cluster_managers[cluster_id]
     start = request.args.get('start', 0, type=int)
     limit = bounded_limit(request.args.get('limit'), 500, 5000)
+    if is_incus(manager):
+        # MK Dec 2026 - phase 3a (#542): the journal of a member over SSH; a name that is no
+        # member is a 404 and dials nothing
+        refused = incus_member_refusal(manager, node)
+        if refused:
+            return refused
+        got, bad = incus_read(manager, 'get_node_syslog', (node, max(0, start), limit),
+                              f'the system log of node {node}')
+        return bad or jsonify(got)
     got = manager.get_node_syslog(node, start, limit)
     return unread_failure(got, f'the system log of node {node}') or jsonify(got)
 

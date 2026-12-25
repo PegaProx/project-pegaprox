@@ -35,6 +35,7 @@ from pegaprox.api.helpers import (
     evacuation_options, evacuation_options_said, evacuation_at_once, rolling_options_intro, rolling_node_templates,
     rolling_moved_templates, rolling_rules_give_way, rolling_rules_back_on, rolling_in_maintenance,
     rolling_moved_guests, rolling_wind_down, rolling_guests_left_moved, UI_LANGUAGE_LOCKS,
+    is_incus, unread_failure, rolling_exit_kwargs, incus_rolling_refusal,
 )
 from pegaprox.api.federation import refuse_mirror_caller
 from pegaprox.app import get_allowed_origins, add_allowed_origin
@@ -5830,10 +5831,16 @@ def check_cluster_updates(cluster_id):
     mgr = cluster_managers[cluster_id]
     results = {}
     
+    kind = getattr(mgr, 'cluster_type', 'proxmox')
+    if kind not in ('proxmox', 'xcpng', 'incus'):
+        return jsonify({'error': 'Package updates are not checked on this kind of cluster'}), 400
     try:
-        # NS: XCP-ng has get_nodes(), Proxmox uses REST API directly
-        if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng':
+        # NS: XCP-ng has get_nodes(), Proxmox uses REST API directly. MK Dec 2026 - Proxmox
+        # only: an Incus manager has get_nodes() as well, and no PVE REST API (#542)
+        if kind != 'proxmox':
             nodes_data = mgr.get_nodes()
+            if is_incus(mgr) and getattr(nodes_data, 'unavailable', False):
+                return unread_failure(nodes_data, 'the members of this cluster')
         else:
             host, port = mgr.host, mgr.api_port
             url = f"https://{host}:{port}/api2/json/nodes"
@@ -5896,7 +5903,8 @@ def check_cluster_updates(cluster_id):
                 if task_ref:
                     if not mgr._wait_for_task(node_name, task_ref, timeout=120):
                         refresh_error = 'the apt refresh task did not finish cleanly'
-                else:
+                elif not is_incus(mgr):
+                    # the apt-get update of an Incus member is over when the call returns
                     time.sleep(10)
         except Exception as e:
             refresh_error = str(e)
@@ -5922,6 +5930,11 @@ def check_cluster_updates(cluster_id):
         for attempt in range(3):
             try:
                 updates = mgr.get_node_apt_updates(node_name)
+                if getattr(updates, 'unavailable', False):
+                    # MK Dec 2026 - a list that was not read (an Incus member without its
+                    # mirror) is no "up to date": the count of a failed check
+                    return {'success': False, 'updates': [], 'count': -1,
+                            'error': str(getattr(updates, 'text', '') or 'the update list was not read')[:300]}
 
                 if isinstance(updates, list):
                     update_list = updates
@@ -6321,6 +6334,10 @@ def start_rolling_update(cluster_id):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    from pegaprox.utils.auth import build_authz_user as _bau
+    refused = incus_rolling_refusal(mgr, _bau(request.session.get('user', ''), request.session))
+    if refused:
+        return refused
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -6405,6 +6422,9 @@ def start_rolling_update(cluster_id):
     except Exception as e:
         logging.error(f"[API] Failed to get cluster nodes: {e}")
         return jsonify({'error': 'Failed to get cluster nodes'}), 500
+    # MK Dec 2026 - members that were not read are no cluster without members (#542)
+    if is_incus(mgr) and getattr(node_status, 'unavailable', False):
+        return unread_failure(node_status, 'the members of this cluster')
     
     if not available_nodes:
         return jsonify({'error': 'No nodes available for update'}), 400
@@ -6520,6 +6540,9 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
     evacuation_parallel = int(state.get('evacuation_parallel') or 1)
     notify_channels = list(state.get('notify_channels') or [])
     is_xcpng = getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng'
+    # MK Dec 2026 - what only Proxmox VE has (OCFS2 domains, its HA stack) asks is_pve: "not
+    # XCP-ng" took an Incus cluster in as well (#542)
+    is_pve = getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
 
     def _set(**kw):
         return rolling_runs.change(mgr, **kw)
@@ -6610,7 +6633,7 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         while its domain can spare it (core/ocfs2_maint.py): the run waits, paused with reason
         'ocfs2', and each Continue looks again. A risk the admin accepted for this node goes on.
         False when the run was cancelled meanwhile."""
-        if is_xcpng:
+        if not is_pve:
             return True
         from pegaprox.core import ocfs2_maint
         while True:
@@ -6651,8 +6674,9 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             elif isinstance(refreshed, dict) and refreshed.get('task'):
                 if not mgr._wait_for_task(node_name, refreshed['task'], timeout=180):
                     stale = 'the apt update task failed or took longer than 180s'
-            else:
-                # NS: yum makecache takes way longer than apt update
+            elif not is_incus(mgr):
+                # NS: yum makecache takes way longer than apt update. An Incus member's
+                # apt-get update is over when the call returns
                 time.sleep(10 if is_xcpng else 3)
         except Exception as e:
             stale = str(e) or type(e).__name__
@@ -6670,12 +6694,17 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             _log(f"⚠ Failed to check updates on {node_name}: {e}")
             logging.warning(f"[RollingUpdate] Update check failed for {node_name}: {e}")
             return None
+        if getattr(available_updates, 'unavailable', False):
+            # MK Dec 2026 - a list that was not read is no node that is up to date
+            _log(f"⚠ The updates of {node_name} could not be read: "
+                 f"{str(getattr(available_updates, 'text', '') or 'no answer')[:200]}")
+            return None
         return len(available_updates) if available_updates else 0
 
     def _held_ocfs2_packages(node_name):
         """Whether the run updates held OCFS2 packages on `node_name`: asked for, and its
         managed domain holds some. Unreadable counts as yes, the package step decides."""
-        if not ocfs2_packages or is_xcpng:
+        if not ocfs2_packages or not is_pve:
             return False
         from pegaprox.core import ocfs2_maint
         try:
@@ -6695,8 +6724,11 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         """A node after its reboot was sent: 'down', 'booted' (up, and started after since), 'up'
         (which proves nothing yet) or None when nothing answered."""
         try:
-            if is_xcpng:
-                row = mgr.node_reboot_look(node_name)
+            if not is_pve:
+                # MK Dec 2026 - the look of the manager itself (XCP-ng, Incus): a cached node
+                # status proves no reboot. A manager without one has nothing to show
+                look = getattr(mgr, 'node_reboot_look', None)
+                row = look(node_name) if callable(look) else None
             else:
                 # no row says nothing: its details ran out of time, or the read failed
                 row = (mgr.get_node_status() or {}).get(node_name)
@@ -6708,6 +6740,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             return 'down'
         if row.get('status') != 'online':
             return None
+        if isinstance(row.get('booted'), bool):
+            # the manager's own proof (an Incus member: a boot_id other than the one before
+            # the reboot was sent) outweighs the uptime
+            return 'booted' if row['booted'] else 'up'
         return 'booted' if _booted_since(row, since) else 'up'
 
     def _recheck(node_name, phase, info):
@@ -6825,8 +6861,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 _phase(node_name, 'maintenance', f"Enabling maintenance mode on {node_name} (SKIP EVACUATION)")
                 logging.info(f"[RollingUpdate] Enabling maintenance mode on {node_name} (skip_evacuation=True)")
             else:
-                _phase(node_name, 'maintenance', [f"Enabling maintenance mode on {node_name}",
-                                                  f"  → Ceph (if present): noout + norebalance will be set on {node_name} to prevent rebalancing"])
+                # MK Dec 2026 - the Ceph flags are Proxmox VE's: no such line in the run of another cluster (#542)
+                _phase(node_name, 'maintenance', [f"Enabling maintenance mode on {node_name}"] + (
+                    [f"  → Ceph (if present): noout + norebalance will be set on {node_name} to prevent rebalancing"]
+                    if is_pve else []))
                 logging.info(f"[RollingUpdate] Enabling maintenance mode on {node_name}")
             if recheck and held:
                 # still in maintenance from before: its evacuation ended with the process, so it
@@ -6854,6 +6892,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                             node_name,
                             skip_evacuation=skip_evacuation,
                             allow_local_disks=allow_local_disks,  # NS #330
+                            # MK Dec 2026 - an Incus evacuation names who it was for (#542)
+                            **({'who': who} if is_incus(mgr) else {}),
                             **({'migrate_templates': True} if migrate_templates else {}),  # #763
                             # MK Dec 2026 (#1216) - handed over only when more than one was asked for
                             **({'evacuation_parallel': evacuation_parallel} if evacuation_parallel > 1 else {}),
@@ -6868,6 +6908,12 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             if not maintenance_task:
                 logging.error(f"[RollingUpdate] Failed to start maintenance mode on {node_name}")
                 raise Exception(f"Failed to start maintenance mode")
+            # MK Dec 2026 - phase 3a (#542): an Incus member refused before anything went out
+            # (backups, the last online member) is not registered, and the wait below would sit
+            # out its whole timeout for it
+            if is_incus(mgr) and getattr(maintenance_task, 'status', None) == 'failed' \
+                    and mgr.nodes_in_maintenance.get(node_name) is not maintenance_task:
+                raise Exception(f"Evacuation refused: {getattr(maintenance_task, 'error', None) or 'no reason given'}")
             refused = getattr(maintenance_task, 'native_ha_refused', None)
             # a node HA does not track (a cluster without HA guests) has nothing for HA to do
             if isinstance(refused, str) and refused and 'not tracked by HA' not in refused:
@@ -6949,7 +6995,7 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
 
             if not ha.confirm_step(f'update of {node_name}'):
                 raise Exception('this instance does not hold the lease of its group')
-            if ocfs2_packages and not is_xcpng:
+            if ocfs2_packages and is_pve:
                 from pegaprox.core import ocfs2_maint
                 # the package plan asks apt what is newer: without the check above, or after
                 # the evacuation, the lists of the node may be days old
@@ -7114,6 +7160,9 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             # MK Dec 2026 - an OCFS2 node mounts its datastores again before HA lets go of it
             from pegaprox.core import ocfs2_maint
             sync = ocfs2_maint.exit_kwargs(mgr, 'sync')
+            if not is_pve:
+                # MK Dec 2026 - an Incus member's restore is waited for (rolling_exit_kwargs)
+                sync = rolling_exit_kwargs(mgr, who)
             exited = not _still_in_maint or mgr.exit_maintenance_mode(node_name, **sync)
             if not exited:
                 # the task mostly takes it out during the wait above, or while this exit runs, and
@@ -7121,13 +7170,21 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 # the warning and the retry at the end of the run. The manager's list is what counts
                 # for a Proxmox node (its node status is a cached copy of it); an XCP-ng host stays
                 # disabled through a restart of PegaProx, its list does not
-                exited = not (rolling_in_maintenance(mgr, node_name) if is_xcpng
+                exited = not (rolling_in_maintenance(mgr, node_name) if not is_pve
                               else node_name in mgr.nodes_in_maintenance)
+            if not exited and is_incus(mgr):
+                # MK Dec 2026 - an Incus member that was not restored keeps its guests away: the next
+                # one is not evacuated before someone looked (the pause of a failed node below)
+                try:
+                    said = (mgr.get_maintenance_status(node_name) or {}).get('error')
+                except Exception:
+                    said = None
+                raise RuntimeError(f"{node_name} was not restored: {said or 'the restore did not go through'}")
             if exited:
                 _set(node=(node_name, {'in_maintenance': False}))
             else:
                 _log(f"⚠ {node_name} maintenance exit failed (will retry at end of run)")
-            if exited and not is_xcpng and idx < total - 1:
+            if exited and is_pve and idx < total - 1:
                 # #1387 - Proxmox HA lets go of the node a little after the exit, and until then
                 # it takes no guests: the next node's evacuation would have nowhere to send them
                 ha_waited = 0
@@ -7142,7 +7199,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                         _log(f"  → waiting for Proxmox HA to take {node_name} out of maintenance")
                     time.sleep(5)
                     ha_waited += 5
-            _log(f"  → Ceph (if present): noout + norebalance cleared for {node_name}")
+            if is_pve:
+                _log(f"  → Ceph (if present): noout + norebalance cleared for {node_name}")
 
         if todo('ceph'):
             # MK #181 - wait for Ceph to finish rebalancing/peering before we pull the
@@ -7241,12 +7299,12 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             except Exception as e:
                 _log(f"Cluster state check skipped: {e}")
 
-            # Ceph snapshot up front
+            # Ceph snapshot up front. MK Dec 2026 - not on Incus, whose manager reads no Ceph health
             try:
-                ceph = mgr.get_ceph_health_summary()
-                if ceph is None:
+                ceph = None if is_incus(mgr) else mgr.get_ceph_health_summary()
+                if ceph is None and not is_incus(mgr):
                     _log("Ceph: not deployed on this cluster")
-                else:
+                elif ceph is not None:
                     status = ceph.get('status', 'unknown')
                     badge = '✓' if status == 'HEALTH_OK' else ('⚠' if status == 'HEALTH_WARN' else '✗')
                     _log(f"Ceph: {badge} {status} · {ceph.get('osd_up', 0)}/{ceph.get('osd_in', 0)} OSDs up"
@@ -7290,9 +7348,13 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                      node=(node_name, {'result': 'failed'}), log=f"✗ ERROR on {node_name}: {e}")
                 # always try to exit maintenance + clear ceph flags on failure (#141)
                 try:
-                    exited = mgr.exit_maintenance_mode(node_name)
+                    if is_incus(mgr):
+                        # MK Dec 2026 - its restore is waited for, the run pauses after it
+                        exited = mgr.exit_maintenance_mode(node_name, **rolling_exit_kwargs(mgr, who))
+                    else:
+                        exited = mgr.exit_maintenance_mode(node_name)
                     from pegaprox.core import ocfs2_maint
-                    job = None if exited or is_xcpng else ocfs2_maint.rejoin_job_of(mgr, node_name)
+                    job = None if exited or not is_pve else ocfs2_maint.rejoin_job_of(mgr, node_name)
                     if exited:
                         _set(node=(node_name, {'in_maintenance': False}),
                              log=f"Maintenance mode disabled for {node_name} after failure")
@@ -7382,6 +7444,9 @@ def _rolling_report_lines(report):
         elif item.get('kind') == 'guests_stay':
             lines.append(f"Not undone: {item.get('count')} guest(s) moved off {item.get('node')} stay on the "
                          f"nodes they were moved to")
+        elif item.get('kind') == 'guests_unknown':
+            lines.append(f"Not known: where the {item.get('count')} guest(s) moved off {item.get('node')} are now "
+                         f"could not be read - look at them before you go on")
         elif item.get('kind') == 'error':
             lines.append(f"Cleanup stopped: {item.get('error')} - check the nodes and the HA rules by hand")
     return lines
@@ -7504,6 +7569,10 @@ def resume_rolling_update(cluster_id):
     if typed is False:
         return jsonify({'error': 'typed: the node name, as text or as a list of one'}), 400
     manager = cluster_managers[cluster_id]
+    from pegaprox.utils.auth import build_authz_user as _bau
+    refused = incus_rolling_refusal(manager, _bau(request.session.get('user', ''), request.session))
+    if refused:
+        return refused
     opened = rolling_runs.open_run(manager, cluster_id)
     if opened is None:
         return jsonify({'error': 'No rolling update in progress'}), 400

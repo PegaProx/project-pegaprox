@@ -91,8 +91,10 @@ def test_a_task_that_cannot_run_says_why_and_does_nothing(mgr, fake):
     assert not mgr.start_vm('incus1', ids['db1'], 'qemu')['success']
     assert not mgr.start_vm('incus1', 99999, 'lxc')['success']
     assert _writes(fake) == []
-    # a backup stays refused by name
-    assert 'not supported' in scheduler.task_refusal(CID, 'backup')
+    # MK Dec 2026 - phase 3a: a backup task runs (tests/test_incus_scheduled_backup.py); an
+    # action there is no task for is still refused by name
+    assert scheduler.task_refusal(CID, 'backup') is None
+    assert 'Unknown action' in scheduler.task_refusal(CID, 'migrate')
 
 
 def _schedule(vmid, action, vm_type='lxc', creator='root'):

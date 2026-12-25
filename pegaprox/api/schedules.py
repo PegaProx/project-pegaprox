@@ -89,8 +89,12 @@ def _creator_may_update(cluster_id, schedule):
     """Whether the creator of a rolling-update schedule may still arm it: the gates of
     set_update_schedule, asked again at run time."""
     from pegaprox.api.helpers import caller_is_scoped
+    from pegaprox.api.helpers import incus_rolling_denied
     creator = _creator(schedule)
     if not creator or not has_permission(creator, 'node.update') or caller_is_scoped(creator, cluster_id):
+        return False
+    # MK Dec 2026 - an Incus run takes its members into maintenance: node.maintenance too
+    if cluster_id in cluster_managers and incus_rolling_denied(cluster_managers[cluster_id], creator):
         return False
     return not schedule.get('include_reboot', True) or has_permission(creator, 'node.reboot')
 
@@ -775,6 +779,10 @@ def execute_scheduled_rolling_update(mgr, cluster_id: str, action: dict):
         
         # Get nodes
         node_status = mgr.get_node_status()
+        if getattr(node_status, 'unavailable', False):
+            # MK Dec 2026 - not read is no cluster without nodes (an Incus one, #542)
+            logging.warning(f"[SCHEDULER] Rolling update not started on {cluster_id}: its nodes could not be read")
+            return
         nodes_to_update = list(node_status.keys()) if node_status else []
         
         if not nodes_to_update:
@@ -1452,6 +1460,11 @@ def set_update_schedule(cluster_id):
                                      'permission'}), 403
 
     mgr = cluster_managers[cluster_id]
+    if enabled:
+        from pegaprox.api.helpers import incus_rolling_refusal
+        refused = incus_rolling_refusal(mgr, build_authz_user(usr, getattr(request, 'session', {}) or {}))
+        if refused:
+            return refused
     # MK Oct 2026 (#763, #954) - the two evacuation options go with the schedule, both off
     # unless asked for, and off on XCP-ng as for a run started by hand
     migrate_templates, relax_anti_affinity = evacuation_options(mgr, data)

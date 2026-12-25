@@ -8790,7 +8790,8 @@
             const isQemu = vm.type === 'qemu';
             const running = vm.status === 'running';
             const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}`;
-            const tabs = ['general', 'resources', 'devices', 'snapshots', 'advanced'];
+            // LW Dec 2026 - phase 3a: the backups Incus keeps with the guest, where the gate serves them (IncusBackupsPanel)
+            const tabs = ['general', 'resources', 'devices', 'snapshots', ...(incusCan({ cluster_type: 'incus' }, 'backups') ? ['backups'] : []), 'advanced'];
             const [tab, setTab] = useState(tabs.includes(initialTab) ? initialTab : 'general');
             const [read, setRead] = useState({ state: 'loading', cfg: null, error: '' });
             const [edits, setEdits] = useState({});
@@ -8896,7 +8897,8 @@
             const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
             const btn = isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
             const primary = isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'px-4 py-2 bg-proxmox-orange rounded-lg text-white text-sm disabled:opacity-50';
-            const tabLabel = { general: t('general'), resources: t('resources'), devices: t('incusCfgDevices'), snapshots: t('snapshotsTab'), advanced: t('incusCfgKeys') };
+            const tabLabel = { general: t('general'), resources: t('resources'), devices: t('incusCfgDevices'), snapshots: t('snapshotsTab'),
+                               backups: t('backupsTab'), advanced: t('incusCfgKeys') };
 
             const keyRow = ([key, label, kind, only]) => {
                 if ((only === 'vm' && !isQemu) || (only === 'ct' && isQemu)) return null;
@@ -8926,7 +8928,10 @@
             };
 
             let body = null;
-            if (read.state === 'error' && !cfg) {
+            if (tab === 'backups') {
+                // read on their own, the config is not needed for them
+                body = <IncusBackupsPanel vm={vm} clusterId={clusterId} acts={acts} corporate={isCorporate} addToast={addToast} />;
+            } else if (read.state === 'error' && !cfg) {
                 body = (
                     <div className="p-4 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400 flex items-center justify-between gap-3" data-incus-read-error="">
                         <span>{t('incusCfgReadFailed')}: {read.error}</span>

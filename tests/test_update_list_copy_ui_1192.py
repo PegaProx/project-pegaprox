@@ -167,7 +167,7 @@ def test_the_copy_reads_nothing_from_the_server():
 def test_both_mounts_name_the_cluster():
     assert ('<UpdateManagerSection key={selectedCluster.id} clusterId={selectedCluster.id} '
             'clusterName={selectedCluster.display_name || selectedCluster.name}') in _read('web', 'src', 'dashboard.js')
-    assert ('<UpdateManagerSection clusterId={cid} clusterName={selectedCluster && '
+    assert ('<UpdateManagerSection key={cid} clusterId={cid} clusterName={selectedCluster && '
             '(selectedCluster.display_name || selectedCluster.name)}') in _read('web', 'src', 'cloud.js')
 
 

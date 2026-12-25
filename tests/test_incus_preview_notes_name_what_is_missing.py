@@ -3,9 +3,10 @@ incusNodePreview and incusGuestPreview) name what is still missing, in English a
 
 Phase 1 wrote that the console, the configuration, snapshots, clone and delete of an
 instance, and the network and disks of a member, were not available. Phase 2 brought them
-(#542), and a note that still said so sent an admin away from what is there. The first
-sentence of each note stays, the runtime tests of tests/test_incus_cluster_views_ui.py
-look for it. LW Dec 2026
+(#542), and a note that still said so sent an admin away from what is there; phase 3a
+brought the migration and the backups of an instance, the updates, maintenance and shell of
+a member. The first sentence of each note stays, the runtime tests of
+tests/test_incus_cluster_views_ui.py look for it. LW Dec 2026
 """
 import os
 import re
@@ -14,14 +15,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # what phase 2 brought, as each note words it
 BROUGHT = {
-    'en': {'incusGuestPreview': ('Console', 'configuration', 'snapshots', 'clone', 'delete'),
-           'incusNodePreview': ('Network', 'disks')},
-    'de': {'incusGuestPreview': ('Konsole', 'Konfiguration', 'Snapshots', 'Klonen', 'Löschen'),
-           'incusNodePreview': ('Netzwerk', 'Datenträger')},
+    'en': {'incusGuestPreview': ('Console', 'configuration', 'snapshots', 'clone', 'delete', 'Migration', 'backups'),
+           'incusNodePreview': ('Network', 'disks', 'Updates', 'shell', 'maintenance')},
+    'de': {'incusGuestPreview': ('Konsole', 'Konfiguration', 'Snapshots', 'Klonen', 'Löschen', 'Migration', 'Backups'),
+           'incusNodePreview': ('Netzwerk', 'Datenträger', 'Updates', 'Shell', 'Wartung')},
 }
 STILL_MISSING = {
-    'en': {'incusGuestPreview': ('Migration', 'backups', 'SPICE'), 'incusNodePreview': ('Updates', 'maintenance')},
-    'de': {'incusGuestPreview': ('Migration', 'Backups', 'SPICE'), 'incusNodePreview': ('Updates', 'Wartung')},
+    'en': {'incusGuestPreview': ('SPICE', 'HA'), 'incusNodePreview': ('HA',)},
+    'de': {'incusGuestPreview': ('SPICE', 'HA'), 'incusNodePreview': ('HA',)},
 }
 FIRST = {
     'en': {'incusGuestPreview': 'Tech Preview: power actions, load and history of this instance.',
@@ -54,8 +55,10 @@ def test_the_notes_do_not_say_that_what_phase_2_brought_is_missing():
 def test_the_note_of_the_add_dialog_names_what_phase_2_brought():
     """incusTechPreviewNote (the Incus tab of the add dialog) said the members, the instances and their
     power actions were all, and every other feature was missing."""
-    for lang, said, gone in (('en', ('console', 'snapshots', 'clone', 'storage pools', 'networks'), 'Other features are not available'),
-                             ('de', ('Konsole', 'Snapshots', 'Klonen', 'Speicherpools', 'Netzwerke'), 'Weitere Funktionen')):
+    for lang, said, gone in (('en', ('console', 'snapshots', 'clone', 'storage pools', 'networks', 'migration', 'backups',
+                                     'maintenance and updates'), 'Other features are not available'),
+                             ('de', ('Konsole', 'Snapshots', 'Klonen', 'Speicherpools', 'Netzwerke', 'Migration', 'Backups',
+                                     'Wartung und Updates'), 'Weitere Funktionen')):
         with open(os.path.join(ROOT, 'web', 'src', 'translations.js'), encoding='utf-8') as fh:
             src = fh.read()
         starts = {m.group(1): m.start() for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M)}
@@ -63,4 +66,6 @@ def test_the_note_of_the_add_dialog_names_what_phase_2_brought():
         block = src[start:min([p for p in starts.values() if p > start] or [len(src)])]
         note = re.search(r"^ {16}incusTechPreviewNote: '(.*)',$", block, re.M).group(1)
         assert gone not in note and all(w in note for w in said), (lang, note)
-        assert 'Migration' in note and 'HA' in note, (lang, note)
+        # phase 3a: migration, backups, updates and maintenance are there, HA and SPICE are not yet
+        missing = note.split('.', 1)[1]
+        assert 'HA' in missing and 'SPICE' in missing and 'igration' not in missing, (lang, note)

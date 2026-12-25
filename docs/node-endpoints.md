@@ -11,6 +11,12 @@ moved behind its own firewall. There the addresses the nodes report for themselv
 exactly the ones PegaProx cannot reach, and one port per cluster cannot name five
 listeners on one address.
 
+If none of the addresses the cluster reports for a node answers, PegaProx looks the node's
+name up with the resolver of its own host and uses an answer only when it answers the
+probe and a host key for that address and the node's SSH port is already pinned in
+`config/.ssh_known_hosts` from an earlier connection. Otherwise the name gives no address,
+and a node endpoint with a `host` (below) is the way to name one.
+
 **Node endpoints** name what deviates, per node.
 
 ## Setting them

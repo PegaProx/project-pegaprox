@@ -133,6 +133,49 @@ INCUS_ENDPOINTS = frozenset((
     'incus_infra.connection_check',
     # the text console and the exec shell (vm.exec), no termproxy ticket
     '__flask_sock.vm_terminal_websocket_proxy',
+
+    # MK Dec 2026 - phase 3a. The Incus arms run after each route's own checks; a member route
+    # refuses a name that is no member before anything is dialled (helpers.incus_member_refusal),
+    # and the moves and backups pass the caller they checked.
+    # moves: cold, live with migration.stateful, or stop, move and start with restart
+    'vms.migrate_vm_api',
+    'vms.migrate_check_api',
+    'vms.bulk_migrate_api',
+    # maintenance is an Incus evacuation and restore; it takes no caller, as on PVE
+    'vms.set_maintenance_mode',
+    'vms.get_maintenance_status',
+    'vms.exit_maintenance_mode_api',
+    'vms.acknowledge_maintenance_warning',
+    'vms.maintenance_capacity_preview_api',
+    'vms.maintenance_evacuation_plan',          # {'supported': False} off PVE
+    'vms.get_node_progress',
+    # a member's apt and its update over SSH (core/incus_ssh.py), the rolling run and its schedule
+    'vms.start_node_update',
+    'vms.get_update_status',
+    'vms.clear_update_status_api',
+    'groups.get_node_apt_updates_api',
+    'groups.refresh_node_apt_api',
+    'settings.check_cluster_updates',
+    'settings.get_cluster_update_status',
+    'settings.start_rolling_update',
+    'settings.cancel_rolling_update',
+    'settings.resume_rolling_update',
+    'settings.clear_rolling_update_status',
+    'settings.get_rolling_update_history',
+    'settings.get_rolling_update_plan',         # {'supported': False} off PVE
+    'schedules.get_update_schedule',
+    'schedules.set_update_schedule',
+    'schedules.delete_update_schedule',
+    # a member's journal, and its shell with the login the operator types
+    'nodes.get_node_syslog_api',
+    'nodes.get_node_ip_api',
+    '__flask_sock.node_shell_websocket_proxy',
+    # backups: list, create and delete; export and import (admins only) streamed, never held whole
+    'vms.get_vm_backups',
+    'vms.create_vm_backup',
+    'vms.delete_vm_backup',
+    'incus_backups.export_backup',
+    'incus_backups.import_backup',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

@@ -11,20 +11,28 @@ The template list reads the catalogue of the image remote, which the walk puts i
 instead of reading images.linuxcontainers.org; the terminal socket runs with a page that
 says nothing (the test client has no socket to hand flask-sock).
 
+Phase 3a lists the moves, maintenance, a member's update over SSH, the rolling run and
+backups. The cluster row of the walk has no SSH key: nothing is dialled, and a dial would
+fail the walk. The rolling run is the one route that starts something with an empty body:
+it is walked on its own, its worker waited for and cancelled.
+
 MK Dec 2026 (#542)
 """
 import contextlib
 import json
 import re
+import time
 from unittest import mock
 
 import flask_sock
+import paramiko
 import pytest
+import simple_websocket
 
 import pegaprox.globals as ppglobals
 from _incus_env import stop_incus_managers, store, trusted_identity, manager_from_db
 from _incus_fake import IncusFake
-from pegaprox.core import incus_catalog, incus_routes
+from pegaprox.core import incus_catalog, incus_routes, rolling_runs
 from pegaprox.core.config import save_config
 from test_ha_api import _admin
 
@@ -96,7 +104,9 @@ class _Page:
         self.sent.append(data)
 
     def receive(self, timeout=None):
-        return None
+        # MK Dec 2026 - gone, as simple_websocket says it: a None reads as "nothing yet", and
+        # the node shell waited its five minutes for a login in reads of that
+        raise simple_websocket.ConnectionClosed()
 
     def close(self, reason=None, message=None):
         # flask-sock closes it once more after the route
@@ -140,6 +150,19 @@ def _hit(client, rule, method, websocket=False):
     return r.status_code, r.get_json(silent=True)
 
 
+@pytest.fixture
+def no_dial(monkeypatch):
+    """Every SSH connect of the test, refused and noted: the walk's cluster has no key, and
+    nothing may knock on a port of this machine in its name."""
+    dials = []
+
+    def connect(self, hostname=None, port=22, *a, **kw):
+        dials.append((hostname, port))
+        raise paramiko.SSHException('the walk dials nothing')
+    monkeypatch.setattr(paramiko.SSHClient, 'connect', connect)
+    return dials
+
+
 def _walk(client, routes):
     """(refused as NOT_ON_INCUS, let through, failures) over `routes`."""
     refused, through, failures = [], [], []
@@ -170,7 +193,7 @@ def test_the_walk_sees_a_route_let_through_by_mistake(gate, monkeypatch):
     assert not refused and failures, (through, failures)
 
 
-def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake, monkeypatch):
+def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake, monkeypatch, no_dial):
     api, admin, mgr = gate
     fetched = []
     monkeypatch.setattr(incus_catalog, 'fetch_catalogue', lambda remote: fetched.append(remote['url']) or [_IMAGE])
@@ -190,7 +213,8 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
 
     # the listed ones run; the reads first, while the cluster is connected, then the writes
     # of the guests, pools and networks. Their bodies are empty: none of them reaches Incus
-    listed = sorted((r for r in routes if r[2] in incus_routes.INCUS_ENDPOINTS and r[2] not in _ENTRY_WRITES),
+    listed = sorted((r for r in routes if r[2] in incus_routes.INCUS_ENDPOINTS
+                     and r[2] not in _ENTRY_WRITES and r[2] not in _RUNS),
                     key=lambda r: r[1] != 'GET')
     refused, through, failures = _walk(admin, listed)
     assert not failures and not refused, (failures, refused)
@@ -201,6 +225,20 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     statuses = {e: s for _m, _r, e, s in through}
     assert statuses['storage.get_available_templates'] == 200
     assert fetched == ['https://images.linuxcontainers.org'], 'the catalogue the walk put in place'
+    # MK Dec 2026 - phase 3a: the member's SSH side answers that no key is stored, and dials nothing
+    assert statuses['groups.refresh_node_apt_api'] == 409 and statuses['vms.start_node_update'] == 400
+    assert no_dial == []
+
+    # the rolling run starts with the walk's empty body: its worker pauses at the member it
+    # cannot evacuate (the last one) and is cancelled, and nothing but reads went to Incus
+    [start] = [r for r in routes if r[2] in _RUNS]
+    status, body = _hit(admin, *start[:2])
+    assert status == 200 and body['nodes'] == ['incus1'], body
+    _until(lambda: (rolling_runs.view(mgr) or {}).get('status') == 'paused')
+    assert admin.delete(f'/api/clusters/{CID}/updates/rolling').status_code == 200
+    _until(lambda: not rolling_runs.worker_here(CID, mgr))
+    assert (rolling_runs.view(mgr) or {}).get('status') == 'cancelled'
+    assert [(c.method, c.path) for c in fake.calls if c.method != 'GET'] == [] and no_dial == []
 
     # then the entry itself (a re-configure enrols anew, a pause disconnects it, and a read
     # answers 503 offline then), delete last
@@ -238,6 +276,46 @@ def test_the_routes_of_phase_2_are_listed():
     assert not {'incus_catalog.get_image_remotes', 'incus_catalog.set_image_remotes'} & incus_routes.INCUS_ENDPOINTS
 
 
+# MK Dec 2026 - phase 3a: what the gate lets through for the moves, maintenance, a member's
+# update and journal over SSH, the rolling run and its schedule, the member shell and backups
+PHASE3A = frozenset((
+    'vms.migrate_vm_api', 'vms.migrate_check_api', 'vms.bulk_migrate_api',
+    'vms.set_maintenance_mode', 'vms.get_maintenance_status', 'vms.exit_maintenance_mode_api',
+    'vms.acknowledge_maintenance_warning', 'vms.maintenance_capacity_preview_api', 'vms.maintenance_evacuation_plan',
+    'vms.get_node_progress', 'vms.start_node_update', 'vms.get_update_status', 'vms.clear_update_status_api',
+    'groups.get_node_apt_updates_api', 'groups.refresh_node_apt_api',
+    'settings.check_cluster_updates', 'settings.get_cluster_update_status', 'settings.start_rolling_update',
+    'settings.cancel_rolling_update', 'settings.resume_rolling_update', 'settings.clear_rolling_update_status',
+    'settings.get_rolling_update_history', 'settings.get_rolling_update_plan',
+    'schedules.get_update_schedule', 'schedules.set_update_schedule', 'schedules.delete_update_schedule',
+    'nodes.get_node_syslog_api', 'nodes.get_node_ip_api', '__flask_sock.node_shell_websocket_proxy',
+    'vms.get_vm_backups', 'vms.create_vm_backup', 'vms.delete_vm_backup',
+    'incus_backups.export_backup', 'incus_backups.import_backup',
+))
+# what 3a leaves out: a restore over the guest (Incus has no such verb), a file of a backup,
+# the PVE migration preflight, a disk moved on its own, the node's bulk actions
+NOT_IN_3A = frozenset(('vms.restore_vm_backup', 'vms.restore_backup_file', 'vms.migration_preflight_api',
+                       'vms.move_disk_api', 'vms.node_guests_action_api'))
+
+
+def test_the_routes_of_phase_3a_are_listed_and_what_it_leaves_out_is_not(gate):
+    api, _admin_client, _mgr = gate
+    assert not PHASE3A - incus_routes.INCUS_ENDPOINTS, sorted(PHASE3A - incus_routes.INCUS_ENDPOINTS)
+    endpoints = {r[2] for r in _routes(api.app)}
+    assert NOT_IN_3A <= endpoints, sorted(NOT_IN_3A - endpoints)
+    assert not NOT_IN_3A & incus_routes.INCUS_ENDPOINTS
+    assert _RUNS <= PHASE3A
+
+
+def _until(cond, timeout=20.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, 'not within the time'
+        time.sleep(0.05)
+
+
+# what starts a run with the walk's empty body, walked on its own after the other listed ones
+_RUNS = {'settings.start_rolling_update'}
 # what changes the entry of the cluster, walked after the rest
 _ENTRY_WRITES = {'clusters.update_cluster_config', 'clusters.update_cluster_config_live', 'clusters.reconfigure_cluster',
                  'clusters.pause_cluster', 'clusters.resume_cluster', 'clusters.delete_cluster'}
@@ -259,6 +337,27 @@ def test_the_terminal_socket_is_walked_to_the_relay(gate, fake):
     assert [json.loads(s) for s in page['sent']] == [{'status': 'error', 'message': 'VM 100 is no qemu guest'}], page
     assert page['closed'][0] == 1008, page
     assert [c for c in fake.calls if c.method != 'GET'] == []
+
+
+def test_the_node_shell_socket_asks_for_the_login_at_the_members_address_and_dials_nothing(gate, fake, no_dial):
+    """MK Dec 2026 - phase 3a: the member shell runs the node shell of Proxmox VE as it is. It
+    names the member's own address and waits for the login the operator types; a page that
+    is gone ends it at once, and nothing is dialled. A name that is no member gets no address
+    and no login is asked."""
+    api, admin, mgr = gate
+    [route] = [r for r in _routes(api.app) if r[2] == '__flask_sock.node_shell_websocket_proxy']
+    assert route[3], 'a WebSocket route'
+    fake.clear_calls()
+    status, page = _hit(admin, *route[:2], websocket=True)
+    assert status == 200, status
+    sent = [json.loads(s) for s in page['sent']]
+    ip = mgr.member_node_ip('incus1')
+    assert ip and sent[0] == {'status': 'need_credentials', 'node': 'incus1', 'ip': ip}, sent
+    assert sent[-1] == {'status': 'error', 'message': 'Failed to receive credentials'}, sent
+    status, page = _hit(admin, route[0].replace('<node>', 'nosuch'), route[1], websocket=True)
+    assert [json.loads(s) for s in page['sent']] == [
+        {'status': 'error', 'message': 'Could not find the address of node nosuch'}], page
+    assert no_dial == [] and [c for c in fake.calls if c.method != 'GET'] == []
 
 
 def test_the_gate_tells_nobody_who_is_not_signed_in_which_cluster_is_incus(gate):
@@ -340,18 +439,22 @@ def test_other_clusters_are_not_gated_and_their_registry_is_not_asked(gate, monk
 def test_the_power_and_task_routes_are_let_through_and_act(gate, fake):
     """Phase 1 lists the power route and the task routes: a stop goes to Incus through the
     gate and its task is listed, while the PVE routes next to them that act on guests stay
-    refused before they run (the node's bulk actions, a guest's migration, its backup and
-    the move of a disk, which phase 2 leaves out)."""
+    refused before they run (the node's bulk actions, the move of a disk, a restore over the
+    guest and a file of a backup, which phase 3a leaves out). MK Dec 2026 - a migration to a
+    name that is no member is refused by its Incus arm, before anything goes out."""
     _api, admin, mgr = gate
     vmid = mgr.get_vm_resources()[0]['vmid']
     fake.clear_calls()
     for path, body in (('/nodes/incus1/guests/stopall', {'vmids': [vmid]}),
-                       (f'/vms/incus1/lxc/{vmid}/migrate', {'target': 'incus2'}),
-                       (f'/vms/incus1/lxc/{vmid}/backups/create', {'storage': 'local'}),
-                       (f'/vms/incus1/lxc/{vmid}/disks/root/move', {'storage': 'local'})):
+                       (f'/vms/incus1/lxc/{vmid}/disks/root/move', {'storage': 'local'}),
+                       (f'/vms/incus1/lxc/{vmid}/backups/restore', {'archive': 'x'}),
+                       (f'/vms/incus1/lxc/{vmid}/backups/file-restore', {'archive': 'x'})):
         r = admin.post(f'/api/clusters/{CID}{path}', json=body)
         assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS', path
-    assert fake.calls == []
+    r = admin.post(f'/api/clusters/{CID}/vms/incus1/lxc/{vmid}/migrate', json={'target': 'incus2'})
+    assert (r.status_code, r.get_json()['code']) == (400, 'INCUS_NOT_A_MEMBER'), r.get_json()
+    assert [c for c in fake.calls if c.method != 'GET'] == []
+    fake.clear_calls()
 
     r = admin.post(f'/api/clusters/{CID}/vms/incus1/lxc/{vmid}/stop', json={})
     assert r.status_code == 200, r.data

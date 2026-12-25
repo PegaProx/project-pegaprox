@@ -16629,6 +16629,8 @@
             const [haDisableReport, setHaDisableReport] = useState(null);
             // NS Oct 2026 - the maintenance dialog of the cloud menus and the sidebar: {clusterId, node, options}
             const [maintDialog, setMaintDialog] = useState(null);
+            // LW Dec 2026 - the restore of an Incus member out of maintenance, asked with its skip tick (#542)
+            const [incusRestore, setIncusRestore] = useState(null);   // { clusterId, node, forCluster }
             
             // NS: Global Search state - Jan 2026
             const [globalSearchQuery, setGlobalSearchQuery] = useState('');
@@ -22894,16 +22896,45 @@
             // NS Oct 2026 - enabling without options (the cloud menus, the sidebar) opens the
             // maintenance dialog first, which runs the what-if of the node; the node dialogs ask
             // on their own and call with their options. forCluster: the cluster of a sidebar node.
+            // LW Dec 2026 - an Incus member (#542, phase 3a): in with the evacuation mode of the dialog ({ mode,
+            // skip_evacuation }), out through the restore dialog, which hands { restore_mode } back
             const handleMaintenanceToggle = async (nodeName, enable, options, forCluster) => {
                 const cid = forCluster || selectedCluster?.id;
                 if (!cid) return;
                 if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
-                if (enable && options === undefined) { setMaintDialog({ clusterId: cid, node: nodeName, options: {} }); return; }
+                const incusMember = clusterKind(allClusters.find(c => c.id === cid)) === 'incus';
+                if (enable && options === undefined) { setMaintDialog({ clusterId: cid, node: nodeName, options: {}, incus: incusMember }); return; }
+                if (!enable && incusMember && options === undefined) { setIncusRestore({ clusterId: cid, node: nodeName, forCluster }); return; }
                 // #147
-                if (!enable && !confirm(`${t('disableMaintenance') || 'Disable maintenance'}: "${nodeName}"?`)) return;
+                if (!enable && !incusMember && !confirm(`${t('disableMaintenance') || 'Disable maintenance'}: "${nodeName}"?`)) return;
 
                 try {
-                    if (enable) {
+                    if (enable && incusMember) {
+                        addToast(`${t('startingMaintenanceMode') || 'Starting maintenance mode'}: ${nodeName}...`, 'info');
+                        const body = { enable: true, skip_evacuation: options?.skip_evacuation === true };
+                        if (options?.mode && !body.skip_evacuation) body.mode = options.mode;
+                        const response = await authFetch(`${API_URL}/clusters/${cid}/nodes/${encodeURIComponent(nodeName)}/maintenance`, {
+                            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                        });
+                        const said = response ? await response.json().catch(() => null) : null;
+                        if (response && response.ok) {
+                            addToast(`${t('maintenanceModeEnabled') || 'Maintenance mode enabled'}: ${nodeName}`);
+                            if (said && said.warning) addToast(said.warning, 'warning');
+                            await fetchClusterMetrics(cid);
+                        } else {
+                            addToast(PegaProxApiErrors.coded(said, t, t('activationError') || 'Activation error'), 'error');
+                        }
+                    } else if (!enable && incusMember) {
+                        const skip = options?.restore_mode === 'skip';
+                        const response = await authFetch(`${API_URL}/clusters/${cid}/nodes/${encodeURIComponent(nodeName)}/maintenance${skip ? '?restore_mode=skip' : ''}`, { method: 'DELETE' });
+                        const said = response ? await response.json().catch(() => null) : null;
+                        if (response && response.ok) {
+                            addToast(`${t('nodeMaintenanceExited') || 'Maintenance mode exited'}: ${nodeName}`);
+                            await fetchClusterMetrics(cid);
+                        } else {
+                            addToast(PegaProxApiErrors.coded(said, t, t('deactivationError') || 'Deactivation error'), 'error');
+                        }
+                    } else if (enable) {
                         addToast(`${t('startingMaintenanceMode') || 'Starting maintenance mode'}: ${nodeName}...`, 'info');
                         const put = (accept) => authFetch(`${API_URL}/clusters/${cid}/nodes/${nodeName}/maintenance`, {
                             method: 'PUT',
@@ -23113,13 +23144,19 @@
                                 online,
                                 targetstorage: options.targetStorage || null,
                                 'with-local-disks': options.withLocalDisks || false,
-                                force: options.forceConntrack || false
+                                force: options.forceConntrack || false,
+                                // LW Dec 2026 - an Incus guest that runs and moves cold is stopped, moved and started (#542)
+                                ...(typeof options.restart === 'boolean' ? { restart: options.restart } : {}),
                             })
                         }
                     );
 
                     if (response && response.ok) {
                         addToast(t('migrationStarted') + ` ${vm.name || vm.vmid} ↑ ${targetNode}`);
+                        // what Incus said along with the move (a device it leaves, a backup it keeps)
+                        const said = await response.json().catch(() => null);
+                        const warns = said && Array.isArray(said.warnings) ? said.warnings.map(incusMigText).filter(Boolean) : [];
+                        if (warns.length) addToast(warns.join(' '), 'warning');
                         updateRecentTask(taskId, 'completed');
                     } else if (response) {
                         const err = await response.json();
@@ -23138,12 +23175,14 @@
             // LW Oct 2026 (#952) - a bulk migration is a run on the server: this starts it and
             // opens its progress. The dialog it comes from is the confirmation (#147), and
             // its answer is {ok} or {error} for that dialog to show
-            const handleBulkMigrate = async ({ clusterId, vms, target, online, withLocalDisks, mode, parallel, override }) => {
+            const handleBulkMigrate = async ({ clusterId, vms, target, online, withLocalDisks, mode, parallel, override, restart }) => {
                 const cid = clusterId || selectedCluster?.id;
                 if (!cid) return { error: t('bulkMigrationFailed') };
                 try {
                     const body = { vms: vms.map(v => ({ vmid: v.vmid, node: v.node, type: v.type })), target,
                         online: online !== false, with_local_disks: !!withLocalDisks, mode };
+                    // LW Dec 2026 - the Incus dialog's restart tick (#542)
+                    if (typeof restart === 'boolean') body.restart = restart;
                     if (mode === 'parallel') body.parallel = parallel;
                     // LW Oct 2026 - blocks of the preflight the dialog's Check let the user override
                     if (override && override.length) {
@@ -23545,9 +23584,12 @@
             // LW Dec 2026 - whether a guest of the dialogs below is an Incus one (#542, phase 2): its
             // configuration, clone and delete have dialogs of their own
             const incusGuest = (vm) => !!vm && clusterKind(allClusters.find(c => c.id === (vm._clusterId || selectedCluster?.id))) === 'incus';
-            // the members a clone may go to: those of the selected cluster are at hand, a guest of another one
-            // (its sidebar, a favorite) gets null and the dialog reads its own cluster's
+            // the members a clone (and since phase 3a a move) may go to: those of the selected cluster are at hand, a
+            // guest of another one (its sidebar, a favorite) gets null and the dialog reads its own cluster's
             const incusCloneNodes = (vm) => (!vm._clusterId || vm._clusterId === selectedCluster?.id ? Object.keys(clusterMetrics) : null);
+            // LW Dec 2026 - the nodes the tree has of a guest's cluster (its metrics, no node.view): what a move offers when
+            // the dialog may not read that cluster's nodes-status
+            const incusSideNodes = (vm) => Object.keys((vm._clusterId && sidebarClusterData[vm._clusterId]?.metrics) || {});
 
             const handleCloseConfig = () => {
                 // NS: Feb 2026 - Refresh correct cluster's resources after config changes
@@ -23639,7 +23681,8 @@
                         { separator: true },
                         { perm: 'cluster.config', label: t('renameCluster') || 'Rename', icon: <Icons.Edit className="w-3.5 h-3.5" />, onClick: () => { setRenamingCluster(cluster); setRenameValue(cluster.display_name || cluster.name || ''); } },
                         { perm: 'admin.groups', label: t('assignToGroup') || 'Assign to Group', icon: <Icons.FolderPlus className="w-3.5 h-3.5" />, onClick: () => setShowAssignGroup(cluster) },
-                        ...(!clusterHasTools(cluster) ? [] : [
+                        // LW Dec 2026 - and an Incus cluster's guests since phase 3a (#542)
+                        ...(!clusterHasTools(cluster) && !incusCan(cluster, 'migrate') ? [] : [
                         { perm: 'vm.migrate', label: t('bulkMigration') || 'Bulk Migration', icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => { setSelectedCluster(cluster); setActiveTab('resources'); setResourcesSubTab('management'); } },
                         ]),
                         { separator: true },
@@ -23676,7 +23719,16 @@
                             { perm: 'vm.create', label: t('newContainer') || 'New Container', icon: <Icons.Box className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('lxc') },
                             { separator: true },
                         ] : []),
-                        // LW Dec 2026 - an Incus member: no maintenance, shell or guests menu yet (#542)
+                        // LW Dec 2026 - an Incus member: no guests menu yet (#542); since phase 3a its maintenance (Incus
+                        // evacuates and restores it). Its shell is the Shell tab of its page: the SSH Console here is the
+                        // console of a Proxmox VE node (.../console of the node), which Incus has not
+                        ...(!incusCan(allClusters.find(cl => cl.id === clusterId), 'maintenance') ? [] : [
+                        { perm: 'node.maintenance', label: maintenance ? (t('exitMaintenance') || 'Exit Maintenance') : (t('enterMaintenance') || 'Enter Maintenance'), icon: <Icons.Wrench className="w-3.5 h-3.5" />, onClick: () => {
+                            selectCluster();
+                            handleMaintenanceToggle(nodeName, !maintenance, undefined, clusterId);
+                        }, disabled: !online },
+                        { separator: true },
+                        ]),
                         ...(!clusterHasTools(allClusters.find(cl => cl.id === clusterId)) ? [] : [
                         { perm: 'node.maintenance', label: maintenance ? (t('exitMaintenance') || 'Exit Maintenance') : (t('enterMaintenance') || 'Enter Maintenance'), icon: <Icons.Wrench className="w-3.5 h-3.5" />, onClick: () => {
                             // NS: Mar 2026 - the cluster id of the node travels along, selectedCluster may be stale here
@@ -23751,8 +23803,8 @@
                         powerItems.splice(4, 0, { perm: 'vm.restart', label: t('forceReset') || 'Force Reset', icon: <Icons.Zap className="w-3.5 h-3.5" />, onClick: () => handleVmAction(vm, 'reset'), disabled: !isRunning, danger: true });
                     }
                     // LW Dec 2026 - an Incus guest has its power actions here (#542), and since phase 2 its
-                    // console, settings, clone, snapshot and delete where the gate lets them through (incusCan).
-                    // Migration and pools stay out: they ask routes it answers with NOT_ON_INCUS
+                    // console, settings, clone, snapshot and delete where the gate lets them through (incusCan),
+                    // since phase 3a its move to another member. A move between clusters and pools stay out
                     const vmCluster = allClusters.find(cl => cl.id === cId);
                     if (!clusterHasTools(vmCluster)) {
                         // LW Dec 2026 - a frozen guest (paused) is resumed: Incus starts only a stopped one
@@ -23766,6 +23818,7 @@
                                 { perm: 'vm.console', label: t('console') || 'Console', icon: <Icons.Terminal className="w-3.5 h-3.5" />, onClick: () => handleOpenConsole(vm), disabled: !isRunning, console: true },
                             ]),
                             ...(has('config') ? [{ perm: 'vm.config', label: t('editSettings') || 'Settings', icon: <Icons.Settings className="w-3.5 h-3.5" />, onClick: () => handleOpenConfig(vm) }] : []),
+                            ...(has('migrate') ? [{ perm: 'vm.migrate', label: t('migrate') || 'Migrate', icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => setDashMigrateVm(vm) }] : []),
                             ...(has('clone') ? [{ perm: 'vm.clone', label: t('clone') || 'Clone', icon: <Icons.Copy className="w-3.5 h-3.5" />, onClick: () => setDashCloneVm(vm) }] : []),
                             ...(has('snapshots') ? [{ perm: 'vm.snapshot', label: t('snapshot') || 'Snapshot', icon: <Icons.Camera className="w-3.5 h-3.5" />, onClick: () => setDashSnapshotVm(vm) }] : []),
                         ];
@@ -24051,9 +24104,11 @@
                 if (selectedCluster && !clusterCreatesGuests(selectedCluster)) delete cloudActions.createVm;
                 // and of a guest and a host what such a cluster has: power, metrics, the host's own page.
                 // LW Dec 2026 - an Incus guest has its console (text console and shell), settings, clone,
-                // snapshot and delete as far as the gate lets them through (incusCan, phase 2)
+                // snapshot and delete as far as the gate lets them through (incusCan, phase 2); phase 3a its
+                // move to another member, one or several, and a member its maintenance and its update
                 if (selectedCluster && !clusterHasTools(selectedCluster)) {
-                    const keep = { openConsole: 'console', openConfig: 'config', clone: 'clone', del: 'delete', snapshot: 'snapshots' };
+                    const keep = { openConsole: 'console', openConfig: 'config', clone: 'clone', del: 'delete', snapshot: 'snapshots',
+                                   migrate: 'migrate', bulkMigrate: 'migrate', maintenanceToggle: 'maintenance', startUpdate: 'updates' };
                     ['openConsole', 'openSpice', 'openLxcShell', 'openConfig', 'migrate', 'clone', 'del', 'crossMigrate',
                      'snapshot', 'bulkMigrate', 'nodeAction', 'maintenanceToggle', 'startUpdate']
                         .filter(k => !(keep[k] && incusCan(selectedCluster, keep[k])))
@@ -24105,14 +24160,16 @@
                         )}
                         {cloudBulkMigrate && selectedCluster && (
                             <BulkMigrateModal vms={cloudBulkMigrate} nodes={Object.keys(clusterMetrics)} clusterId={selectedCluster.id}
-                                onMigrate={handleBulkMigrate} onClose={() => setCloudBulkMigrate(null)} />
+                                onMigrate={handleBulkMigrate} onClose={() => setCloudBulkMigrate(null)} incus={clusterKind(selectedCluster) === 'incus'} />
                         )}
                         {configNode && selectedCluster && (
                             <NodeModal node={configNode} clusterId={selectedCluster.id} clusterType={selectedCluster.cluster_type || 'proxmox'} onClose={() => setConfigNode(null)} addToast={addToast} />
                         )}
-                        {dashMigrateVm && (
+                        {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
+                            <IncusMigrateModal vm={dashMigrateVm} nodes={incusCloneNodes(dashMigrateVm)} fallback={incusSideNodes(dashMigrateVm)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
+                        ) : (
                             <MigrateModal vm={dashMigrateVm} nodes={Object.keys(clusterMetrics)} clusterId={dashMigrateVm._clusterId || selectedCluster?.id} onMigrate={handleMigrate} onClose={() => setDashMigrateVm(null)} />
-                        )}
+                        ))}
                         {dashCloneVm && (incusGuest(dashCloneVm) ? (
                             <IncusCloneModal vm={dashCloneVm} nodes={incusCloneNodes(dashCloneVm)} clusterId={dashCloneVm._clusterId || selectedCluster?.id} onClone={handleCloneVm} onClose={() => setDashCloneVm(null)} />
                         ) : (
@@ -24150,10 +24207,14 @@
                         <PegaProxSettingsModal isOpen={showSettings} onClose={() => setShowSettings(false)} addToast={addToast} onGroupsChanged={fetchClusterGroups} />
                         {showApiReference && <ApiReferenceModal onClose={() => setShowApiReference(false)} />}
                         {maintDialog && (
-                            <MaintenanceDialog clusterId={maintDialog.clusterId} node={maintDialog.node} options={maintDialog.options}
+                            <MaintenanceDialog clusterId={maintDialog.clusterId} node={maintDialog.node} options={maintDialog.options} incus={!!maintDialog.incus}
                                 onOptions={(o) => setMaintDialog(prev => prev ? { ...prev, options: o } : prev)}
                                 onCancel={() => setMaintDialog(null)}
                                 onConfirm={() => { const d = maintDialog; setMaintDialog(null); handleMaintenanceToggle(d.node, true, d.options, d.clusterId); }} />
+                        )}
+                        {incusRestore && (
+                            <IncusRestoreDialog node={incusRestore.node} onCancel={() => setIncusRestore(null)}
+                                onConfirm={(mode) => { const d = incusRestore; setIncusRestore(null); handleMaintenanceToggle(d.node, false, { restore_mode: mode }, d.clusterId); }} />
                         )}
                         {toastPortal}
                     </div>
@@ -26192,7 +26253,7 @@
                                                                     clusterId={selectedCluster.id}
                                                                     nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, node)}
-                                                                    nodeTools={clusterHasTools(selectedCluster)}
+                                                                    nodeTools={clusterHasTools(selectedCluster)} kind={clusterKind(selectedCluster)}
                                                                     onOpenNodeConfig={(nodeName) => setConfigNode(nodeName)}
                                                                     onMaintenanceToggle={handleMaintenanceToggle}
                                                                     onStartUpdate={handleStartUpdate}
@@ -26205,13 +26266,13 @@
                                                             {Object.entries(knownNodes)
                                                                 .filter(([nodeName, nodeData]) => nodeData.status === 'offline' && !clusterMetrics[nodeName])
                                                                 .map(([nodeName]) => (
-                                                                <NodeCompactRow key={`offline-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)}
+                                                                <NodeCompactRow key={`offline-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)} kind={clusterKind(selectedCluster)}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, nodeName)} />
                                                             ))}
                                                             {Object.entries(nodeAlerts)
                                                                 .filter(([nodeName, alert]) => alert.cluster_id === selectedCluster.id && !clusterMetrics[nodeName] && !knownNodes[nodeName]?.status)
                                                                 .map(([nodeName]) => (
-                                                                <NodeCompactRow key={`alert-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)}
+                                                                <NodeCompactRow key={`alert-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)} kind={clusterKind(selectedCluster)}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, nodeName)} />
                                                             ))}
                                                         </div>
@@ -26229,7 +26290,7 @@
                                                                     clusterId={selectedCluster.id}
                                                                     nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, node)}
-                                                                    nodeTools={clusterHasTools(selectedCluster)}
+                                                                    nodeTools={clusterHasTools(selectedCluster)} kind={clusterKind(selectedCluster)}
                                                                     onMaintenanceToggle={handleMaintenanceToggle}
                                                                     onStartUpdate={handleStartUpdate}
                                                                     onOpenNodeConfig={(nodeName) => setConfigNode(nodeName)}
@@ -29409,7 +29470,7 @@
                                             session lends it the security class the update list does not carry */}
                                         {activeTab === 'updates' && isCorpRedesigned && selectedCluster?.id && (
                                             <CrBoundary key={selectedCluster.id} id="updates">
-                                                <CrUpdates cluster={selectedCluster} metrics={clusterMetrics} nav={crTaskNav} authFetch={authFetch} cve={cveResults} />
+                                                <CrUpdates cluster={selectedCluster} metrics={clusterMetrics} nav={crTaskNav} authFetch={authFetch} cve={cveResults} addToast={addToast} />
                                             </CrBoundary>
                                         )}
 
@@ -29430,7 +29491,15 @@
                                                     here would only look as if it did something */}
                                                 {!clusterHasTools(selectedCluster) && (
                                                     <div className={`lg:col-span-2 ${isCorporate ? 'border border-proxmox-border p-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}`} data-incus-settings-na>
-                                                        <p className="text-sm text-gray-400">{t('incusSettingsNa')}</p>
+                                                        <p className="text-sm text-gray-400">{t(incusCan(selectedCluster, 'updates') ? 'incusSettingsNaUpd' : 'incusSettingsNa')}</p>
+                                                    </div>
+                                                )}
+                                                {/* LW Dec 2026 - phase 3a: the update manager of an Incus cluster, its members over SSH (#542) */}
+                                                {!clusterHasTools(selectedCluster) && incusCan(selectedCluster, 'updates') && (
+                                                    <div className="lg:col-span-2" data-update-manager data-incus-updates="">
+                                                        {isCorpRedesigned
+                                                            ? <CrUpdatesLink onOpen={() => setActiveTab('updates')} />
+                                                            : <UpdateManagerSection key={selectedCluster.id} clusterId={selectedCluster.id} clusterName={selectedCluster.display_name || selectedCluster.name} addToast={addToast} kind="incus" />}
                                                     </div>
                                                 )}
                                                 {clusterHasTools(selectedCluster) && (<>
@@ -34834,7 +34903,16 @@
                     )}
 
                     {/* NS: Mar 2026 - Dashboard-level VM action modals (context menu + corporate detail) */}
-                    {dashMigrateVm && (
+                    {dashMigrateVm && (incusGuest(dashMigrateVm) ? (
+                        <IncusMigrateModal
+                            vm={dashMigrateVm}
+                            nodes={incusCloneNodes(dashMigrateVm)}
+                            fallback={incusSideNodes(dashMigrateVm)}
+                            clusterId={dashMigrateVm._clusterId || selectedCluster?.id}
+                            onMigrate={handleMigrate}
+                            onClose={() => setDashMigrateVm(null)}
+                        />
+                    ) : (
                         <MigrateModal
                             vm={dashMigrateVm}
                             nodes={Object.keys(clusterMetrics)}
@@ -34842,7 +34920,7 @@
                             onMigrate={handleMigrate}
                             onClose={() => setDashMigrateVm(null)}
                         />
-                    )}
+                    ))}
                     {dashCloneVm && (incusGuest(dashCloneVm) ? (
                         <IncusCloneModal
                             vm={dashCloneVm}
@@ -35588,10 +35666,14 @@
                     )}
 
                     {maintDialog && (
-                        <MaintenanceDialog clusterId={maintDialog.clusterId} node={maintDialog.node} options={maintDialog.options}
+                        <MaintenanceDialog clusterId={maintDialog.clusterId} node={maintDialog.node} options={maintDialog.options} incus={!!maintDialog.incus}
                             onOptions={(o) => setMaintDialog(prev => prev ? { ...prev, options: o } : prev)}
                             onCancel={() => setMaintDialog(null)}
                             onConfirm={() => { const d = maintDialog; setMaintDialog(null); handleMaintenanceToggle(d.node, true, d.options, d.clusterId); }} />
+                    )}
+                    {incusRestore && (
+                        <IncusRestoreDialog node={incusRestore.node} onCancel={() => setIncusRestore(null)}
+                            onConfirm={(mode) => { const d = incusRestore; setIncusRestore(null); handleMaintenanceToggle(d.node, false, { restore_mode: mode }, d.clusterId); }} />
                     )}
 
                     {/* Toast Notifications — rendered via portal to document.body to avoid corporate layout z-index/overflow issues */}

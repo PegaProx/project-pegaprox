@@ -19,6 +19,7 @@ import re
 import html
 import shlex
 from pegaprox.utils.ssh_security import cli_hostkey_opts  # secure host-key opts for subprocess ssh/scp
+from pegaprox.utils.ssh_security import host_key_pinned
 from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import validate_snapshot_name, validate_hostname, validate_ssh_user, redact_secrets
 from pegaprox.utils.sanitization import validate_storage_name
@@ -1099,25 +1100,28 @@ class UnreadList(list):
     its body or our own reason, `offline` for a cluster out of reach. The node reads below
     answer it too, and their routes turn it into an error (api/helpers.unread_failure).
     `timed_out`: PVE took the request but did not answer in time, which is no cluster
-    out of reach (a 504 there).
+    out of reach (a 504 there). `code`: the error code a read of an Incus member over SSH
+    gives its refusal (SSH_DISABLED, INCUS_NO_SSH_KEY, ...), None for the generic one.
     """
-    __slots__ = ('text', 'status', 'offline', 'timed_out')
+    __slots__ = ('text', 'status', 'offline', 'timed_out', 'code')
     unavailable = True
 
-    def __init__(self, text='', status=0, offline=False, timed_out=False):
+    def __init__(self, text='', status=0, offline=False, timed_out=False, code=None):
         super().__init__()
         self.text, self.status, self.offline, self.timed_out = text, status, offline, timed_out
+        self.code = code
 
 
 class UnreadDict(dict):
     """The {} of a read whose answer is an object, when it did not answer. Same fields as
     UnreadList. MK Nov 2026"""
-    __slots__ = ('text', 'status', 'offline', 'timed_out')
+    __slots__ = ('text', 'status', 'offline', 'timed_out', 'code')
     unavailable = True
 
-    def __init__(self, text='', status=0, offline=False, timed_out=False):
+    def __init__(self, text='', status=0, offline=False, timed_out=False, code=None):
         super().__init__()
         self.text, self.status, self.offline, self.timed_out = text, status, offline, timed_out
+        self.code = code
 
 
 def unread(kind, response=None, error=None):
@@ -1130,6 +1134,19 @@ def unread(kind, response=None, error=None):
     if isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
         return kind(str(error)[:300], offline=True)
     return kind(f'the answer could not be read ({type(error).__name__})')
+
+
+class NodeIpList(list):
+    """The addresses _ha_get_all_node_ips found for a node.
+
+    `from_dns`: those this box's resolver gave rather than the cluster or the HA settings
+    (each with a pinned host key and an answer on the probe). _ha_get_node_ip hands none of
+    them out as its unanswered last resort; a plain list reads as the cluster's. MK Dec 2026"""
+    __slots__ = ('from_dns',)
+
+    def __init__(self, ips=(), from_dns=()):
+        super().__init__(ips)
+        self.from_dns = frozenset(from_dns)
 
 
 def _rrd_value(point, key, scale=1):
@@ -14312,8 +14329,15 @@ echo "AGENT_INSTALLED_OK"
                 except:
                     continue
             # Last resort: return first IP (might not be reachable)
-            self.logger.warning(f"[HA] {node_name}: no reachable IP found, using {ips[0]}")
-            return bare_host(ips[0])
+            # MK Dec 2026 - the cluster's or the HA settings' only: a DNS answer that does
+            # not answer here is no address of the node to hand out unanswered
+            dns = getattr(ips, 'from_dns', ())
+            first = next((ip for ip in ips if ip not in dns), None)
+            if first is None:
+                self.logger.warning(f"[HA] {node_name}: no reachable IP found, only DNS answers ({', '.join(ips)}) - not using them")
+                return None
+            self.logger.warning(f"[HA] {node_name}: no reachable IP found, using {first}")
+            return bare_host(first)
         return None
     
     def _ha_get_all_node_ips(self, node_name: str) -> List[str]:
@@ -14399,6 +14423,13 @@ echo "AGENT_INSTALLED_OK"
                 node_creds.note_address(getattr(self, 'id', None), node_name, ip)
         
         # Try DNS resolution as fallback
+        # MK Dec 2026 - under the rule of the DNS step in _get_node_ip_impl: this box's
+        # resolver can answer with another machine (a mesh VPN, a search domain, a common
+        # name), and the split-brain check logs in at every address here with the cluster's
+        # credentials. An answer counts with a host key pinned for it on the port the
+        # connect dials and an answer on the probe, the pin read first so no stranger gets a
+        # knock; never the connected host or a loopback address, as there.
+        from_dns = []
         if not ips:
             import socket
 
@@ -14411,10 +14442,11 @@ echo "AGENT_INSTALLED_OK"
                         found.setdefault(af, sa[0])
                 return [found[af] for af in (socket.AF_INET, socket.AF_INET6) if af in found]
 
+            answers = []
             try:
                 for ip in _lookup(node_name):
-                    if ip and ip not in ips:
-                        ips.append(ip)
+                    if ip and ip not in answers:
+                        answers.append(ip)
             except:
                 pass
             
@@ -14422,15 +14454,43 @@ echo "AGENT_INSTALLED_OK"
                 for suffix in ['.local', '.lan', '.cluster']:
                     try:
                         for ip in _lookup(f"{node_name}{suffix}"):
-                            if ip and ip not in ips:
-                                ips.append(ip)
+                            if ip and ip not in answers:
+                                answers.append(ip)
                     except:
                         pass
             except:
                 pass
+
+            if getattr(self.config, 'ssh_disabled', False):
+                probe_port = api_port_of(self.config, node_name) or 8006
+            else:
+                probe_port = ssh_port_of(self.config, node_name)
+
+            def _answers(ip):
+                try:
+                    s = socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        s.settimeout(2)
+                        return s.connect_ex((ip, probe_port)) == 0
+                    finally:
+                        s.close()
+                except Exception:
+                    return False
+
+            for ip in answers:
+                if ip.startswith('127.') or ip == '::1' or same_host(ip, self.host):
+                    continue
+                if not host_key_pinned(ip, ssh_port_of(self.config, node_name, ip)):
+                    self.logger.info(f"[HA] {node_name}: DNS answers {ip}, no host key pinned for it, not using it")
+                    continue
+                if _answers(ip):
+                    ips.append(ip)
+                    from_dns.append(ip)
+                else:
+                    self.logger.debug(f"[HA] {node_name}: DNS answer {ip} does not answer on :{probe_port}")
         
         self.logger.debug(f"[HA] Node {node_name} IPs: {ips} (mgmt_first={mgmt_ips})")
-        return ips
+        return NodeIpList(ips, from_dns)
     
     def _ha_check_vm_locks_on_storage(self, node_name: str, vmids: List[int] = None) -> dict:
         """check if VMs still have active storage locks (catches iSCSI-up-but-server-down scenario)"""
@@ -15947,18 +16007,22 @@ echo "AGENT_INSTALLED_OK"
                     # Use getaddrinfo instead of gethostbyname (supports both IPv4+IPv6)
                     import socket
                     addrs = socket.getaddrinfo(node_name, 8006, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                    # MK Dec 2026 - this box's resolver is not the cluster's: a mesh VPN, a
+                    # search domain or a name as common as pve1 can answer with another
+                    # machine, and a key nobody pinned is taken on first use. So an answer
+                    # needs a host key pinned for it on the port the connect dials (that
+                    # connect checks the pin) and has to answer the probe. Checked in that
+                    # order, so no stranger gets a knock. Nothing is taken unprobed any
+                    # more; node_endpoints name an address otherwise.
                     for af, socktype, proto, canonname, sa in addrs:
                         ip = sa[0]
-                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                            if _quick_probe(ip, port=probe_port):
-                                self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'})")
-                                return ip
-                    # If probe failed, return first result anyway - but not the connected
-                    # host's address either, same as the loop above
-                    for af, socktype, proto, canonname, sa in addrs:
-                        ip = sa[0]
-                        if ip and not _is_connected(ip) and not ip.startswith('127.') and ip != '::1':
-                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, no probe)")
+                        if not ip or _is_connected(ip) or ip.startswith('127.') or ip == '::1':
+                            continue
+                        if not host_key_pinned(ip, ssh_port_of(self.config, node_name, ip)):
+                            self.logger.info(f"[NodeIP] {node_name}: DNS answers {ip}, no host key pinned for it, not using it")
+                            continue
+                        if _quick_probe(ip, port=probe_port):
+                            self.logger.info(f"[NodeIP] Resolved {node_name} to {ip} (DNS, {'IPv6' if af == socket.AF_INET6 else 'IPv4'}, host key pinned)")
                             return ip
                 except (socket.gaierror, OSError):
                     pass

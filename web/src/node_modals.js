@@ -1400,6 +1400,45 @@
             );
         }
 
+        // LW Dec 2026 - phase 3a (#542): what an Incus member has over SSH, where the gate serves it: its shell
+        // (the login the operator types, as on Proxmox VE) and its journal
+        function incusMemberSshTabs(kind) {
+            const c = { cluster_type: kind };
+            return [...(incusCan(c, 'nodeShell') ? ['shell'] : []), ...(incusCan(c, 'syslog') ? ['incus-syslog'] : [])];
+        }
+        const INCUS_SYSLOG_LINES = 500;
+        // a journal line as the route gives it ({n, t} as Proxmox VE has it, or a plain line)
+        const incusSyslogLine = (l) => (l && typeof l === 'object' ? String(l.t != null ? l.t : (l.n != null ? l.n : '')) : String(l));
+
+        // the journal of an Incus member: GET .../nodes/<member>/syslog over SSH, the newest line first. A read that
+        // did not come (SSH switched off, the member does not answer, no such member) is said with its reason and a
+        // retry, and shows no lines: it is no empty journal
+        function IncusMemberSyslog({ clusterId, node }) {
+            const { t } = useTranslation();
+            const read = useIncusMemberRead(clusterId, node, `syslog?limit=${INCUS_SYSLOG_LINES}`);
+            const lines = read.rows ? read.rows.map(incusSyslogLine) : null;
+            return (
+                <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border space-y-3" data-incus-member-syslog={node} data-incus-read-state={read.state}>
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-medium text-white flex items-center gap-2"><Icons.FileText className="w-4 h-4" />{t('syslog')}</h3>
+                        <button onClick={read.reload} disabled={read.state === 'loading'} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50" title={t('refresh')}>
+                            <Icons.RefreshCw className={`w-3.5 h-3.5 ${read.state === 'loading' ? 'animate-spin' : ''}`} />
+                        </button>
+                    </div>
+                    {read.state === 'error' && (
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-read-error="">
+                            <span>{t('incusSyslogReadFailed')}: {read.error}</span>
+                            <button onClick={read.reload} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white">{t('retry')}</button>
+                        </div>
+                    )}
+                    {lines === null ? (read.state === 'loading' && <div className="text-sm text-gray-500">{t('loading')}</div>)
+                        : lines.length === 0 ? <div className="text-sm text-gray-500" data-incus-syslog-empty="">{t('incusSyslogEmpty')}</div>
+                        : <pre className="text-xs text-gray-300 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto" data-incus-syslog-lines={lines.length}>{lines.join('\n')}</pre>}
+                    <p className="text-xs text-gray-500">{t('incusSyslogNote')}</p>
+                </div>
+            );
+        }
+
         // LW May 2026 — SMART data viewer modal. Replaces the alert(JSON.stringify(...))
         // call site that used to sit on every Disk row's SMART button. PVE returns
         // one of two shapes from /nodes/<n>/disks/smart:
@@ -4084,11 +4123,15 @@
             // LW: XCP-ng doesn't have Ceph, repos differ, subscription not applicable
             // LW Dec 2026 - phase 2: and its storage and networks, read from Incus where the gate serves those
             // reads (incusMemberTabs); the incus- tabs load themselves
+            // LW Dec 2026 - phase 3a: its shell and its journal over SSH (incusMemberSshTabs)
+            const incusSsh = isIncus ? incusMemberSshTabs(clusterType) : [];
             const allTabs = isIncus ? [
                 { id: 'summary', label: t('summary'), icon: Icons.Activity },
                 { id: 'performance', label: t('performance'), icon: Icons.BarChart },
+                ...(incusSsh.includes('shell') ? [{ id: 'shell', label: t('shell'), icon: Icons.Terminal }] : []),
                 ...incusMemberTabs(clusterType).map(id => (id === 'incus-storage'
                     ? { id, label: t('storage'), icon: Icons.HardDrive } : { id, label: t('network'), icon: Icons.Network })),
+                ...(incusSsh.includes('incus-syslog') ? [{ id: 'incus-syslog', label: t('syslog'), icon: Icons.FileText }] : []),
                 { id: 'tasks', label: t('tasks'), icon: Icons.Play },
                 { id: 'timeline', label: t('tlTab'), icon: Icons.Clock },
             ] : isXcpng ? [
@@ -6225,6 +6268,7 @@
 
                                     {activeTab === 'incus-storage' && isIncus && <IncusMemberStorage clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-network' && isIncus && <IncusMemberNetworks clusterId={clusterId} node={node} />}
+                                    {activeTab === 'incus-syslog' && isIncus && <IncusMemberSyslog clusterId={clusterId} node={node} />}
 
                                     {activeTab === 'timeline' && (
                                         <TimelineView clusterId={clusterId} node={node} t={t}
@@ -7983,8 +8027,14 @@
             // LW Dec 2026 - an Incus member (#542): summary, monitor and its guests. No node actions, no shell, no
             // configure or hardware tab: they need SSH or an API Incus does not have
             const crIncus = isCorpRedesigned && crKind === 'incus';
-            // LW Dec 2026 - phase 2: and its storage pools, disks and networks as Incus reads them (cr_node.js)
-            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), 'vms'] : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
+            // LW Dec 2026 - phase 2: and its storage pools, disks and networks as Incus reads them (cr_node.js); phase 3a its
+            // journal and its shell over SSH (incusMemberSshTabs), its maintenance and its update in the Actions menu
+            const crIncusSsh = crIncus ? incusMemberSshTabs(crKind) : [];
+            const crIncusMaint = crIncus && incusCan({ cluster_type: crKind }, 'maintenance');
+            const crIncusUpd = crIncus && incusCan({ cluster_type: crKind }, 'updates');
+            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), ...crIncusSsh.filter(x => x === 'incus-syslog'), 'vms',
+                                        ...crIncusSsh.filter(x => x === 'shell')]
+                : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
             // ... and keeps it until the view shows another node
             useEffect(() => { setCrBmc(null); setUpdAsk(null); }, [clusterId, node]);
             // LW Nov 2026 - unsaved edits of a configure card in the redesign: the cards report them, and a
@@ -8350,10 +8400,20 @@
             const crAskUpdate = async () => {
                 if (!isCorpRedesigned) { setUpdAsk({ classic: true, reboot: true }); return; }
                 setUpdAsk({ reading: true, row: { name: node, m: metrics, count: '-', kernel: false } });
-                const r = await authFetch(`${API_URL}/updates-overview`);
-                const d = r && r.ok ? await r.json().catch(() => null) : null;
-                if (navKeyRef.current !== navKey) return;
-                const h = d && Array.isArray(d.hosts) ? d.hosts.find(x => x && x.kind === 'node' && x.cluster_id === clusterId && String(x.name) === node && x.ok) : null;
+                let h = null;
+                if (crIncus) {
+                    // LW Dec 2026 - the overview leaves Incus clusters out: the member's own list (apt-get -s over SSH);
+                    // one that was not read keeps the count '-'
+                    const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(node)}/apt/updates`);
+                    const rows = r && r.ok ? await r.json().catch(() => null) : null;
+                    if (navKeyRef.current !== navKey) return;
+                    if (Array.isArray(rows)) h = { count: rows.length, kernel: rows.some(x => /^linux-image/.test(String((x && x.Package) || ''))) };
+                } else {
+                    const r = await authFetch(`${API_URL}/updates-overview`);
+                    const d = r && r.ok ? await r.json().catch(() => null) : null;
+                    if (navKeyRef.current !== navKey) return;
+                    h = d && Array.isArray(d.hosts) ? d.hosts.find(x => x && x.kind === 'node' && x.cluster_id === clusterId && String(x.name) === node && x.ok) : null;
+                }
                 // the reboot default follows the kernel flag, so the question can be started only once this
                 // read ended, found or not; the dialog stays mounted and keeps what was chosen in it
                 setUpdAsk(a => (a && a.row && a.row.name === node && !a.classic
@@ -8404,6 +8464,23 @@
                             <div className="my-1" style={{borderTop: '1px solid var(--corp-border-medium)'}}></div>
                             </>)}
                             </>)}
+                            {/* LW Dec 2026 - phase 3a: an Incus member's maintenance (Incus evacuates and restores it; out
+                                through the restore dialog of the dashboard) and its update over SSH (#542) */}
+                            {crIncus && !haReadOnly && (crIncusMaint || crIncusUpd) && (<>
+                            {crIncusMaint && (
+                            <button onClick={() => { setShowActionsMenu(false); if (!isMaint) { setMaintOptions({}); setShowMaintConfirm(true); return; } onMaintenanceToggle(node, false); }}
+                                className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}} data-incus-node-maint={isMaint ? 'exit' : 'enter'}>
+                                <Icons.Wrench className="w-3.5 h-3.5" /> {isMaint ? t('disableMaintenance') || 'Disable Maintenance' : t('maintenance')}
+                            </button>
+                            )}
+                            {crIncusUpd && (
+                            <button onClick={() => { setShowActionsMenu(false); crAskUpdate(); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}
+                                data-corp-node-update="">
+                                <Icons.Download className="w-3.5 h-3.5" /> {t('update') || 'Update'}
+                            </button>
+                            )}
+                            <div className="my-1" style={{borderTop: '1px solid var(--corp-border-medium)'}}></div>
+                            </>)}
                             <button onClick={() => { onOpenNodeConfig(node); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                 <Icons.Settings className="w-3.5 h-3.5" /> {t('nodeSettings')}
                             </button>
@@ -8426,7 +8503,7 @@
                 </div>
             );
             const nodeTabLabel = (tab) => (tab === 'summary' ? t('summary') : tab === 'monitor' ? t('monitor') : tab === 'configure' ? t('configure') : tab === 'hardware' ? (t('hardware') || 'Hardware') : tab === 'vms' ? 'VMs' : tab === 'shell' ? 'Shell'
-                : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : t('subscriptionInfo'));
+                : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : tab === 'incus-syslog' ? t('syslog') : t('subscriptionInfo'));
 
             return (
                 <div className="space-y-0" ref={crRootRef}>
@@ -9292,6 +9369,11 @@
                                 <CrNodeIncusNetworks clusterId={clusterId} node={node} />
                             </CrBoundary>
                         )}
+                        {activeDetailTab === 'incus-syslog' && crIncus && (
+                            <CrBoundary key={`${navKey}/incus-syslog`} id="node-incus-syslog">
+                                <CrNodeIncusSyslog clusterId={clusterId} node={node} />
+                            </CrBoundary>
+                        )}
                         {activeDetailTab === 'vms' && (isCorpRedesigned ? (
                             // LW Nov 2026 - the redesign: search, filters and sorting of the node's guests (cr_node.js)
                             <CrBoundary key={navKey} id="node-guests">
@@ -9477,7 +9559,7 @@
                     </div>
 
                     {showMaintConfirm && !haReadOnly && (
-                        <MaintenanceDialog clusterId={clusterId} node={node} options={maintOptions} onOptions={setMaintOptions}
+                        <MaintenanceDialog clusterId={clusterId} node={node} options={maintOptions} onOptions={setMaintOptions} incus={crIncus}
                             onCancel={() => setShowMaintConfirm(false)}
                             onConfirm={() => { setShowMaintConfirm(false); onMaintenanceToggle(node, true, maintOptions); }} />
                     )}

@@ -328,7 +328,7 @@ WRITERS = {
 COPIERS = {
     'api/clusters.py': {'update_cluster_config', 'update_cluster_config_live',
                         '_rebind',    # ALLOWED_CONFIG_FIELDS; _rebind writes only the re-entered credential
-                        '_update_incus_config'},    # INCUS_CONFIG_FIELDS, none of them HA (#542)
+                        '_incus_config_edit'},    # INCUS_CONFIG_FIELDS, none of them HA, one edit at a time (#542)
     'core/ha.py': {'_refresh_managers'},                    # a standby takes the leader's row
 }
 # file -> the functions that write a whole cluster row

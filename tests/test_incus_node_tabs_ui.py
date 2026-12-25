@@ -114,7 +114,8 @@ def test_runtime_corporate_redesigned_the_member_tabs(open_app):
     page.locator('.corp-tree-child', has_text='incus-1').first.click()
     page.locator('[data-cr-objhead="node"]').first.wait_for(timeout=10000)
     tabs = [x.get_attribute('data-cr-tab') for x in page.locator('[data-cr-tabs="node"] [data-cr-tab]').all()]
-    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', 'vms'], tabs
+    # LW Dec 2026 (phase 3a, A6) - and its journal and shell over SSH (test_incus_node_shell_syslog_ui.py)
+    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', 'incus-syslog', 'vms', 'shell'], tabs
     page.locator('[data-cr-tab="incus-storage"]').click()
     store = page.locator('[data-incus-member-storage="incus-1"]')
     store.wait_for(timeout=8000)

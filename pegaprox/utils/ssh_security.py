@@ -276,6 +276,41 @@ def pin_as(client, paramiko, hostname, pinned_as, port=22):
     return True
 
 
+def host_key_pinned(hostname, port=22):
+    """Whether known_hosts holds a key for ``hostname`` on ``port``.
+
+    Looked up under the name a connect looks it up by: the bare host on port 22,
+    ``[host]:port`` on any other, as paramiko's SSHClient, verify_transport_host_key and
+    OpenSSH spell it, hashed entries included. True means a connect there checks the key
+    it is shown against that pin and takes no new one on first use.
+
+    MK Dec 2026 - for an address PegaProx came up with itself (the DNS step of the node
+    lookup) rather than one the cluster or an operator named. Pins read before a damaged
+    line count, as they do for the connect; a file that cannot be read at all is no pin."""
+    if not hostname or not isinstance(hostname, str):
+        return False
+    try:
+        _port = int(port or 22)
+    except (TypeError, ValueError):
+        _port = 22
+    name = hostname if _port == 22 else '[%s]:%d' % (hostname, _port)
+    try:
+        import paramiko as _pk
+    except Exception:
+        return False
+    pins = _pk.hostkeys.HostKeys()
+    try:
+        if os.path.exists(_KNOWN_HOSTS):
+            pins.load(_KNOWN_HOSTS)
+    except Exception as e:
+        # load() keeps what it read before the bad line, and so does the connect's
+        _log.warning("known_hosts unreadable (%s) - only the pins before the damage count for %s", e, name)
+    try:
+        return pins.lookup(name) is not None
+    except Exception:
+        return False
+
+
 def secure_ssh_client(paramiko, cluster_id=None):
     """Return a fresh ``paramiko.SSHClient`` with known_hosts loaded + policy set.
 

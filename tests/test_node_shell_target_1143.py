@@ -387,9 +387,9 @@ class _Answer:
 @pytest.fixture
 def down(monkeypatch):
     """pve1 is down: its SSH port refuses, no DNS knows a name. What was looked up and
-    knocked on is kept."""
+    knocked on is kept; an address a test puts in `up` answers."""
     import socket
-    seen = {'names': [], 'knocks': []}
+    seen = {'names': [], 'knocks': [], 'up': set()}
 
     class _Socket:
         def __init__(self, *a, **kw):
@@ -400,7 +400,7 @@ def down(monkeypatch):
 
         def connect_ex(self, addr):
             seen['knocks'].append(addr[:2])
-            return 111
+            return 0 if addr[0] in seen['up'] else 111
 
         def close(self):
             pass
@@ -601,7 +601,8 @@ def _user(seed):
     return seed.user('uma', role='user', tenant_id='t4')
 
 
-def test_the_node_ip_lookup_resolves_no_name_outside_the_cluster(api, seed, down, monkeypatch):
+def test_the_node_ip_lookup_resolves_no_name_outside_the_cluster(api, seed, down, monkeypatch,
+                                                                 tmp_path):
     """GET .../nodes/<node>/ip is the shell's first call, and node.view, a plain user's
     permission, reaches it. Any name went to the full lookup: this server resolved it and
     knocked on port 22 of what came back."""
@@ -618,7 +619,15 @@ def test_the_node_ip_lookup_resolves_no_name_outside_the_cluster(api, seed, down
     assert r.status_code == 200, r.data
     assert r.get_json() == {'ip': CONNECTION_HOST, 'node': 'scan-me.example', 'source': 'cluster_host_fallback'}
     assert down['names'] == [] and down['knocks'] == [], down
-    # counterproof: a node of the cluster is looked up, the same way
+    # counterproof: a node of the cluster is looked up, the same way. Its DNS answer counts
+    # where it answers and a host key is pinned for it, so both are given here
+    import pegaprox.utils.ssh_security as sshsec
+    monkeypatch.setattr(sshsec, '_KNOWN_HOSTS', str(tmp_path / 'known_hosts'))
+    pins = paramiko.hostkeys.HostKeys()
+    key = paramiko.ECDSAKey.generate()
+    pins.add('198.51.100.7', key.get_name(), key)
+    pins.save(sshsec._KNOWN_HOSTS)
+    down['up'].add('198.51.100.7')
     r = c.get('/api/clusters/cluster_1/nodes/pve2/ip')
     assert r.get_json() == {'ip': '198.51.100.7', 'node': 'pve2', 'source': 'manager_get_node_ip'}
     assert down['names'] == ['pve2']

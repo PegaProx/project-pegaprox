@@ -85,8 +85,9 @@ def _used_keys():
 # -- source ------------------------------------------------------------------------------------
 
 def test_the_new_strings_are_their_own_keys():
-    # MK Dec 2026 - 25 with the line of a node its OCFS2 rejoin job takes out of maintenance
-    assert len(_used_keys()) == 25, _used_keys()
+    # MK Dec 2026 - 25 with the line of a node its OCFS2 rejoin job takes out of maintenance, 26 with the
+    # line of guests of an Incus member whose place was not read
+    assert len(_used_keys()) == 26, _used_keys()
 
 
 @pytest.mark.parametrize('lang', LANGS)
@@ -289,6 +290,19 @@ def test_runtime_a_node_its_ocfs2_rejoin_takes_out_is_named_with_the_job(ui):
     assert ('pve1 is still in maintenance and leaves it through the OCFS2 rejoin job 0123456789abcdef once its '
             'datastores are mounted again') in text
     assert 'take it out on its node page' not in text
+    assert not app.errors, app.errors
+
+
+def test_runtime_guests_whose_place_was_not_read_are_said_so(ui):
+    # LW Dec 2026 - an Incus member is restored, which may have brought them back: not read is no "stay"
+    app = ui(layout='modern', cancel_report=[{'kind': 'guests_unknown', 'node': 'pve1', 'count': 2}])
+    banner = _paused_banner(app, 'modern')
+    banner.locator('[data-testid="rolling-cancel"]').click()
+    report = app.page.locator('[data-testid="rolling-cancel-report"]')
+    report.wait_for(timeout=8000)
+    text = report.inner_text()
+    assert '2 guest(s) moved off pve1: where they are now could not be read' in text, text
+    assert 'stay on the nodes' not in text
     assert not app.errors, app.errors
 
 

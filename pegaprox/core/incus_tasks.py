@@ -531,12 +531,14 @@ class IncusTasksMixin:
             limit = 50
         with self._task_lock:
             own = [_public(e) for e in self._ops.values()]
+            held = {e['upid'] for e in self._ops.values() if _unsettled(e)}
             listed = dict(self._listed_ops) if self.is_connected else {}
         rows = dict(listed)
         for row in own:
             seen = rows.get(row['upid'])
             if seen is not None:
-                if row['status'] == 'running' and seen['status'] != 'running':
+                # an import is running until PegaProx checked what it made, whatever Incus lists
+                if row['status'] == 'running' and seen['status'] != 'running' and row['upid'] not in held:
                     for k in ('status', 'exitstatus', 'error', 'endtime'):
                         row[k] = seen[k]
                 row['progress'] = seen['progress'] or row['progress']
@@ -717,8 +719,17 @@ class IncusTasksMixin:
         return True
 
 
+def _unsettled(ent):
+    # MK Dec 2026 - an import is done once PegaProx checked what it made, not when Incus unpacked it
+    extra = ent.get('_extra')
+    return ent.get('status') == 'OK' and isinstance(extra, dict) and extra.get('settled') is False
+
+
 def _public(ent):
-    return {k: ent.get(k) for k in _PUBLIC}
+    row = {k: ent.get(k) for k in _PUBLIC}
+    if _unsettled(ent):
+        row.update(status='running', exitstatus=None, endtime=None)
+    return row
 
 
 def _newest_first(row):

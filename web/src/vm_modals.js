@@ -450,6 +450,542 @@
             );
         }
 
+        // LW Dec 2026 - the move of an Incus guest to another member (#542, phase 3a). GET .../migrate-check says
+        // what Incus would refuse (live_ok, blocks with a code each, warnings), first for the guest and then for the
+        // member picked; nothing of the Proxmox VE config is read. A running VM Incus can move live (migration.stateful)
+        // moves live; a running guest that does not is stopped, moved and started again (restart), and without that
+        // tick the move is not sent. A check that did not come is said, and then only the move with restart is
+        // offered. onMigrate is the dashboard's, as for Proxmox VE. The two blocks restart answers count only for
+        // a running guest: a paused one is refused with INCUS_RUNNING too, and restart does not lift that
+        const INCUS_MIG_SOFT = ['INCUS_NOT_STATEFUL', 'INCUS_RUNNING'];
+        const incusMigText = (w) => (typeof w === 'string' ? w : (w && typeof w === 'object' && (w.text || w.message || w.code)) || '');
+        function IncusMigrateModal({ vm, nodes, clusterId, onMigrate, onClose, fallback }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { getAuthHeaders } = useAuth();
+            const isQemu = vm.type === 'qemu';
+            const running = vm.status === 'running';
+            const [target, setTarget] = useState('');
+            const [live, setLive] = useState(true);
+            const [restart, setRestart] = useState(false);
+            const [check, setCheck] = useState({ state: 'loading', body: null, error: '', target: '' });
+            const [again, setAgain] = useState(0);
+            const [busy, setBusy] = useState(false);
+            // LW Dec 2026 - nodes null: the guest is of another cluster than the one selected, its members are read
+            // from its own (GET .../nodes-status, which wants node.view), else the nodes the tree has of it (fallback);
+            // none of both is said, never an empty list without a word
+            const [listed, setListed] = useState(Array.isArray(nodes) ? nodes : []);
+            const [membersUnread, setMembersUnread] = useState(false);
+            useEffect(() => {
+                setMembersUnread(false);
+                if (Array.isArray(nodes)) { setListed(nodes); return undefined; }
+                let stale = false;
+                setListed([]);
+                const side = Array.isArray(fallback) ? fallback : [];
+                const instead = () => { if (side.length) setListed(side); else setMembersUnread(true); };
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes-status`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => {
+                        if (stale) return;
+                        if (Array.isArray(rows)) setListed(rows.map(r => (r && typeof r.node === 'string' ? r.node : '')).filter(Boolean));
+                        else instead();
+                    })
+                    .catch(() => { if (!stale) instead(); });
+                return () => { stale = true; };
+            }, [clusterId, Array.isArray(nodes) ? nodes.join('|') : null, Array.isArray(fallback) ? fallback.join('|') : null]);
+            const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/migrate-check`;
+            useEffect(() => {
+                let stale = false;
+                setCheck({ state: 'loading', body: null, error: '', target });
+                (async () => {
+                    let next;
+                    try {
+                        const r = await fetch(target ? `${url}?target=${encodeURIComponent(target)}` : url, { credentials: 'include', headers: getAuthHeaders() });
+                        const body = await r.json().catch(() => null);
+                        next = r.ok && body && typeof body === 'object' && !Array.isArray(body)
+                            ? { state: 'ok', body, error: '', target }
+                            : { state: 'error', body: null, error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}`, target };
+                    } catch (e) {
+                        next = { state: 'error', body: null, error: String((e && e.message) || e), target };
+                    }
+                    if (!stale) setCheck(next);
+                })();
+                return () => { stale = true; };
+            }, [url, target, again]);
+            const body = check.state === 'ok' ? check.body : null;
+            const blocks = (body && Array.isArray(body.blocks) ? body.blocks : []).filter(b => b && typeof b === 'object');
+            const soft = blocks.filter(b => running && INCUS_MIG_SOFT.includes(b.code));
+            const hard = blocks.filter(b => !soft.includes(b));
+            const notStateful = soft.find(b => b.code === 'INCUS_NOT_STATEFUL');
+            const warnings = (body && Array.isArray(body.warnings) ? body.warnings : []).map(incusMigText).filter(Boolean);
+            const liveOk = running && isQemu && !!body && body.live_ok === true && !notStateful;
+            const goesLive = liveOk && live;
+            const needsRestart = running && !goesLive;
+            const members = listed.filter(n => n && n !== vm.node && n !== 'error' && n !== 'offline');
+            const can = !!target && !busy && check.state !== 'loading' && check.target === target && hard.length === 0
+                && (!needsRestart || restart);
+            const go = async () => {
+                if (!can) return;
+                setBusy(true);
+                await onMigrate(vm, target, goesLive, { restart: needsRestart && restart });
+                setBusy(false);
+                onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            const label = isCorporate ? 'corp-vm-section-title' : 'block text-sm text-gray-400 mb-1';
+            const note = isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-500';
+            const btn = isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80'}
+                    data-incus-migrate={vm.vmid} data-incus-mig-check={check.state}>
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'}
+                        style={isCorporate ? { maxWidth: '520px', width: '100%' } : undefined}>
+                        <div className={isCorporate ? 'corp-vm-modal-header' : 'flex items-center gap-3 p-5 border-b border-proxmox-border'}>
+                            <Icons.ArrowRight />
+                            <div className="min-w-0">
+                                <div className={isCorporate ? 'corp-vm-modal-title' : 'font-semibold text-white'}>{t('migrateVm')}: {vm.name || vm.vmid}</div>
+                                <div className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-400'}>{vm.node}{vm.project ? ` · ${vm.project}` : ''}</div>
+                            </div>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4'}>
+                            <div>
+                                <label className={label}>{t('targetNode')}</label>
+                                <select className={field} value={target} onChange={e => setTarget(e.target.value)} data-incus-mig-target="">
+                                    <option value="">{t('selectNode')}</option>
+                                    {members.map(n => <option key={n} value={n}>{n}</option>)}
+                                </select>
+                                {membersUnread && <p className="text-xs text-yellow-400 mt-1" data-incus-mig-members-unread="">{t('incusMigMembersUnread')}</p>}
+                            </div>
+                            {running && isQemu && (
+                                <label className="flex items-start gap-2 text-sm text-gray-300">
+                                    <input type="checkbox" checked={goesLive} disabled={!liveOk} onChange={e => setLive(e.target.checked)} data-incus-mig-live={liveOk ? 'ok' : 'no'} />
+                                    <span>{t('liveMigration')}
+                                        <span className="block text-xs text-gray-500" data-incus-mig-live-why="">
+                                            {liveOk ? t('incusMigLiveHint') : notStateful ? (notStateful.text || t('incusMigLiveNo')) : t('incusMigLiveNo')}
+                                        </span>
+                                    </span>
+                                </label>
+                            )}
+                            {running && !isQemu && <p className={note} data-incus-mig-ct="">{t('incusMigCtCold')}</p>}
+                            {needsRestart && (
+                                <label className="flex items-start gap-2 text-sm text-gray-300">
+                                    <input type="checkbox" checked={restart} onChange={e => setRestart(e.target.checked)} data-incus-mig-restart="" />
+                                    <span>{t('incusMigRestart')}<span className="block text-xs text-gray-500">{t('incusMigRestartHint')}</span></span>
+                                </label>
+                            )}
+                            {needsRestart && soft.filter(b => b.code !== 'INCUS_NOT_STATEFUL' && b.text).map((b, i) => (
+                                <p key={i} className="text-xs text-yellow-400" data-incus-mig-soft={b.code}>{b.text}</p>
+                            ))}
+                            {!running && <p className={note} data-incus-mig-stopped="">{t('incusMigStopped')}</p>}
+                            {check.state === 'loading' && <p className={note} data-incus-mig-checking="">{t('incusMigChecking')}</p>}
+                            {check.state === 'error' && (
+                                <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-read-error="">
+                                    <span>{t('incusMigCheckFailed')}: {check.error}</span>
+                                    <button onClick={() => setAgain(n => n + 1)} className={btn}>{t('retry')}</button>
+                                </div>
+                            )}
+                            {hard.map((b, i) => (
+                                <div key={`${b.code}:${i}`} className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-incus-mig-block={b.code || ''}>
+                                    {b.text || b.code}
+                                </div>
+                            ))}
+                            {warnings.map((w, i) => (
+                                <div key={i} className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-incus-mig-warning="">{w}</div>
+                            ))}
+                            <p className={note}>{t('incusMigNote')}</p>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex justify-end gap-3 p-4 border-t border-proxmox-border bg-proxmox-dark'}>
+                            <button onClick={onClose} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-4 py-2 text-gray-300 hover:text-white'}>{t('cancel')}</button>
+                            <button onClick={go} disabled={!can} data-incus-mig-go=""
+                                className={isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'flex items-center gap-2 px-4 py-2 bg-proxmox-orange rounded-lg text-white disabled:opacity-50'}>
+                                {busy ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.ArrowRight className="w-4 h-4" />} {t('migrate')}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the backups Incus keeps with a guest (#542, phase 3a): GET .../backups (name, made,
+        // expires, instance only, optimized storage), a new one with its expiry (seven days unless picked), one
+        // deleted. A list that did not come is said with a retry, never shown as no backups. While a guest has a
+        // backup Incus does not move it (a migration, an evacuation), and the panel says so. An admin downloads a
+        // backup (the whole guest, streamed to the browser's download) and imports a backup file as a new guest
+        const INCUS_BACKUP_DAYS = [1, 3, 7, 14, 30, 90];
+        const INCUS_BACKUP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+        const incusBackupRow = (r) => ({
+            name: String(r.name || r.volid || ''),
+            made: incusSnapTime(r.created_at != null ? r.created_at : r.ctime),
+            ends: incusSnapTime(r.expires_at),
+            instanceOnly: r.instance_only === true,
+            optimized: r.optimized_storage === true || r.optimized === true,
+        });
+        function IncusBackupsPanel({ vm, clusterId, acts = true, corporate = false, addToast, nodes }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders, isAdmin, haReadOnly, haConsolesElsewhere } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', rows: null, error: '' });
+            const [showNew, setShowNew] = useState(false);
+            const [name, setName] = useState('');
+            const [days, setDays] = useState(7);
+            const [instanceOnly, setInstanceOnly] = useState(false);
+            const [optimized, setOptimized] = useState(false);
+            const [busy, setBusy] = useState('');
+            const [importing, setImporting] = useState(false);
+            const seq = useRef(0);
+            const later = useRef(null);
+            // LW Dec 2026 - the guest shown, as in IncusSnapshotsPanel: a write that ends after the panel moved on
+            // reads nothing again (its rows would come under the new guest, and a delete would go to its namesake)
+            const gen = useRef(0);
+            const base = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vm.node)}/${vm.type}/${vm.vmid}/backups`;
+            const ask = (u, opts = {}) => fetch(u, { ...opts, credentials: 'include', headers: { ...(opts.headers || {}), ...getAuthHeaders() } });
+            const load = async () => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await ask(base);
+                    const body = await r.json().catch(() => null);
+                    next = r.ok && Array.isArray(body)
+                        ? { state: 'ok', rows: body.filter(b => b && typeof b === 'object' && (b.name || b.volid)).map(incusBackupRow), error: '' }
+                        : { state: 'error', rows: null, error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}` };
+                } catch (e) {
+                    next = { state: 'error', rows: null, error: String((e && e.message) || e) };
+                }
+                if (my === seq.current) setRead(next);
+            };
+            useEffect(() => {
+                setRead({ state: 'loading', rows: null, error: '' });
+                setShowNew(false);
+                setBusy('');
+                load();
+                return () => { gen.current++; seq.current++; clearTimeout(later.current); };
+            }, [clusterId, vm.vmid, vm.node, vm.type]);
+            // LW Dec 2026 - the task a write answers with, followed until Incus ended it: '' for OK, the failure, or null
+            // for one not seen ending (the list says what is there)
+            const ended = async (upid) => {
+                const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(vm.node)}/tasks/${encodeURIComponent(upid)}/status`;
+                for (let i = 0; i < 120; i++) {
+                    try {
+                        const r = await ask(url);
+                        const s = r.ok ? await r.json().catch(() => null) : null;
+                        if (s && s.status === 'stopped') return s.exitstatus === 'OK' ? '' : String(s.exitstatus || t('taskFailed'));
+                    } catch (e) { /* asked again */ }
+                    await new Promise(res => setTimeout(res, 1500));
+                }
+                return null;
+            };
+            const write = async (what, u, opts, okText, follow = false) => {
+                const mine = gen.current;
+                setBusy(what);
+                try {
+                    const r = await ask(u, opts);
+                    const body = await r.json().catch(() => null);
+                    if (r.ok) {
+                        const said = body && typeof body.message === 'string' && body.message ? ` - ${body.message}` : '';
+                        const failed = follow && body && typeof body.task === 'string' && body.task ? await ended(body.task) : '';
+                        if (failed) {
+                            if (addToast) addToast(`${t('deleteFailed')}: ${failed}`, 'error');
+                        } else if (failed === '' && addToast) {
+                            addToast(`${okText}${said}`);
+                        }
+                        if (mine !== gen.current) return false;
+                        load();
+                        clearTimeout(later.current);
+                        later.current = setTimeout(() => { if (mine === gen.current) load(); }, 2500);
+                        return true;
+                    }
+                    if (addToast) addToast(PegaProxApiErrors.coded(body, t, `HTTP ${r.status}`), 'error');
+                } catch (e) {
+                    if (addToast) addToast(t('connectionError'), 'error');
+                } finally {
+                    if (mine === gen.current) setBusy('');
+                }
+                return false;
+            };
+            const nameBad = name.trim() !== '' && !INCUS_BACKUP_NAME_RE.test(name.trim());
+            const create = async () => {
+                const body = { expires_in: days * 86400, instance_only: instanceOnly, optimized };
+                if (name.trim()) body.name = name.trim();
+                const ok = await write('new', `${base}/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+                                       t('incusBackupStarted'));
+                if (ok) { setShowNew(false); setName(''); setDays(7); setInstanceOnly(false); setOptimized(false); }
+            };
+            const drop = (b) => {
+                if (!window.confirm(t('incusBackupDeleteAsk').replace('{name}', b.name))) return;
+                write(`delete:${b.name}`, `${base}/${encodeURIComponent(b.name)}`, { method: 'DELETE' }, t('incusBackupDeleted'), true);
+            };
+            // the whole guest: an admin's, and not on a standby that leaves the consoles to the leader
+            const mayExport = !!isAdmin && !haConsolesElsewhere;
+            const mayImport = !!isAdmin && !haReadOnly;
+            const exportUrl = (b) => `${API_URL}/clusters/${encodeURIComponent(clusterId)}/incus/vms/${vm.vmid}/backups/${encodeURIComponent(b.name)}/export`;
+            // LW Dec 2026 - the download goes through a hidden frame: the tarball goes to the browser's downloads as it
+            // comes (a fetch would hold the whole guest in the page), and a refusal (one export per user, four at once,
+            // a standby) is a page the frame loads, read here for its reason. A download loads no page
+            const exportVia = (e, b) => {
+                e.preventDefault();
+                const f = document.createElement('iframe');
+                f.style.display = 'none';
+                f.setAttribute('data-incus-backup-export-frame', b.name);
+                f.onload = () => {
+                    let body = null;
+                    try { body = JSON.parse((f.contentDocument && f.contentDocument.body && f.contentDocument.body.innerText) || ''); } catch (err) { body = null; }
+                    if (!body || typeof body !== 'object' || !body.error) return;
+                    if (addToast) addToast(`${t('downloadFailed')}: ${PegaProxApiErrors.coded(body, t, String(body.error))}`, 'error');
+                    f.remove();
+                };
+                document.body.appendChild(f);
+                f.src = exportUrl(b);
+                // gone once the download surely began or was refused, whatever the page does meanwhile
+                setTimeout(() => f.remove(), 600000);
+            };
+            const btn = corporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
+            const primary = corporate ? 'corp-vm-btn corp-vm-btn-primary' : 'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-proxmox-orange text-white disabled:opacity-50';
+            const field = corporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
+            const rows = read.rows ? [...read.rows].sort((a, b) => ((b.made && b.made.getTime()) || 0) - ((a.made && a.made.getTime()) || 0)) : null;
+            return (
+                <div className="space-y-3" data-incus-backups={vm.vmid} data-incus-read-state={read.state}>
+                    {importing && <IncusBackupImportDialog clusterId={clusterId} nodes={nodes} member={vm.node} addToast={addToast} onClose={() => setImporting(false)} />}
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-medium flex items-center gap-2">
+                            <Icons.Database className="w-4 h-4" />{t('backupsTab')}
+                            {rows && <span className="text-xs text-gray-500">({rows.length})</span>}
+                        </h3>
+                        <div className="flex items-center gap-2">
+                            <button onClick={load} disabled={read.state === 'loading'} className={btn} title={t('refresh')}>
+                                <Icons.RefreshCw className={`w-3.5 h-3.5 ${read.state === 'loading' ? 'animate-spin' : ''}`} />
+                            </button>
+                            {mayImport && <button onClick={() => setImporting(true)} className={btn} data-incus-backup-import-open="">{t('incusBackupImport')}</button>}
+                            {acts && (
+                                <button onClick={() => setShowNew(v => !v)} data-incus-backup-new="" className={primary}>
+                                    <Icons.Plus className="w-3 h-3" /> {t('createBackup')}
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                    <p className="text-xs text-gray-500" data-incus-backup-moves="">{t('incusBackupBlocksMoves')}</p>
+                    {acts && showNew && (
+                        <div className="p-3 rounded-lg border border-proxmox-border space-y-2" data-incus-backup-form="">
+                            <div>
+                                <label className="block text-xs text-gray-400 mb-1">{t('name')}</label>
+                                <input className={field} value={name} onChange={e => setName(e.target.value)} placeholder={t('incusBackupNameAuto')} data-incus-backup-name="" />
+                                {nameBad && <p className="text-xs text-red-400 mt-1" data-incus-backup-bad-name="">{t('incusSnapNameRule')}</p>}
+                            </div>
+                            <div>
+                                <label className="block text-xs text-gray-400 mb-1">{t('incusBackupKeep')}</label>
+                                <select className={field} value={days} onChange={e => setDays(Number(e.target.value))} data-incus-backup-days="">
+                                    {INCUS_BACKUP_DAYS.map(d => <option key={d} value={d}>{t('incusBackupDays').replace('{n}', d)}</option>)}
+                                </select>
+                            </div>
+                            <label className="flex items-start gap-2 text-xs text-gray-300">
+                                <input type="checkbox" checked={instanceOnly} onChange={e => setInstanceOnly(e.target.checked)} data-incus-backup-instance-only="" />
+                                <span>{t('incusBackupInstanceOnly')}</span>
+                            </label>
+                            <label className="flex items-start gap-2 text-xs text-gray-300">
+                                <input type="checkbox" checked={optimized} onChange={e => setOptimized(e.target.checked)} data-incus-backup-optimized="" />
+                                <span>{t('incusBackupOptimized')}<span className="block text-gray-500">{t('incusBackupOptimizedHint')}</span></span>
+                            </label>
+                            <div className="flex justify-end gap-2">
+                                <button onClick={() => setShowNew(false)} className={btn}>{t('cancel')}</button>
+                                <button onClick={create} disabled={nameBad || busy === 'new'} data-incus-backup-take="" className={primary}>
+                                    {busy === 'new' ? <Icons.RotateCw className="w-3 h-3 animate-spin inline" /> : null} {t('createBackup')}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {read.state === 'error' && (
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-read-error="">
+                            <span>{t('incusBackupReadFailed')}: {read.error}</span>
+                            <button onClick={load} className={btn}>{t('retry')}</button>
+                        </div>
+                    )}
+                    {rows === null ? (
+                        read.state === 'loading' && <div className="text-sm text-gray-500">{t('loading')}</div>
+                    ) : rows.length === 0 ? (
+                        <div className="text-sm text-gray-500 py-4 text-center" data-incus-backup-none="">{t('noBackups')}</div>
+                    ) : (
+                        <table className="w-full text-sm">
+                            <thead>
+                                <tr className="text-left text-xs text-gray-500">
+                                    <th className="pb-2 pr-3 font-medium">{t('name')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('incusSnapMade')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('incusSnapExpires')}</th>
+                                    <th className="pb-2 pr-3 font-medium">{t('incusBackupHolds')}</th>
+                                    <th className="pb-2 font-medium"></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(b => (
+                                    <tr key={b.name} className="border-t border-proxmox-border" data-incus-backup={b.name}>
+                                        <td className="py-1.5 pr-3 font-mono">{b.name}</td>
+                                        <td className="py-1.5 pr-3 text-gray-400">{b.made ? b.made.toLocaleString() : '-'}</td>
+                                        <td className="py-1.5 pr-3 text-gray-400" data-incus-backup-expiry="">{b.ends ? b.ends.toLocaleString() : t('never')}</td>
+                                        <td className="py-1.5 pr-3 text-gray-400">
+                                            {b.instanceOnly ? t('incusBackupGuestOnly') : t('incusBackupWithSnaps')}
+                                            {b.optimized ? <span className="ml-2 px-1.5 py-0.5 rounded text-xs bg-blue-500/10 text-blue-400" data-incus-backup-optimized-row="">{t('incusBackupOptimizedShort')}</span> : null}
+                                        </td>
+                                        <td className="py-1.5 text-right whitespace-nowrap">
+                                            {mayExport && (
+                                                <a href={exportUrl(b)} download onClick={(e) => exportVia(e, b)} className={btn} data-incus-backup-export={b.name} title={t('incusBackupExportHint')}>{t('download')}</a>
+                                            )}
+                                            {acts && <button onClick={() => drop(b)} disabled={!!busy} className={`${btn} ml-1`} data-incus-backup-delete={b.name}>{t('delete')}</button>}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - a backup file of an Incus guest brought back as a new guest (#542, phase 3a), an admin's:
+        // the file goes up as it is read from the disk, with its length, to POST .../incus/backups/upload
+        // (?name=&node=&storage=), and the server streams it to the member picked. The name is the new guest's
+        // and needed (taken from the file name until one is typed); the pool is the default profile's unless picked
+        const incusImportName = (file) => {
+            const base = String((file && file.name) || '').replace(/(\.(tar|tgz|gz|xz|zst|bz2))+$/i, '')
+                .replace(/[^A-Za-z0-9-]+/g, '-').slice(0, 63).replace(/^-+|-+$/g, '');
+            return incusNameOk(base) ? base : '';
+        };
+        // what an import takes: PEGAPROX_INCUS_BACKUP_MAX_GB, 32 unless set, never more than 100 (the app's body cap)
+        const INCUS_IMPORT_DEFAULT_GIB = 32;
+        const INCUS_IMPORT_CEILING_GIB = 100;
+        function IncusBackupImportDialog({ clusterId, nodes, member, addToast, onClose, onDone }) {
+            const { t } = useTranslation();
+            const { isCorporate } = useLayout();
+            const { getAuthHeaders } = useAuth();
+            const [file, setFile] = useState(null);
+            const [name, setName] = useState('');
+            const [named, setNamed] = useState(false);   // typed by the operator, not taken from the file
+            // LW Dec 2026 - the members the dialog was handed, else the online ones of the cluster (GET .../nodes):
+            // an import goes to any member, not only to the one of the guest whose tab opened it
+            const [read, setRead] = useState(null);
+            const handed = Array.isArray(nodes) && nodes.length > 0;
+            useEffect(() => {
+                if (handed) return undefined;
+                let stale = false;
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => { if (!stale && Array.isArray(rows)) setRead(rows.filter(r => r && r.node && r.status === 'online').map(r => String(r.node))); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, handed]);
+            const members = [...new Set([member, ...(handed ? nodes : (read || []))])].filter(n => n && n !== 'error' && n !== 'offline');
+            const [target, setTarget] = useState(member || members[0] || '');
+            useEffect(() => { if (!target && members.length) setTarget(members[0]); }, [members.join('|')]);
+            const [pool, setPool] = useState('');
+            const [pools, setPools] = useState(null);
+            const [up, setUp] = useState(null);   // { pct, state: running | ok | failed, error }
+            const alive = useRef(true);
+            const xhrRef = useRef(null);
+            useEffect(() => () => { alive.current = false; if (xhrRef.current && xhrRef.current.readyState !== 4) xhrRef.current.abort(); }, []);
+            useEffect(() => {
+                let stale = false;
+                setPools(null);
+                if (!target) return undefined;
+                fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(target)}/storage`,
+                      { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(rows => { if (!stale) setPools(Array.isArray(rows) ? rows.map(r => String((r && (r.storage || r.name)) || '')).filter(Boolean) : null); })
+                    .catch(() => {});
+                return () => { stale = true; };
+            }, [clusterId, target]);
+            const nameOk = incusNameOk(name);
+            const running = !!up && up.state === 'running';
+            const pick = (f) => {
+                setFile(f);
+                if (!named) setName(incusImportName(f));
+            };
+            // larger than any import takes is not sent; larger than the default is said before it is
+            const gib = file ? file.size / 1073741824 : 0;
+            const tooLarge = gib > INCUS_IMPORT_CEILING_GIB;
+            const send = () => {
+                if (!file || !target || !nameOk || running || tooLarge) return;
+                const q = new URLSearchParams({ name, node: target });
+                if (pool) q.set('storage', pool);
+                setUp({ pct: 0, state: 'running', error: '' });
+                const xhr = new XMLHttpRequest();
+                xhrRef.current = xhr;
+                xhr.open('POST', `${API_URL}/clusters/${encodeURIComponent(clusterId)}/incus/backups/upload?${q.toString()}`);
+                xhr.withCredentials = true;
+                xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                const hdr = getAuthHeaders() || {};
+                Object.keys(hdr).forEach(k => { if (k.toLowerCase() !== 'content-type') xhr.setRequestHeader(k, hdr[k]); });
+                xhr.upload.onprogress = (e) => { if (alive.current && e.lengthComputable) setUp(u => (u ? { ...u, pct: Math.round(e.loaded / e.total * 100) } : u)); };
+                xhr.onload = () => {
+                    if (!alive.current) return;
+                    let data = null;
+                    try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        setUp({ pct: 100, state: 'ok', error: '' });
+                        if (addToast) addToast(t('incusImportStarted').replace('{member}', target));
+                        if (onDone) onDone(data);
+                    } else {
+                        setUp({ pct: 0, state: 'failed', error: PegaProxApiErrors.coded(data, t, `${t('incusImportFailed')} (HTTP ${xhr.status})`) });
+                    }
+                };
+                xhr.onerror = () => { if (alive.current) setUp({ pct: 0, state: 'failed', error: t('connectionError') }); };
+                xhr.send(file);
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
+            const label = isCorporate ? 'corp-vm-section-title' : 'block text-sm text-gray-400 mb-1';
+            return (
+                <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80'} data-incus-backup-import="">
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'}
+                        style={isCorporate ? { maxWidth: '520px', width: '100%' } : undefined}>
+                        <div className={isCorporate ? 'corp-vm-modal-header' : 'flex items-center gap-3 p-5 border-b border-proxmox-border'}>
+                            <Icons.Upload />
+                            <div className={isCorporate ? 'corp-vm-modal-title' : 'font-semibold text-white'}>{t('incusBackupImport')}</div>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4'}>
+                            <div>
+                                <label className={label}>{t('incusImportFile')}</label>
+                                <input type="file" accept=".tar,.gz,.xz,.zst,.bz2,.tgz,.tar.gz,.tar.xz,.tar.zst" disabled={running}
+                                    onChange={e => pick((e.target.files && e.target.files[0]) || null)} className="text-sm text-gray-300" data-incus-import-file="" />
+                                {file && tooLarge && <p className="text-xs text-red-400 mt-1" data-incus-import-too-large="">{t('incusImportTooLarge').replace('{name}', file.name).replace('{max}', INCUS_IMPORT_CEILING_GIB)}</p>}
+                                {file && !tooLarge && gib > INCUS_IMPORT_DEFAULT_GIB && <p className="text-xs text-yellow-400 mt-1" data-incus-import-over-default="">{t('incusImportOverDefault').replace('{name}', file.name).replace('{max}', INCUS_IMPORT_DEFAULT_GIB)}</p>}
+                            </div>
+                            <div>
+                                <label className={label}>{t('targetNode')}</label>
+                                <select className={field} value={target} disabled={running} onChange={e => { setTarget(e.target.value); setPool(''); }} data-incus-import-member="">
+                                    {members.map(n => <option key={n} value={n}>{n}</option>)}
+                                </select>
+                            </div>
+                            <div>
+                                <label className={label}>{t('name')}</label>
+                                <input className={field} value={name} disabled={running} onChange={e => { setName(e.target.value.trim()); setNamed(true); }} data-incus-import-name="" />
+                                {!!name && !nameOk && <p className="text-xs text-red-400 mt-1" data-incus-import-bad-name="">{t('incusNameRule')}</p>}
+                            </div>
+                            <div>
+                                <label className={label}>{t('targetStorage')}</label>
+                                <select className={field} value={pool} disabled={running} onChange={e => setPool(e.target.value)} data-incus-import-pool="">
+                                    <option value="">{t('incusImportPoolAuto')}</option>
+                                    {(pools || []).map(p => <option key={p} value={p}>{p}</option>)}
+                                </select>
+                            </div>
+                            {up && up.state === 'running' && (
+                                <div className="h-2 bg-proxmox-dark rounded-full overflow-hidden" data-incus-import-pct={up.pct}>
+                                    <div className="h-full bg-proxmox-orange" style={{ width: `${up.pct}%` }} />
+                                </div>
+                            )}
+                            {up && up.state === 'ok' && <p className="text-sm text-green-400" data-incus-import-done="">{t('incusImportStarted').replace('{member}', target)}</p>}
+                            {up && up.state === 'failed' && <p className="text-sm text-red-400" data-incus-import-error="">{up.error}</p>}
+                            <p className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-500'}>{t('incusImportNote')}</p>
+                            <p className={isCorporate ? 'corp-vm-modal-meta' : 'text-xs text-gray-500'} data-incus-import-cap="">{t('incusImportCap').replace('{max}', INCUS_IMPORT_DEFAULT_GIB).replace('{ceiling}', INCUS_IMPORT_CEILING_GIB)}</p>
+                        </div>
+                        <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex justify-end gap-3 p-4 border-t border-proxmox-border bg-proxmox-dark'}>
+                            <button onClick={onClose} disabled={running} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-4 py-2 text-gray-300 hover:text-white'}>{t(up && up.state === 'ok' ? 'close' : 'cancel')}</button>
+                            <button onClick={send} disabled={!file || !target || !nameOk || running || tooLarge || (!!up && up.state === 'ok')} data-incus-import-go=""
+                                className={isCorporate ? 'corp-vm-btn corp-vm-btn-primary' : 'flex items-center gap-2 px-4 py-2 bg-proxmox-orange rounded-lg text-white disabled:opacity-50'}>
+                                {running ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Upload className="w-4 h-4" />} {t('upload')}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
         // LW Dec 2026 - fast clone: a stopped VM whose disks sit on one OCFS2 datastore is cloned
         // by reflink in seconds (POST .../clone with method reflink, a job). The dialog asks
         // GET .../ocfs2/fast-clone once when it opens; the server checks everything again at the start
@@ -1285,7 +1821,8 @@
             const pveHa = (clusterType || 'proxmox') === 'proxmox';
             // LW Dec 2026 - an Incus instance (#542): power, load, history and what Incus says of it. Incus has
             // no lock. Phase 2: its console, configuration, clone and delete where the gate lets them through
-            // (incusCan); migration, SPICE and HA stay Proxmox VE's
+            // (incusCan); since phase 3a its move to another member too. A move between clusters, SPICE and HA
+            // stay Proxmox VE's
             const incus = clusterType === 'incus';
             const offers = (what) => !incus || incusCan({ cluster_type: clusterType }, what);
             const [incusCfg, setIncusCfg] = useState(null);
@@ -1973,9 +2510,10 @@
                                 {t('performanceMetrics')}
                             </button>
                             {acts && (<>
-                            {!incus && (
+                            {offers('migrate') && (
                             <button
                                 onClick={onMigrate}
+                                data-incus-tool={incus ? 'migrate' : undefined}
                                 className="flex items-center gap-2 px-3 py-2 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-sm text-gray-300 transition-all"
                             >
                                 <Icons.ArrowRight />
@@ -2166,7 +2704,8 @@
             const isRunning = vm.status === 'running';
             // LW Dec 2026 - an Incus instance (#542): power, load and history, what Incus says of it. No lock, no
             // console preview. Phase 2: its text console, snapshots, configuration, clone and delete where the
-            // gate lets them through (incusCan); migration and SPICE stay Proxmox VE's
+            // gate lets them through (incusCan); phase 3a its move to another member and its backups (a tab of
+            // their own). A move between clusters and SPICE stay Proxmox VE's
             const incus = clusterType === 'incus';
             const offers = (what) => !incus || incusCan({ cluster_type: clusterType }, what);
 
@@ -2285,6 +2824,8 @@
             }, [vm.vmid, clusterId]);
             // an Incus instance without the snapshot routes has no snapshots tab: one opened on the guest before goes back to the summary
             useEffect(() => { if (incus && !offers('snapshots') && activeDetailTab === 'snapshots') setActiveDetailTab('summary'); }, [incus, activeDetailTab]);
+            // the backups tab is an Incus guest's, a guest of another cluster opened next goes back to its summary
+            useEffect(() => { if (activeDetailTab === 'incus-backups' && !(incus && offers('backups'))) setActiveDetailTab('summary'); }, [incus, activeDetailTab]);
 
             const handleCreateSnap = async () => {
                 if (!snapName.trim()) return;
@@ -2718,8 +3259,8 @@
                                     </button>
                                 )}
                                 {acts && (<>
-                                {!incus && (
-                                <button onClick={() => { onMigrate(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
+                                {offers('migrate') && (
+                                <button onClick={() => { onMigrate(vm); setShowActionsMenu(false); }} data-incus-tool={incus ? 'migrate' : undefined} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                     <Icons.ArrowRight className="w-3.5 h-3.5" /> {t('migrate')}
                                 </button>
                                 )}
@@ -2856,6 +3397,7 @@
                                 { id: 'summary', label: t('summary'), icon: <Icons.Monitor /> },
                                 { id: 'monitor', label: t('monitor'), icon: <Icons.BarChart /> },
                                 offers('snapshots') && { id: 'snapshots', label: t('snapshotsTab'), icon: <Icons.Clock /> },
+                                incus && offers('backups') && { id: 'incus-backups', label: t('backupsTab'), icon: <Icons.Database /> },
                                 { id: 'timeline', label: t('tlTab'), icon: <Icons.Activity />, hook: { 'data-corp-vm-timeline': '' } },
                             ].filter(Boolean)} />
                     ) : (
@@ -2867,6 +3409,11 @@
                         <button className={activeDetailTab === 'snapshots' ? 'active' : ''}
                             onClick={() => { setActiveDetailTab('snapshots'); if (!incus) fetchSnapshots(); }}>
                             <Icons.Clock className="w-3 h-3 inline mr-1" />{t('snapshotsTab') || 'Snapshots'}
+                        </button>
+                        )}
+                        {incus && offers('backups') && (
+                        <button className={activeDetailTab === 'incus-backups' ? 'active' : ''} onClick={() => setActiveDetailTab('incus-backups')} data-incus-tab="backups">
+                            <Icons.Database className="w-3 h-3 inline mr-1" />{t('backupsTab')}
                         </button>
                         )}
                         <button className={activeDetailTab === 'timeline' ? 'active' : ''} onClick={() => setActiveDetailTab('timeline')} data-corp-vm-timeline>
@@ -3410,6 +3957,11 @@
                     {activeDetailTab === 'snapshots' && incus && (
                         <div className="p-4">
                             <IncusSnapshotsPanel vm={vm} clusterId={clusterId} acts={acts} corporate addToast={addToast} />
+                        </div>
+                    )}
+                    {activeDetailTab === 'incus-backups' && incus && offers('backups') && (
+                        <div className="p-4">
+                            <IncusBackupsPanel vm={vm} clusterId={clusterId} acts={acts} corporate addToast={addToast} />
                         </div>
                     )}
                     {activeDetailTab === 'snapshots' && !incus && (
@@ -4381,13 +4933,17 @@
                      override, tick, confirmed, setConfirmed, plan: current ? migPfPlan(current, override, confirmed) : null };
         }
 
-        function BulkMigrateModal({ vms, nodes, clusterId, onMigrate, onClose }) {
+        // LW Dec 2026 - incus: the guests of an Incus cluster (#542, phase 3a). They take their disks along anyway
+        // and Incus has no preflight here, so no local-disk tick and no Check; a running guest that does not move
+        // live is stopped, moved and started again only with restart ticked
+        function BulkMigrateModal({ vms, nodes, clusterId, onMigrate, onClose, incus = false }) {
             const { t } = useTranslation();  // MK: Fix missing translation hook
             const { isCorporate } = useLayout();
             const { getAuthHeaders, haReadOnly } = useAuth();
             const [targetNode, setTargetNode] = useState('');
             const [online, setOnline] = useState(true);
             const [localDisks, setLocalDisks] = useState(false);
+            const [restart, setRestart] = useState(false);
             const [plan, setPlan] = useState(() => migRunDefaultPlan(vms.length));
             const [busy, setBusy] = useState(false);
             const [error, setError] = useState('');
@@ -4415,7 +4971,8 @@
                 setBusy(true);
                 setError('');
                 const extra = check.plan && check.plan.overridden.length ? { override: check.plan.overridden } : {};
-                const res = await onMigrate({ clusterId, vms: sending, target: targetNode, online, withLocalDisks: localDisks, ...plan, ...extra });
+                const res = await onMigrate({ clusterId, vms: sending, target: targetNode, online, withLocalDisks: incus ? false : localDisks,
+                                              ...(incus ? { restart } : {}), ...plan, ...extra });
                 setBusy(false);
                 if (res && res.ok) onClose();
                 else setError((res && res.error) || t('bulkMigrationFailed'));
@@ -4428,11 +4985,13 @@
 
             const footer = (<>
                 <button onClick={onClose} disabled={busy} className={guestBulkButton(isCorporate, 'ghost')}>{t('cancel')}</button>
+                {!incus && (
                 <button onClick={runCheck} disabled={!targetNode || busy || check.busy} data-testid="bulk-migrate-check"
                     className={guestBulkButton(isCorporate, 'ghost')}>
                     {check.busy ? <span className="flex animate-spin"><Icons.RotateCw /></span> : <Icons.Shield />}
                     {check.busy ? t('migPfChecking') : t('migPfCheck')}
                 </button>
+                )}
                 {!haReadOnly && (
                     <button onClick={handleMigrate} disabled={!targetNode || busy || startBlocked} data-testid="bulk-migrate-run"
                         className={guestBulkButton(isCorporate, 'primary')}>
@@ -4469,16 +5028,29 @@
                             <input type="checkbox" checked={online} onChange={(e) => setOnline(e.target.checked)} />
                             {t('liveMigration')}
                         </label>
+                        {!incus && (
                         <label className="flex items-center gap-2 text-sm text-gray-300">
                             <input type="checkbox" checked={localDisks} onChange={(e) => setLocalDisks(e.target.checked)} data-testid="bulk-migrate-local" />
                             {t('nodeGuestsLocalDisks')}
                         </label>
+                        )}
+                        {incus && (
+                        <label className="flex items-start gap-2 text-sm text-gray-300">
+                            <input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} data-incus-bulk-restart="" />
+                            <span>{t('incusMigRestart')}<span className="block text-xs text-gray-500">{t('incusBulkRestartHint')}</span></span>
+                        </label>
+                        )}
                         <MigRunPlan plan={plan} onChange={setPlan} />
                         <div className="text-xs text-gray-400 flex items-start gap-2" data-testid="mig-run-server-note">
                             <Icons.Info />
                             <span>{t('migRunServerNote')}</span>
                         </div>
-                        {check.result ? (
+                        {incus ? (
+                            <div className="text-xs text-gray-400 flex items-start gap-2" data-incus-bulk-note="">
+                                <Icons.Info />
+                                <span>{t('incusBulkNote')}</span>
+                            </div>
+                        ) : check.result ? (
                             <MigPreflightView result={check.result} stale={check.stale} override={check.override}
                                 onOverride={check.tick} confirmed={check.confirmed} onConfirm={check.setConfirmed} />
                         ) : (

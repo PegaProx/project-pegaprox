@@ -112,7 +112,7 @@ _incus_fake_store.py, console, exec and events in _incus_fake_ws.py.
     an ISO or block volume with a path, a filesystem volume without one; a missing volume 404;
     a second NIC on the same managed network 409 'Instance DNS name "n" conflict between ...'
     (lab); a device without type 500 "Invalid devices: Device validation failed for ..."
-  * POST /1.0/instances: JSON (octet-stream is the backup import, not in the fake), 1 MiB
+  * POST /1.0/instances: JSON (octet-stream is the backup import, _incus_fake_ops.py), 1 MiB
     at most; no name gets a petname; profiles None = ["default"] (or the image's, the
     source's), [] = none; a duplicate 500 'Instance "x" already exists', a target on a
     standalone server 400 "Target only allowed when clustered", an unknown one 404 'Cluster
@@ -137,6 +137,15 @@ _incus_fake_store.py, console, exec and events in _incus_fake_ws.py.
     and end (see _incus_fake_ws.py)
 Knobs: fail_next_create(err), the fault kind 'lost' (the call happens, its answer is a
 reset), without_extensions=(...) on the constructor.
+
+Phase 3a (MK Dec 2026, read in lxc/incus v7.0.2): moves, the member state (evacuate and
+restore) and the backups (list, create, delete, export, import) are in _incus_fake_ops.py,
+the SSH side of a member in _incus_ssh_fake.py. Here: a member that is Evacuating or
+Restoring refuses a create as an Evacuated one does (LocalNodeIsEvacuated), an operation
+without project ("" - the member state) shows in every project's list, recursion=2 carries
+the backups, a member's uptime counts from its last boot once member_up set one, and
+listen_as(member) gives a member a port of its own (its url): what comes in there is
+answered as that member, as at the member's own address.
 """
 import base64
 import datetime
@@ -162,6 +171,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import SSL
 
+from _incus_fake_ops import MAINTENANCE, OpsMixin
 from _incus_fake_store import REMOTE_DRIVERS, StoreMixin
 from _incus_fake_ws import (GIB, WsMixin, _async, _body, _byte_size, _bytes, _error, _inst_url, _int,
                             _public, _recursion, _Reply, _rfc3339, _sync, is_upgrade)
@@ -174,6 +184,10 @@ API_EXTENSIONS = [
     # phase 2
     'operation_wait', 'instance_create_start', 'custom_volume_iso', 'cloud_init', 'instance_get_full',
     'images_all_projects', 'storage_volumes_all_projects', 'agent_config_drive',
+    # phase 3a (v7.0.2 internal/version/api.go)
+    'migration_progress', 'container_backup', 'backup_compression', 'backup_override_name',
+    'projects_restricted_backups_and_snapshots', 'clustering_evacuation_live', 'clustering_evacuation_mode',
+    'migration_vm_live', 'clustering_evacuation_stop_options', 'direct_backup', 'cluster_evacuating_restoring',
 ]
 STATUS_CODES = {'Running': 103, 'Stopped': 102, 'Frozen': 110, 'Error': 112, 'Ready': 113}
 BODY_MAX = 8 << 20
@@ -518,6 +532,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve(self):
         fake = self.server.fake
+        # a port of listen_as answers as its member (the handler thread is this request's)
+        fake._here.member = getattr(self.server, 'as_member', None)
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
         path = unquote(url.path)
@@ -534,6 +550,11 @@ class _Handler(BaseHTTPRequestHandler):
                         self.peer_pem)
             fake._log(call)
             return fake.iso_import(self, call)
+        if fake.is_backup_import(self.command, url.path, self.headers):
+            call = Call('POST', path, url.path, query, b'', None, self.peer_fp, dict(self.headers.items()),
+                        self.peer_pem)
+            fake._log(call)
+            return fake.backup_import(self, call)
         n = int(self.headers.get('Content-Length') or 0)
         if n > BODY_MAX:
             self.close_connection = True
@@ -548,10 +569,15 @@ class _Handler(BaseHTTPRequestHandler):
         fake._log(call)
         fault = fake._fault_for(call)
         if fault is not None and fault.kind == 'lost':
-            fake._answer(call)          # it happens, the answer never comes
+            if not fake.is_stream(call):
+                fake._answer(call)      # it happens, the answer never comes
             return self._reset()
         if fault is not None:
             return fake._apply_fault(self, fault)
+        if fake.is_stream(call):
+            # a backup export or a direct backup: written as it is made, never held whole
+            fake._tick()
+            return fake.stream(self, call)
         status, headers, out = fake._answer(call)
         self._write(status, headers, out)
 
@@ -590,7 +616,7 @@ class _Server(ThreadingHTTPServer):
 # the fake
 # ---------------------------------------------------------------------------
 
-class IncusFake(StoreMixin, WsMixin):
+class IncusFake(StoreMixin, WsMixin, OpsMixin):
     def __init__(self, server_name='incus1', clustered=True, version='7.0.1', cert=None,
                  api_extensions=None, expired_cert=False, without_extensions=()):
         self.server_name = server_name
@@ -624,9 +650,12 @@ class IncusFake(StoreMixin, WsMixin):
         self.op_plans = []
         self._create_plans = []
         self._self_member = None
+        self._here = threading.local()      # the member a listen_as port answers as, per request
+        self._member_servers = []
         self._t0 = self.clock()
         self._store_init()
         self._ws_init()
+        self._ops_init()
         self._stop = threading.Event()
         self._conns = set()
         self._server = None
@@ -662,12 +691,28 @@ class IncusFake(StoreMixin, WsMixin):
         self._thread.start()
         return self
 
+    def listen_as(self, member):
+        """A port of its own for `member` (MK Dec 2026, phase 3a): a request there is answered
+        as that member (self_member), as a request to that member's own address is. The
+        member's url names the port from now on. Returns the port."""
+        srv = _Server((self.host, 0), _Handler)
+        srv.fake, srv.as_member = self, member
+        port = srv.server_address[1]
+        with self.lock:
+            self.members[member].update(url=f'https://{self.host}:{port}', _url_set=True)
+            self._member_servers.append(srv)
+        threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+        return port
+
     def stop(self):
         self._stop.set()
         self._ws_stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
+        for srv in list(self._member_servers):
+            srv.shutdown()
+            srv.server_close()
         with self.lock:
             conns = list(self._conns)
         for c in conns:
@@ -695,10 +740,11 @@ class IncusFake(StoreMixin, WsMixin):
 
     @property
     def self_member(self):
-        """The member this server answers as: the one that gets a request (no forwarding)."""
+        """The member this server answers as: the one that gets a request (no forwarding). On
+        a port of listen_as it is that member."""
         if not self.clustered:
             return 'none'
-        return self._self_member or self.server_name
+        return getattr(self._here, 'member', None) or self._self_member or self.server_name
 
     @self_member.setter
     def self_member(self, name):
@@ -898,7 +944,7 @@ class IncusFake(StoreMixin, WsMixin):
                 '_load': dict({'cpu': 0.25, 'memory': 256 << 20, 'rx': 1000.0, 'tx': 500.0,
                                'read': 2000.0, 'write': 1000.0, 'disk': 2 * GIB}, **(load or {})),
                 '_t0': self.now(), '_ip': f'10.10.{(n // 250) % 250}.{n % 250 + 2}',
-                '_os_info': os_info, '_actions': [], '_snapshots': {},
+                '_os_info': os_info, '_actions': [], '_snapshots': {}, '_backups': {},
                 '_agent': os_info if agent is None else bool(agent)}
         with self.lock:
             self.instances[(project, name)] = inst
@@ -1326,6 +1372,8 @@ class IncusFake(StoreMixin, WsMixin):
         return p
 
     def _cluster(self, call, caller, rest):
+        if call.method == 'POST' and len(rest) == 3 and rest[0] == 'members' and rest[2] == 'state':
+            return self._member_state_post(call, caller, rest[1])
         if call.method != 'GET':
             raise _Reply(405, 'method not allowed')
         if not rest:
@@ -1360,7 +1408,8 @@ class IncusFake(StoreMixin, WsMixin):
         used = sum(i['_load']['memory'] for i in self.instances.values()
                    if i['status'] == 'Running' and i['location'] in (name, 'none'))
         total = m['_memory']
-        return {'sysinfo': {'uptime': m['_uptime'], 'load_averages': list(m['_load']), 'total_ram': total,
+        uptime = int(self.now() - m['_boot_at']) if m.get('_boot_at') is not None else m['_uptime']
+        return {'sysinfo': {'uptime': uptime, 'load_averages': list(m['_load']), 'total_ram': total,
                             'free_ram': max(0, total - used - GIB), 'shared_ram': 64 << 20,
                             'buffered_ram': 256 << 20, 'total_swap': 2 * GIB, 'free_swap': 2 * GIB,
                             'processes': 300 + len(self.instances)},
@@ -1406,6 +1455,9 @@ class IncusFake(StoreMixin, WsMixin):
         if sub[0] == 'snapshots':
             self._reachable(inst, call)
             return self._snapshots(call, caller, inst, sub[1:])
+        if sub[0] == 'backups':
+            self._reachable(inst, call)
+            return self._backups(call, caller, inst, sub[1:])
         if sub == ['console'] and call.method == 'POST':
             self._reachable(inst, call)
             return self._console_post(call, caller, inst)
@@ -1480,8 +1532,10 @@ class IncusFake(StoreMixin, WsMixin):
             return _async(self._new_op(inst['project'], 'Deleting instance', _resources(inst),
                                        inst['location'], gone))
         if call.method == 'POST':
+            if body.get('migration') or body.get('pool') or body.get('project'):
+                return self._move(call, inst, body)
             new = body.get('name')
-            if body.get('migration') or not new:
+            if not new:
                 raise _Reply(400, 'Only a rename is supported by the fake')
             if (inst['project'], new) in self.instances:
                 raise _Reply(409, f'Name "{new}" already in use')
@@ -1516,9 +1570,9 @@ class IncusFake(StoreMixin, WsMixin):
                 if action == 'start':
                     if st in ('Running', 'Frozen'):
                         raise ValueError('The instance is already running')
-                    conflict = self._nic_conflict(inst, self._expanded(inst)[1])
-                    if conflict:
-                        raise ValueError(f'Failed start validation for device "{conflict[0]}": {conflict[1]}')
+                    problem = self._start_problem(inst)
+                    if problem:
+                        raise ValueError(problem)
                     _set_status(inst, 'Running', self.now())
                 elif action == 'stop':
                     if st == 'Stopped':
@@ -1591,14 +1645,13 @@ class IncusFake(StoreMixin, WsMixin):
         return cfg
 
     def _create(self, call, caller, project):
-        if str(call.headers.get('Content-Type') or '').startswith('application/octet-stream'):
-            raise _Reply(400, 'the fake does not speak the backup import')
+        # octet-stream (the backup import) never comes here: _serve hands it to backup_import
         if len(call.body) > CREATE_BODY_MAX:
             raise _Reply(400, 'http: request body too large')
         if call.body and not isinstance(call.json, dict):
             raise _Reply(400, 'invalid character in the JSON body')
         body = _body(call)
-        if self.clustered and (self.members.get(self.self_member) or {}).get('status') == 'Evacuated':
+        if self.clustered and (self.members.get(self.self_member) or {}).get('status') in MAINTENANCE:
             raise _Reply(403, 'Cluster member is evacuated')
         target = call.query.get('target') or ''
         if target and not self.clustered:
@@ -1654,7 +1707,7 @@ class IncusFake(StoreMixin, WsMixin):
             if member is None:
                 raise _Reply(500, 'No cluster member available')
             m = self.members.get(member) if self.clustered else None
-            if m is not None and m['status'] == 'Evacuated':
+            if m is not None and m['status'] in MAINTENANCE:
                 raise _Reply(403, 'Cluster member is evacuated')
             if m is not None and m['status'] == 'Offline':
                 raise _Reply(500, f'Failed to connect to cluster member "{member}"')
@@ -1727,9 +1780,9 @@ class IncusFake(StoreMixin, WsMixin):
                            context={'location': member, 'storage-pool': pool, 'type': itype}, location=member)
             if start:
                 with self.lock:
-                    conflict = self._nic_conflict(inst, self._expanded(inst)[1])
-                    if conflict:
-                        raise ValueError(f'Failed start validation for device "{conflict[0]}": {conflict[1]}')
+                    problem = self._start_problem(inst)
+                    if problem:
+                        raise ValueError(problem)
                     _set_status(inst, 'Running', self.now())
                 self.lifecycle('instance-started', url, project, inst['name'], caller_fp=call.fingerprint,
                                location=member)
@@ -1765,6 +1818,36 @@ class IncusFake(StoreMixin, WsMixin):
                 if other != k and (od.get('network') or od.get('parent')) == net_name:
                     return k, (f'Instance DNS name "{inst["name"].lower()}" conflict between "{k}" and "{other}" '
                                f'because both are connected to same network')
+        return None
+
+    def _dns_name_taken(self, inst, devices):
+        """(device, text) of a NIC on a managed network that a running instance of the same
+        name (any case, any project) on the same member is on too (checkAddressConflict, seen
+        on Incus 7.0.2: a stopped one, or one on another member, does not count)."""
+        for k, d in sorted(devices.items()):
+            net_name = d.get('network') or d.get('parent') if d.get('type') == 'nic' else None
+            net = self.networks.get(net_name) if net_name else None
+            if net is None or not net['managed'] or net['config'].get('dns.mode') == 'none':
+                continue
+            for other in self.instances.values():
+                if other is inst or other['location'] != inst['location'] or \
+                        other['status'] not in ('Running', 'Frozen') or other['name'].lower() != inst['name'].lower():
+                    continue
+                if any(od.get('type') == 'nic' and (od.get('network') or od.get('parent')) == net_name
+                       for od in self._expanded(other)[1].values()):
+                    return k, f'Instance DNS name "{inst["name"].lower()}" already used on network'
+        return None
+
+    def _start_problem(self, inst):
+        """The text the start of inst fails its validation with, None when it passes."""
+        devices = self._expanded(inst)[1]
+        conflict = self._nic_conflict(inst, devices) or self._dns_name_taken(inst, devices)
+        if conflict:
+            return f'Failed start validation for device "{conflict[0]}": {conflict[1]}'
+        stranded = self._stranded_disk(inst)
+        if stranded:
+            return (f'Failed start validation for device "{stranded}": Failed loading custom volume: Storage '
+                    f'volume not found')
         return None
 
     def _device_problem(self, inst, devices, phase, changed=None):
@@ -2002,7 +2085,7 @@ class IncusFake(StoreMixin, WsMixin):
         if rec >= 2:
             d['state'] = self._state(inst)
             d['snapshots'] = [self._snapshot_json(inst, sn) for sn in inst['_snapshots'].values()]
-            d['backups'] = []
+            d['backups'] = [self._backup_json(b) for b in inst['_backups'].values()]
         return d
 
     def _elapsed(self, inst):
@@ -2057,8 +2140,11 @@ class IncusFake(StoreMixin, WsMixin):
             if call.method != 'GET':
                 raise _Reply(405, 'method not allowed')
             project = self._project(call, caller)
+            # an operation without project (the member state) is in every project's list
+            bare = not caller['restricted'] or 'default' in caller['projects']
             with self.lock:
-                ops = [o for o in self.operations.values() if o.project in self._visible(caller, project)]
+                ops = [o for o in self.operations.values() if o.project in self._visible(caller, project)
+                       or (o.project == '' and bare)]
                 out = {}
                 for o in ops:
                     out.setdefault(o.status.lower(), []).append(
@@ -2068,7 +2154,7 @@ class IncusFake(StoreMixin, WsMixin):
             op = self.operations.get(rest[0])
         if op is None:
             raise _Reply(404, 'Operation not found')
-        self._check_project(op.project, caller)
+        self._check_project(op.project or 'default', caller)
         if len(rest) == 1:
             if call.method == 'GET':
                 return _sync(op.render())

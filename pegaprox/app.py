@@ -132,6 +132,10 @@ def create_app():
     # to the active (ha.FORWARD_MAX_BODY)
     from pegaprox.core.ha import FORWARD_MAX_BODY as _bundle_max
     _BUNDLE_PATHS = ('/api/timeline/evidence/verify',)
+    # MK Dec 2026 - the import of an Incus backup takes the tarball as the body itself
+    # (api/incus_backups_api.py, streamed to the member as it comes): that route, and no other,
+    # takes application/octet-stream and nothing else
+    _RAW_BODY_ENDPOINTS = frozenset(('incus_backups.import_backup',))
 
     # Request validation & rate limiting
     # LW: Mar 2026 - ACME HTTP-01 challenge route, must be unauthenticated (#96)
@@ -221,6 +225,10 @@ def create_app():
         if request.method in ['POST', 'PUT', 'PATCH'] and request.content_length:
             content_type = request.content_type or ''
             allowed_types = ['application/json', 'multipart/form-data', 'application/x-www-form-urlencoded']
+            # MK Dec 2026 - a raw-body route takes its octet-stream here as well; any other body is
+            # its own to refuse (415), once require_auth and the portal check have seen the caller
+            if request.endpoint in _RAW_BODY_ENDPOINTS:
+                allowed_types = allowed_types + ['application/octet-stream']
             if not any(t in content_type for t in allowed_types):
                 if request.content_length > 0:
                     return jsonify({'error': 'Invalid Content-Type'}), 415

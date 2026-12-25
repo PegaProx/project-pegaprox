@@ -12,7 +12,8 @@ one ('qemu' or 'lxc'); one that says another ('vm', nothing) is looked up by its
 
 A scheduled stop is the hard one, as XcpngManager.stop_vm is; shutdown asks the guest and
 waits, restart is a clean reboot. Snapshots and backups are not here: create_snapshot is the
-snapshots' (incus_snapshots), and an Incus cluster has no backup task.
+snapshots' (incus_snapshots), backup_vm the backups' (incus_backups), which the scheduler
+calls as Caller(ADMIN, 'scheduler', cid) with a three-day expiry (phase 3a).
 """
 
 
