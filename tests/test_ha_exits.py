@@ -384,6 +384,8 @@ EXITS = {
     # TCP probes of a node before the call, and the socket _ssh_exec connects with
     ('pegaprox/core/manager.py', 'PegaProxManager._get_node_ip_impl._quick_probe', 'socket'): (1, 'read'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_get_node_ip', 'socket'): (1, 'read'),
+    # the probe of a node's DNS answer that has a pinned host key (MK Dec 2026)
+    ('pegaprox/core/manager.py', 'PegaProxManager._ha_get_all_node_ips._answers', 'socket'): (1, 'read'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_ping_host', 'socket'): (1, 'read'),
     ('pegaprox/utils/ssh.py', '_ssh_exec._make_sock', 'socket'): (1, 'guard'),
     # and the one the keyboard-interactive Transport of _connect_ssh gets (MK Dec 2026)
@@ -577,13 +579,14 @@ def test_the_inventory_counts_what_the_report_says():
     # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
     # answer at all that Site Recovery asks before it calls a site away, and the Incus client's
     # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
-    # the catalogue of the image remotes, and (Incus phase 3a) the SSH login of a member with
-    # its three execs: 263 calls out of this
-    # process, 171 (function, kind) pairs in 156 functions; 46 of them guarded at the
+    # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
+    # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
+    # 2026): 264 calls out of this
+    # process, 172 (function, kind) pairs in 157 functions; 46 of them guarded at the
     # exit and 91 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 263 and len(EXITS) == 171
-    assert len({(f, q) for f, q, _k in EXITS}) == 156
+    assert sum(n for n, _v in EXITS.values()) == 264 and len(EXITS) == 172
+    assert len({(f, q) for f, q, _k in EXITS}) == 157
     assert by['guard'] == 46 and by['client'] == 91
 
 
