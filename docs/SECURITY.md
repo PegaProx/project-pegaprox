@@ -1133,7 +1133,9 @@ whole guest, its disks and its secrets, so it is an admin's only:
   the guest that was copied, and stopped (its uuid on Incus; `smbios1`, `vmgenid`, meta and its
   disks, or the config of a container, on Proxmox VE). The backups of an Incus source are read again
   right before it goes: one the move did not let go keeps it. A lost answer is read back from both
-  sides, never sent again.
+  sides, never sent again. Once the delete of the source may have gone out, nothing that is not
+  known (an answer lost, a read-back that broke) lets a move take the copy back: it stays, and the
+  move says the state of the source is not known.
 - **What a failed move takes back** is only what it made: on Proxmox VE a VM or a container whose
   description carries the mark of the move (the VM ID was free when the move began, nothing holds
   it during the copy, and a guest made meanwhile under it is left alone), on Incus the guest of the
@@ -1144,8 +1146,9 @@ whole guest, its disks and its secrets, so it is an admin's only:
   points into the guest's own root and is kept; a chain of links is resolved by the guest, in its own
   root, and nothing is written behind a link), a block device, a character device other than those
   a container is given anyway (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
-  `ptmx`, `tun`, `fuse`), more than 4,194,304 files and links (the hard link check keeps a hash of
-  each), a global pax header and a header record past 64 KiB are refused, in a vzdump read from a Proxmox VE node and in a backup read from Incus, before anything
+  `ptmx`, `tun`, `fuse`, and the whiteout `0:0` of an overlay), more than 4,194,304 files and links
+  by name (the hard link check keeps a hash of each; directories and a name that comes again count
+  toward the size cap of the move only, as every byte of the tar does), a global pax header and a header record past 64 KiB are refused, in a vzdump read from a Proxmox VE node and in a backup read from Incus, before anything
   of the guest is made. The `index.yaml` of an export is read up to 1 MiB (as Incus reads it), and
   only its top-level fields are parsed. What vzdump writes in front of the root (`pct.conf`,
   `pct.fw`) is never passed on as the guest's, and an entry before the root is refused. The index

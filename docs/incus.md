@@ -981,14 +981,17 @@ INCUS_MOVE_KEEPS_NO_COPY`).
   `drop_backups` (`409 INCUS_XHM_BACKUP`), and so does a running move of the guest to another
   cluster (`409 XHM_SOURCE_BUSY`). The other way round, a move of the guest to another cluster is
   refused while its disk moves (`409 INCUS_DISK_MOVING`), from the check of the Move Disk request
-  on, through the shutdown, until the move is sent.
+  on, through the shutdown and the move, until a guest shut down for it was started again.
 - **Refused as well:** a disk that is no root disk (`400 INCUS_NOT_ROOT_DISK`; a data volume and
   the CD-ROM have no Move Disk), the pool the disk is on already (`400 INCUS_SAME_POOL`), a pool the
   member does not have (`409 INCUS_POOL_NOT_ON_MEMBER`) or the cluster does not have (`404
   INCUS_NO_POOL`), a paused guest.
 - A lost answer is read back (where the disk is, the operation list), never sent again. A guest
-  shut down for the move that cannot be read then is read again for about two minutes and
-  started where it is.
+  that cannot be read then is read again for about two minutes (the move counts as under way
+  meanwhile), and one shut down for the move is started where it is.
+- PegaProx holds a Move Disk in memory: when PegaProx restarts while a guest is shut down for its
+  move, the move Incus took still ends, but nobody starts the guest again. Look at where its disk
+  is and start it.
 
 Rights: `vm.config` on the guest, `vm.stop` as well with `restart`, and not for a confined caller
 (the move stops and starts the guest and rewrites where its disk lives). The audit log has
@@ -1293,8 +1296,10 @@ bandwidth to both clusters set the pace, and a move of a large guest is a long t
   writes, reads and the sync of that file run beside the requests of PegaProx, not in their way.
 - **What a root file system may hold**, both ways: files, directories, links, fifos and of the
   character devices only those a container is given anyway (`null`, `zero`, `full`, `random`,
-  `urandom`, `tty`, `console`, `ptmx`, `tun`, `fuse`); a block device or another device node refuses
-  the move, as do more than 4,194,304 files and links (`INCUS_TARBALL_REFUSED`).
+  `urandom`, `tty`, `console`, `ptmx`, `tun`, `fuse`, and the whiteout `0:0` of an overlay); a block
+  device or another device node refuses the move, as do more than 4,194,304 files and links by name
+  (`INCUS_TARBALL_REFUSED`). Directories count toward the size cap below, as every byte of the tar
+  does.
 - `PEGAPROX_INCUS_XHM_MAX_GB` (100 by default, at most 2048) caps the disk of a VM and the tar of a
   container's root file system (`413 INCUS_IMPORT_TOO_LARGE`). A move sends no request body, so
   `PEGAPROX_INCUS_BACKUP_MAX_GB` and the body cap of the app do not apply to it.
