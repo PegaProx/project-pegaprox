@@ -11,6 +11,7 @@ On the lab fake with real 7.0.2 tarballs and the PVE stub of tests/_incus_fake_x
 MK Dec 2026
 """
 import hashlib
+import time
 import types
 
 import pytest
@@ -401,6 +402,66 @@ def test_a_create_that_still_holds_its_lock_at_the_deadline_is_left_and_named(in
     assert any(f'VM {vmid} and the volume {v}' in task.error for v in _volumes(pve)), (task.error, _volumes(pve))
     assert g['config'] == {'lock': 'create'} and not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
     assert ('default', 'vm1') in lab.instances
+
+
+def test_a_vm_of_another_at_that_id_that_names_the_volume_keeps_it(inc, lab, pve, monkeypatch):
+    """A VM made meanwhile under the free VM ID is left alone, and the volume of the move was freed
+    even when that VM had it (a rescan lists it as unused0, or someone attached it)."""
+    _stopped(lab, inc)
+    real = xvm._copy_to_pve
+
+    def copy_and_meanwhile(task, tgt, exp):
+        vol = real(task, tgt, exp)
+        pve.add_vm(task.target_vmid, node='pve3', name='theirs', disk=Block(MIB, seed=b'theirs'),
+                   extra={'unused0': vol})
+        return vol
+    monkeypatch.setattr(xvm, '_copy_to_pve', copy_and_meanwhile)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    (vmid, g), = _new(pve).items()
+    vol = g['config']['unused0']
+    assert task.status == 'failed' and f'the volume {vol}, which stays with VM {vmid}' in task.error, task.error
+    assert ('pve3', vol) in pve.volumes and g['config']['name'] == 'theirs'
+
+
+def test_the_volume_of_a_vm_of_the_move_that_stays_goes_when_its_config_does_not_name_it(inc, lab, pve,
+                                                                                        monkeypatch):
+    """Its delete failed before the disk was attached: the volume is no disk of it, it goes."""
+    _stopped(lab, inc)
+    pve.fail(r'/nodes/pve3/qemu/\d+$', status=500, message='VM is locked (backup)', method='DELETE')
+    pve.fail(r'/qemu/\d+/config$', status=500, message='unable to parse drive options', method='PUT')
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    (vmid, g), = _new(pve).items()
+    assert task.status == 'failed' and f'VM {vmid}' in task.error, task.error
+    assert 'which stays with VM' not in task.error and 'scsi0' not in g['config']
+    assert [v for v in _volumes(pve) if g['config'].get('efidisk0', '').startswith(v)] == _volumes(pve)
+
+
+def test_a_create_not_read_until_the_deadline_is_left_and_named(inc, lab, pve, monkeypatch):
+    """No answer, the config not read until OP_WAIT ended, then it held the lock of its create
+    and no mark: the take back went on and freed the volume."""
+    _stopped(lab, inc)
+    monkeypatch.setattr(xvm, 'OP_WAIT', 0.3)
+    real_post, real_raw, late = pve._api_post, xvm._pve_raw, []
+
+    def post(url, data=None, **kw):
+        r = real_post(url, data=data, **kw)
+        if url.endswith('/nodes/pve3/qemu'):
+            pve.guests[int(data['vmid'])]['config'] = {'lock': 'create'}
+            late.append(time.monotonic() + 0.3)
+            raise ConnectionError('the answer was lost')
+        return r
+    monkeypatch.setattr(pve, '_api_post', post)
+    monkeypatch.setattr(xvm, '_pve_raw', lambda mgr, node, vmid: (None, 'not read')
+                        if late and time.monotonic() < late[0] else real_raw(mgr, node, vmid))
+    monkeypatch.setattr(xvm, '_pve_exists', lambda mgr, node, vmid: None)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    (vmid, g), = _new(pve).items()
+    assert task.status == 'failed' and 'its config could not be read' in task.error, task.error
+    assert f'VM {vmid} and the volume' in task.error and g['config'] == {'lock': 'create'}
+    assert not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
 
 
 def test_only_an_active_bridge_of_the_node_takes_a_nic():

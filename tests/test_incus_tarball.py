@@ -629,6 +629,28 @@ def test_a_tree_read_as_a_stream_keeps_no_header_it_passed(monkeypatch):
     assert n == 3001 and len(opened[0].members) <= 1, len(opened[0].members)
 
 
+def test_the_symlink_check_of_a_deep_tree_is_linear_in_its_depth(monkeypatch):
+    """Each prefix of a name was joined and hashed again for every entry: a guest tree hundreds of
+    names deep with files at the bottom cost the square of its depth, read and written."""
+    hashed, real = [0], hash
+
+    def counted(v):
+        hashed[0] += len(v) if isinstance(v, str) else 1
+        return real(v)
+    monkeypatch.setattr(tb, 'hash', counted, raising=False)
+    depth, chars = 400, 0
+    members = [('./', 'dir', None)]
+    for i in range(1, depth + 1):
+        members.append(('./' + '/'.join(['d'] * i), 'dir', None))
+    bottom = '/'.join(['d'] * depth)
+    members += [(f'./{bottom}/f{i}', 'file', b'x') for i in range(50)] + [('./l', 'symlink', 'd')]
+    chars = sum(len(m[0]) for m in members)
+    n = sum(1 for _ in tb.tree(_tar(members)))
+    assert n == len(members)
+    # one pass over each name: a small factor of what the names hold, not their square
+    assert hashed[0] < 4 * chars, (hashed[0], chars)
+
+
 def test_the_upload_of_a_spool_reads_it_off_the_hub(tmp_path, monkeypatch):
     from pegaprox.core import incus_transfer as tr
     path = tmp_path / 'spool'

@@ -218,6 +218,34 @@ def test_a_restart_move_lost_while_the_guest_could_not_be_read_starts_it_once_it
     assert fake.instance('web1')['location'] == 'incus-1' and len(_moves_sent(fake)) == 1
 
 
+def test_the_recovery_of_a_move_settles_with_what_it_read(mgr, fake, monkeypatch):
+    """The job read the guest once and handed over; _mig_lost read it once more, and that read
+    failing gave a guest shut down for the move up for good."""
+    import sys
+    from pegaprox.core import incus_migrate as im
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.1, 0.1, 0.1, 0.1))
+    vmid = _vmid(mgr, 'web1')
+    fake.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    real, recovered = mgr._mig_where, []
+
+    def where(ref):
+        # once the move went out: _mig_lost reads nothing, the job reads on its second try
+        caller = sys._getframe(1).f_code.co_name
+        if _moves_sent(fake) and caller == '_mig_lost':
+            return None
+        if _moves_sent(fake) and caller == '_mig_recover':
+            recovered.append(1)
+            if len(recovered) < 2:
+                return None
+        return real(ref)
+    monkeypatch.setattr(mgr, '_mig_where', where)
+    got = mgr.migrate_vm_manual('incus-1', vmid, 'lxc', 'incus-3', online=False, options={'restart': True},
+                                caller=ADMIN)
+    assert got['code'] == 'INCUS_MOVE_UNKNOWN', got
+    assert wait_for(lambda: fake.instance('web1')['status'] == 'Running')
+    assert fake.instance('web1')['location'] == 'incus-1' and len(_moves_sent(fake)) == 1
+
+
 def test_a_lost_answer_takes_this_moves_operation_not_the_one_of_the_move_before(mgr, fake):
     """web1 went incus-1 to incus-2 through PegaProx, then on to incus-3 with its answer lost. Both
     operations ended and are listed, the one before first: the one PegaProx followed already is
