@@ -64,6 +64,7 @@ import re
 import threading
 import time
 import weakref
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -473,6 +474,15 @@ class IncusBackupsMixin:
         inst, _etag, ref, err = self._bk_guest(vmid, vm_type)
         if err is not None:
             return self._bk_failed(err)
+        # MK Dec 2026 - the check of a Move Disk below and the POST under the lock of the guest that the
+        # last read of that move takes too: a backup that passed the check just before the move was held
+        # went out after that read, and the move deleted it
+        guard = getattr(self, 'pool_guard', None)
+        with guard(ref['vmid']) if callable(guard) else nullcontext():
+            return self._bk_create(inst, ref, vmid, storage, name, expires_in, instance_only, optimized, compression)
+
+    def _bk_create(self, inst, ref, vmid, storage, name, expires_in, instance_only, optimized, compression):
+        """The rest of backup_vm, its arguments checked: under the guest's pool_guard."""
         # MK Dec 2026 - Incus deletes the backups of a guest with the move of its disk to another pool:
         # none is made through PegaProx while a Move Disk holds the guest (incus_migrate.pool_move_running)
         moving = getattr(self, 'pool_move_running', None)
