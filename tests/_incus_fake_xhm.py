@@ -510,6 +510,9 @@ class XhmMixin:
             else:
                 node.pop('storage.backups_volume', None)
         vol = self._node_config(member if self.clustered else None).get('storage.backups_volume') or ''
+        if vol and m is None and (free is not None or total is not None):
+            # MK Dec 2026 - the numbers went to the root file system, which is no spool then: refused
+            raise ValueError('the fake keeps the numbers of a pool per member, a standalone server has none (fake)')
         if vol and m is not None:
             pool = vol.split('/', 1)[0]
             used, tot = m['_pools'].get(pool, (0, 100 << 30))
@@ -638,7 +641,10 @@ class XhmMixin:
                 self.pool_moves.append({'project': inst['project'], 'name': inst['name'], 'from': old, 'to': pool,
                                         'member': inst['location'], 'backups_dropped': dropped,
                                         'uuid': inst['config'].get('volatile.uuid')})
-            op.metadata = dict(POOL_MOVE_DONE)
+            # by its effect: one that ends at once (no duration) runs this before _new_op returns
+            with self.lock:
+                mine = next(o for o in self.operations.values() if o.effect is moved)
+            mine.metadata = dict(POOL_MOVE_DONE)
 
         op = self._new_op(inst['project'], 'Migrating instance', {'instances': [_inst_url(inst)]},
                           inst['location'], moved)
@@ -1774,6 +1780,11 @@ class PveCluster:
             vol = self.alloc(node, mr.group(1), vmid, int(float(mr.group(2)) * (1 << 30)))
             cfg['rootfs'] = f'{vol},size={mr.group(2)}G'
             entries, outside = _read_template(real, unprivileged=cfg.get('unprivileged') in ('1', 1, True))
+            if cfg.get('ostype') != 'unmanaged' and not q.get('password'):
+                # PVE::LXC::Setup's post-create hook of a managed CT: no password given, root's is '*'
+                for e in entries:
+                    if e['name'] == 'etc/shadow':
+                        e['data'] = re.sub(rb'(?m)^root:[^:]*:', b'root:*:', e['data'])
             guest['rootfs'] = entries
             guest['ids_out_of_range'] = outside
             guest['template'] = tmpl

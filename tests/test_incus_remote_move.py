@@ -436,6 +436,73 @@ def test_a_cancel_takes_back_what_the_move_made(mgrs, two, when):
     assert all(s.op.status_code >= 200 for s in two.a.migrations)
 
 
+def test_a_backup_made_during_the_pull_keeps_the_source_it_would_go_with(mgrs, two, monkeypatch):
+    """The backups were read before the pull only: one a schedule made meanwhile went with the
+    source, which drop_backups had not let go."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    two.a.add_backup('web1', 'nightly')
+    real = a._rmt_landed
+
+    def landed_and_backed_up(*args):
+        got = real(*args)
+        two.a.add_backup('web1', 'scheduled')
+        return got
+    monkeypatch.setattr(a, '_rmt_landed', landed_and_backed_up)
+    out = _move(a, b, drop_backups=True)
+    assert out['success'] and not out['source_removed'], out
+    assert any('did not let go: scheduled' in w and 'stays stopped there' in w for w in out['warnings']), out
+    assert sorted(two.a.instance('web1')['_backups']) == ['nightly', 'scheduled']
+    assert two.b.instance('web1')['config']['volatile.uuid'] == out['uuid']
+
+
+def test_a_lost_answer_of_the_source_delete_is_read_back_and_not_sent_again(mgrs, two):
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    two.a.fail('/1.0/instances/web1', kind='lost', method='DELETE', exact=True)
+    out = _move(a, b)
+    assert out['success'] and out['source_removed'] and out['warnings'] == [], out
+    assert ('default', 'web1') not in two.a.instances
+    assert len([c for c in two.a.calls if (c.method, c.path) == ('DELETE', '/1.0/instances/web1')]) == 1
+
+
+def test_a_lease_gone_on_the_target_after_the_copy_landed_frees_the_name_and_starts_the_source(mgrs, two,
+                                                                                               monkeypatch):
+    """The start of the copy is refused at the exit, and so is the delete of the copy that
+    follows: the undo went on to the source and the claim of the name was let go."""
+    from pegaprox.core.federation import LeaseRefused
+    a, b = mgrs
+
+    def refused(*args, **kw):
+        raise LeaseRefused(CB, 'write')
+    monkeypatch.setattr(b._client, 'put', refused)
+    monkeypatch.setattr(b._client, 'delete', refused)
+    out = _move(a, b, restart=True, start=True)
+    assert not out['success'] and out['code'] == 'XHM_NO_LEASE', out
+    assert any('could not be deleted' in x and 'LeaseRefused' in x for x in out['left']), out
+    assert wait_for(lambda: two.a.instance('web1')['status'] == 'Running')
+    assert ('default', 'web1') not in b._lc_claims()
+
+
+def test_waits_of_the_pull_that_fail_count_in_a_row_only():
+    """Five failed waits spread over a long pull, each followed by a healthy one, are no lost
+    pull: WAIT_MISSES are waits that fail in a row."""
+    from pegaprox.core.incus_client import IncusError
+    a = types.SimpleNamespace(stop_event=types.SimpleNamespace(is_set=lambda: False, wait=lambda t=None: False))
+    script = [IncusError('connection reset', code='INCUS_UNREACHABLE'),
+              IncusError('still running', code='INCUS_OP_TIMEOUT')] * rm.WAIT_MISSES + [{'status_code': 200}]
+
+    class _Client:
+        def wait(self, upid, timeout, check):
+            x = script.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+    assert rm.IncusRemoteMixin._rmt_wait(a, _Client(), 'op1', None, lambda: None) == {'status_code': 200}
+    script[:] = [IncusError('connection reset', code='INCUS_UNREACHABLE')] * rm.WAIT_MISSES
+    assert rm.IncusRemoteMixin._rmt_wait(a, _Client(), 'op1', None, lambda: None) is None
+
+
 # -- the plan and the task -----------------------------------------------------------------
 
 def _task(a, name, **cfg):

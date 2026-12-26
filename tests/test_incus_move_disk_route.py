@@ -60,8 +60,10 @@ def test_the_root_disk_moves_with_what_the_caller_asked(env):
     assert r.get_json() == {'message': 'Moving', 'task': 'incus:op1'}
     (args, kw), = _moved(env)
     assert args == (105, 'qemu', 'fast')
+    busy = kw.pop('busy')
     assert kw == {'restart': True, 'drop_backups': True, 'disk': 'root',
                   'caller': Caller(ADMIN, 'root4d', INC, 'default', None)}
+    assert busy() is None
     (user, action, text, *_), = env.audit
     assert (user, action) == ('root4d', 'vm.disk_moved')
     assert text == 'QEMU 105 - disk root moved to fast (restart) (its backups dropped)'
@@ -135,6 +137,29 @@ def test_no_disk_move_while_the_guest_moves_to_another_cluster(env, monkeypatch)
     assert env.admin.post(_url(vmid=106), json={'storage': 'fast'}).status_code == 200
     t.set_phase('completed')
     assert env.admin.post(_url(), json={'storage': 'fast'}).status_code == 200
+
+
+def test_the_manager_asks_again_for_a_migration_that_started_after_the_route_checked(env, monkeypatch):
+    monkeypatch.setattr(xhm_core, 'log_audit', lambda *a, **k: None)
+
+    def move(vmid, vm_type, pool, *, busy, **kw):
+        # the migration registers between the check of the route and the hold of the manager
+        env.reg['a1b2c3d4'] = xhm_core.XHMigrationTask('a1b2c3d4', 'incus_to_pve', INC, 'incus-1', '105', PVE,
+                                                       'pve1', 'local')
+        mid = busy()
+        return {'success': False, 'http_status': 409, 'code': 'XHM_SOURCE_BUSY', 'migration_id': mid,
+                'error': f'moving to another cluster (migration {mid})'}
+    env.inc.move_root_pool.side_effect = move
+    r = env.admin.post(_url(), json={'storage': 'fast'})
+    assert r.status_code == 409 and r.get_json()['migration_id'] == 'a1b2c3d4', r.get_data(as_text=True)
+    assert env.audit == []
+
+
+def test_the_answer_after_a_slow_shutdown_names_the_task_of_the_shutdown(env):
+    env.inc.move_root_pool.return_value = {'success': True, 'message': 'shutting down', 'task': 'incus:op7',
+                                           'data': 'incus:op7', 'stop_task': 'incus:op7', 'warnings': []}
+    r = env.admin.post(_url(), json={'storage': 'fast', 'restart': True})
+    assert r.status_code == 200 and r.get_json()['stop_task'] == 'incus:op7', r.get_data(as_text=True)
 
 
 def test_a_manager_without_the_move_is_not_on_incus(env):

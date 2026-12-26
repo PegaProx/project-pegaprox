@@ -144,17 +144,73 @@ def test_no_caller_a_portal_or_a_confined_caller_moves_no_volume(m, lab, caller,
     assert writes(lab) == []
 
 
-def test_a_lost_answer_is_read_back_and_not_sent_again(m, lab):
+def test_a_volume_with_more_users_than_a_move_checks_is_refused_not_cut(m, lab, monkeypatch):
+    """The used_by list was cut at LIST_MAX_USERS: a profile past the cut met no check, and a
+    non-admin moved a volume that changes it."""
+    _set_status(lab.instance('web1'), 'Stopped', lab.now())
+    assert m.refresh_cache(force=True)
+    vol = next(v for k, v in lab.volumes.items() if k[0] == 'local' and k[2] == 'free1')
+    real = lab._volume_used_by
+    many = ['/1.0/instances/web1'] * 1000 + ['/1.0/profiles/shared']
+    monkeypatch.setattr(lab, '_volume_used_by', lambda v: many if v is vol else real(v))
+    lab.clear_calls()
+    for caller in (USER, ADMIN):
+        out = m.move_volume('local', 'free1', 'l0pool', caller=caller, may_touch=lambda *a: True)
+        assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_TOO_MANY_USERS', 409), out
+    assert writes(lab) == [] and _on(lab, 'local', 'free1')
+
+
+def test_a_non_admin_learns_no_name_of_a_running_guest_it_may_not_change(m, lab):
+    assert lab.instance('web1')['status'] == 'Running'
+    lab.clear_calls()
+    out = m.move_volume('local', 'v1', 'l0pool', caller=USER, may_touch=lambda *a: False)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_VOLUME_FOREIGN', 403), out
+    assert 'in_use' not in out and 'web1' not in out['error']
+    # one it may change is named as it runs
+    out = m.move_volume('local', 'v1', 'l0pool', caller=USER, may_touch=lambda *a: True)
+    assert (out['code'], out['in_use']) == ('INCUS_VOLUME_IN_USE', ['default/web1']), out
+    assert writes(lab) == []
+
+
+def test_a_lost_answer_while_the_move_runs_is_not_known_and_names_the_operation(m, lab):
+    """Incus names no volume in the operation of a move: the one that came up since may be the
+    move of another volume, so it is named, not taken as this move's task."""
     path = '/1.0/storage-pools/local/volumes/custom/free1'
+    lab.plan_operation(hold=True)
     lab.fail(path, kind='lost', method='POST', exact=True)
     out = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
-    assert len(_moves(lab, path)) == 1
-    assert out['success'] and 'not sent again' in out['message'], out
-    assert _ended(m, out['task']) and _on(lab, 'l0pool', 'free1')
-    lab.fail('/1.0/storage-pools/l0pool/volumes/custom/free1', kind='reset', method='POST', exact=True)
-    out = m.move_volume('l0pool', 'free1', 'local', caller=ADMIN)
     assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_MOVE_UNKNOWN', 504), out
-    assert len(_moves(lab, '/1.0/storage-pools/l0pool/volumes/custom/free1')) == 1
+    assert out['operation'] in lab.operations and out['operation'] not in m._ops
+    assert 'not on l0pool' in out['error'] and 'may be this one' in out['error']
+    assert len(_moves(lab, path)) == 1
+    lab.finish_operation(out['operation'])
+    assert _on(lab, 'l0pool', 'free1') and not _on(lab, 'local', 'free1')
+
+
+def test_a_lost_answer_of_a_move_that_ended_reads_it_on_the_target_pool_only(m, lab):
+    path = '/1.0/storage-pools/local/volumes/custom/free1'
+    lab.op_duration = 0.0
+    lab.fail(path, kind='lost', method='POST', exact=True)
+    out = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
+    assert out['success'] and out['task'] is None and 'it is on l0pool now' in out['message'], out
+    assert len(_moves(lab, path)) == 1 and _on(lab, 'l0pool', 'free1') and not _on(lab, 'local', 'free1')
+
+
+def test_a_volume_of_that_name_made_on_the_target_meanwhile_is_no_move(m, lab, monkeypatch):
+    """Nothing reached Incus, and someone made free1 on l0pool after the check: the source
+    still has it, so the move is not known, not done."""
+    path = '/1.0/storage-pools/local/volumes/custom/free1'
+    lab.fail(path, kind='reset', method='POST', exact=True)
+    real = m._st_op_ids
+
+    def made_meanwhile(client, project):
+        lab.add_volume('l0pool', 'free1', location='incus-1')
+        return real(client, project)
+    monkeypatch.setattr(m, '_st_op_ids', made_meanwhile)
+    out = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_MOVE_UNKNOWN', 504), out
+    assert 'not seen gone from local' in out['error'] and 'operation' not in out
+    assert _on(lab, 'local', 'free1') and len(_moves(lab, path)) == 1
 
 
 # -- the route -----------------------------------------------------------------------------

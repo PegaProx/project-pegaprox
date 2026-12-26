@@ -106,12 +106,19 @@ def _ws_get(fake, path):
                    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         got = b''
         while b'\r\n\r\n' not in got:
-            got += s.recv(4096)
+            got += _recv(s, len(got))
         head, _, body = got.partition(b'\r\n\r\n')
         m = re.search(rb'Content-Length: (\d+)', head)
         while m and len(body) < int(m.group(1)):
-            body += s.recv(4096)
+            body += _recv(s, len(body))
     return head.decode().split('\r\n')[0], body
+
+
+def _recv(s, had, most=1 << 20):
+    """A piece of what the fake sends: it closing early or sending past `most` fails the test."""
+    piece = s.recv(4096)
+    assert piece and had + len(piece) <= most, f'the fake closed after {had} bytes, or sent more than {most}'
+    return piece
 
 
 def _upload(c, blob, **headers):
@@ -644,6 +651,22 @@ def test_a_stopped_pool_move_drops_the_backups_and_keeps_the_rest(two):
     assert c.get(api_path('instances', 'web1', 'backups')) == []
     assert (inst['config']['volatile.uuid'], list(inst['_snapshots']), inst['status']) == (uid, ['snap0'], 'Stopped')
     assert a.pool_moves[-1]['backups_dropped'] == ['backup0']
+
+
+def test_a_pool_move_that_ends_at_once_ends_well(two):
+    """With no duration the operation ends inside the POST, before the fake held it as `op`."""
+    a, c = two.a, two.ca
+    _pool(a)
+    inst = _stop(a, 'web1')
+    a.op_duration = 0.0
+    op = _done(c, c.post(instance_path('web1'), {'pool': 'l0pool'}))
+    assert (op['status'], op['metadata']) == ('Success', POOL_MOVE_DONE), op
+    assert inst['devices']['root'] == {'path': '/', 'pool': 'l0pool', 'type': 'disk'}
+
+
+def test_a_standalone_spool_takes_no_pool_numbers_it_would_not_keep(two):
+    with pytest.raises(ValueError, match='per member'):
+        two.b.set_spool(two.b.self_member, free=1, backups_volume='local/backups')
 
 
 @pytest.mark.parametrize('pool, want', [('local', SAME_POOL), ('nope', "Can't find a storage pool 'nope' for the "

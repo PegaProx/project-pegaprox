@@ -597,6 +597,38 @@ def test_the_writes_and_the_sync_of_a_spool_never_run_on_the_hub(tmp_path, monke
     assert [s for s in seen if s[1]] == [], 'a spool wrote or synced on the calling thread'
 
 
+def test_a_ct_spool_of_many_small_entries_goes_to_the_threadpool_in_pieces(tmp_path, monkeypatch):
+    """Each header, pad and small file went to the threadpool alone: a round trip per 512 bytes."""
+    calls, real = [], tb._off_hub
+
+    def counted(fn, *args):
+        calls.append(getattr(fn, '__name__', ''))
+        return real(fn, *args)
+    monkeypatch.setattr(tb, '_off_hub', counted)
+    members = [('./', 'dir', None)] + [(f'./f{i}', 'file', b'x' * 100) for i in range(300)]
+    index = tb.index_for('ct2', 'lxc', 'local', _ct_spec(), 'x86_64')
+    tb.ct_spool(index, tb.tree(_tar(members)), str(tmp_path / 'ct.tar.gz'), 1 << 30)
+    assert calls.count('_put') <= 2 and calls.count('_seal') == 1, calls[:10]
+    with tarfile.open(str(tmp_path / 'ct.tar.gz')) as t:
+        got = {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile() and '/rootfs/' in m.name}
+    assert len(got) == 300 and set(got.values()) == {b'x' * 100}
+
+
+def test_a_tree_read_as_a_stream_keeps_no_header_it_passed(monkeypatch):
+    """TarFile keeps each header it read, of a stream too: a tree of millions of directories (none
+    of them counts for TREE_MAX) held them all in memory."""
+    opened, real = [], tb._open
+
+    def kept(stream):
+        tar = real(stream)
+        opened.append(tar)
+        return tar
+    monkeypatch.setattr(tb, '_open', kept)
+    members = [('./', 'dir', None)] + [(f'./d{i}', 'dir', None) for i in range(3000)]
+    n = sum(1 for _ in tb.tree(_tar(members)))
+    assert n == 3001 and len(opened[0].members) <= 1, len(opened[0].members)
+
+
 def test_the_upload_of_a_spool_reads_it_off_the_hub(tmp_path, monkeypatch):
     from pegaprox.core import incus_transfer as tr
     path = tmp_path / 'spool'

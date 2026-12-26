@@ -318,6 +318,26 @@ def test_a_cancel_once_the_guest_is_made_deletes_it_and_the_source_stays(inc, la
     assert ('default', 'vm100') not in lab.instances and 100 in pve.guests and task.target_vmid is None
 
 
+def test_a_disk_attached_to_the_source_during_the_copy_keeps_the_source(inc, lab, pve, tmp_path, roomy,
+                                                                          monkeypatch):
+    """Its identity keys stay as they were, and the destroy of the source took the disk the copy
+    does not have."""
+    pve.add_vm(100, disk=Block(2 * MIB, seed=b'a'))
+    extra = pve.alloc('pve2', 'local-lvm', 100, MIB)
+    real = inc.xhm_import
+
+    def imported_and_attached(*args, **kw):
+        got = real(*args, **kw)
+        pve.guests[100]['config']['scsi1'] = f'{extra},size=1M'
+        return got
+    monkeypatch.setattr(inc, 'xhm_import', imported_and_attached)
+    task = _task(pve, tmp_path, remove_source=True)
+    xvm.run_pve_to_incus(task)
+    assert task.status == 'completed', (task.error, task.log_lines)
+    assert 100 in pve.guests and ('pve2', extra) in pve.volumes
+    assert 'no longer the guest that was copied' in '\n'.join(task.log_lines)
+
+
 def test_a_member_left_open_is_the_one_with_the_most_room_on_the_pool(inc, lab, pve, tmp_path, roomy):
     lab.listen_as('incus-3')
     for name, free in (('incus-1', 2), ('incus-2', 5), ('incus-3', 9)):

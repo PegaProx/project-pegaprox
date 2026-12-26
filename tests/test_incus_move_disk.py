@@ -46,7 +46,12 @@ def _pool_posts(fake, name='web1'):
 
 
 def _ended(m, upid):
-    return wait_for(lambda: m._ops.get(upid, {}).get('status') not in (None, 'running'), timeout=15)
+    """The task ended and its done-hook ran (the status is set just before the hooks, as
+    test_incus_migrate.py waits for it)."""
+    def done():
+        ent = m._ops.get(upid, {})
+        return ent.get('status') not in (None, 'running') and 'ended_on' in (ent.get('_extra') or {})
+    return wait_for(done, timeout=15)
 
 
 def _root_pool(fake, name):
@@ -204,6 +209,77 @@ def test_an_answer_lost_on_its_way_is_said_and_the_guest_starts_again(m, lab):
     assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_MOVE_LOST', 504), out
     assert len(_pool_posts(lab)) == 1 and _root_pool(lab, 'web1') == 'local'
     assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+
+
+def test_a_disk_move_is_pending_for_a_migration_from_its_check_until_its_operation(m, lab, monkeypatch):
+    """The migration of the guest to another cluster asked for an operation of the move only:
+    while the guest shut down for it (up to 120 s) there was none, and both moves started."""
+    vmid = vmid_of(m, 'web1')
+    seen, real = [], m._mig_wait_stopped
+
+    def wait_stopped(client, ref, upid, deadline):
+        seen.append(m.pool_move_running(vmid))
+        return real(client, ref, upid, deadline)
+    monkeypatch.setattr(m, '_mig_wait_stopped', wait_stopped)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'] and seen == ['pending'], (out, seen)
+    assert m.pool_move_running(vmid) in (out['task'], None)
+    assert _ended(m, out['task']) and m.pool_move_running(vmid) is None
+
+
+def test_a_migration_that_started_after_the_route_checked_stops_the_disk_move(m, lab):
+    _stop(lab, 'web1')
+    vmid, seen = vmid_of(m, 'web1'), []
+
+    def busy():
+        seen.append(m.pool_move_running(vmid))
+        return 'a1b2c3d4'
+    lab.clear_calls()
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN, busy=busy)
+    assert not out['success'] and (out['code'], out['http_status']) == ('XHM_SOURCE_BUSY', 409), out
+    assert out['migration_id'] == 'a1b2c3d4' and seen == ['pending'] and writes(lab) == []
+    assert m.pool_move_running(vmid) is None
+
+
+def test_the_job_after_a_slow_shutdown_holds_the_move_pending_until_its_operation(m, lab, monkeypatch):
+    import flask
+    from pegaprox.core import incus_migrate as im
+    monkeypatch.setattr(im, 'REQUEST_STOP_WAIT', 0.3)
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation(hold=True)
+    with flask.Flask('t').test_request_context('/'):
+        out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'] and out['task'] == out['stop_task'], out
+    assert m.pool_move_running(vmid) == 'pending'
+    lab.finish_operation(out['stop_task'])
+    assert wait_for(lambda: _root_pool(lab, 'web1') == 'l0pool' and lab.instance('web1')['status'] == 'Running',
+                    timeout=15)
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
+
+
+def test_a_lost_answer_while_the_guest_cannot_be_read_starts_it_once_it_can_be(m, lab, monkeypatch):
+    """No answer to the move, and the read back fails too: unknown, not sent again. The guest
+    was shut down for it, so a job reads it again and starts it where it is."""
+    from pegaprox.core import incus_migrate as im
+    from pegaprox.core.incus_client import IncusError
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.1, 0.1, 0.1, 0.1))
+    vmid = vmid_of(m, 'web1')
+    lab.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    real_get, misses = m._client.get, []
+
+    def get(path, **kw):
+        if path == '/1.0/instances/web1' and _pool_posts(lab) and len(misses) < 2:
+            misses.append(path)
+            raise IncusError('database is locked', status=500)
+        return real_get(path, **kw)
+    monkeypatch.setattr(m._client, 'get', get)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert (out['http_status'], out['code']) == (504, 'INCUS_MOVE_UNKNOWN') and 'starts again' in out['error'], out
+    assert m.pool_move_running(vmid) == 'pending'
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    assert _root_pool(lab, 'web1') == 'local' and len(_pool_posts(lab)) == 1
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
 
 
 def test_a_move_with_restart_that_fails_starts_the_guest_again(m, lab):

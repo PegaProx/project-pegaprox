@@ -91,6 +91,24 @@ def test_remove_source_destroys_the_pve_ct_once_the_new_one_runs_and_keeps_the_m
     assert lab.instance('web9')['devices']['eth0']['hwaddr'] == MAC.lower()
 
 
+def test_a_lost_answer_of_the_source_destroy_is_read_back_and_not_sent_again(incus, lab, pve, quick, tmp_path,
+                                                                             monkeypatch):
+    import threading
+    _ct(pve)
+    real, sent = pve._api_delete, []
+
+    def delete(url, **kw):
+        # PVE took it and runs the destroy as a task, the answer never came
+        sent.append(url)
+        threading.Timer(0.3, lambda: real(url, **kw)).start()
+        raise ConnectionError('the answer was lost')
+    monkeypatch.setattr(pve, '_api_delete', delete)
+    t = run(_move(tmp_path, remove_source=True))
+    assert t.status == 'completed', (t.error, t.log_lines)
+    assert 'Source CT 200 destroyed on Proxmox VE' in '\n'.join(t.log_lines), t.log_lines
+    assert 200 not in pve.guests and len(sent) == 1
+
+
 def test_a_new_ct_that_does_not_start_keeps_the_source(incus, lab, pve, quick, tmp_path):
     _ct(pve)
     lab.fail('/1.0/instances/web9/state', method='PUT', status=500, message='Failed to start (fake)', times=None)

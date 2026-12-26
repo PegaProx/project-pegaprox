@@ -11,6 +11,7 @@ On the lab fake with real 7.0.2 tarballs and the PVE stub of tests/_incus_fake_x
 MK Dec 2026
 """
 import hashlib
+import types
 
 import pytest
 
@@ -18,6 +19,7 @@ import pegaprox.core.xhm as xhm
 from _incus_backup_env import _go_like_sockets, _nothing_held_after, manager  # noqa: F401
 from _incus_env import lab_fake
 from _incus_fake import _set_status
+from _incus_fake_tar import Block
 from _incus_fake_xhm import PveCluster, shell_problem
 from pegaprox.core import incus_backups
 from pegaprox.core import xhm_incus_vm as xvm
@@ -88,6 +90,7 @@ def _sha_of(pve, node, vol, size):
     with open(pve.volumes[(node, vol)]['file'], 'rb') as f:
         while left:
             piece = f.read(min(left, MIB))
+            assert piece, f'{vol} ends {left} bytes before {size}'
             h.update(piece)
             left -= len(piece)
     return h.hexdigest()
@@ -277,6 +280,78 @@ def test_a_lost_answer_of_the_create_is_read_back_and_never_sent_again(inc, lab,
     xvm.run_incus_to_pve(task)
     assert task.status == 'completed', task.log_lines
     assert len(sent) == 1 and len(_new(pve)) == 1
+
+
+def test_a_vm_made_with_the_free_vmid_during_the_copy_is_left_as_it_is(inc, lab, pve, monkeypatch):
+    """The VM ID was free when the move began and is held by nothing while the disk copies: a VM
+    made meanwhile took it, the create was refused, and the take back destroyed that VM."""
+    _stopped(lab, inc)
+    real, taken = xvm._copy_to_pve, []
+
+    def copy_and_meanwhile(task, tgt, exp):
+        vol = real(task, tgt, exp)
+        taken.append(task.target_vmid)
+        pve.add_vm(task.target_vmid, node='pve3', name='theirs', disk=Block(MIB, seed=b'theirs'))
+        return vol
+    monkeypatch.setattr(xvm, '_copy_to_pve', copy_and_meanwhile)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    assert task.status == 'failed' and 'already exists' in task.error, task.error
+    (vmid, g), = _new(pve).items()
+    assert vmid == taken[0] and g['config']['name'] == 'theirs' and g['status'] == 'stopped'
+    assert _volumes(pve) == [g['config']['scsi0'].split(',')[0]]
+    assert ('default', 'vm1') in lab.instances
+
+
+def test_a_lost_create_answer_waits_for_the_create_that_still_holds_its_lock(inc, lab, pve, monkeypatch):
+    import threading
+    _stopped(lab, inc)
+    real = pve._api_post
+
+    def post(url, data=None, **kw):
+        r = real(url, data=data, **kw)
+        if url.endswith('/nodes/pve3/qemu'):
+            # PVE writes the config under its create lock first, the name and the rest at the end
+            g = pve.guests[int(data['vmid'])]
+            whole, g['config'] = g['config'], {'lock': 'create'}
+            threading.Timer(0.3, lambda: g.update(config=whole)).start()
+            raise ConnectionError('the answer was lost')
+        return r
+    monkeypatch.setattr(pve, '_api_post', post)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    assert task.status == 'completed', (task.error, task.log_lines)
+    assert len(_new(pve)) == 1 and _new(pve)[task.target_vmid]['status'] == 'running'
+
+
+def test_a_volume_pvesm_cannot_look_up_is_said_to_stay(inc, lab, pve, monkeypatch):
+    _stopped(lab, inc)
+    pve.fail(r'/nodes/pve3/qemu$', status=500, message='unable to create VM - no such storage', method='POST')
+    real = xhm._pve_node_exec
+
+    def node_exec(mgr, node, cmd, **kw):
+        if cmd.startswith('pvesm path '):
+            return 2, '', "storage 'local-lvm' is not online\n"
+        return real(mgr, node, cmd, **kw)
+    monkeypatch.setattr(xhm, '_pve_node_exec', node_exec)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    assert task.status == 'failed' and 'no such storage' in task.error, task.error
+    [vol] = _volumes(pve)
+    assert f"the volume {vol} (pvesm path: storage 'local-lvm' is not online)" in task.error, task.error
+
+
+def test_only_an_active_bridge_of_the_node_takes_a_nic():
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {'data': [{'iface': 'vmbr0', 'type': 'bridge', 'active': 1},
+                             {'iface': 'vmbr9', 'type': 'bridge'}, {'type': 'OVSBridge', 'active': 1},
+                             {'iface': 'eno1', 'type': 'eth', 'active': 1}]}
+    mgr = types.SimpleNamespace(host='pve', api_port=8006, _api_get=lambda url, **kw: _Resp())
+    assert xvm._pve_bridges(mgr, 'pve3') == ['vmbr0']
 
 
 def test_the_mac_goes_along_only_when_the_source_is_removed(inc, lab, pve):

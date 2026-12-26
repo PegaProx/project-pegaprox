@@ -146,6 +146,30 @@ def test_the_export_reads_the_disk_of_a_temp_backup_and_deletes_it_at_the_end(mg
     assert incus_backups.exports_running() == 0
 
 
+def test_a_temp_backup_whose_create_was_not_known_goes_once_incus_made_it(mgr, lab, monkeypatch):
+    """Its answer lost and nothing seen: the move refuses, and the backup Incus makes all the same
+    stayed until it expired, where the next move of the guest met it."""
+    monkeypatch.setattr(tr, 'LATE_STEP', 0.05, raising=False)
+    lab.set_disk('vm1', size=MIB, seed=b'vm1')
+    _stopped(lab, mgr, 'vm1')
+    real, made = mgr.backup_vm, []
+
+    def unknown(*args, **kw):
+        made.append(real(*args, **kw)['task'])
+        return {'success': False, 'http_status': 504, 'code': 'INCUS_BACKUP_UNKNOWN',
+                'error': f'Incus did not answer the backup of VM 100 and no backup {MOVE} is seen'}
+    monkeypatch.setattr(mgr, 'backup_vm', unknown)
+    lab.plan_operation(hold=True)
+    r = mgr.xhm_export(_vmid(mgr, 'vm1'), 'qemu', caller=ADMIN, name=MOVE)
+    assert r['success'] is False and r['code'] == 'INCUS_BACKUP_UNKNOWN', r
+    # its create still runs: nothing races the write of its tarball
+    time.sleep(0.3)
+    assert lab.operations[made[0]].status_code < 200 and [c for c in lab.calls if c.method == 'DELETE'] == []
+    lab.finish_operation(made[0])
+    assert wait_for(lambda: lab.instance('vm1')['_backups'] == {}, timeout=15)
+    assert len([c for c in lab.calls if c.method == 'POST' and c.path == '/1.0/instances/vm1/backups']) == 1
+
+
 def _boom(exp):
     raise RuntimeError('the move broke')
 
@@ -245,23 +269,45 @@ def test_a_vm_disk_sent_raw_lands_on_the_member_asked_for_with_a_uuid_of_its_own
     assert not import_busy(CID) and mgr._bk_held() == {}
 
 
+def test_a_guest_made_anew_under_the_name_after_the_import_settled_is_no_success(mgr, lab, monkeypatch):
+    """The vmid of the settled import and the uuid read after it named two guests, and the
+    answer was a success."""
+    import uuid as _uuid
+    real = mgr._xfer_wait
+
+    def settled_then_replaced(upid, wait, **kw):
+        row = real(upid, wait, **kw)
+        if kw.get('settled'):
+            lab.instance('vm9')['config']['volatile.uuid'] = str(_uuid.uuid4())
+        return row
+    monkeypatch.setattr(mgr, '_xfer_wait', settled_then_replaced)
+    data = bytes(MIB)
+    r = _import(mgr, VmDisk(len(data), _Disk(data)))
+    assert r['success'] is False and r['code'] == 'INCUS_IMPORT_UNKNOWN', r
+    assert 'not the guest the import made' in r['error']
+
+
 def test_a_vm_disk_goes_gzip_through_a_spool_where_the_host_has_room_and_raw_where_not(mgr, lab, tmp_path, monkeypatch):
     data = bytes(3 * MIB) + b'\x01' * 4096
     scratch = tmp_path / 'scratch'
     monkeypatch.setattr(tb, 'free_bytes', lambda path: 64 << 30)
-    r = _import(mgr, VmDisk(len(data), _Disk(data), scratch=str(scratch)))
-    assert r['success'], r
-    [up] = _uploads(lab)
-    assert up.body[:2] == b'\x1f\x8b' and int(up.headers['Content-Length']) < len(data) // 10
-    assert lab.instance('vm9')['_content'].sha256() == hashlib.sha256(data).hexdigest()
-    # the spool is gone; the directory (and its mark) goes with the run of the move
-    assert [p.name for p in scratch.iterdir()] == [tb.SCRATCH_MARK]
-    monkeypatch.setattr(tb, 'free_bytes', lambda path: 1 << 20)
-    lab.clear_calls()
-    r = _import(mgr, VmDisk(len(data), _Disk(data), scratch=str(scratch)), name='vm8', xhm_id='0a1b2c3e')
-    assert r['success'], r
-    [up] = _uploads(lab)
-    assert up.body[257:262] == b'ustar' and int(up.headers['Content-Length']) > len(data)
+    try:
+        r = _import(mgr, VmDisk(len(data), _Disk(data), scratch=str(scratch)))
+        assert r['success'], r
+        [up] = _uploads(lab)
+        assert up.body[:2] == b'\x1f\x8b' and int(up.headers['Content-Length']) < len(data) // 10
+        assert lab.instance('vm9')['_content'].sha256() == hashlib.sha256(data).hexdigest()
+        # the spool is gone; the directory (and its mark) goes with the run of the move
+        assert [p.name for p in scratch.iterdir()] == [tb.SCRATCH_MARK]
+        monkeypatch.setattr(tb, 'free_bytes', lambda path: 1 << 20)
+        lab.clear_calls()
+        r = _import(mgr, VmDisk(len(data), _Disk(data), scratch=str(scratch)), name='vm8', xhm_id='0a1b2c3e')
+        assert r['success'], r
+        [up] = _uploads(lab)
+        assert up.body[257:262] == b'ustar' and int(up.headers['Content-Length']) > len(data)
+    finally:
+        # the run of the move drops it, and with it the mark and its locked descriptor
+        tb.drop_scratch(str(scratch))
 
 
 def _rootfs_tar():

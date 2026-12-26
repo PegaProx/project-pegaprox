@@ -1028,8 +1028,12 @@ AUTOMATIONS = {
     # starts it where it is (the move is never sent again)
     ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_lost'): (1, 'job'),
     # MK Dec 2026 - phase 4a (#542): Move Disk with restart whose shutdown outlasts the request,
-    # as _mig_restart: a job that waits for the stop, moves the disk and starts the guest
-    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._pool_restart'): (1, 'job'),
+    # as _mig_restart: a job that waits for the stop, moves the disk and starts the guest; and one
+    # whose answer was lost while the guest could not be read, as _mig_lost. Both start through
+    # _pool_job, which holds the move as pending for a migration until the job ended
+    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._pool_job'): (1, 'job'),
+    # the temporary backup of a move whose create got no answer: a job deletes it once Incus made it
+    ('pegaprox/core/incus_transfer.py', 'IncusTransferMixin.xhm_export'): (1, 'job'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),

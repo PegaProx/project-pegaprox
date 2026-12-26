@@ -117,6 +117,51 @@ def test_remove_source_deletes_the_incus_ct_once_the_pve_ct_runs_and_keeps_the_m
     assert _new(pve)[t.target_vmid]['config']['net0'] == 'name=eth0,bridge=vmbr0,type=veth,hwaddr=10:66:6A:AA:BB:CC'
 
 
+def test_the_ct_keeps_the_password_of_root_it_had_on_incus(incus, lab, pve, quick, tmp_path):
+    """A create with a managed OS type runs the setup of PVE in the guest, which sets root's
+    password to '*' when the create names none: the CT is made unmanaged, its OS type set after."""
+    vmid = stopped(lab, incus, 'web1')
+    shadow = b'root:$6$x5V0bTfq$W1hJ2sZKq9:20000:0:99999:7:::\n'
+    lab.set_rootfs('web1', [dict(e, data=shadow) if e['name'] == 'etc/shadow' else e
+                            for e in default_rootfs('web1')])
+    t = run(_move(tmp_path, vmid, remove_source=True))
+    assert t.status == 'completed', (t.error, t.log_lines)
+    g = _new(pve)[t.target_vmid]
+    assert owners(g['rootfs'])['etc/shadow'][4] == shadow
+    assert g['config']['ostype'] == 'debian' and ('default', 'web1') not in lab.instances
+
+
+def test_a_lost_answer_of_the_source_delete_is_read_back_and_not_sent_again(incus, lab, pve, quick, tmp_path):
+    vmid = stopped(lab, incus, 'web1')
+    lab.fail('/1.0/instances/web1', kind='lost', method='DELETE', exact=True)
+    t = run(_move(tmp_path, vmid, remove_source=True))
+    assert t.status == 'completed', (t.error, t.log_lines)
+    assert f'Source CT {vmid} deleted on Incus' in '\n'.join(t.log_lines), t.log_lines
+    assert ('default', 'web1') not in lab.instances
+    assert len([c for c in lab.calls if (c.method, c.path) == ('DELETE', '/1.0/instances/web1')]) == 1
+
+
+def test_a_ct_the_cancel_cannot_read_is_said_to_stay(incus, lab, pve, quick, tmp_path, monkeypatch):
+    """Its config not read is no CT that is gone: the cancel says it may stay."""
+    vmid = stopped(lab, incus, 'web1')
+    t = _move(tmp_path, vmid)
+    real_create, real_config = pve._create, ct._pve_ct_config
+    made = []
+
+    def create(node, kind, q):
+        out = real_create(node, kind, q)
+        made.append(int(q['vmid']))
+        t.cancel_event.set()
+        return out
+    monkeypatch.setattr(pve, '_create', create)
+    monkeypatch.setattr(ct, '_pve_ct_config', lambda mgr, node, v: None if made and t.cancel_event.is_set()
+                        and 'Created CT' in '\n'.join(t.log_lines) else real_config(mgr, node, v))
+    run(t)
+    assert t.status == 'failed' and t.error.startswith('Cancelled'), t.error
+    assert f'CT {made[0]} on pve3 could not be read: if this move made it, delete it there' in t.error, t.error
+    assert made[0] in pve.guests
+
+
 def test_a_ct_with_backups_is_not_moved_with_remove_source(incus, lab, pve, quick, tmp_path):
     vmid = stopped(lab, incus, 'web1')
     lab.add_backup('web1', 'nightly')
