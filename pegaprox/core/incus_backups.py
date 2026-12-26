@@ -13,7 +13,9 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
                    the caller names none, as Incus would, so a lost answer is read back by
                    its name and never sent again. It expires (BACKUP_EXPIRY, the scheduler
                    gives three days). The storage of a PVE backup means nothing here, and
-                   the answer says so, and that Incus moves a guest with a backup nowhere
+                   the answer says so, and that Incus moves a guest with a backup nowhere.
+                   compression: none or gzip as compression_algorithm, the cluster's
+                   own (backups.compression_algorithm, gzip unless set) when not given
   delete_backup    DELETE .../backups/<backup>
   export_backup    the tarball streamed to the page (GET .../backups/<backup>/export, which
                    Incus answers from the member of the guest): IncusClient.stream, never
@@ -27,7 +29,7 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
                    own address: Incus makes it on the member that gets the body and reads no
                    ?target. An admin's only, at most PEGAPROX_INCUS_BACKUP_MAX_GB (32), one
                    per cluster (incus_storage.claim for the upload, then until Incus unpacked
-                   it and its guest was checked), twice its size free on the pool, and
+                   it and its guest was checked), the room import_space reads, and
                    the page may go quiet for PAGE_IDLE at most. Once the operation
                    succeeded the guest is checked by the policy as a create of the caller
                    would be (volatile.* aside, which every backup carries) and for a uuid
@@ -36,6 +38,17 @@ MK Dec 2026 - Incus support, phase 3a (#542). Mixed into IncusManager:
                    deleted) the refresh gives it no vmid either (_bk_held, stored: a restart
                    and a manager in the place of this one hold it too, and check it once
                    Incus unpacked it), and its task says running
+  import_space     the room an import needs where Incus puts it. Incus writes the whole
+                   tarball to /var/lib/incus/backups on the member first (instances_post.go
+                   createFromBackup), then unpacks it onto the pool: the volume of
+                   storage.backups_volume when the member has one, else the member's own
+                   file system, read with df over SSH; a pool on that same file system
+                   needs both. Not read is no room (fail closed), but for a plan that asks
+                   (strict=False). MK Dec 2026 - phase 4a: 3a read twice the length on the
+                   pool, which passes a member whose root file system is full
+
+MK Dec 2026 - phase 4a: the moves across hypervisors (incus_transfer) import through the
+same steps (_bk_claimed), capped by PEGAPROX_INCUS_XHM_MAX_GB (xhm_max_bytes) instead.
 
 Every write is refused without a Caller (403, fail closed). A write whose answer got lost
 is read back (the backup by its name, the guest by its name, the operation list), never
@@ -70,8 +83,15 @@ EXPIRY_MIN = 3600
 EXPIRY_MAX = 366 * 86400
 IMPORT_MAX_DEFAULT_GB = 32
 IMPORT_MAX_CEILING_GB = 100             # what the app takes as a request body at all (app.py)
-IMPORT_SPACE_FACTOR = 2                 # Incus keeps the tarball on its disk while it unpacks it
+# MK Dec 2026 - phase 4a: a move sends no request body, the app's cap is not its own (D5)
+XHM_MAX_DEFAULT_GB = 100
+XHM_MAX_CEILING_GB = 2048
 IMPORT_CLAIM = 'backup-import'
+# where Incus writes an uploaded tarball before it reads it (internalUtil.VarPath("backups"))
+SPOOL_DIR = '/var/lib/incus/backups'
+SPOOL_DF = 'df -P -B1 /var/lib/incus/backups'
+SPOOL_DF_TIMEOUT = 15
+COMPRESSIONS = ('none', 'gzip')
 PAGE_IDLE = 60.0                        # the page sends nothing of an import body this long: cut
 EXPORTS_MAX_DEFAULT = 4
 EXPORT_SLOT_MAX_AGE = UPLOAD_TOTAL_MAX + 600
@@ -90,6 +110,7 @@ IMPORT_REFUSED = 'INCUS_IMPORT_REFUSED'
 MEMBER_EVACUATED = 'INCUS_MEMBER_EVACUATED'
 NAME_TAKEN = 'INCUS_NAME_TAKEN'
 NO_SPACE = 'INCUS_NO_SPACE'
+SPOOL_UNCHECKED = 'INCUS_SPOOL_UNCHECKED'
 UPLOAD_SHORT = 'INCUS_UPLOAD_SHORT'
 _BLOCKED = "doesn't allow for backup creation"
 _LOST_CODES = ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
@@ -101,6 +122,8 @@ _NEXT_RE = re.compile(r'^backup(\d{1,9})\Z')
 # deleted and exported: one rule for the list, the create, the delete and the export (api/vms.py)
 _BACKUP_NAME_RE = re.compile(r'^[A-Za-z0-9](?:[^\s$?&+"\'`*/%#\\\x00-\x1f\x7f]{0,62}[A-Za-z0-9])?\Z')
 _FILE_SAFE = re.compile(r'[^A-Za-z0-9_.-]')
+# df -P: Filesystem 1-blocks Used Available Capacity Mounted-on
+_DF_ROW = re.compile(r'(\d+)\s+(\d+)\s+(\d+)\s+\d+%\s+/\S*\s*\Z')
 _unpacking = {}                         # cluster id -> WeakMethod of the manager's _bk_unpacking
 # MK Dec 2026 - the import holds of each cluster as this process wrote and last read them (_bk_held):
 # per cluster, so a manager in the place of another one shares them
@@ -135,6 +158,29 @@ def import_max_bytes():
     if not gb > 0:
         gb = IMPORT_MAX_DEFAULT_GB
     return int(min(gb, IMPORT_MAX_CEILING_GB) * GIB)
+
+
+def xhm_max_bytes():
+    """The largest guest a move across hypervisors takes, its disk or the tar of its root file
+    system: PEGAPROX_INCUS_XHM_MAX_GB (100 GB by default, at most 2048). Read at each call."""
+    raw = os.environ.get('PEGAPROX_INCUS_XHM_MAX_GB', '').strip()
+    try:
+        gb = float(raw) if raw else XHM_MAX_DEFAULT_GB
+    except ValueError:
+        gb = XHM_MAX_DEFAULT_GB
+    if not gb > 0:
+        gb = XHM_MAX_DEFAULT_GB
+    return int(min(gb, XHM_MAX_CEILING_GB) * GIB)
+
+
+def df_row(text):
+    """(total, free) bytes of the last line of `df -P -B1`, None for anything else."""
+    lines = [ln for ln in str(text or '').splitlines() if ln.strip()]
+    m = _DF_ROW.search(lines[-1]) if len(lines) >= 2 else None
+    if not m:
+        return None
+    total, avail = int(m.group(1)), int(m.group(3))
+    return (total, avail) if total > 0 else None
 
 
 def exports_max():
@@ -402,15 +448,19 @@ class IncusBackupsMixin:
         return sorted(rows, key=lambda r: (r['ctime'], r['name']), reverse=True)
 
     def backup_vm(self, node, vmid, vm_type='qemu', *, storage=None, caller=None, name=None, expires_in=None,
-                  instance_only=False, optimized=False):
+                  instance_only=False, optimized=False, compression=None):
         """A backup of the guest, kept by Incus with it (module docstring). expires_in: seconds
-        from now, BACKUP_EXPIRY when not given. {'success': True, 'task', 'data', 'name',
-        'expires_at' (Unix seconds), 'message', 'warning', 'warnings'} or a failure."""
+        from now, BACKUP_EXPIRY when not given. compression: 'none' or 'gzip', the cluster's
+        setting when None. {'success': True, 'task', 'data', 'name', 'expires_at' (Unix
+        seconds), 'message', 'warning', 'warnings'} or a failure."""
         why = pol.caller_refusal(caller, self.id)
         if why:
             return why.result()
         if name not in (None, '') and not valid_backup_name(name):
             return dict(_failure(BACKUP_NAME_RULE, 400), code=pol.BAD_REQUEST, field='name')
+        if compression is not None and compression not in COMPRESSIONS:
+            return dict(_failure(f'compression is {" or ".join(COMPRESSIONS)}, or not given for the setting of the '
+                                 f'cluster', 400), code=pol.BAD_REQUEST, field='compression')
         expires_in = BACKUP_EXPIRY if expires_in is None else expires_in
         if isinstance(expires_in, bool) or not isinstance(expires_in, int) \
                 or not EXPIRY_MIN <= expires_in <= EXPIRY_MAX:
@@ -435,6 +485,8 @@ class IncusBackupsMixin:
         expires = int(self._wall()) + expires_in
         body = {'name': name, 'expires_at': rfc3339(expires), 'instance_only': instance_only,
                 'optimized_storage': optimized}
+        if compression is not None:
+            body['compression_algorithm'] = compression
         where = self.node_of(inst.get('location'))
         user, ip = _requester()
         warnings = self._bk_warnings(inst, vmid, storage, optimized)
@@ -666,22 +718,112 @@ class IncusBackupsMixin:
             return None, dict(_failure(f'Storage pool {pool} is not on {m["name"]}', 404), field='storage')
         return pool, None
 
-    def _bk_space(self, client, pool, m, length):
-        """None when the pool has room for the import on the member, else the failure."""
+    # -- the room of an import ---------------------------------------------------------------
+
+    def _bk_pool_room(self, client, pool, m):
+        """{'free', 'total'} of `pool` on member m, or {'failure'} when it was not read."""
         try:
             got = client.get(pool_path(pool, 'resources'), target=self._target(m['api']))
         except IncusError as e:
-            return failure_of(e, f'The free space of {pool} could not be read: ')
+            return {'failure': failure_of(e, f'The free space of {pool} could not be read: ')}
         space = got.get('space') if isinstance(got, dict) else None
         total, used = (space or {}).get('total'), (space or {}).get('used')
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (total, used)) or total <= 0:
-            return _failure(f'The free space of {pool} could not be read', 503)
-        free = max(0, total - used)
-        if free < IMPORT_SPACE_FACTOR * length:
-            return dict(_failure(f'{pool} on {m["name"]} has {free // MIB} MiB free, the import needs '
-                                 f'{IMPORT_SPACE_FACTOR * length // MIB} MiB (Incus keeps the tarball while it '
-                                 f'unpacks it)', 507), code=NO_SPACE)
-        return None
+            return {'failure': _failure(f'The free space of {pool} could not be read', 503)}
+        return {'free': max(0, total - used), 'total': total}
+
+    def _bk_spool_room(self, client, m):
+        """Where Incus writes an upload on member m and the room there: {'where', 'free',
+        'total', 'pool'} (pool: the one of storage.backups_volume, None for the member's own
+        file system), or {'where', 'why'} when it was not read."""
+        where = f'{SPOOL_DIR} on {m["name"]}'
+        if not self.restricted:
+            # a restricted certificate is shown no config: df tells it all the same
+            try:
+                info = client.server(target=self._target(m['api']))
+            except IncusError as e:
+                return {'where': where, 'why': f'the config of {m["name"]} could not be read ({e.message})'}
+            vol = (info.get('config') or {}).get('storage.backups_volume') if isinstance(info, dict) else None
+            if vol:
+                pool, _, name = str(vol).partition('/')
+                if not valid_name(pool) or not name:
+                    return {'where': where, 'why': f'storage.backups_volume of {m["name"]} names no volume'}
+                room = self._bk_pool_room(client, pool, m)
+                if 'failure' in room:
+                    return {'where': f'the volume {_text(vol, 130)} on {m["name"]}', 'why': room['failure']['error']}
+                return dict(room, where=f'the volume {_text(vol, 130)} on {m["name"]} (storage.backups_volume)',
+                            pool=pool)
+        failure = {}
+        rc, out, _err = self._ssh_exec(m['name'], SPOOL_DF, timeout=SPOOL_DF_TIMEOUT, failure=failure, quiet=True)
+        if rc == -1:
+            status, code, why = self._ssh_failed(failure, plain=True)
+            return {'where': where, 'why': why, 'ssh_code': code}
+        row = df_row(out) if rc == 0 else None
+        if row is None:
+            return {'where': where, 'why': f'df answered {"exit code " + str(rc) if rc else "something else"}'}
+        return {'where': where, 'free': row[1], 'total': row[0], 'pool': None}
+
+    def _bk_member_row(self, member):
+        if isinstance(member, dict):
+            return member
+        members = self._cache.get('members') or []
+        if not self._clustered():
+            return members[0] if members else None
+        return next((m for m in members if m['name'] == member), None)
+
+    def import_space(self, client, pool, member, length, *, disk=None, strict=True):
+        """The room for the import of a tarball of `length` bytes that unpacks to `disk` bytes
+        (length when not given) into `pool` on `member` (its row or name), at the place Incus
+        spools it and on the pool (module docstring). {'ok', 'checked', 'failure', 'text',
+        'spool', 'pool'}: ok False with the failure for too little room, and for a place
+        that could not be read unless strict=False (a plan shows it as not checked)."""
+        m = self._bk_member_row(member)
+        if m is None:
+            bad = dict(_failure(f'{_text(member, 64)} is no member of this cluster', 404), code='INCUS_NOT_A_MEMBER')
+            return {'ok': False, 'checked': False, 'failure': bad, 'text': bad['error'], 'spool': {}, 'pool': {}}
+        disk = length if disk is None else disk
+        room = self._bk_pool_room(client, pool, m)
+        if 'failure' in room:
+            return {'ok': False, 'checked': False, 'failure': room['failure'], 'text': room['failure']['error'],
+                    'spool': {}, 'pool': room}
+        spool = self._bk_spool_room(client, m)
+        out = {'ok': True, 'checked': 'why' not in spool, 'failure': None, 'spool': spool, 'pool': room}
+        if 'why' in spool:
+            text = (f'Incus writes the whole upload to {spool["where"]} before it unpacks it, and the room there could '
+                    f'not be read: {spool["why"]}. Store the SSH key of the cluster (Re-configure > SSH) or set '
+                    f'storage.backups_volume of the member')
+            if strict:
+                out.update(ok=False, failure=dict(_failure(text, 409), code=SPOOL_UNCHECKED))
+            out['text'] = text
+            if room['free'] < disk:
+                out.update(ok=False, failure=dict(_failure(
+                    f'{pool} on {m["name"]} has {room["free"] // MIB} MiB free, the import needs {disk // MIB} MiB',
+                    507), code=NO_SPACE))
+                out['text'] = out['failure']['error']
+            return out
+        driver = (self._st_pool(pool) or {}).get('driver')
+        same = spool['pool'] == pool or (spool['pool'] is None and driver == 'dir'
+                                         and abs(spool['total'] - room['total']) * 200 <= max(spool['total'],
+                                                                                                  room['total']))
+        if same:
+            need, free = length + disk, min(spool['free'], room['free'])
+            if free < need:
+                out.update(ok=False, failure=dict(_failure(
+                    f'{pool} on {m["name"]} has {free // MIB} MiB free, the import needs {need // MIB} MiB (Incus '
+                    f'keeps the tarball on that disk while it unpacks it)', 507), code=NO_SPACE))
+        elif spool['free'] < length:
+            out.update(ok=False, failure=dict(_failure(
+                f'{spool["where"]} has {spool["free"] // MIB} MiB free, the upload needs {length // MIB} MiB: Incus '
+                f'writes the whole tarball there before it unpacks it', 507), code=NO_SPACE))
+        elif room['free'] < disk:
+            out.update(ok=False, failure=dict(_failure(
+                f'{pool} on {m["name"]} has {room["free"] // MIB} MiB free, the import needs {disk // MIB} MiB',
+                507), code=NO_SPACE))
+        out['text'] = out['failure']['error'] if out['failure'] else (
+            f'{spool["where"]}: {spool["free"] // MIB} MiB free; {pool}: {room["free"] // MIB} MiB free; the import '
+            f'needs {length // MIB} MiB there' + (f' and {disk // MIB} MiB on the pool' if not same else
+                                                   f' and {disk // MIB} MiB more on that disk'))
+        return out
 
     def import_backup(self, stream, length, *, name, project='default', member=None, pool=None, caller=None):
         """A tarball of `length` bytes, read from `stream` as it is sent, as the new guest
@@ -720,6 +862,17 @@ class IncusBackupsMixin:
         held, busy = self._lc_claim(key)
         if busy:
             return busy
+        user, ip = _requester()
+        return self._bk_claimed(client, held, PageBody(stream, length), length, length, name, project, m, pool,
+                                caller, user, ip)
+
+    def _bk_claimed(self, client, held, body, length, disk, name, project, m, pool, caller, user, ip, more=None,
+                    total=None):
+        """With the name of the new guest claimed (held, _lc_claim): the import of the
+        cluster, then the upload of `body` (length bytes, `disk` on the pool). The import claim
+        goes once the upload is over, the name and the hold stay while Incus unpacks it.
+        MK Dec 2026 - phase 4a: import_backup and xhm_import (incus_transfer) both come here."""
+        key = (project, name)
         if not claim(self.id, IMPORT_CLAIM):
             self._lc_release(key, held)
             return dict(_failure('Another import runs on this cluster, try again when it is done', 409),
@@ -735,14 +888,15 @@ class IncusBackupsMixin:
             if unpacking:
                 return dict(_failure('Incus still unpacks the last import of this cluster, try again when it is '
                                      'done', 409), code=IMPORT_RUNNING, task=unpacking)
-            return self._bk_import(client, held, stream, length, name, project, m, pool, caller)
+            return self._bk_import(client, held, body, length, disk, name, project, m, pool, caller, user, ip,
+                                   more or {}, total)
         finally:
             release(self.id, IMPORT_CLAIM)
             if held.get('upid') is None:
                 self._lc_release(key, held)
                 self._bk_free(key)
 
-    def _bk_import(self, client, held, stream, length, name, project, m, pool, caller):
+    def _bk_import(self, client, held, body, length, disk, name, project, m, pool, caller, user, ip, more, total):
         try:
             client.get(instance_path(name), project=project)
             return dict(_failure(f'A guest named {name} is in project {project} already', 409), code=NAME_TAKEN,
@@ -753,16 +907,14 @@ class IncusBackupsMixin:
         pool, bad = self._bk_pool(client, pool, project, m)
         if bad:
             return bad
-        bad = self._bk_space(client, pool, m, length)
-        if bad:
-            return bad
+        space = self.import_space(client, pool, m, length, disk=disk)
+        if not space['ok']:
+            return space['failure']
         target, bad = self._bk_member_client(m)
         if bad:
             return bad
         node = self.node_of(m['api'])
-        user, ip = _requester()
-        body = PageBody(stream, length)
-        extra = {'caller': caller, 'pool': pool, 'length': length, 'settled': False}
+        extra = dict(more, caller=caller, pool=pool, length=length, settled=False)
         out = {'success': True, 'name': name, 'project': project, 'node': node, 'pool': pool,
                'warnings': ['The guest keeps what the backup holds: its uuid, its MAC addresses and its config. One '
                             'whose config the policy refuses, or whose uuid another guest has, is deleted once it is '
@@ -772,7 +924,7 @@ class IncusBackupsMixin:
         self._bk_hold((project, name), None, by_user=user, owner=True)
         try:
             resp = target.upload(api_path('instances'), body, length=length,
-                                 headers={'X-Incus-name': name, 'X-Incus-pool': pool}, project=project)
+                                 headers={'X-Incus-name': name, 'X-Incus-pool': pool}, project=project, total=total)
         except IncusError as e:
             return self._bk_import_failed(target, e, body, out, extra, user, ip, held)
         finally:

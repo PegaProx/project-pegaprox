@@ -6856,7 +6856,7 @@ def _manager_failed(result, **more):
 # the manager says the write adds. A method the manager does not have yet is NOT_ON_INCUS.
 
 def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=None, grow=None, hold=None,
-                 ok=None, held_while_running=False):
+                 ok=None, held_while_running=False, carry=()):
     """The response of the Incus arm of a write route.
 
     method, args, kw: the manager method and what it is called with, caller= on top
@@ -6866,7 +6866,9 @@ def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=Non
            themselves; hold: the quota hold as tenant_quota_gate takes it
     ok:    result -> body on success; {'message', 'task'} by default
     held_while_running: the quota hold of a new guest, which has no vmid yet, lasts as long
-           as its task runs and then until the guest is counted (_incus_new_guest_alive)"""
+           as its task runs and then until the guest is counted (_incus_new_guest_alive)
+    carry: keys of a refusal that its answer carries as well (the backups a pool move
+           would delete)"""
     try:
         call = incus_method(manager, method)
         adds = grow
@@ -6893,7 +6895,8 @@ def _incus_write(cluster_id, manager, user, method, args, *, what, audit, kw=Non
         logging.error(f"[INCUS] {what} on {_sl(cluster_id)} failed: {scrub(f'{type(e).__name__}: {e}')[:300]}")
         return jsonify({'error': f'The {what} failed, see the server log'}), 500
     if not isinstance(result, dict) or not result.get('success'):
-        return incus_failed(result)
+        return incus_failed(result, **({k: result[k] for k in carry if k in result}
+                                        if isinstance(result, dict) else {}))
     usr = getattr(request, 'session', {}).get('user', 'system')
     action, text = audit(result) if callable(audit) else audit
     log_audit(usr, action, text, cluster=manager.config.name)
@@ -9317,9 +9320,11 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 
     manager = cluster_managers[cluster_id]
     data = request.json or {}
+    if is_incus(manager):
+        return _incus_move_disk(cluster_id, manager, vmid, vm_type, disk_id, data)
     target_storage = data.get('storage')
     delete_original = data.get('delete', True)
-    
+
     if not target_storage:
         return jsonify({'error': 'Target storage required'}), 400
 
@@ -9356,6 +9361,66 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
         return jsonify({'message': result['message'], 'task': result.get('task')})
     else:
         return _manager_failed(result)
+
+
+# MK Dec 2026 - Incus support, phase 4a (#542). Move Disk of an Incus guest moves its root
+# disk to another pool, cold (core/incus_migrate.move_root_pool): a running guest only with
+# restart (stopped, moved, started). Incus keeps no copy, and the move deletes the guest's
+# backups, so a guest with backups moves only once the caller said drop_backups (the dialog
+# names them). A custom volume moves on its own (the volume move of the storage view).
+def _incus_move_disk(cluster_id, manager, vmid, vm_type, disk_id, data):
+    """POST .../disks/<disk>/move of an Incus guest, after vm.config on it."""
+    from pegaprox.core.incus_client import valid_name
+    from pegaprox.core.incus_policy import valid_device_name
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Expected an object'}), 400
+    pool = data.get('storage')
+    if not pool:
+        return jsonify({'error': 'Target storage required'}), 400
+    if not valid_name(pool):
+        return jsonify({'error': 'storage is the name of the pool the disk moves to', 'code': 'INVALID_FIELD',
+                        'field': 'storage'}), 400
+    if not valid_device_name(disk_id):
+        return jsonify({'error': 'The disk is the name of a disk device of the guest'}), 400
+    restart, drop = data.get('restart', False), data.get('drop_backups', False)
+    if not isinstance(restart, bool) or not isinstance(drop, bool):
+        return jsonify({'error': 'restart and drop_backups are true or false'}), 400
+    if data.get('delete', True) is not True:
+        return jsonify({'error': 'An Incus pool move keeps no copy of the disk: delete is always on',
+                        'code': 'INCUS_MOVE_KEEPS_NO_COPY'}), 400
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    # the move stops and starts the guest and rewrites where its disk lives: not a confined caller's
+    refused = require_unconfined(cluster_id, user)
+    if refused:
+        return refused
+    if restart and not user_can_access_vm(user, cluster_id, vmid, 'vm.stop', vm_type):
+        return jsonify({'error': 'Permission denied: vm.stop (a move with restart shuts the guest down)'}), 403
+    if drop:
+        # the move deletes them: the gate of the backup delete (delete_vm_backup) goes first
+        denied = _role_or_grant(user, cluster_id, vmid, 'backup.delete', 'vm.backup', vm_type)
+        if denied:
+            return denied
+        if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
+            return jsonify({'error': 'Permission denied: vm.backup (drop_backups deletes the backups of the '
+                                     'guest)'}), 403
+    from pegaprox.api.xhm import xhm_source_busy, XHM_SOURCE_BUSY
+    busy = xhm_source_busy(cluster_id, vmid)
+    if busy:
+        # its temporary backup would go with the move
+        return jsonify({'error': f'Guest {vmid} is moving to another cluster (migration {busy}): move its '
+                                 'disk once that has ended', 'code': XHM_SOURCE_BUSY, 'migration_id': busy}), 409
+
+    def ok(result):
+        body = {'message': result.get('message') or f'Disk move of {vm_type} {vmid} started',
+                'task': result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)}
+        body.update({k: result[k] for k in ('warnings', 'backups_dropped') if k in result})
+        return body
+    how = (' (restart)' if restart else '') + (' (its backups dropped)' if drop else '')
+    return _incus_write(cluster_id, manager, user, 'move_root_pool', (vmid, vm_type, pool),
+                        kw={'restart': restart, 'drop_backups': drop, 'disk': disk_id},
+                        what=f'disk move of {vm_type} {vmid}', carry=('backups',),
+                        audit=('vm.disk_moved', f"{vm_type.upper()} {vmid} - disk {disk_id} moved to {pool}{how}"),
+                        ok=ok)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/qemu/<int:vmid>/cdrom', methods=['PUT'])
@@ -15764,14 +15829,19 @@ def _incus_cross_refusal(source_id, target_id):
     """400 NOT_ON_INCUS when either cluster of a cross-cluster move is an Incus one, None
     otherwise. MK Dec 2026 (#542) - these routes are no /api/clusters/<id> routes, so the gate
     of core/incus_routes.py never saw them, and they would send a Proxmox VE remote migration
-    to or from an Incus cluster. A move between clusters is not in this release. Asked after
-    the access checks, so a caller learns nothing of a cluster out of their reach."""
+    to or from an Incus cluster. Since phase 4a an Incus guest moves to another cluster with
+    Hypervisor Migration (api/xhm.py), and the answer says so. Asked after the access checks,
+    so a caller learns nothing of a cluster out of their reach."""
     from pegaprox.core.incus_routes import NOT_ON_INCUS
     for cid in (source_id, target_id):
         if is_incus(cluster_managers.get(cid)):
-            return jsonify(dict(NOT_ON_INCUS, error='A guest of an Incus cluster does not move to another '
-                                                    'cluster in this release')), 400
+            return jsonify(dict(NOT_ON_INCUS, error=INCUS_CROSS_CLUSTER_TEXT)), 400
     return None
+
+
+# MK Dec 2026 - phase 4a (#542); federation_relay says the same for a move between sites
+INCUS_CROSS_CLUSTER_TEXT = ('A guest moves to or from an Incus cluster with Hypervisor Migration (an '
+                            'admin\'s, cold), not with the migration between clusters')
 
 
 @bp.route('/api/cross-cluster-migrate/preflight', methods=['POST'])

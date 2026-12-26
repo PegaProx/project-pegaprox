@@ -1090,10 +1090,13 @@ def _sse_may_see_object_frame(username, update_type, data, effective_role=None):
     try:
         if update_type.startswith('xhm_'):
             from pegaprox.globals import _xhm_migrations
-            from pegaprox.api.xhm import _may_migrate_source
+            from pegaprox.api.xhm import _may_migrate_source, incus_task
             t = _xhm_migrations.get(data.get('id'))
             vmid, cid = getattr(t, 'source_vmid', None), getattr(t, 'source_cluster', None)
             if t is None or not vmid or not cid:
+                return False
+            # MK Dec 2026 - a move with an Incus side is an admin's, as its record (api/xhm.py)
+            if incus_task(t):
                 return False
             # the same gate as the list route, ESXi sources included (#1039)
             return _may_migrate_source(user, cid, vmid)

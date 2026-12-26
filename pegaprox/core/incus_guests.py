@@ -35,6 +35,8 @@ run its power tasks and refuses them on Incus until they are wired (phase 2).
 """
 
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 
 from pegaprox.core.incus_client import (
@@ -868,12 +870,29 @@ def _power_refusal(action, vm_type, vmid, status):
     return f'{kind} {vmid} is {_text(status, 32).lower() or "in an unknown state"} right now'
 
 
+# MK Dec 2026 - phase 4a (#542): the job of a move across hypervisors writes outside a request, for
+# the user who started it (api/xhm.py runs its leg in acting_for)
+_acting = threading.local()
+
+
+@contextmanager
+def acting_for(user, ip):
+    """Calls in this thread outside a request name `user` and `ip` as _requester does."""
+    old = getattr(_acting, 'who', None)
+    _acting.who = ((user if isinstance(user, str) and user else None), (ip if isinstance(ip, str) and ip else None))
+    try:
+        yield
+    finally:
+        _acting.who = old
+
+
 def _requester():
-    """(PegaProx user, address) of the request a call came with, (None, None) outside of one."""
+    """(PegaProx user, address) of the request a call came with, or of the job acting_for
+    names; (None, None) outside of both."""
     try:
         from flask import has_request_context, request
         if not has_request_context():
-            return None, None
+            return getattr(_acting, 'who', None) or (None, None)
         from pegaprox.utils.audit import get_client_ip
         user = (getattr(request, 'session', None) or {}).get('user')
         return (user if isinstance(user, str) else None), get_client_ip()

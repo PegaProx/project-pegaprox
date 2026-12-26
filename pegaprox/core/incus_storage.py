@@ -29,6 +29,14 @@ MK Dec 2026 - Incus support, phase 2 (#542). Mixed into IncusManager:
                      of its loop file), then the finalize; the pending rows are taken back
                      when one of them or the finalize fails. Never a path: a dir pool goes
                      where Incus puts it, a disk is picked from the member's list
+  move_volume        MK Dec 2026 - phase 4a: a custom volume to another pool, POST
+                     /1.0/storage-pools/<p>/volumes/custom/<v>[?target=] {name, pool}, the
+                     operation the task. Refused while a running guest uses it (409
+                     INCUS_VOLUME_IN_USE: the cache says so first, and Incus answers it with
+                     HTTP 500 "Volume is still in use by running instances", lab 7.0.2); a
+                     stopped guest that has it gets its device pointed at the new pool by
+                     Incus. A non-admin needs may_touch(vmid, type) for every guest that uses
+                     it and moves none a profile uses (the profile changes for all its guests)
 
 A volume id (volid) is '<pool>/<name>' for a custom volume of the default project, with
 '@<project>' for another project, and '<pool>/<type>/<name>[@<project>]' for the volume of
@@ -47,7 +55,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core.incus_client import (
-    LIST_CAP, VOLUME_TYPES, IncusError, IncusNameError, IncusResponse, api_path, pool_path, valid_name, volume_path,
+    LIST_CAP, VOLUME_TYPES, IncusError, IncusNameError, IncusResponse, api_path, pool_path, valid_name,
+    valid_operation_id, valid_project, volume_path,
 )
 from pegaprox.core.incus_guests import _epoch, _failure, _requester, _text, parse_bytes
 
@@ -71,6 +80,12 @@ MAX_DISKS = 256
 CONFINED = 'INCUS_CONFINED'
 RESTRICTED = 'INCUS_RESTRICTED'
 _CONTENT_HELD = ('images', 'rootdir', 'iso')
+# MK Dec 2026 - phase 4a: the volume move. Incus refuses the volume of a running guest with
+# HTTP 500 and this text (storagePoolVolumePost, lab 7.0.2), never with a 409
+MOVE_IN_USE = 'Volume is still in use by running instances'
+MOVE_DESCRIPTION = 'Moving storage volume'
+_MOVE_UP = ('Running', 'Ready', 'Frozen', 'Stopping', 'Starting', 'Freezing', 'Thawed')
+LIST_MAX_USERS = 1000           # the used_by of one volume looked at
 _STEP_WORDS = {'members': 'the members', 'storage': 'the storage pools and networks'}
 
 
@@ -621,6 +636,175 @@ class IncusStorageMixin:
             return failure_of(e, f'Deleting {storage}/{name} failed: ')
         self.logger.info(f'Storage volume {storage}/{name} ({project}) deleted')
         return {'success': True, 'message': f'Deleted {volid}'}
+
+    # -- the move of a custom volume to another pool --------------------------------------
+
+    def move_volume(self, pool, name, target_pool, *, project='default', caller=None, node=None, may_touch=None):
+        """Move the custom volume `name` of `pool` to `target_pool` (module docstring), on the
+        member `node` for a pool of its own per member. may_touch(vmid, vm_type) says whether
+        the caller may change a guest that uses it (asked for a non-admin, who moves no
+        volume without it). {'success': True, 'task', 'message', 'users'} or a failure dict;
+        one in use carries in_use, the guests that run with it."""
+        why = infra_refusal(self, caller, restricted_too=False)
+        if why:
+            return why.result()
+        project = project or 'default'
+        if not (valid_name(pool) and valid_name(name) and valid_name(target_pool)) or not valid_project(project):
+            return dict(_failure('Invalid pool, volume or project name', 400), code=pol.BAD_REQUEST)
+        if pool == target_pool:
+            return dict(_failure(f'{name} is on {pool} already', 400), code='INCUS_SAME_POOL', field='target_pool')
+        from pegaprox.core.manager import UnreadDict
+        bad = self._st_unread(UnreadDict, 'members', 'storage')
+        if bad is not None:
+            # not read is no "nobody uses it"
+            return dict(_failure(f'The volume move was not checked: {bad.text}', 503), code='INCUS_UNREAD')
+        if self.restricted and project not in (self._cache.get('projects') or ()):
+            return dict(_failure(f'Storage volume {pool}/{name} not found', 404), code='INCUS_NO_VOLUME')
+        src, dst = self._st_pool(pool), self._st_pool(target_pool)
+        if src is None:
+            return dict(_failure(f'Storage pool {pool} not found', 404), code='INCUS_NO_POOL')
+        if dst is None or dst.get('status') != 'Created':
+            return dict(_failure(f'Storage pool {target_pool} not found', 404), code='INCUS_NO_POOL',
+                        field='target_pool')
+        client = self._client
+        if client is None or not self.is_connected:
+            return _failure('The Incus cluster is not connected', 503)
+        try:
+            vol, target, bad = self._st_locate(client, src, name, project, node)
+            if bad:
+                return bad
+            if vol is None:
+                return dict(_failure(f'Storage volume {pool}/{name} not found', 404), code='INCUS_NO_VOLUME')
+            where = vol.get('location') or ''
+            if self._clustered() and not self._st_remote(dst) and dst.get('locations') and where \
+                    and where not in dst['locations']:
+                return dict(_failure(f'Storage pool {target_pool} is not on {self.node_of(where)}, where {name} is',
+                                     409), code='INCUS_POOL_NOT_ON_MEMBER', field='target_pool')
+            try:
+                client.get(volume_path(target_pool, 'custom', name), project=project, target=target)
+            except IncusError as e:
+                if e.status != 404:
+                    raise
+            else:
+                return dict(_failure(f'A volume {name} is on {target_pool} already', 409), code='INCUS_VOLUME_EXISTS')
+        except IncusNameError:
+            return dict(_failure('Invalid pool, volume or project name', 400), code=pol.BAD_REQUEST)
+        except IncusError as e:
+            return failure_of(e, f'The move of {pool}/{name} was not checked: ')
+        users, refused = self._st_users(vol, caller, may_touch)
+        if refused:
+            return refused
+        user, ip = _requester()
+        body = {'name': name, 'pool': target_pool}
+        node_name = self.node_of(where) if where else (None if self._clustered() else self.standalone_name())
+        # what is listed before it goes out is no operation of this move (_st_move_lost)
+        before = self._st_op_ids(client, project)
+        try:
+            resp = client.post(volume_path(pool, 'custom', name), body, project=project, target=target)
+        except IncusError as e:
+            if _lost(e):
+                return self._st_move_lost(client, pool, name, target_pool, project, target, users, before,
+                                          node_name, user, ip)
+            if MOVE_IN_USE in (e.message or ''):
+                # 500 from Incus: a guest started meanwhile
+                return dict(_failure(f'{pool}/{name} is in use by a running guest: stop it before the volume moves',
+                                     409), code='INCUS_VOLUME_IN_USE', in_use=True)
+            return failure_of(e, f'Moving {pool}/{name} to {target_pool} failed: ')
+        task = self._track_new_op(resp, 'move_volume', project, name, None, node_name, user, ip) \
+            if resp.kind == 'async' else None
+        self.logger.info(f'Storage volume {pool}/{name} ({project}) moves to {target_pool} -> operation '
+                         f'{task or "done"}')
+        return {'success': True, 'task': task, 'users': users,
+                'message': f'Moving {pool}/{name} to {target_pool}' if task else f'Moved {pool}/{name} to {target_pool}'}
+
+    def _st_users(self, vol, caller, may_touch):
+        """(users, None) of a volume that may move for the caller: the guests that use it as
+        ['<project>/<name>'], or (None, refusal) when one of them runs (Incus moves the volume
+        of no running guest), a profile uses it and the caller is no admin, or a guest that
+        uses it is not the caller's to change."""
+        used = [u for u in (vol.get('used_by') or []) if isinstance(u, str)][:LIST_MAX_USERS]
+        by_key, _by_uuid = self._st_guests()
+        guests, running, other = [], [], []
+        for url in used:
+            hit = instance_of(url)
+            if hit is None:
+                other.append(url)
+                continue
+            g = by_key.get(hit)
+            guests.append((hit, g))
+            if g is not None and g.status in _MOVE_UP:
+                running.append(f'{hit[0]}/{hit[1]}')
+        if running:
+            return None, dict(_failure(f'{vol.get("name")} is in use by a running guest ({", ".join(running[:5])}'
+                                       f'{" and more" if len(running) > 5 else ""}): stop it before the volume moves',
+                                       409), code='INCUS_VOLUME_IN_USE', in_use=running)
+        if not caller.is_admin:
+            if other:
+                return None, pol.Refusal(f'{vol.get("name")} is used by a profile (or another object): moving it '
+                                         f'changes that profile for every guest of it, which needs an admin',
+                                         pol.ADMIN_ONLY).result()
+            for (project, gname), g in guests:
+                vm_type = 'qemu' if g is not None and g.itype == 'virtual-machine' else 'lxc'
+                if g is None or not callable(may_touch) or not may_touch(g.vmid, vm_type):
+                    # MK Dec 2026 - a guest the caller may not see is named no more than that
+                    return None, pol.Refusal(f'{vol.get("name")} is used by a guest you may not change: its device '
+                                             f'would point at the new pool', 'INCUS_VOLUME_FOREIGN').result()
+        return [f'{p}/{n}' for (p, n), _g in guests], None
+
+    def _st_op_ids(self, client, project):
+        """The ids of the operations Incus lists in the project now, None when not read."""
+        try:
+            groups = client.get(api_path('operations'), project=project, recursion=1)
+        except IncusError:
+            return None
+        if not isinstance(groups, dict):
+            return None
+        return {op['id'] for ops in groups.values() if isinstance(ops, list)
+                for op in ops if isinstance(op, dict) and isinstance(op.get('id'), str)}
+
+    def _st_move_op(self, client, project, before):
+        """The one volume move Incus lists in the project that was not listed before this
+        move went out and is no task of ours; None when there is none, more than one (Incus
+        names no volume in it, lab 7.0.2) or the list was not read."""
+        if before is None:
+            return None
+        try:
+            groups = client.get(api_path('operations'), project=project, recursion=1)
+        except IncusError:
+            return None
+        with self._task_lock:
+            ours = set(self._ops)
+        hits = [op for ops in (groups.values() if isinstance(groups, dict) else ()) if isinstance(ops, list)
+                for op in ops if isinstance(op, dict) and op.get('description') == MOVE_DESCRIPTION
+                and valid_operation_id(op.get('id')) and op['id'] not in before and op['id'] not in ours]
+        return hits[0] if len(hits) == 1 else None
+
+    def _st_move_lost(self, client, pool, name, target_pool, project, target, users, before, node, user, ip):
+        """A volume move whose answer was lost, read back, never sent again: on the target
+        pool now is moved, the one move operation that came up since is followed as the
+        task, anything else is not known."""
+        self.logger.warning(f'Moving {pool}/{name} to {target_pool}: Incus did not answer, it is not sent again')
+        try:
+            client.get(volume_path(target_pool, 'custom', name), project=project, target=target)
+        except IncusError as e:
+            op = self._st_move_op(client, project, before) if e.status == 404 else None
+            if op is not None:
+                code = op.get('status_code') if isinstance(op.get('status_code'), int) else 103
+                if code >= 400:
+                    said = _text(op.get('err'), 300) or 'no reason said'
+                    return dict(_failure(f'The move of {pool}/{name} failed: {said}', 502), code='INCUS_OP_FAILED')
+                task = self._track_new_op(IncusResponse('async', 202, code, op, operation=op['id']), 'move_volume',
+                                          project, name, None, node, user, ip)
+                return {'success': True, 'task': task, 'users': users,
+                        'message': f'Incus did not answer the move of {pool}/{name}, it took it (it was not sent '
+                                   f'again)'}
+            said = 'it is not on' if e.status == 404 else 'where it is cannot be read now, nor whether it is on'
+            return dict(_failure(f'Incus did not answer the move of {pool}/{name}, and {said} {target_pool}: it was '
+                                 f'not sent again, look at the pool before you retry', 504), code='INCUS_MOVE_UNKNOWN')
+        self.invalidate('instances')
+        return {'success': True, 'task': None, 'users': users,
+                'message': f'Incus did not answer the move of {pool}/{name}, it is on {target_pool} now (it was not '
+                           f'sent again)'}
 
     # -- the ISO upload ------------------------------------------------------------------
 
