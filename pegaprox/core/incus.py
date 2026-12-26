@@ -758,5 +758,5 @@ class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetr
                    IncusCore):
     """The manager of an Incus cluster. The mixins of the read path and the operations go
     in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2, 3a, 3b and
-    4a come in empty and get a method once it works; no two of them define the same name, so
-    none hides another (tests/test_incus_phase2_skeleton.py)."""
+    4a came in empty and got their methods as they worked; no two of them define the same
+    name, so none hides another (tests/test_incus_phase2_skeleton.py)."""

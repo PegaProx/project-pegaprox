@@ -59,6 +59,7 @@ from pegaprox.core.incus_client import (UPLOAD_TOTAL_MAX, IncusError, instance_p
                                         valid_project)
 from pegaprox.core.incus_guests import STATUS, VM_DEFAULT_CPUS, VM_DEFAULT_MEM, _failure, _text, cpu_count, parse_bytes
 from pegaprox.core.incus_identity import server_version
+from pegaprox.core.incus_migrate import op_ids
 from pegaprox.core.incus_storage import failure_of
 
 MIB = 1 << 20
@@ -67,7 +68,7 @@ BACKUP_WAIT = 6 * 3600.0                # the lab made 10 GiB raw in 14 min, gzi
 DELETE_WAIT = 300.0
 SETTLE_WAIT = 6 * 3600.0
 WAIT_STEP = 0.25
-LATE_WAIT = 3600.0                      # a temp backup whose create got no answer is looked for so long
+LATE_WAIT = XHM_EXPIRY                  # a temp backup whose create got no answer is looked for so long
 LATE_STEP = 15.0
 EXPORT_SLACK = 64 << 20                 # what a tarball holds besides the disk or the rootfs
 CANCELLED = tb.CANCELLED
@@ -377,13 +378,18 @@ class IncusTransferMixin:
 
     def _xfer_drop_late(self, ref, vm_type, name, caller):
         """The temporary backup `name` whose create got no answer and that was not seen: looked
-        for every LATE_STEP s for LATE_WAIT s, and deleted once it is there and no create of
-        it runs (a delete races the write of its tarball). Its create is never sent again."""
+        for every LATE_STEP s until it expires (LATE_WAIT), and deleted once it is there and the
+        operation list, read, shows no create of it running (a delete races the write of its
+        tarball). Its create is never sent again."""
         path = instance_path(ref['name'], 'backups', name)
         end = time.monotonic() + LATE_WAIT
         while not self.stop_event.wait(LATE_STEP) and time.monotonic() < end:
             client = self._client
             if client is None:
+                continue
+            # MK Dec 2026 - _bk_op says None for a list it did not read as well: read first, an unread list
+            # is no "no create runs"
+            if op_ids(client, project=ref['project']) is None:
                 continue
             op = self._bk_op(client, ref['project'], 'Backing up instance', path)
             if op is not None and int(op.get('status_code') or 0) < 200:

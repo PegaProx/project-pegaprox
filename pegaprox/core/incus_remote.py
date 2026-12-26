@@ -478,7 +478,8 @@ class IncusRemoteMixin:
         claim, busy = tgt._lc_claim(key)
         if busy:
             return busy
-        st = types.SimpleNamespace(src_op=None, made=False, unknown=False, stopped=False, gone=False, uid=None)
+        st = types.SimpleNamespace(src_op=None, made=False, unknown=False, stopped=False, gone=False, uid=None,
+                                   deleting=False)
         out = None
         try:
             out = self._rmt_run(look, tgt, st, hide, say, cancel, step, keep_source, start, drop_backups, caller,
@@ -621,14 +622,23 @@ class IncusRemoteMixin:
                         code=CANCELLED)
         warnings = list(look['warnings'])
         if not keep_source:
-            left = self._rmt_backups_now(ref, look['backups'] if drop_backups else ()) \
-                or self._rmt_delete_source(ref, look['itype'], caller)
-            if left is None:
+            # MK Dec 2026 - from here on the copy stays whatever happens: once the delete of the
+            # source may have gone out, nothing uncertain takes back the other half (_rmt_undo)
+            st.deleting = True
+            why = self._rmt_backups_now(ref, look['backups'] if drop_backups else ())
+            try:
+                gone, why = (False, why) if why else self._rmt_delete_source(ref, look['itype'], caller)
+            except Exception as e:
+                gone, why = None, _text(f'{type(e).__name__}: {e}', 300)
+            if gone:
                 st.gone = True
                 say(f'{what} was removed from the source')
-            else:
-                warnings.append(f'{what} could not be removed from the source ({left}): it stays stopped there, '
+            elif gone is False:
+                warnings.append(f'{what} could not be removed from the source ({why}): it stays stopped there, '
                                 f'delete it once the copy is checked')
+            else:
+                warnings.append(f'Whether {what} was removed from the source is not known ({why}): the copy stays, '
+                                f'look at the source before you start or delete it')
         elif st.stopped:
             st.stopped = False
             if self._mig_start_again(ref, user, ip) is False:
@@ -813,15 +823,17 @@ class IncusRemoteMixin:
         return f'it has backups the move did not let go: {named(new)}' if new else None
 
     def _rmt_delete_source(self, ref, itype, caller):
-        """Delete the source once the copy stands: None once it is gone, else why not. A
-        delete that got no answer is read back until it went (DELETE_WAIT), never sent again."""
+        """Delete the source once the copy stands: (True, None) once it is gone, (False, why)
+        when it stays, (None, why) when that is not known: a delete that got no answer is read
+        back until it went (DELETE_WAIT) and never sent again, and one not seen to go, or not
+        read back, is not known."""
         vm_type = 'qemu' if itype == 'virtual-machine' else 'lxc'
         r = self.delete_vm(None, ref['vmid'], vm_type, caller=caller)
         lost = None
         if not r.get('success'):
             lost = _text(r.get('error'), 300) or 'the delete was refused'
             if r.get('http_status') not in (502, 503, 504):
-                return lost
+                return False, lost
         upid, end = r.get('task'), time.monotonic() + DELETE_WAIT
         while upid:
             with self._task_lock:
@@ -833,16 +845,22 @@ class IncusRemoteMixin:
         while True:
             gone = self._rmt_gone(ref)
             if gone is True:
-                return None
+                return True, None
             if not lost or time.monotonic() >= end or self.stop_event.is_set():
-                return lost or gone or 'it is still there'
+                if gone == '' and not lost:
+                    return False, 'it is still there'
+                return None, ' - '.join(x for x in (lost, gone or 'it was not seen to go') if x)
             self.stop_event.wait(1.0)
 
     def _rmt_gone(self, ref):
         """True once the source is gone (its name holds no guest of its uuid), else '' while
         it is there or the text of why it was not read."""
+        client = self._client
+        if client is None:
+            # a reconnect under way: not read, which is no "gone" and no "there"
+            return 'the source cluster is not connected'
         try:
-            inst = self._client.get(instance_path(ref['name']), project=ref['project'])
+            inst = client.get(instance_path(ref['name']), project=ref['project'])
         except IncusError as e:
             return True if e.status == 404 else e.message
         cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
@@ -854,6 +872,11 @@ class IncusRemoteMixin:
         left = []
         if st.src_op:
             self._rmt_cancel_source(self._client, st, hide)
+        if st.deleting:
+            # the delete of the source may have gone out: the copy is the guest now, maybe the only one
+            left.append(f'the source of {look["what"]} may be deleted, so the copy {look["project"]}/'
+                        f'{look["tname"]} on the target stays: look at both clusters before you start or delete either')
+            return [hide(x) for x in left]
         if st.made and not st.gone and not st.unknown and st.uid:
             why = self._rmt_take_back(tgt, look, st.uid, target_caller)
             if why:

@@ -563,16 +563,19 @@ def _xhm_reachable(t):
     # matching the plan/start gate; cluster reach alone leaked other VMs' migration records.
     # MK Dec 2026 - phase 4a (#542): a move with an Incus side is an admin's, and so is its
     # record (utils/realtime asks the same for the SSE frames)
+    _u = None
     if incus_task(t):
         try:
-            if not acts_as_admin(build_authz_user(request.session.get('user', ''), request.session)):
+            # built once: it reads the user table, for each row of the list
+            _u = build_authz_user(request.session.get('user', ''), request.session)
+            if not acts_as_admin(_u):
                 return False
         except Exception:
             return False
     svmid, scluster = getattr(t, 'source_vmid', None), getattr(t, 'source_cluster', None)
     if svmid and scluster:
         try:
-            _u = build_authz_user(request.session.get('user', ''), request.session)
+            _u = _u or build_authz_user(request.session.get('user', ''), request.session)
             return _may_migrate_source(_u, scluster, svmid)
         except Exception:
             return False

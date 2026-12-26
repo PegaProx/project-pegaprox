@@ -810,7 +810,8 @@ class IncusStorageMixin:
         said = {None: f'where it is cannot be read now, nor whether it is on {target_pool}',
                 False: f'it is not on {target_pool}'}.get(landed, f'{target_pool} has a volume of that name, and it '
                                                                   f'was not seen gone from {pool}')
-        op = self._st_move_op(client, project, before) if landed is not None else None
+        # the operation list is read on its own, also when the pools were not
+        op = self._st_move_op(client, project, before)
         seen = f' (Incus lists the volume move {op["id"]} that came up since, which names no volume: it may be ' \
                f'this one)' if op is not None else ''
         out = dict(_failure(f'Incus did not answer the move of {pool}/{name}, and {said}: it was not sent again, look '

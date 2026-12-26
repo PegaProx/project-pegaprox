@@ -567,7 +567,11 @@ class IncusTasksMixin:
             limit = 50
         with self._task_lock:
             own = [_public(e) for e in self._ops.values()]
-            held = {e['upid'] for e in self._ops.values() if _unsettled(e)}
+            # MK Dec 2026 - and one whose guests are read again before it says OK (read_guests_before_ok):
+            # the listing of Incus says it ended before that read
+            again = self.__dict__.get('_reread_actions') or ()
+            held = {e['upid'] for e in self._ops.values() if _unsettled(e) or e['status'] == 'running'
+                    and _STEMS.get(e.get('_action'), e.get('_action')) in again}
             listed = dict(self._listed_ops) if self.is_connected else {}
         rows = dict(listed)
         for row in own:

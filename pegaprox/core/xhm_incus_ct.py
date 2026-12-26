@@ -1041,10 +1041,14 @@ def _pve_ct_destroy_source(mgr, task, node, vmid, identity):
         while _pve_ct_gone(mgr, node, vmid) is not True and time.monotonic() < end:
             time.sleep(POLL)
         ok = True
-    if ok and _pve_ct_gone(mgr, node, vmid):
+    gone = _pve_ct_gone(mgr, node, vmid)
+    if ok and gone:
         task.log(f'Source CT {vmid} destroyed on Proxmox VE')
         return True
-    task.log(f'Source CT {vmid} could not be destroyed on Proxmox VE - remove it there')
+    # MK Dec 2026 - not read is no "it stays": nobody is told to remove what may be gone
+    task.log(f'Whether source CT {vmid} was destroyed could not be read - look at Proxmox VE before you remove '
+             f'anything' if gone is None else f'Source CT {vmid} could not be destroyed on Proxmox VE - remove it '
+                                              f'there')
     return False
 
 
@@ -1118,11 +1122,18 @@ def _incus_delete_source(mgr, task, vmid, uuid, own):
         return False
     r = mgr.delete_vm(None, vmid, 'lxc', caller=task.caller)
     said = '' if r.get('success') else _clean(r.get('error'), 200)
-    # MK Dec 2026 - one without an answer may have gone through: read back as well, never sent again
-    if said and r.get('http_status') not in (502, 503, 504) or not _incus_until(mgr, vmid, uuid, 'gone',
-                                                                                DELETE_WAIT):
-        task.log(f'Source CT {vmid} could not be deleted on Incus: {said}' if said else
-                 f'Source CT {vmid} on Incus was asked to go and is still there - remove it there')
+    # MK Dec 2026 - one without an answer may have gone through (and a 404 may be one that went):
+    # read back as well, never sent again
+    if said and r.get('http_status') not in (404, 502, 503, 504) or not _incus_until(mgr, vmid, uuid, 'gone',
+                                                                                     DELETE_WAIT):
+        if said and r.get('http_status') not in (404, 502, 503, 504):
+            task.log(f'Source CT {vmid} could not be deleted on Incus: {said}')
+        elif _incus_state(mgr, vmid, uuid) is None:
+            task.log(f'Whether source CT {vmid} was deleted on Incus could not be read' + (f' ({said})' if said else '')
+                     + ' - look at Incus before you remove anything')
+        else:
+            task.log(f'Source CT {vmid} on Incus was asked to go and is still there' + (f' ({said})' if said else '')
+                     + ' - remove it there')
         return False
     task.log(f'Source CT {vmid} deleted on Incus')
     return True

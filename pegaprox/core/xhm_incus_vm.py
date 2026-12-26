@@ -398,6 +398,12 @@ class _NodeDisk:
                 pass
 
 
+def _volume_absent(said, vol_id):
+    """Whether what pvesm said names vol_id as not there (not its storage, nor the node)."""
+    low = said.lower()
+    return 'no such volume' in low or f"volume '{vol_id.lower()}' does not exist" in low
+
+
 def _vm_marker(task):
     return f'(migration {task.id})'
 
@@ -407,11 +413,12 @@ def _pve_take_back(mgr, task, node, vmid, vol_id=''):
     volume: '' once both are gone (read back), else what stayed. MK Dec 2026 - only the VM
     whose description names this move (_vm_marker): the VM ID was free when the move began
     and is held by nothing during the copy, so a VM made meanwhile may have it."""
-    left = []
+    left, kept = [], False
     if vmid:
         url = _api(mgr, f'/nodes/{node}/qemu/{int(vmid)}')
         raw, _why = _pve_raw(mgr, node, vmid)
         if raw is None and _pve_exists(mgr, node, vmid) is not False:
+            kept = True
             left.append(f'VM {vmid} (it could not be read: if this move made it, delete it there)')
         elif raw is not None and _vm_marker(task) not in str(raw.get('description') or ''):
             logger.warning(f'[XHM:{task.id}] VM {vmid} on {node} is no VM of this move: left as it is')
@@ -423,12 +430,16 @@ def _pve_take_back(mgr, task, node, vmid, vol_id=''):
             except Exception as e:
                 logger.warning(f'[XHM:{task.id}] the delete of VM {vmid} on {node}: {type(e).__name__}: {e}')
             if _pve_exists(mgr, node, vmid) is not False:
+                kept = True
                 left.append(f'VM {vmid}')
-    if vol_id:
+    if vol_id and kept:
+        # MK Dec 2026 - a VM that stays may have it as its disk: it is not freed under it
+        left.append(f"the volume {vol_id}, which stays with VM {vmid}: remove both together")
+    elif vol_id:
         try:
             rc, out, err = xhm._pve_node_exec(mgr, node, f'pvesm path {shlex.quote(vol_id)}', timeout=NODE_WAIT)
             said = str(err or '').strip()
-            if rc != 0 and 'no such volume' not in said and 'does not exist' not in said:
+            if rc != 0 and not _volume_absent(said, vol_id):
                 # MK Dec 2026 - a lookup that failed is no volume that is gone
                 left.append(f"the volume {vol_id} (pvesm path: {said[:160] or f'exit {rc}'}): remove it with "
                             f"'pvesm free {vol_id}'")
@@ -1240,12 +1251,17 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
         return back(f'Creating VM {new_vmid} did not finish')
     if resp is None:
         # MK Dec 2026 - a create under way holds its lock (and has no name yet): it is waited for
-        end = time.monotonic() + OP_WAIT
+        end, raw = time.monotonic() + OP_WAIT, None
         while time.monotonic() < end:
             raw, _why = _pve_raw(tgt, node, new_vmid)
             if raw is not None and not raw.get('lock') or raw is None and _pve_exists(tgt, node, new_vmid) is False:
                 break
             time.sleep(POLL)
+        if raw is not None and raw.get('lock'):
+            # MK Dec 2026 - still under its create: what it holds is not known, nothing is taken back
+            return (f"The create of VM {new_vmid} did not end within {OP_WAIT} s (it still holds the lock "
+                    f"{str(raw.get('lock'))[:32]}) - the source VM stays; left on {node}: VM {new_vmid} and the "
+                    f"volume {vol_id}: look at them once the create ended, then remove them"), False
     raw, _why = _pve_raw(tgt, node, new_vmid)
     if raw is None or raw.get('name') != pve_name or _vm_marker(task) not in str(raw.get('description') or ''):
         return back(f'VM {new_vmid} is not on {node} after its create')
