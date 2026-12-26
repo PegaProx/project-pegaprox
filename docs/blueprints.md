@@ -132,6 +132,13 @@ while the request runs is caught. Only the one who added an image, or an admin,
 changes it (`PUT /api/templates/custom/<id>`). Adding, changing and deleting a custom image is in the
 audit log. A build that has started takes the image as it was when the deploy was asked for.
 
+The node downloads the image, but PegaProx checks where from: each hop of a redirect and the
+download itself are looked up and checked by PegaProx (the LAN yes, the node's own loopback and
+metadata addresses no). A plain `http` image goes to the address PegaProx checked, with the name in
+the `Host` header, so the node does not look the name up again. An `https` image keeps its name and
+wget checks the certificate against it. So the name of a plain `http` mirror has to resolve on
+PegaProx to an address the node reaches.
+
 The library is one catalog for every tenant, and a blueprint names its image by id: whatever the
 image URL serves is what the next template build on a cluster imports for every blueprint on it.
 So a new image URL or checksum of an image that blueprints of other accounts use is an admin's
