@@ -90,6 +90,19 @@ def test_the_refresh_step_that_sees_the_move_end_says_ok_with_the_guest_under_it
     assert seen == [('OK', 'web1')], seen
 
 
+def test_the_task_list_says_ok_no_sooner_than_the_task(mgr, lab, monkeypatch):
+    """The listing of Incus had the operation as ended while the task still read the guests,
+    and the list of tasks took it over: OK before the guest was found under its name."""
+    import time
+    vmid, task, _seen = _held_move(mgr, lab, monkeypatch)
+    row = next(r for r in mgr.get_tasks() if r['upid'] == task)
+    with mgr._task_lock:
+        mgr._listed_ops[task] = dict(row, status='OK', exitstatus='OK', endtime=int(time.time()))
+    assert next(r for r in mgr.get_tasks() if r['upid'] == task)['status'] == 'running'
+    lab.finish_operation(task)
+    assert wait_for(lambda: next(r for r in mgr.get_tasks() if r['upid'] == task)['status'] == 'OK', timeout=15)
+
+
 def test_a_move_that_failed_reads_nothing_first(mgr, lab, monkeypatch):
     vmid, task, seen = _held_move(mgr, lab, monkeypatch)
     reads = []

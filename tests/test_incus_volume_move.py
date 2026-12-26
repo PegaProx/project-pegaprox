@@ -187,6 +187,24 @@ def test_a_lost_answer_while_the_move_runs_is_not_known_and_names_the_operation(
     assert _on(lab, 'l0pool', 'free1') and not _on(lab, 'local', 'free1')
 
 
+def test_the_operation_is_named_also_when_the_pools_cannot_be_read(m, lab, monkeypatch):
+    from pegaprox.core.incus_client import IncusError
+    path = '/1.0/storage-pools/local/volumes/custom/free1'
+    lab.plan_operation(hold=True)
+    lab.fail(path, kind='lost', method='POST', exact=True)
+    real = m._client.get
+
+    def get(p, **kw):
+        if p.startswith('/1.0/storage-pools/') and '/volumes/custom/free1' in p and _moves(lab, path):
+            raise IncusError('database is locked', status=500)
+        return real(p, **kw)
+    monkeypatch.setattr(m._client, 'get', get)
+    out = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
+    assert (out['code'], out['http_status']) == ('INCUS_MOVE_UNKNOWN', 504), out
+    assert 'cannot be read now' in out['error'] and out['operation'] in lab.operations, out
+    lab.finish_operation(out['operation'])
+
+
 def test_a_lost_answer_of_a_move_that_ended_reads_it_on_the_target_pool_only(m, lab):
     path = '/1.0/storage-pools/local/volumes/custom/free1'
     lab.op_duration = 0.0

@@ -466,6 +466,57 @@ def test_a_lost_answer_of_the_source_delete_is_read_back_and_not_sent_again(mgrs
     assert len([c for c in two.a.calls if (c.method, c.path) == ('DELETE', '/1.0/instances/web1')]) == 1
 
 
+@pytest.mark.parametrize('how', ['client cleared', 'read-back raises'])
+def test_a_source_delete_that_did_not_end_clearly_never_takes_the_copy_back(mgrs, two, monkeypatch, how):
+    """The delete of the source went out and its answer was lost; then the read-back broke (a
+    reconnect cleared the client, or it raised). That reached the undo, which deleted the copy
+    as well: both were gone."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    monkeypatch.setattr(rm, 'DELETE_WAIT', 0.5)
+    two.a.fail('/1.0/instances/web1', kind='lost', method='DELETE', exact=True)
+    real, saved = a.delete_vm, a._client
+
+    def delete(*args, **kw):
+        out = real(*args, **kw)
+        if how == 'read-back raises':
+            raise AttributeError("'NoneType' object has no attribute 'get'")
+        a._client = None
+        return out
+    monkeypatch.setattr(a, 'delete_vm', delete)
+    try:
+        out = _move(a, b)
+    finally:
+        a._client = saved
+    assert out['success'] and not out['source_removed'], out
+    assert any(w.startswith('Whether CT ') and 'is not known' in w for w in out['warnings']), out
+    assert two.b.instance('web1')['config']['volatile.uuid'] == out['uuid']
+    # the delete Incus took ends all the same: without the copy both would be gone
+    assert wait_for(lambda: two.a._tick() or ('default', 'web1') not in two.a.instances)
+
+
+def test_the_undo_after_the_source_delete_went_out_leaves_the_copy(mgrs, two, monkeypatch):
+    """Whatever breaks after the delete of the source may have gone out, the copy stays."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+
+    def broke(*args, **kw):
+        raise RuntimeError('the move broke after the delete')
+    monkeypatch.setattr(a, '_rmt_delete_source', lambda *args: (True, None))
+    real = a._rmt_run
+
+    def run(look, tgt, st, *args):
+        out = real(look, tgt, st, *args)
+        assert st.deleting
+        broke()
+        return out
+    monkeypatch.setattr(a, '_rmt_run', run)
+    out = _move(a, b)
+    assert not out['success'] and out['code'] == 'XHM_MOVE_BROKE', out
+    assert any('the copy default/web1 on the target stays' in x for x in out['left']), out
+    assert ('default', 'web1') in two.b.instances
+
+
 def test_a_lease_gone_on_the_target_after_the_copy_landed_frees_the_name_and_starts_the_source(mgrs, two,
                                                                                                monkeypatch):
     """The start of the copy is refused at the exit, and so is the delete of the copy that

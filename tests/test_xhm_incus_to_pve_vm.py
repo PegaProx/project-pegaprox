@@ -341,6 +341,68 @@ def test_a_volume_pvesm_cannot_look_up_is_said_to_stay(inc, lab, pve, monkeypatc
     assert f"the volume {vol} (pvesm path: storage 'local-lvm' is not online)" in task.error, task.error
 
 
+def test_the_volume_of_a_vm_the_take_back_cannot_read_stays_with_it(inc, lab, pve, monkeypatch):
+    """The VM was left as not read, and its volume was freed all the same: the root disk of a
+    VM that stays."""
+    _stopped(lab, inc)
+    task = _task(inc)
+    real_runs, real_raw, real_exists = xhm._pve_target_runs, xvm._pve_raw, xvm._pve_exists
+
+    def runs(*a, **k):
+        task.cancel_event.set()
+        return real_runs(*a, **k)
+    monkeypatch.setattr(xhm, '_pve_target_runs', runs)
+    monkeypatch.setattr(xvm, '_pve_raw', lambda mgr, node, vmid: (None, 'not read') if task.cancel_event.is_set()
+                        else real_raw(mgr, node, vmid))
+    monkeypatch.setattr(xvm, '_pve_exists', lambda mgr, node, vmid: None if task.cancel_event.is_set()
+                        else real_exists(mgr, node, vmid))
+    xvm.run_incus_to_pve(task)
+    (vmid, g), = _new(pve).items()
+    vol = g['config']['scsi0'].split(',')[0]
+    assert task.status == 'failed' and f'VM {vmid} (it could not be read' in task.error, task.error
+    assert f'the volume {vol}, which stays with VM {vmid}' in task.error, task.error
+    assert vol in _volumes(pve) and not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
+
+
+def test_a_storage_pvesm_does_not_know_is_no_volume_that_is_gone(inc, lab, pve, monkeypatch):
+    _stopped(lab, inc)
+    pve.fail(r'/nodes/pve3/qemu$', status=500, message='unable to create VM - no such storage', method='POST')
+    real = xhm._pve_node_exec
+
+    def node_exec(mgr, node, cmd, **kw):
+        if cmd.startswith('pvesm path '):
+            return 255, '', "storage 'local-lvm' does not exist\n"
+        return real(mgr, node, cmd, **kw)
+    monkeypatch.setattr(xhm, '_pve_node_exec', node_exec)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    [vol] = _volumes(pve)
+    assert f"the volume {vol} (pvesm path: storage 'local-lvm' does not exist)" in task.error, task.error
+
+
+def test_a_create_that_still_holds_its_lock_at_the_deadline_is_left_and_named(inc, lab, pve, monkeypatch):
+    """No answer, and the create held its lock past OP_WAIT: what it holds is not known, so nothing
+    is taken back (the take back went on while PVE still created the VM)."""
+    _stopped(lab, inc)
+    monkeypatch.setattr(xvm, 'OP_WAIT', 0.3)
+    real = pve._api_post
+
+    def post(url, data=None, **kw):
+        r = real(url, data=data, **kw)
+        if url.endswith('/nodes/pve3/qemu'):
+            pve.guests[int(data['vmid'])]['config'] = {'lock': 'create'}
+            raise ConnectionError('the answer was lost')
+        return r
+    monkeypatch.setattr(pve, '_api_post', post)
+    task = _task(inc)
+    xvm.run_incus_to_pve(task)
+    (vmid, g), = _new(pve).items()
+    assert task.status == 'failed' and 'still holds the lock create' in task.error, task.error
+    assert any(f'VM {vmid} and the volume {v}' in task.error for v in _volumes(pve)), (task.error, _volumes(pve))
+    assert g['config'] == {'lock': 'create'} and not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
+    assert ('default', 'vm1') in lab.instances
+
+
 def test_only_an_active_bridge_of_the_node_takes_a_nic():
     class _Resp:
         status_code = 200

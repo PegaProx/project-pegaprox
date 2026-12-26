@@ -170,6 +170,42 @@ def test_a_temp_backup_whose_create_was_not_known_goes_once_incus_made_it(mgr, l
     assert len([c for c in lab.calls if c.method == 'POST' and c.path == '/1.0/instances/vm1/backups']) == 1
 
 
+def test_the_late_cleanup_looks_as_long_as_the_backup_lives():
+    """It stopped looking after an hour, where a create may take six and the backup lives six."""
+    assert tr.LATE_WAIT >= tr.XHM_EXPIRY
+
+
+def test_the_late_cleanup_deletes_nothing_while_the_operations_cannot_be_read(mgr, lab, monkeypatch):
+    """An operation list that was not read was taken for one with no create running."""
+    from pegaprox.core.incus_client import IncusError
+    monkeypatch.setattr(tr, 'LATE_STEP', 0.05)
+    lab.set_disk('vm1', size=MIB, seed=b'vm1')
+    _stopped(lab, mgr, 'vm1')
+    real, made, blind = mgr.backup_vm, [], [False]
+
+    def unknown(*args, **kw):
+        made.append(real(*args, **kw)['task'])
+        return {'success': False, 'http_status': 504, 'code': 'INCUS_BACKUP_UNKNOWN', 'error': 'not known'}
+    monkeypatch.setattr(mgr, 'backup_vm', unknown)
+    real_get = mgr._client.get
+
+    def get(path, **kw):
+        if blind[0] and path == '/1.0/operations':
+            raise IncusError('database is locked', status=500)
+        return real_get(path, **kw)
+    monkeypatch.setattr(mgr._client, 'get', get)
+    lab.plan_operation(hold=True)
+    r = mgr.xhm_export(_vmid(mgr, 'vm1'), 'qemu', caller=ADMIN, name=MOVE)
+    assert r['code'] == 'INCUS_BACKUP_UNKNOWN', r
+    blind[0] = True
+    lab.finish_operation(made[0])
+    assert wait_for(lambda: MOVE in lab.instance('vm1')['_backups'], timeout=5)
+    time.sleep(0.5)
+    assert MOVE in lab.instance('vm1')['_backups'] and [c for c in lab.calls if c.method == 'DELETE'] == []
+    blind[0] = False
+    assert wait_for(lambda: lab.instance('vm1')['_backups'] == {}, timeout=15)
+
+
 def _boom(exp):
     raise RuntimeError('the move broke')
 

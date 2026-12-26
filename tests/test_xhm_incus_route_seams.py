@@ -441,6 +441,19 @@ def test_the_record_of_a_move_with_an_incus_side_is_an_admins(env):
     assert env.admin.get('/api/xhm/migrations/a1c00001').get_json()['vm_type'] == 'lxc'
 
 
+def test_a_row_with_an_incus_side_builds_the_caller_once(env, monkeypatch):
+    """The admin check and the source check built it each, and each reads the user table."""
+    env.reg['a1c00001'] = _task('pve_to_incus', PVE, INC, 'a1c00001', vm_type='lxc')
+    real, built = xhm_api.build_authz_user, []
+
+    def counted(*a, **k):
+        built.append(1)
+        return real(*a, **k)
+    monkeypatch.setattr(xhm_api, 'build_authz_user', counted)
+    assert [t['id'] for t in env.admin.get('/api/xhm/migrations').get_json()] == ['a1c00001']
+    assert len(built) == 1, built
+
+
 def test_the_sse_frames_of_a_move_with_an_incus_side_reach_an_admin_only(env):
     from pegaprox.utils.realtime import _sse_may_see_object_frame
     env.reg['a1c00001'] = _task('incus_to_pve', INC, PVE, 'a1c00001')

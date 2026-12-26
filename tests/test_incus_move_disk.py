@@ -282,6 +282,68 @@ def test_a_lost_answer_while_the_guest_cannot_be_read_starts_it_once_it_can_be(m
     assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
 
 
+def test_the_recovery_settles_with_what_it_read_and_reads_no_more(m, lab, monkeypatch):
+    """It read the guest once and handed over; the read that followed in _pool_lost failed and
+    gave the guest up for good, stopped."""
+    from pegaprox.core import incus_migrate as im
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.05, 0.05, 0.05, 0.05))
+    vmid = vmid_of(m, 'web1')
+    lab.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    real, calls = m._pool_where, []
+
+    def where(ref):
+        # the lost read and the first of the recovery fail, the next one reads, the one after fails
+        calls.append(1)
+        return real(ref) if len(calls) == 3 or len(calls) > 4 else None
+    monkeypatch.setattr(m, '_pool_where', where)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['code'] == 'INCUS_MOVE_UNKNOWN', out
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    assert len(calls) == 3 and _root_pool(lab, 'web1') == 'local'
+
+
+def test_a_stopped_guest_whose_move_was_taken_unread_stays_pending_until_its_operation(m, lab, monkeypatch):
+    """Incus took the move, its answer was lost and the read back failed: the hold went at once,
+    and a migration could start beside the move that still ran."""
+    from pegaprox.core import incus_migrate as im
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.05, 0.05, 0.05, 0.05))
+    _stop(lab, 'web1')
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation(hold=True)
+    lab.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    real, calls = m._pool_where, []
+
+    def where(ref):
+        calls.append(1)
+        return real(ref) if len(calls) > 2 else None
+    monkeypatch.setattr(m, '_pool_where', where)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)
+    assert out['code'] == 'INCUS_MOVE_UNKNOWN' and 'reads it again' in out['error'], out
+    assert m.pool_move_running(vmid)
+    (op,) = [o for o in lab.operations.values() if o.description == 'Migrating instance']
+    assert wait_for(lambda: m.pool_move_running(vmid) == op.id, timeout=15)
+    lab.finish_operation(op.id)
+    assert wait_for(lambda: m.pool_move_running(vmid) is None and _root_pool(lab, 'web1') == 'l0pool', timeout=15)
+
+
+def test_a_guest_moved_with_restart_is_held_until_it_was_started_again(m, lab, monkeypatch):
+    """The task says OK before its done-hook starts the guest: a migration found it stopped and
+    moved it cold meanwhile."""
+    vmid, seen = vmid_of(m, 'web1'), []
+    real = m._mig_start_again
+
+    def start_again(ref, user=None, ip=None):
+        seen.append(m.pool_move_running(vmid))
+        return real(ref, user, ip)
+    monkeypatch.setattr(m, '_mig_start_again', start_again)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'], out
+    assert wait_for(lambda: seen, timeout=15) and seen == [out['task']], seen
+    assert m._ops[out['task']]['status'] == 'OK'
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
+
+
 def test_a_move_with_restart_that_fails_starts_the_guest_again(m, lab):
     lab.fail_move('web1', err='Failed creating instance on target: no space left on device')
     out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', restart=True, caller=ADMIN)

@@ -109,6 +109,21 @@ def test_a_lost_answer_of_the_source_destroy_is_read_back_and_not_sent_again(inc
     assert 200 not in pve.guests and len(sent) == 1
 
 
+def test_a_destroy_whose_outcome_cannot_be_read_is_said_to_be_unknown(incus, lab, pve, quick, tmp_path,
+                                                                       monkeypatch):
+    _ct(pve)
+    monkeypatch.setattr(ct, 'DELETE_WAIT', 0.2)
+
+    def delete(url, **kw):
+        raise ConnectionError('the answer was lost')
+    monkeypatch.setattr(pve, '_api_delete', delete)
+    monkeypatch.setattr(ct, '_pve_ct_gone', lambda mgr, node, vmid: None)
+    t = run(_move(tmp_path, remove_source=True))
+    text = '\n'.join(t.log_lines)
+    assert 'Whether source CT 200 was destroyed could not be read' in text, t.log_lines
+    assert 'remove it there' not in text
+
+
 def test_a_new_ct_that_does_not_start_keeps_the_source(incus, lab, pve, quick, tmp_path):
     _ct(pve)
     lab.fail('/1.0/instances/web9/state', method='PUT', status=500, message='Failed to start (fake)', times=None)

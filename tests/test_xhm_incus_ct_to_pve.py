@@ -141,6 +141,41 @@ def test_a_lost_answer_of_the_source_delete_is_read_back_and_not_sent_again(incu
     assert len([c for c in lab.calls if (c.method, c.path) == ('DELETE', '/1.0/instances/web1')]) == 1
 
 
+def test_a_delete_answered_404_is_read_back_as_well(incus, lab, pve, quick, tmp_path, monkeypatch):
+    vmid = stopped(lab, incus, 'web1')
+    real = incus.delete_vm
+
+    def delete(*args, **kw):
+        real(*args, **kw)
+        return {'success': False, 'http_status': 404, 'error': f'VM {vmid} not found'}
+    monkeypatch.setattr(incus, 'delete_vm', delete)
+    t = run(_move(tmp_path, vmid, remove_source=True))
+    assert t.status == 'completed', (t.error, t.log_lines)
+    assert f'Source CT {vmid} deleted on Incus' in '\n'.join(t.log_lines), t.log_lines
+
+
+def test_a_delete_whose_outcome_cannot_be_read_is_said_to_be_unknown(incus, lab, pve, quick, tmp_path,
+                                                                     monkeypatch):
+    vmid = stopped(lab, incus, 'web1')
+    monkeypatch.setattr(ct, 'DELETE_WAIT', 0.2)
+    lab.fail('/1.0/instances/web1', kind='reset', method='DELETE', exact=True)
+    real, sent = ct._incus_state, []
+
+    def state(mgr, v, uuid):
+        return None if sent else real(mgr, v, uuid)
+    monkeypatch.setattr(ct, '_incus_state', state)
+    real_delete = incus.delete_vm
+
+    def delete(*args, **kw):
+        sent.append(1)
+        return real_delete(*args, **kw)
+    monkeypatch.setattr(incus, 'delete_vm', delete)
+    t = run(_move(tmp_path, vmid, remove_source=True))
+    text = '\n'.join(t.log_lines)
+    assert f'Whether source CT {vmid} was deleted on Incus could not be read' in text, t.log_lines
+    assert 'remove it there' not in text
+
+
 def test_a_ct_the_cancel_cannot_read_is_said_to_stay(incus, lab, pve, quick, tmp_path, monkeypatch):
     """Its config not read is no CT that is gone: the cancel says it may stay."""
     vmid = stopped(lab, incus, 'web1')
