@@ -602,6 +602,78 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/incus/storage-pools/{pool}/volumes/{volume}/move": {
+      "post": {
+        "operationId": "incus_infra.move_volume_post",
+        "tags": [
+          "incus_infra"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Move a custom volume of an Incus cluster to another storage pool",
+        "description": "Body: target_pool, project (default when left out), node (the member of a pool of its\nown per member; left out: the only member with a volume of that name). Refused while a\nrunning guest uses the volume (409 INCUS_VOLUME_IN_USE, in_use names them); a stopped\nguest that has it keeps it, Incus points its device at the new pool. A caller who is no\nadmin needs vm.config on every guest that uses the volume, and moves none a profile\nuses. Not for a confined caller. The operation is the task; a lost answer is read back,\nnever sent again (504 INCUS_MOVE_UNKNOWN when nothing tells).",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pool",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.config"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/incus/networks": {
       "post": {
         "operationId": "incus_infra.create_network_post",
@@ -47650,6 +47722,61 @@
             }
           }
         ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.migrate"
+        ]
+      }
+    },
+    "/api/xhm/migrations/{mid}/cancel": {
+      "post": {
+        "operationId": "xhm.xhm_cancel_post",
+        "tags": [
+          "xhm"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Ask a running move with an Incus side to stop. MK Dec 2026 - phase 4a (#542): its run takes away what it made so far (the temporary backup, a partial volume, the import hold) and ends failed; the source stays. The other directions have no cancel.",
+        "parameters": [
+          {
+            "name": "mid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
         "x-pegaprox-auth": "decorator",
         "security": [
           {

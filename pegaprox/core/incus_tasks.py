@@ -198,6 +198,34 @@ class IncusTasksMixin:
         with self._task_lock:
             return list((self.__dict__.get('_op_done_hooks') or {}).get(_STEMS.get(action, action)) or ())
 
+    def read_guests_before_ok(self, action):
+        """Have the guest list read again before an operation of `action` that ended OK says
+        so in its task.
+
+        MK Dec 2026 - Incus moves a root disk to another pool as a copy under a name of its
+        own (move-of-<n>) and renames it back as the operation ends. A pass inside that
+        window maps the vmid to the copy's name, and whoever acted on the guest as soon as
+        the task said OK got a 404 until the next pass (lab, about half a second)."""
+        with self._task_lock:
+            self.__dict__.setdefault('_reread_actions', set()).add(_STEMS.get(action, action))
+
+    def _rereads(self, action):
+        with self._task_lock:
+            return _STEMS.get(action, action) in (self.__dict__.get('_reread_actions') or ())
+
+    def _reread_guests(self, in_pass):
+        """The guest list, read now: in the refresh pass, which holds its lock, directly;
+        elsewhere as a refresh of that one step (it waits for a pass under way)."""
+        try:
+            if in_pass:
+                client = self._client
+                if client is not None:
+                    self._refresh_instances(client)
+            else:
+                self.refresh_now('instances')
+        except Exception as e:
+            self.logger.debug(f'The guests were not read again before the task said OK: {scrub(e)[:200]}')
+
     def _keep_ops(self):
         """Under _task_lock: a finished operation goes DONE_KEPT_S after it ended (by our
         clock, not by the one of Incus), the oldest finished ones first once more than
@@ -277,6 +305,9 @@ class IncusTasksMixin:
         if code == 200 and new and new.get('itype'):
             # the vmid before the task says it ended: who follows the task reads it there
             self._new_landed(upid, new)
+        if code == 200 and ent is not None and self._rereads(ent.get('_action')):
+            # patch is False only in the refresh step, inside the pass
+            self._reread_guests(in_pass=not patch)
         with self._task_lock:
             ent = self._ops.get(upid)
             if ent is None or ent['status'] != 'running':
@@ -536,7 +567,11 @@ class IncusTasksMixin:
             limit = 50
         with self._task_lock:
             own = [_public(e) for e in self._ops.values()]
-            held = {e['upid'] for e in self._ops.values() if _unsettled(e)}
+            # MK Dec 2026 - and one whose guests are read again before it says OK (read_guests_before_ok):
+            # the listing of Incus says it ended before that read
+            again = self.__dict__.get('_reread_actions') or ()
+            held = {e['upid'] for e in self._ops.values() if _unsettled(e) or e['status'] == 'running'
+                    and _STEMS.get(e.get('_action'), e.get('_action')) in again}
             listed = dict(self._listed_ops) if self.is_connected else {}
         rows = dict(listed)
         for row in own:

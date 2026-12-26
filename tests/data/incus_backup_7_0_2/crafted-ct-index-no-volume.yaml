@@ -1,0 +1,29 @@
+name: l0-ctimp
+backend: dir
+pool: local
+optimized: false
+optimized_header: false
+type: container
+config:
+  container:
+    architecture: x86_64
+    config: &id001
+      limits.memory: 256MiB
+    devices: &id002
+      root:
+        path: /
+        pool: local
+        type: disk
+      eth0:
+        name: eth0
+        network: incusbr0
+        type: nic
+    ephemeral: false
+    profiles: []
+    stateful: false
+    description: L0 crafted import (safe to delete)
+    expanded_config: *id001
+    expanded_devices: *id002
+    name: l0-ctimp
+    type: container
+

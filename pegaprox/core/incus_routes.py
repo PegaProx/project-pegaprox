@@ -211,6 +211,15 @@ INCUS_ENDPOINTS = frozenset((
     # the graphical console of a VM: a session id of our own, then one relayed socket a channel
     'incus_spice.open_session',
     '__flask_sock.incus_spice_channel',
+
+    # MK Dec 2026 - phase 4a. Storage moved inside the cluster, cold, with the caller each
+    # route checked. A move to or from another cluster is Hypervisor Migration: global routes
+    # (api/xhm.py) that check the cluster types themselves, so the gate does not see them.
+    # the root disk of a guest to another pool (move_root_pool). Incus deletes the guest's
+    # backups with the move, so a guest with backups moves only with drop_backups
+    'vms.move_disk_api',
+    # a custom volume to another pool, refused while a running guest uses it
+    'incus_infra.move_volume',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

@@ -207,6 +207,14 @@ api_cluster_evacuation.go, api_cluster_rebalance.go, internal/server/cluster/con
     threshold percent above the least busy, up to cluster.rebalance.batch running guests that
     would move live and are not within cluster.rebalance.cooldown of
     volatile.rebalance.last_move move live to the least busy (the target choice is (fake))
+
+Phase 4a (MK Dec 2026, read in lxc/incus v7.0.2 and probed on the lab, Incus 7.0.2,
+26.12.2026): the pull between two fakes, the pool move, the custom volume move, real backup
+tarballs and the place an import spools to are in _incus_fake_xhm.py (the tarballs and
+index.yaml in _incus_fake_tar.py). Here: POST /1.0/instances/<n> with a pool, or with
+migration and no target, and POST /1.0/instances with source.type migration go there;
+backups.compression_algorithm is a server key. Every fake is a peer for another one's pull:
+a target dials the source's operation with the secrets and the certificate it was given.
 """
 import base64
 import datetime
@@ -236,6 +244,7 @@ from _incus_fake_ops import MAINTENANCE, OpsMixin, is_true
 from _incus_fake_store import REMOTE_DRIVERS, StoreMixin
 from _incus_fake_ws import (GIB, WsMixin, _async, _body, _byte_size, _bytes, _error, _inst_url, _int,
                             _public, _recursion, _Reply, _rfc3339, _sync, is_upgrade)
+from _incus_fake_xhm import XhmMixin
 
 API_EXTENSIONS = [
     'storage_zfs_remove_snapshots', 'container_host_shutdown_timeout', 'certificate_update',
@@ -249,6 +258,8 @@ API_EXTENSIONS = [
     'migration_progress', 'container_backup', 'backup_compression', 'backup_override_name',
     'projects_restricted_backups_and_snapshots', 'clustering_evacuation_live', 'clustering_evacuation_mode',
     'migration_vm_live', 'clustering_evacuation_stop_options', 'direct_backup', 'cluster_evacuating_restoring',
+    # phase 4a (the lab, 7.0.2)
+    'backup_compression_algorithm', 'storage_api_local_volume_handling', 'storage_live_migration',
 ]
 STATUS_CODES = {'Running': 103, 'Stopped': 102, 'Frozen': 110, 'Error': 112, 'Ready': 113}
 BODY_MAX = 8 << 20
@@ -293,6 +304,7 @@ SERVER_KEYS = {
     'core.proxy_https': ('string', None), 'core.proxy_ignore_hosts': ('string', None),
     'images.auto_update_cached': ('bool', None), 'images.auto_update_interval': ('int', None),
     'images.compression_algorithm': ('string', None), 'images.remote_cache_expiry': ('int', None),
+    'backups.compression_algorithm': ('string', None),
 }
 SERVER_DEFAULTS = {'cluster.offline_threshold': '20', 'cluster.healing_threshold': '0',
                    'cluster.rebalance.batch': '1', 'cluster.rebalance.cooldown': '6H',
@@ -724,7 +736,7 @@ class _Server(ThreadingHTTPServer):
 # the fake
 # ---------------------------------------------------------------------------
 
-class IncusFake(StoreMixin, WsMixin, OpsMixin):
+class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
     def __init__(self, server_name='incus1', clustered=True, version='7.0.1', cert=None,
                  api_extensions=None, expired_cert=False, without_extensions=()):
         self.server_name = server_name
@@ -767,6 +779,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
         self._store_init()
         self._ws_init()
         self._ops_init()
+        self._xhm_init()
         self._stop = threading.Event()
         self._conns = set()
         self._server = None
@@ -818,6 +831,7 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
     def stop(self):
         self._stop.set()
         self._ws_stop()
+        self._xhm_stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -1918,6 +1932,10 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             return _async(self._new_op(inst['project'], 'Deleting instance', _resources(inst),
                                        inst['location'], gone))
         if call.method == 'POST':
+            # phase 4a: a pool move and the source half of a pull (_incus_fake_xhm)
+            answer = self.xhm_instance_post(call, inst, body)
+            if answer is not None:
+                return answer
             if body.get('migration') or body.get('pool') or body.get('project'):
                 return self._move(call, inst, body)
             new = body.get('name')
@@ -2049,6 +2067,8 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
             raise _Reply(404, f'Cluster member "{target}" not found')
         src = body.get('source') if isinstance(body.get('source'), dict) else {}
         stype = src.get('type') or ''
+        if stype == 'migration':
+            return self._migration_create(call, caller, project, body, target)
         itype = body.get('type') or 'container'
         profiles = body.get('profiles')
         image = source = snap = None
@@ -2073,8 +2093,6 @@ class IncusFake(StoreMixin, WsMixin, OpsMixin):
                     if profiles is None:
                         profiles = list(image['profiles'])
                     itype = body.get('type') or image['type']
-            elif stype == 'migration':
-                raise _Reply(400, 'the fake does not speak migration')
             elif stype != 'none':
                 raise _Reply(400, f'Unknown source type {stype}')
             if itype not in ('container', 'virtual-machine'):

@@ -158,6 +158,10 @@ _EXCLUDED = {
         ('POST', '/ocfs2/datastores/<storeid>/fsck'), ('POST', '/ocfs2/datastores/<storeid>/slots'),
         ('POST', '/ocfs2/support-bundles'), ('GET', '/ocfs2/support-bundles/<bundle_id>'),
         ('GET', '/ocfs2/support-bundles/<bundle_id>/download')}),
+    # MK Dec 2026 - Incus phase 4a: the storage moves of an Incus cluster start at the site
+    # that holds it, as Hypervisor Migration does (a global route, never relayed)
+    'move': frozenset({
+        ('POST', '/incus/storage-pools/<pool>/volumes/<volume>/move')}),
 }
 _ADMIN_PERMS = frozenset({'admin.scripts', 'admin.settings'})
 
@@ -170,6 +174,7 @@ REASONS = {
     'transport': 'This goes to the site that leads the cluster its own way',
     'ha': "PegaProx's HA of this cluster is set at the site that leads it",
     'san': 'The OCFS2 datastores of this cluster are changed at the site that leads it',
+    'move': 'This move of storage is started at the site that leads the cluster',
     'scope': 'Only the cluster routes of another site are relayed',
 }
 

@@ -147,15 +147,27 @@ class _StreamBody:
 # rolling window per migration — deep enough to debug a failure, bounded for a long one
 _MAX_LOG_LINES = 500
 
+# MK Dec 2026 - phase 4a (#542): the directions with an Incus side, VM or container (vm_type)
+INCUS_DIRECTIONS = ('pve_to_incus', 'incus_to_pve', 'incus_to_incus')
+
 
 class XHMigrationTask:
     """Tracks a cross-hypervisor migration (Proxmox <-> XCP-ng).
 
     Phases: planning -> transfer -> creating -> attaching -> completed/failed
+
+    A move with an Incus side carries more: vm_type ('qemu' or 'lxc'), target_project and
+    target_member of an Incus target ('' lets the target pick the member; target_node says
+    the same then), and the Callers of core/incus_policy its writes go out for, one per
+    Incus cluster: caller for the source, target_caller for the target, None for a side
+    that is no Incus cluster. user and ip are of the request that started it, every audit
+    row of the task names them.
     """
 
     def __init__(self, mid, direction, source_cluster, source_node, source_vmid,
-                 target_cluster, target_node, target_storage, vm_name='', config=None):
+                 target_cluster, target_node, target_storage, vm_name='', config=None, *,
+                 vm_type='qemu', user='', ip='', target_project='', target_member='',
+                 caller=None, target_caller=None):
         self.id = mid
         # MK Sep 2026 - the scratch paths used to be /tmp/xhm-<id>-... , and `id` is eight
         # hex characters that the migrations API hands out. /tmp is world-writable on both
@@ -190,6 +202,14 @@ class XHMigrationTask:
         self.network_map = _nm if isinstance(_nm, dict) else {}
         self.start_after = self.config.get('start_after', True)
         self.remove_source = self.config.get('remove_source', False)
+        self.vm_type = vm_type
+        self.user = user
+        self.ip = ip
+        self.target_project = target_project
+        self.target_member = target_member
+        # never in to_dict, the log or the SSE frames
+        self.caller = caller
+        self.target_caller = target_caller
         self._last_sse_progress = 0
         self._last_sse_log = 0
 
@@ -246,7 +266,10 @@ class XHMigrationTask:
                          f"{self.target_cluster}/{self.target_node}"
                 if phase == 'failed':
                     detail += f" — {error or getattr(self, 'error', None) or 'no detail'}"
-                log_audit('system', f'xhm.migration.{phase}', detail,
+                # MK Dec 2026 - the user who started it, as the started row says; every
+                # direction wrote 'system' here until phase 4a (#542)
+                log_audit(self.user or 'system', f'xhm.migration.{phase}', detail,
+                          ip_address=self.ip or None,
                           cluster=str(self.target_cluster) if self.target_cluster else None)
             except Exception:
                 pass
@@ -309,6 +332,8 @@ class XHMigrationTask:
                 'remove_source': self.remove_source,
                 'network_map': self.network_map,
             },
+            **({'vm_type': self.vm_type, 'target_project': self.target_project,
+                'target_member': self.target_member} if self.direction in INCUS_DIRECTIONS else {}),
         }
 
 
@@ -575,7 +600,13 @@ def _pve_image_format(name):
 
 
 def _xcp_export_refusal(disks):
-    """Why these Proxmox VE disks cannot be copied to XCP-ng, None when every one can.
+    """Why these Proxmox VE disks cannot be copied to XCP-ng, None when every one can."""
+    return _pve_raw_refusal(disks, 'XCP-ng')
+
+
+def _pve_raw_refusal(disks, target_label):
+    """Why these Proxmox VE disks cannot be copied to `target_label` ('XCP-ng', 'Incus'),
+    None when every one can.
 
     Each disk is a dict of key, volume, format ('raw', 'qcow2' or 'vmdk') and rbd (a Ceph RBD
     image). MK Dec 2026 - the copy streams the disk off the node with dd. qemu-img does not
@@ -594,7 +625,7 @@ def _xcp_export_refusal(disks):
         return None
     # Move Disk here sends no format, PVE picks raw on an LVM or ZFS storage
     one = len(why) == 1
-    msg = (f"{', '.join(why)}, and the copy to XCP-ng streams raw images only"
+    msg = (f"{', '.join(why)}, and the copy to {target_label} streams raw images only"
            f"{', none from Ceph RBD' if rbd else ''}: convert {'the disk' if one else 'the disks'} "
            f"to raw{' on a storage other than RBD' if rbd else ''} first (qm disk move with --format raw, "
            f"or Move Disk onto an LVM or ZFS storage), or move {'it' if one else 'them'} another way")

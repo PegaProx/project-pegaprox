@@ -1,0 +1,76 @@
+-rw-r--r-- 0/0            3701 2026-12-26 02:33 backup/index.yaml
+d--x------ 1000000/0         0 2026-12-26 02:33 backup/container
+-r-------- 0/0            3394 2026-12-26 02:33 backup/container/backup.yaml
+d--x------ 1000000/1000000   0 2026-12-24 18:16 backup/container/credentials
+-rw-r--r-- 0/0             529 2026-12-18 05:27 backup/container/metadata.yaml
+drwxr-xr-x 0/0               0 2026-12-18 05:27 backup/container/rootfs
+lrwxrwxrwx 0/0               0 2026-11-08 20:20 backup/container/rootfs/bin -> usr/bin
+drwxr-xr-x 0/0               0 2026-11-08 20:20 backup/container/rootfs/boot
+drwxr-xr-x 0/0               0 2026-12-18 05:27 backup/container/rootfs/dev
+drwxr-xr-x 0/0               0 2026-12-22 20:05 backup/container/rootfs/etc
+-rw------- 0/0               0 2026-12-18 05:25 backup/container/rootfs/etc/.pwd.lock
+-rw-r--r-- 0/0             924 2026-12-18 05:24 backup/container/rootfs/etc/.resolv.conf.systemd-resolved.bak
+-rw-r--r-- 0/0             208 2026-12-18 05:24 backup/container/rootfs/etc/.updated
+drwxr-xr-x 0/0               0 2026-12-18 05:25 backup/container/rootfs/etc/X11
+drwxr-xr-x 0/0               0 2026-12-18 05:25 backup/container/rootfs/etc/X11/Xsession.d
+-rw-r--r-- 0/0            1115 2026-12-04 14:03 backup/container/rootfs/etc/X11/Xsession.d/20dbus_xdg-runtime
+-rw-r--r-- 0/0            3981 2025-05-06 18:25 backup/container/rootfs/etc/adduser.conf
+drwxr-xr-x 0/0               0 2026-12-18 05:25 backup/container/rootfs/etc/alternatives
+-rw-r--r-- 0/0             100 2026-03-06 03:01 backup/container/rootfs/etc/alternatives/README
+lrwxrwxrwx 0/0               0 2025-02-04 13:40 backup/container/rootfs/etc/alternatives/awk -> /usr/bin/mawk
+lrwxrwxrwx 0/0               0 2025-02-04 13:40 backup/container/rootfs/etc/alternatives/awk.1.gz -> /usr/share/man/man1/mawk.1.gz
+lrwxrwxrwx 0/0               0 2026-07-12 16:58 backup/container/rootfs/etc/alternatives/builtins.7.gz -> /usr/share/man/man7/bash-builtins.7.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.1.gz -> /usr/share/man/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.da.1.gz -> /usr/share/man/da/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.de.1.gz -> /usr/share/man/de/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.fr.1.gz -> /usr/share/man/fr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.it.1.gz -> /usr/share/man/it/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.ja.1.gz -> /usr/share/man/ja/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.pl.1.gz -> /usr/share/man/pl/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.ru.1.gz -> /usr/share/man/ru/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/editor.tr.1.gz -> /usr/share/man/tr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.1.gz -> /usr/share/man/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.da.1.gz -> /usr/share/man/da/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.de.1.gz -> /usr/share/man/de/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.fr.1.gz -> /usr/share/man/fr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.it.1.gz -> /usr/share/man/it/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.ja.1.gz -> /usr/share/man/ja/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.pl.1.gz -> /usr/share/man/pl/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.ru.1.gz -> /usr/share/man/ru/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/ex.tr.1.gz -> /usr/share/man/tr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2025-02-04 13:40 backup/container/rootfs/etc/alternatives/nawk -> /usr/bin/mawk
+lrwxrwxrwx 0/0               0 2025-02-04 13:40 backup/container/rootfs/etc/alternatives/nawk.1.gz -> /usr/share/man/man1/mawk.1.gz
+lrwxrwxrwx 0/0               0 2026-07-31 15:34 backup/container/rootfs/etc/alternatives/pager -> /bin/more
+lrwxrwxrwx 0/0               0 2026-07-31 15:34 backup/container/rootfs/etc/alternatives/pager.1.gz -> /usr/share/man/man1/more.1.gz
+lrwxrwxrwx 0/0               0 2024-12-18 14:37 backup/container/rootfs/etc/alternatives/rmt -> /usr/sbin/rmt-tar
+lrwxrwxrwx 0/0               0 2024-12-18 14:37 backup/container/rootfs/etc/alternatives/rmt.8.gz -> /usr/share/man/man8/rmt-tar.8.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/rview -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/rvim -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.1.gz -> /usr/share/man/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.da.1.gz -> /usr/share/man/da/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.de.1.gz -> /usr/share/man/de/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.fr.1.gz -> /usr/share/man/fr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.it.1.gz -> /usr/share/man/it/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.ja.1.gz -> /usr/share/man/ja/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.pl.1.gz -> /usr/share/man/pl/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.ru.1.gz -> /usr/share/man/ru/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/vi.tr.1.gz -> /usr/share/man/tr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view -> /usr/bin/vim.basic
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view.1.gz -> /usr/share/man/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view.da.1.gz -> /usr/share/man/da/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view.de.1.gz -> /usr/share/man/de/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view.fr.1.gz -> /usr/share/man/fr/man1/vim.1.gz
+lrwxrwxrwx 0/0               0 2026-11-04 22:12 backup/container/rootfs/etc/alternatives/view.it.1.gz -> /usr/share/man/it/man1/vim.1.gz
+hrwxr-xr-x 0/0               0 2026-08-30 08:53 backup/container/rootfs/usr/bin/perl5.40.1 link to backup/container/rootfs/usr/bin/perl
+-rw-r----- 0/42            517 2026-12-18 05:25 backup/container/rootfs/etc/gshadow
+-rw-r----- 0/42            587 2026-12-18 05:25 backup/container/rootfs/etc/shadow
+-rwxr-sr-x 0/42         113464 2026-12-15 16:18 backup/container/rootfs/usr/bin/chage
+-rwxr-sr-x 0/42          31256 2026-12-15 16:18 backup/container/rootfs/usr/bin/expiry
+-rwxr-sr-x 0/42          43256 2025-06-29 17:40 backup/container/rootfs/usr/sbin/unix_chkpwd
+drwx------ 42/0              0 2026-12-18 05:25 backup/container/rootfs/var/cache/apt/archives/partial
+drwxr-xr-x 0/0               0 2026-12-18 05:27 backup/container/templates
+-rw-r--r-- 0/0              21 2026-12-18 05:27 backup/container/templates/hostname.tpl
+-rw-r--r-- 0/0             140 2026-12-18 05:27 backup/container/templates/hosts.tpl

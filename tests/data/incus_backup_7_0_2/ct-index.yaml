@@ -1,0 +1,110 @@
+name: web1
+backend: dir
+pool: local
+optimized: false
+optimized_header: false
+type: container
+config:
+  container:
+    architecture: x86_64
+    config:
+      image.architecture: amd64
+      image.description: Debian trixie amd64 (20261218_05:24)
+      image.os: Debian
+      image.release: trixie
+      image.serial: "20261218_05:24"
+      image.type: squashfs
+      image.variant: default
+      limits.memory: 256MiB
+      volatile.base_image: 7b10b4f2124a45e9e7095af5a0b7e39b04ac47bac30d337e1f413237005bb2dc
+      volatile.cloud-init.instance-id: 0bf253c7-056d-49db-8f42-625ed0986904
+      volatile.eth0.host_name: vethb20efc04
+      volatile.eth0.hwaddr: 10:66:6a:59:20:39
+      volatile.idmap.base: "0"
+      volatile.idmap.current: '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
+      volatile.idmap.next: '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
+      volatile.last_state.idmap: '[]'
+      volatile.last_state.power: RUNNING
+      volatile.last_state.ready: "false"
+      volatile.uuid: 932adaeb-be3a-439b-8a4a-42516064c724
+      volatile.uuid.generation: 932adaeb-be3a-439b-8a4a-42516064c724
+    devices: {}
+    ephemeral: false
+    profiles:
+      - default
+    stateful: false
+    description: ""
+    created_at: 2026-12-22T20:04:49.170176727Z
+    expanded_config:
+      image.architecture: amd64
+      image.description: Debian trixie amd64 (20261218_05:24)
+      image.os: Debian
+      image.release: trixie
+      image.serial: "20261218_05:24"
+      image.type: squashfs
+      image.variant: default
+      limits.memory: 256MiB
+      volatile.base_image: 7b10b4f2124a45e9e7095af5a0b7e39b04ac47bac30d337e1f413237005bb2dc
+      volatile.cloud-init.instance-id: 0bf253c7-056d-49db-8f42-625ed0986904
+      volatile.eth0.host_name: vethb20efc04
+      volatile.eth0.hwaddr: 10:66:6a:59:20:39
+      volatile.idmap.base: "0"
+      volatile.idmap.current: '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
+      volatile.idmap.next: '[{"Isuid":true,"Isgid":false,"Hostid":1000000,"Nsid":0,"Maprange":1000000000},{"Isuid":false,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":1000000000}]'
+      volatile.last_state.idmap: '[]'
+      volatile.last_state.power: RUNNING
+      volatile.last_state.ready: "false"
+      volatile.uuid: 932adaeb-be3a-439b-8a4a-42516064c724
+      volatile.uuid.generation: 932adaeb-be3a-439b-8a4a-42516064c724
+    expanded_devices:
+      eth0:
+        name: eth0
+        network: incusbr0
+        type: nic
+      root:
+        path: /
+        pool: local
+        type: disk
+    name: web1
+    status: Running
+    status_code: 103
+    last_used_at: 2026-12-24T18:16:22.336904452Z
+    location: incus-1
+    type: container
+    project: default
+  pool:
+    config: {}
+    description: ""
+    name: local
+    driver: dir
+    used_by: []
+    status: Created
+    locations:
+      - incus-1
+      - incus-2
+      - incus-3
+  profiles:
+    - config: {}
+      description: Default Incus profile
+      devices:
+        eth0:
+          name: eth0
+          network: incusbr0
+          type: nic
+        root:
+          path: /
+          pool: local
+          type: disk
+      name: default
+      used_by: []
+      project: default
+  volume:
+    config: {}
+    description: ""
+    name: web1
+    type: container
+    used_by: []
+    location: incus-1
+    content_type: filesystem
+    project: default
+    created_at: 2026-12-22T20:04:49.170176727Z

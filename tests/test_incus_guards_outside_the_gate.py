@@ -77,7 +77,9 @@ def xhm(clusters, monkeypatch):
     return types.SimpleNamespace(c=clusters, reg=reg, ran=ran)
 
 
-INCUS_PAIRS = [(INC, XCP), (XCP, INC), (INC, PVE), (PVE, INC), (INC, INC)]
+# phase 4a builds Proxmox VE and Incus both ways and Incus to Incus (test_xhm_incus_route_seams.py);
+# XCP-ng with Incus stays refused
+INCUS_PAIRS = [(INC, XCP), (XCP, INC)]
 
 
 @pytest.mark.parametrize('src, tgt', INCUS_PAIRS)

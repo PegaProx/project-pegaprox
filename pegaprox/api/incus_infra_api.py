@@ -11,6 +11,10 @@ ONLY_ON_INCUS.
   GET    .../incus/storage-pools/options   what the guided pool dialog offers (storage.create)
   POST   .../incus/storage-pools           {name, driver, members?, size?, description?}
   DELETE .../incus/storage-pools/<pool>    (storage.delete)
+  POST   .../incus/storage-pools/<pool>/volumes/<volume>/move
+                                           {target_pool, project?, node?} (storage.config;
+                                           MK Dec 2026, phase 4a: a custom volume to another
+                                           pool, vm.config on every guest that uses it)
   POST   .../incus/networks                {name, config?, description?} (node.network)
   DELETE .../incus/networks/<network>      (node.network)
   GET    .../incus/check                   the connection check (cluster.config)
@@ -176,6 +180,49 @@ def delete_pool(cluster_id, pool):
     if result.get('success'):
         _audit(username, mgr, cluster_id, 'incus.storage_pool_deleted', f'Storage pool {_sl(pool)} deleted')
     return _answer(result)
+
+
+@bp.route('/api/clusters/<cluster_id>/incus/storage-pools/<pool>/volumes/<volume>/move', methods=['POST'])
+@require_auth(perms=['storage.config'])
+def move_volume(cluster_id, pool, volume):
+    """Move a custom volume of an Incus cluster to another storage pool
+
+    Body: target_pool, project (default when left out), node (the member of a pool of its
+    own per member; left out: the only member with a volume of that name). Refused while a
+    running guest uses the volume (409 INCUS_VOLUME_IN_USE, in_use names them); a stopped
+    guest that has it keeps it, Incus points its device at the new pool. A caller who is no
+    admin needs vm.config on every guest that uses the volume, and moves none a profile
+    uses. Not for a confined caller. The operation is the task; a lost answer is read back,
+    never sent again (504 INCUS_MOVE_UNKNOWN when nothing tells).
+    """
+    mgr, username, user, err = _gate(cluster_id)
+    if err:
+        return err
+    data = _body()
+    if data is None:
+        return jsonify({'error': 'A JSON object is required', 'code': 'INVALID_BODY'}), 400
+    target, project, node = data.get('target_pool'), data.get('project') or 'default', data.get('node') or None
+    for key, value in (('target_pool', target), ('project', project), ('node', node)):
+        if value is not None and not isinstance(value, str) or (key == 'target_pool' and not value):
+            return jsonify({'error': f'{key} is the name of a storage pool' if key == 'target_pool' else
+                            f'{key} is a name', 'code': 'INVALID_FIELD', 'field': key}), 400
+    from pegaprox.utils.rbac import user_can_access_vm
+
+    def may_touch(vmid, vm_type):
+        # the guest's device moves with the volume: a change of its config
+        return user_can_access_vm(user, cluster_id, vmid, 'vm.config', vm_type)
+    result = mgr.move_volume(pool, volume, target, project=project, caller=caller_of(user, cluster_id), node=node,
+                             may_touch=may_touch)
+    if result.get('success'):
+        users = result.get('users') or []
+        _audit(username, mgr, cluster_id, 'incus.volume_moved',
+               f"Storage volume {_sl(pool)}/{_sl(volume)} ({_sl(project)}) moved to {_sl(target)}"
+               + (f" on {_sl(node, 64)}" if node else '')
+               + (f", used by {', '.join(_sl(u, 128) for u in users[:5])}" if users else ''))
+        if result.get('task'):
+            from pegaprox.api.helpers import register_task_user
+            register_task_user(result['task'], username, cluster_id)
+    return _answer(result, 202 if result.get('task') else 200)
 
 
 # -- networks -----------------------------------------------------------------------------
