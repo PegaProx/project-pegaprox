@@ -80,6 +80,8 @@
             // confined caller is not told of are unknown, not none
             const eff = typeof b.effective_threshold === 'number' && Number.isFinite(b.effective_threshold) ? b.effective_threshold : s;
             const busy = Array.isArray(b.recovery_in_progress) ? b.recovery_in_progress.filter(x => typeof x === 'string') : [];
+            // LW Dec 2026 - healed and waiting for a restore (#542)
+            const healed = Array.isArray(b.healed) ? b.healed.filter(x => typeof x === 'string') : [];
             const noRemote = Array.isArray(b.remote_pools) && !b.remote_pools.length;
             // LW Dec 2026 - what the server says when it says it: a standalone server keeps a threshold and heals nothing
             const on = typeof b.enabled === 'boolean' ? b.enabled : Number.isFinite(s) && s > 0;
@@ -91,6 +93,9 @@
                     </CrDcLine>
                     {(busy.length > 0 || b.recovery_in_progress === true) && (
                         <CrDcLine id="healing-now" tone="warning">{`${t('incusHealRecovering')}: ${busy.join(', ') || t('yes')}`}</CrDcLine>
+                    )}
+                    {healed.length > 0 && (
+                        <CrDcLine id="healed" tone="warning">{`${t('incusHealHealed')}: ${healed.join(', ')}`}</CrDcLine>
                     )}
                 </>
             );

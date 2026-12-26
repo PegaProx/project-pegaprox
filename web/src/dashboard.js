@@ -2556,6 +2556,8 @@
             const effective = num(d.effective_threshold);
             const remote = incusNames(d.remote_pools);
             const healing = Array.isArray(d.recovery_in_progress) ? incusNames(d.recovery_in_progress) : d.recovery_in_progress ? [t('yes')] : [];
+            // LW Dec 2026 - the members Incus took out, Evacuated until someone restores them (#542)
+            const healed = incusNames(d.healed);
             // null while the volumes or the guests were not read (protected_error says why): no 0
             const guests = Array.isArray(d.protected_vms) ? d.protected_vms.filter(g => g && (typeof g === 'object' || typeof g === 'number')) : null;
             const warned = Array.isArray(d.warnings) ? d.warnings.filter(w => typeof w === 'string' && w) : [];
@@ -2629,6 +2631,11 @@
                             {healing.length > 0 && (
                                 <div className="p-3 rounded-lg bg-orange-500/10 border border-orange-500/30 text-sm text-orange-300" data-incus-heal-recovering="">
                                     {t('incusHealRecovering')}: {healing.join(', ')}
+                                </div>
+                            )}
+                            {healed.length > 0 && (
+                                <div className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400" data-incus-heal-healed="">
+                                    {t('incusHealHealed')}: {healed.join(', ')}
                                 </div>
                             )}
                         </div>
