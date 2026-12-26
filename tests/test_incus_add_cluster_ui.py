@@ -8,7 +8,8 @@ be trusted with, and sends the add only once the admin confirmed the fingerprint
 back as a hint in the admin's language, with the server's own text after it.
 
 Elsewhere an Incus cluster gets a badge and none of what only Proxmox VE has: no connection check,
-no QDevice read, no create entries, no place in the Hypervisor Migration lists.
+no QDevice read, no create entries. Since phase 4a it has a place in the Hypervisor Migration lists for an
+admin, toward Proxmox VE and another Incus cluster only.
 
 Source checks read web/src; the runtime tests drive the built bundle in headless Chromium against
 the fake server of tests/test_ha_ui.py. LW Dec 2026
@@ -110,13 +111,20 @@ def test_the_proxmox_only_sites_ask_is_pve_cluster():
     assert "{!isPveCluster(c) && <span className=\"text-yellow-500\" data-cluster-kind={clusterKind(c)}>{clusterKindLabel(c)}</span>}" in _src('settings_modal.js')
 
 
-def test_xhm_has_no_side_for_an_incus_cluster():
+def test_xhm_has_an_incus_side_for_an_admin_only():
+    # LW Dec 2026 - phase 4a: Proxmox VE and Incus both ways and Incus to Incus, an admin's (the runtime half is
+    # tests/test_xhm_target_list_has_no_esxi_ui.py and tests/test_xhm_incus_ui.py)
     dash = _src('dashboard.js')
     kind = dash[dash.index('const xhmKind = (c) => {'):dash.index('const hasXhmPair = ')]
-    assert "return k === 'proxmox' || k === 'xcpng' || k === 'esxi' ? k : null;" in kind
-    assert "clusters.some(c => xhmKind(c) === 'xcpng') && clusters.some(c => xhmKind(c) && xhmKind(c) !== 'xcpng')" in dash
-    assert '{clusters.filter(c => c.connected && xhmKind(c)).map(c => {' in dash
-    assert "if (!tgtHv || srcHv === tgtHv || tgtHv === 'esxi') return null;" in dash
+    assert "return k === 'proxmox' || k === 'xcpng' || k === 'esxi' || (k === 'incus' && isAdmin) ? k : null;" in kind
+    # the pairs of before need an XCP-ng pool and a Proxmox VE cluster or an ESXi host, as they did
+    assert ("const hasXhmPair = (clusters.some(c => xhmKind(c) === 'xcpng') && clusters.some(c => xhmKind(c) === 'proxmox' "
+            "|| xhmKind(c) === 'esxi'))\n                || xhmIncusPair;") in dash
+    assert ("const xhmIncusPair = clusters.some(c => xhmKind(c) === 'incus')\n"
+            "                && clusters.filter(c => xhmKind(c) === 'proxmox' || xhmKind(c) === 'incus').length > 1;") in kind
+    assert "const XHM_TARGET_KINDS = { proxmox: ['xcpng', 'incus'], xcpng: ['proxmox'], esxi: ['proxmox', 'xcpng'], incus: ['proxmox', 'incus'] };" in dash
+    assert "{clusters.filter(c => c.connected && xhmKind(c) && (xhmKind(c) !== 'incus' || xhmHasTarget(c))).map(c => {" in dash
+    assert "if (!tgtHv || !(XHM_TARGET_KINDS[srcHv] || []).includes(tgtHv)) return null;" in dash
     assert "getHvType" not in dash
 
 
