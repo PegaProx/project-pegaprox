@@ -1128,10 +1128,16 @@ whole guest, its disks and its secrets, so it is an admin's only:
   every direction (the terminal rows said `system` before); `xhm.migration.cancel_requested` names
   who asked.
 - **The source goes last**, after two identity checks: the new guest is read back and is the one
-  the move made (the uuid of the import or the one PegaProx gave the copy on Incus, the name and
-  the copied volume on Proxmox VE), and the source is still the guest that was copied, and stopped
-  (its uuid on Incus; `smbios1`, `vmgenid` and meta, or the config of a container, on Proxmox VE). A
-  lost answer is read back from both sides, never sent again.
+  the move made (the uuid of the import or the one PegaProx gave the copy on Incus, the name, the
+  mark of the move in its description and the copied volume on Proxmox VE), and the source is still
+  the guest that was copied, and stopped (its uuid on Incus; `smbios1`, `vmgenid`, meta and its
+  disks, or the config of a container, on Proxmox VE). The backups of an Incus source are read again
+  right before it goes: one the move did not let go keeps it. A lost answer is read back from both
+  sides, never sent again.
+- **What a failed move takes back** is only what it made: on Proxmox VE a VM or a container whose
+  description carries the mark of the move (the VM ID was free when the move began, nothing holds
+  it during the copy, and a guest made meanwhile under it is left alone), on Incus the guest of the
+  move's uuid. One that cannot be read is named as left, never taken for gone.
 - **Tarballs, both ways.** PegaProx checks every tarball of a move before it sends or uses a byte of
   its data: a name that is absolute, holds `..` or lies behind a symlink, a hard link to what the
   tree does not hold before it, a symlink whose own target climbs out of the tree (an absolute one
@@ -1158,7 +1164,8 @@ whole guest, its disks and its secrets, so it is an admin's only:
   bridges before it goes into a property string, where a `,` would add options. The free space of
   the Incus members is read with one constant command (`df -P -B1 /var/lib/incus/backups`).
 - **Temporary objects.** The temporary backup of a move out of Incus is deleted on every exit and
-  expires after 6 hours otherwise. The scratch directory is new for each move (`mkdir` `0700`, owned
+  expires after 6 hours otherwise; one whose create got no answer is looked for an hour and deleted
+  once Incus made it. The scratch directory is new for each move (`mkdir` `0700`, owned
   by PegaProx, never followed through a link, for a VM as for a container) and removed on every exit;
   a lock file in it marks it in use, and the next move removes those whose lock no process holds (a
   PegaProx that was killed), never one without the mark or of another user; the spool files in it are
@@ -1184,7 +1191,9 @@ whole guest, its disks and its secrets, so it is an admin's only:
   the guest). No move while the guest is the source of a running Hypervisor Migration (its temporary
   backup would go with it), and no such migration while its disk moves.
 - **The volume move:** `storage.config`, not confined; a caller who is no admin needs `vm.config` on
-  each guest the volume is attached to, and moves none a profile uses. Audit `incus.volume_moved`.
+  each guest the volume is attached to, and moves none a profile uses. Every user of the volume is
+  checked: one with more than 1000 users is refused, not checked in part. A guest that runs is named
+  only to a caller who passed those checks. Audit `incus.volume_moved`.
   Another site of the federation does not relay it (`FED_RELAY_RULE`, `move`).
 
 ---

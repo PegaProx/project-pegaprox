@@ -980,12 +980,15 @@ INCUS_MOVE_KEEPS_NO_COPY`).
   INCUS_UNREAD`). The temporary backup of a move to another cluster refuses it even with
   `drop_backups` (`409 INCUS_XHM_BACKUP`), and so does a running move of the guest to another
   cluster (`409 XHM_SOURCE_BUSY`). The other way round, a move of the guest to another cluster is
-  refused while its disk moves (`409 INCUS_DISK_MOVING`).
+  refused while its disk moves (`409 INCUS_DISK_MOVING`), from the check of the Move Disk request
+  on, through the shutdown, until the move is sent.
 - **Refused as well:** a disk that is no root disk (`400 INCUS_NOT_ROOT_DISK`; a data volume and
   the CD-ROM have no Move Disk), the pool the disk is on already (`400 INCUS_SAME_POOL`), a pool the
   member does not have (`409 INCUS_POOL_NOT_ON_MEMBER`) or the cluster does not have (`404
   INCUS_NO_POOL`), a paused guest.
-- A lost answer is read back (where the disk is, the operation list), never sent again.
+- A lost answer is read back (where the disk is, the operation list), never sent again. A guest
+  shut down for the move that cannot be read then is read again for about two minutes and
+  started where it is.
 
 Rights: `vm.config` on the guest, `vm.stop` as well with `restart`, and not for a confined caller
 (the move stops and starts the guest and rewrites where its disk lives). The audit log has
@@ -1004,13 +1007,17 @@ storage views have no button for it in this release; it is a call of the API.
 - A stopped guest that has the volume keeps it: Incus points its disk device at the new pool.
 - A volume of that name on the target pool is refused before anything is sent (`409
   INCUS_VOLUME_EXISTS`).
-- A lost answer is read back: the volume on the target pool, else the one volume move Incus
-  started since (followed as the task); when nothing tells, `504 INCUS_MOVE_UNKNOWN`, and nothing
-  is sent again.
+- A volume with more than 1000 users (guests and profiles) is refused (`409
+  INCUS_TOO_MANY_USERS`): PegaProx checks each of them, so it moves no volume past that.
+- A lost answer is read back, and nothing is sent again: the volume on the target pool and gone
+  from the source pool is moved. Anything else is `504 INCUS_MOVE_UNKNOWN`. When Incus lists a
+  volume move that started since, its id is in `operation`: Incus names no volume in it, so it
+  may be the move of another volume, and PegaProx does not follow it as the task.
 
 Rights: `storage.config`, not for a confined caller. A caller who is no admin needs `vm.config` on
-every guest that uses the volume (`403 INCUS_VOLUME_FOREIGN`) and moves no volume a profile uses
-(that changes the profile for each of its guests). The audit log has `incus.volume_moved` with the
+every guest that uses the volume (`403 INCUS_VOLUME_FOREIGN`, which names none of them; only then
+does a running one refuse with its name) and moves no volume a profile uses (that changes the
+profile for each of its guests). The audit log has `incus.volume_moved` with the
 request user, the volume, the pools and the guests that use it. Another site of the federation
 does not relay this route: the move is started at the site that holds the cluster.
 
@@ -1165,7 +1172,11 @@ backup or an import it is making: a cancel asked meanwhile takes effect once tha
   for one Proxmox VE does not know); toward Incus the `ostype` becomes `image.os`. **Not carried:**
   other features (`keyctl`, `fuse`, `mount`, ...), raw LXC keys, the hookscript and the protection
   of a Proxmox VE container. The network inside the guest stays as its root file system has it, and
-  so does its host name: neither side writes into the guest on the way.
+  so does its host name: neither side writes into the guest on the way. Toward Proxmox VE the
+  container is made `unmanaged` and gets its OS type right after: the setup Proxmox VE runs inside
+  a container it creates with a known OS type would set the password of root to `*` (none was
+  given) and write the host name and the DNS servers. From its first start Proxmox VE does for it
+  what it does at each start of a container of that type.
 - **From Proxmox VE:** PegaProx runs `vzdump <vmid> --mode stop --compress 0 --stdout` on the node
   over SSH, reads the dump as it comes, checks every entry and compresses the root file system into
   the move's scratch directory on the PegaProx host (below). A dump that stops early (vzdump's exit
@@ -1224,11 +1235,14 @@ release.
 
 With `remove_source`, the source is deleted only once the new guest was read back (running, when the
 move started it) and is the one the move made: on Incus by the uuid the import answered or the move
-gave it, on Proxmox VE by its name and the copied volume. The source must still be the guest that
-was copied, and stopped: on Proxmox VE its `smbios1`, `vmgenid` and meta (a container: its config),
-on Incus its uuid, and an Incus VM or container toward Proxmox VE must have no backups besides the
+gave it, on Proxmox VE by its name, the mark of the move in its description and the copied volume.
+The source must still be the guest that was copied, and stopped: on Proxmox VE its `smbios1`,
+`vmgenid`, meta and disks (a disk attached during the copy keeps it; a container: its config), on
+Incus its uuid, and an Incus VM or container toward Proxmox VE must have no backups besides the
 move's own (a move with `remove_source` of one that has backups fails before anything is made, and
-names them; the plan warns of them, and they are read again before the delete). A target that does not run, or a source that changed, stays where it is, and the move's log
+names them; the plan warns of them, and they are read again before the delete). Between two Incus
+clusters the backups are read again before the delete as well: one that `drop_backups` did not let
+go (a schedule made it during the pull) keeps the source, and the move's warnings name it. A target that does not run, or a source that changed, stays where it is, and the move's log
 says why; when the copy cannot be read back between two Incus clusters, nothing is deleted (`504
 XHM_MOVE_UNKNOWN`). A Proxmox VE source is destroyed over the API with its unreferenced disks. A
 delete whose answer was lost is read back, never sent again.
@@ -1252,7 +1266,10 @@ bandwidth to both clusters set the pace, and a move of a large guest is a long t
   the instance only (no snapshots), not optimized, gzip, expiring after 6 hours as a safety net. It
   reads the disk of a VM or the root file system of a container from it as it comes, and deletes it
   once that is read and on every other exit. When the delete does not go through, the task says so
-  and the backup expires on its own. The member needs room for that tarball. A move out of Incus
+  and the backup expires on its own. When Incus did not answer its create and nothing tells whether
+  it was made (`504 INCUS_BACKUP_UNKNOWN`), the move ends, and PegaProx looks for that backup for an
+  hour and deletes it once Incus made it (never while its create runs). The member needs room for
+  that tarball. A move out of Incus
   takes the one export of its admin at a time (`409 INCUS_EXPORT_RUNNING` for a second one), and
   `PEGAPROX_INCUS_EXPORTS_MAX` counts it.
 - **Into Incus**, PegaProx writes an instance backup tarball of its own and imports it as a restore
@@ -1291,9 +1308,10 @@ bandwidth to both clusters set the pace, and a move of a large guest is a long t
   service (its `/tmp` is private, `PrivateTmp=true`); elsewhere (a container, a start by hand) the
   next move with an Incus side removes it, as it removes every scratch directory whose PegaProx is
   gone (a lock file in it says which are still in use). The template and the scratch directory carry the id of the
-  move (`xhm-<id>`), a container made on Proxmox VE has `(migration <id>)` in its description, a VM
-  made there "Moved from Incus ... by PegaProx". The source is not removed by a move that did not
-  reach its last step.
+  move (`xhm-<id>`), a container or a VM made on Proxmox VE has `(migration <id>)` in its
+  description. A move takes back only a guest with that mark: the VM ID was free when the move
+  began, nothing holds it during the copy, and a guest someone made under it meanwhile is left
+  alone. The source is not removed by a move that did not reach its last step.
 
 The audit log has `xhm.migration.started`, `.completed` and `.failed` with the user who started the
 move and the address the request came from (for every direction), and
