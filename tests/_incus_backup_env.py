@@ -51,6 +51,10 @@ def writes(fake):
 def lab():
     """The lab fake with all three members online."""
     with lab_fake(incus3='Online') as fake:
+        # MK Dec 2026 - phase 4a: an import reads the room where Incus spools it (import_space);
+        # here each member's backups volume on the pool, read over REST, as these tests have no SSH
+        for member in fake.members:
+            fake.set_spool(member, backups_volume='local/backups')
         yield fake
 
 

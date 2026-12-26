@@ -11,12 +11,18 @@ the add route stores it, and a manager built from the stored row as a start buil
     key = make_ssh_key()                      # phase 3a: the SSH side of the members
     with lab_fake(incus3='Online') as fake, lab_ssh(fake, key) as ssh:
         store(db, 'inc0a1b2', fake, ident, **ssh_row(ssh, key))
+
+    with two_clusters(tmp_path) as two:       # phase 4a: the lab cluster and incus-4, peers
+        store(db, 'inc0a1b2', two.a, two.ident_a); store(db, 'inc4c5d6', two.b, two.ident_b)
 """
+import contextlib
 import time
+import types
 
 import gevent
 
 from _incus_fake import GIB, IncusFake
+from _incus_fake_xhm import PeerRegistry
 from _incus_ssh_fake import IncusSshFake, make_ssh_key  # noqa: F401 (make_ssh_key is for the tests)
 from pegaprox.core import incus_identity as idn
 from pegaprox.core.managers import build_manager
@@ -104,6 +110,48 @@ def lab_fake(incus3='Offline', **kw):
     fake = IncusFake(server_name='incus-1', version='7.0.2', **kw)
     seed_lab(fake, incus3=incus3)
     return fake
+
+
+LAB_ADDRESSES = {'incus-1': '192.168.1.61:8443', 'incus-2': '192.168.1.62:8443', 'incus-3': '192.168.1.63:8443',
+                 'incus-4': '192.168.1.64:8443'}
+
+
+def seed_incus4(fake):
+    """The standalone incus-4 of phase 4 (VM 9204, 26.12.2026) in a fake made with
+    server_name='incus-4', clustered=False: Incus 7.0.2, the dir pool local, incusbr0
+    10.64.0.1/24 with NAT, the default profile (root on local, eth0 on incusbr0), no guests."""
+    fake.version = '7.0.2'
+    fake.pools.pop('local', None)
+    fake.add_pool('local', driver='dir', config={'source': '/var/lib/incus/storage-pools/local'})
+    fake.networks.clear()
+    fake.add_network('eth0', type='physical', managed=False)
+    fake.add_network('incusbr0', config={'ipv4.address': '10.64.0.1/24', 'ipv4.nat': 'true', 'ipv6.address': 'none'})
+    fake.add_network('lo', type='loopback', managed=False)
+    return fake
+
+
+@contextlib.contextmanager
+def two_clusters(workdir=None, incus3='Online'):
+    """Two Incus servers that are peers for a move (MK Dec 2026, phase 4a): .a the lab cluster
+    (seed_lab, incus-3 `incus3`), .b the standalone incus-4 (seed_incus4), both started, both
+    writing real backup tarballs (into workdir/a and workdir/b when given), and .peers, the
+    registry their dials go through: the lab addresses (LAB_ADDRESSES) and each fake's own
+    address land on that fake. .ident_a and .ident_b are identities each trusts (unrestricted),
+    for store(). A test blocks a dial with two.peers.block('192.168.1.64:8443')."""
+    a = lab_fake(incus3=incus3)
+    b = seed_incus4(IncusFake(server_name='incus-4', clustered=False, version='7.0.2'))
+    for fake, sub in ((a, 'a'), (b, 'b')):
+        fake.real_backups = True
+        if workdir is not None:
+            fake.workdir = str(workdir) + '/' + sub
+    with a, b:
+        peers = PeerRegistry()
+        peers.add(a)
+        peers.add(b)
+        for member in ('incus-1', 'incus-2', 'incus-3'):
+            peers.add(a, LAB_ADDRESSES[member])
+        peers.add(b, LAB_ADDRESSES['incus-4'])
+        yield types.SimpleNamespace(a=a, b=b, peers=peers, ident_a=trusted_identity(a), ident_b=trusted_identity(b))
 
 
 def lab_ssh(fake, key, **kw):

@@ -1,0 +1,275 @@
+"""Move Disk of an Incus guest: its root disk to another pool of its member, cold
+(core/incus_migrate.py move_root_pool, behind the Incus arm of POST .../disks/<disk>/move).
+
+On the lab fake with a second dir pool. Incus 7.0.2 moves no running container's disk and a
+running VM's only with a member change (lab texts in the fake), so a running guest moves
+only with restart: shut down, moved, started again where it is, also when the move failed.
+The move DELETES the guest's backups (lab): one with backups is refused with their names
+unless drop_backups, and they are read again right before the move goes out (one a schedule
+made while the guest shut down stops it); the temporary backup of a move to another
+hypervisor refuses it always. A lost answer is read back, never sent again. A Proxmox VE
+cluster moves its disks as before.
+
+MK Dec 2026 (#542, phase 4a)
+"""
+import types
+
+import pytest
+
+from _incus_backup_env import (ADMIN, CID, CONFINED, PORTAL, USER, _go_like_sockets, _nothing_held_after,  # noqa: F401
+                               lab, manager, mgr, vmid_of, writes)
+from _incus_env import manager_from_db, stop_incus_managers, store, trusted_identity, wait_for
+from _incus_fake import _set_status
+import pegaprox.globals as ppglobals
+from pegaprox.core import incus_routes
+
+MOVE = 'move_root_pool'
+
+
+@pytest.fixture(autouse=True)
+def second_pool(lab):
+    lab.add_pool('l0pool', driver='dir', config={'source': '/var/lib/incus/storage-pools/l0pool'})
+
+
+@pytest.fixture
+def m(mgr):
+    assert mgr.refresh_cache(force=True)
+    return mgr
+
+
+def _stop(fake, name):
+    _set_status(fake.instance(name), 'Stopped', fake.now())
+
+
+def _pool_posts(fake, name='web1'):
+    return [c.json for c in fake.calls if c.method == 'POST' and c.path == f'/1.0/instances/{name}']
+
+
+def _ended(m, upid):
+    return wait_for(lambda: m._ops.get(upid, {}).get('status') not in (None, 'running'), timeout=15)
+
+
+def _root_pool(fake, name):
+    devs = fake._expanded(fake.instance(name))[1]
+    return next(d['pool'] for d in devs.values() if d.get('type') == 'disk' and d.get('path') == '/')
+
+
+def test_a_stopped_containers_root_disk_moves_and_keeps_its_uuid_and_snapshots(m, lab):
+    _stop(lab, 'web1')
+    lab.add_snapshot('web1', 'snap0')
+    uid = lab.instance('web1')['config']['volatile.uuid']
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
+    assert out['success'] and out['task'] and 'backups_dropped' not in out, out
+    assert _pool_posts(lab) == [{'migration': True, 'pool': 'l0pool'}]
+    assert [c.query.get('target') for c in lab.calls if c.method == 'POST'] == [None]
+    assert _ended(m, out['task']) and m._ops[out['task']]['status'] == 'OK'
+    inst = lab.instance('web1')
+    assert (_root_pool(lab, 'web1'), inst['config']['volatile.uuid'], list(inst['_snapshots']),
+            inst['status']) == ('l0pool', uid, ['snap0'], 'Stopped')
+    assert m._ops[out['task']]['_extra']['ended_on'] == 'l0pool'
+
+
+def test_a_running_guest_without_restart_is_refused_and_nothing_is_sent(m, lab):
+    assert lab.instance('web1')['status'] == 'Running'
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_RUNNING', 409), out
+    assert 'restart' in out['error'] and writes(lab) == []
+
+
+@pytest.mark.parametrize('name, vm_type', [('vm1', 'qemu'), ('web1', 'lxc')])
+def test_a_running_guest_moves_with_restart_stopped_moved_and_started_again(m, lab, name, vm_type):
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, name), vm_type, 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'], out
+    assert _ended(m, out['task'])
+    assert wait_for(lambda: lab.instance(name)['status'] == 'Running', timeout=15)
+    assert _root_pool(lab, name) == 'l0pool'
+    sent = [(c.method, c.path, (c.json or {}).get('action') or (c.json or {}).get('pool')) for c in writes(lab)]
+    assert sent == [('PUT', f'/1.0/instances/{name}/state', 'stop'), ('POST', f'/1.0/instances/{name}', 'l0pool'),
+                    ('PUT', f'/1.0/instances/{name}/state', 'start')]
+
+
+def test_backups_refuse_the_move_with_their_names_unless_dropped(m, lab):
+    _stop(lab, 'web1')
+    lab.add_backup('web1', 'nightly')
+    lab.add_backup('web1', 'weekly')
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_HAS_BACKUPS', 409), out
+    assert out['backups'] == ['nightly', 'weekly'] and writes(lab) == []
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    assert out['success'] and out['backups_dropped'] == ['nightly', 'weekly'], out
+    assert any('go with the move' in w for w in out['warnings'])
+    assert _ended(m, out['task']) and _root_pool(lab, 'web1') == 'l0pool' and lab.instance('web1')['_backups'] == {}
+
+
+def test_the_temporary_backup_of_a_hypervisor_move_refuses_even_with_drop_backups(m, lab):
+    _stop(lab, 'web1')
+    lab.add_backup('web1', 'xhm-0a1b2c3d')
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    assert not out['success'] and out['code'] == 'INCUS_XHM_BACKUP' and out['backups'] == ['xhm-0a1b2c3d'], out
+    assert writes(lab) == []
+
+
+def test_a_backup_made_while_the_guest_shut_down_stops_the_move_and_it_starts_again(m, lab, monkeypatch):
+    real = m._mig_wait_stopped
+
+    def stopped_and_backed_up(client, ref, upid, deadline):
+        got = real(client, ref, upid, deadline)
+        lab.add_backup('web1', 'scheduled')
+        return got
+    monkeypatch.setattr(m, '_mig_wait_stopped', stopped_and_backed_up)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert not out['success'] and out['code'] == 'INCUS_HAS_BACKUPS' and out['backups'] == ['scheduled'], out
+    assert _pool_posts(lab) == [] and _root_pool(lab, 'web1') == 'local'
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+
+
+def test_backups_that_cannot_be_read_refuse_the_move(m, lab):
+    _stop(lab, 'web1')
+    lab.fail('/1.0/instances/web1/backups', status=500, method='GET')
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_UNREAD', 502), out
+    assert writes(lab) == []
+
+
+@pytest.mark.parametrize('pool, kw, code, status', [
+    ('local', {}, 'INCUS_SAME_POOL', 400),
+    ('nope', {}, 'INCUS_NO_POOL', 404),
+    ('a/b', {}, 'INCUS_BAD_REQUEST', 400),
+    ('l0pool', {'disk': 'data'}, 'INCUS_NOT_ROOT_DISK', 400),
+    ('l0pool', {'disk': 'nope'}, 'INCUS_NO_DISK', 404),
+    ('l0pool', {'restart': 'yes'}, 'INCUS_BAD_REQUEST', 400),
+    ('l0pool', {'drop_backups': 1}, 'INCUS_BAD_REQUEST', 400),
+])
+def test_what_a_disk_move_refuses_sends_nothing(m, lab, pool, kw, code, status):
+    _stop(lab, 'web1')
+    lab.add_volume('local', 'data', location='incus-1')
+    lab.instance('web1')['devices']['data'] = {'type': 'disk', 'pool': 'local', 'source': 'data', 'path': '/data'}
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', pool, caller=ADMIN, **kw)
+    assert not out['success'] and (out.get('code'), out['http_status']) == (code, status), out
+    assert writes(lab) == []
+
+
+@pytest.mark.parametrize('disk', [None, 'root', 'rootfs'])
+def test_the_root_disk_is_named_as_the_dialog_names_it(m, lab, disk):
+    _stop(lab, 'web1')
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', disk=disk, caller=ADMIN)
+    assert out['success'], out
+
+
+def test_a_pool_the_member_does_not_have_is_refused(m, lab):
+    lab.pools['l0pool']['_members'] = {'incus-2': {'state': 'Created', 'config': {}}}
+    assert m.refresh_cache(force=True)
+    _stop(lab, 'web1')
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
+    assert not out['success'] and out['code'] == 'INCUS_POOL_NOT_ON_MEMBER', out
+
+
+@pytest.mark.parametrize('caller, code', [(None, 'INCUS_NO_CALLER'), (PORTAL, 'INCUS_NO_CALLER'),
+                                          (CONFINED, 'INCUS_CONFINED')])
+def test_no_caller_a_portal_or_a_confined_caller_moves_no_disk(m, lab, caller, code):
+    _stop(lab, 'web1')
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=caller)
+    assert not out['success'] and (out['code'], out['http_status']) == (code, 403), out
+    assert writes(lab) == []
+
+
+def test_a_user_with_the_route_rights_moves_a_disk(m, lab):
+    _stop(lab, 'web1')
+    assert m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=USER)['success']
+
+
+def test_a_lost_answer_is_followed_and_not_sent_again(m, lab):
+    _stop(lab, 'web1')
+    lab.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
+    assert out['success'] and 'not sent again' in out['message'], out
+    assert len(_pool_posts(lab)) == 1
+    assert wait_for(lambda: _root_pool(lab, 'web1') == 'l0pool', timeout=15)
+
+
+def test_an_answer_lost_on_its_way_is_said_and_the_guest_starts_again(m, lab):
+    lab.fail('/1.0/instances/web1', kind='reset', method='POST', exact=True)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_MOVE_LOST', 504), out
+    assert len(_pool_posts(lab)) == 1 and _root_pool(lab, 'web1') == 'local'
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+
+
+def test_a_move_with_restart_that_fails_starts_the_guest_again(m, lab):
+    lab.fail_move('web1', err='Failed creating instance on target: no space left on device')
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'], out
+    assert _ended(m, out['task']) and m._ops[out['task']]['status'] == 'failed'
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    assert _root_pool(lab, 'web1') == 'local'
+
+
+# -- through the route ---------------------------------------------------------------------
+
+@pytest.fixture
+def app_lab(api, seed, db, lab, monkeypatch):
+    monkeypatch.setattr(incus_routes, 'INCUS_ENDPOINTS', incus_routes.INCUS_ENDPOINTS | {'vms.move_disk_api'})
+    store(db, CID, lab, trusted_identity(lab))
+    mm = manager_from_db(db, CID)
+    assert mm.connect(), mm.connection_error
+    assert mm.refresh_cache(force=True)
+    api.set_manager(CID, mm)
+    yield api, mm
+    stop_incus_managers(ppglobals.cluster_managers)
+
+
+def _url(vmid, kind='lxc', disk='root', cid=CID, node='incus-1'):
+    return f'/api/clusters/{cid}/vms/{node}/{kind}/{vmid}/disks/{disk}/move'
+
+
+def test_the_route_moves_the_root_disk_and_says_the_backups_it_would_delete(app_lab, lab, seed, db):
+    api, mm = app_lab
+    admin = api.as_user(seed.user('root6', role='admin'))
+    _stop(lab, 'web1')
+    lab.add_backup('web1', 'nightly')
+    vmid = vmid_of(mm, 'web1')
+    r = admin.post(_url(vmid), json={'storage': 'l0pool'})
+    assert r.status_code == 409 and r.get_json()['backups'] == ['nightly'], r.get_json()
+    r = admin.post(_url(vmid), json={'storage': 'l0pool', 'drop_backups': True})
+    assert r.status_code == 200 and r.get_json()['backups_dropped'] == ['nightly'], r.get_json()
+    assert wait_for(lambda: _root_pool(lab, 'web1') == 'l0pool', timeout=15)
+    rows = db.get_audit_log(limit=10, action='vm.disk_moved')
+    assert rows and rows[0]['user'] == 'root6' and 'l0pool' in rows[0]['details']
+    _set_status(lab.instance('web1'), 'Running', lab.now())
+    r = admin.post(_url(vmid), json={'storage': 'local'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_RUNNING'
+
+
+def test_a_proxmox_cluster_moves_its_disks_as_before(api, seed):
+    pve = api.make_fake_manager('pve6md', cluster_type='proxmox',
+                                move_disk={'success': True, 'message': 'moved', 'task': 'UPID:pve1:1'})
+    pve.config = types.SimpleNamespace(name='lab-pve')
+    api.set_manager('pve6md', pve)
+    admin = api.as_user(seed.user('root6p', role='admin'))
+    r = admin.post(_url(101, 'qemu', 'scsi0', 'pve6md', 'pve1'), json={'storage': 'local-lvm', 'delete': False})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    pve.move_disk.assert_called_once_with('pve1', 101, 'qemu', 'scsi0', 'local-lvm', False)
+    assert not pve.move_root_pool.called
+
+
+def test_a_disk_move_under_way_is_seen_by_a_move_of_the_guest_to_another_cluster(m, lab):
+    _stop(lab, 'web1')
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation(hold=True)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)
+    assert out['success'] and out['task'], out
+    assert m.pool_move_running(vmid) == out['task'] and m.pool_move_running(vmid + 1) is None
+    lab.finish_operation(next(i for i, o in list(lab.operations.items()) if o.plan.hold))
+    assert _ended(m, out['task'])
+    assert m.pool_move_running(vmid) is None

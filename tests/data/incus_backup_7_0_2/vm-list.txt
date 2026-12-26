@@ -1,0 +1,34 @@
+-rw-r--r-- 0/0            3429 2026-12-26 02:36 backup/index.yaml
+d--x------ 65534/0           0 2026-12-26 02:36 backup/virtual-machine
+-rw------- 0/0          540672 2026-12-26 02:36 backup/virtual-machine/OVMF_VARS_4M.fd
+-rw-r--r-- 0/0             696 2026-12-22 20:11 backup/virtual-machine/agent-client.crt
+-rw------- 0/0             288 2026-12-22 20:11 backup/virtual-machine/agent-client.key
+-rw-r--r-- 0/0             729 2026-12-22 20:11 backup/virtual-machine/agent.crt
+-rw------- 0/0             288 2026-12-22 20:11 backup/virtual-machine/agent.key
+-r-------- 0/0            3101 2026-12-26 02:36 backup/virtual-machine/backup.yaml
+dr-x------ 65534/0           0 2026-12-25 13:30 backup/virtual-machine/config
+-r-------- 65534/0           2 2026-12-25 13:30 backup/virtual-machine/config/agent-mounts.json
+-rw-r--r-- 65534/0         831 2026-12-25 13:30 backup/virtual-machine/config/agent.conf
+-r-------- 65534/0         729 2026-12-25 13:30 backup/virtual-machine/config/agent.crt
+-r-------- 65534/0         288 2026-12-25 13:30 backup/virtual-machine/config/agent.key
+dr-x------ 65534/0           0 2026-12-25 13:30 backup/virtual-machine/config/files
+-rw-r--r-- 65534/0         662 2026-12-25 13:30 backup/virtual-machine/config/files/metadata.yaml
+-rwx------ 65534/0         741 2026-12-25 13:30 backup/virtual-machine/config/incus-agent
+-rwx------ 65534/0        1453 2026-12-25 13:30 backup/virtual-machine/config/install.sh
+lrwxrwxrwx 0/0               0 2026-12-25 13:30 backup/virtual-machine/config/lxd-agent -> incus-agent
+dr-x------ 65534/0           0 2026-12-25 13:30 backup/virtual-machine/config/nics
+-r-------- 65534/0         696 2026-12-25 13:30 backup/virtual-machine/config/server.crt
+dr-x------ 65534/0           0 2026-12-22 20:11 backup/virtual-machine/config/systemd
+-r-x------ 65534/0        1549 2026-12-25 13:30 backup/virtual-machine/config/systemd/incus-agent-setup
+-r-------- 65534/0         419 2026-12-25 13:30 backup/virtual-machine/config/systemd/incus-agent.service
+dr-x------ 65534/0           0 2026-12-22 20:11 backup/virtual-machine/config/udev
+-r-------- 65534/0         109 2026-12-25 13:30 backup/virtual-machine/config/udev/99-incus-agent.rules
+drwx------ 0/0               0 2026-12-22 20:11 backup/virtual-machine/image_metadata
+-rw-r--r-- 0/0         1572864 2026-12-22 20:13 backup/virtual-machine/image_metadata/root.qcow2
+-rw-r--r-- 0/0             662 2026-12-18 13:00 backup/virtual-machine/metadata.yaml
+lrwxrwxrwx 0/0               0 2026-12-22 20:11 backup/virtual-machine/qemu.nvram -> OVMF_VARS_4M.fd
+drwxr-xr-x 0/0               0 2026-12-18 13:00 backup/virtual-machine/templates
+-rw-r--r-- 0/0              21 2026-12-18 13:00 backup/virtual-machine/templates/hostname.tpl
+-rw-r--r-- 0/0             110 2026-12-18 13:00 backup/virtual-machine/templates/hosts.tpl
+-rw-r--r-- 0/0             298 2026-12-18 13:00 backup/virtual-machine/templates/inittab.tpl
+-rw------- 0/0     10737418240 2026-12-26 02:36 backup/virtual-machine.img

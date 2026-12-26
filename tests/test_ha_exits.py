@@ -402,6 +402,11 @@ EXITS = {
     ('pegaprox/core/xhm.py', '_is_block_device', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xhm.py', '_rbd_block_device', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xhm.py', '_rbd_unmap', 'ssh-exec'): (1, 'client'),
+    # MK Dec 2026 - phase 4a (#542): the vzdump read and the template written by the moves of a
+    # container to and from Incus, on the client of _connect_ssh
+    ('pegaprox/core/xhm_incus_ct.py', '_node_stream', 'ssh-exec'): (1, 'client'),
+    # MK Dec 2026 - and the dd of a VM between PVE and Incus with pvesm path of its new volume
+    ('pegaprox/core/xhm_incus_vm.py', '_exec', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xhm.py', '_run_esxi_to_xcpng', 'subprocess'): (2, 'local'),
     ('pegaprox/core/incremental_repl.py', '_relay_pipe', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/incremental_repl.py', '_relay_pipe._slurp', 'ssh-exec'): (1, 'client'),
@@ -581,13 +586,13 @@ def test_the_inventory_counts_what_the_report_says():
     # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
     # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
     # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
-    # 2026): 264 calls out of this
-    # process, 172 (function, kind) pairs in 157 functions; 46 of them guarded at the
-    # exit and 91 execs on a client from a guarded factory. No route relies on the write gate
+    # 2026), and (Incus phase 4a) the streams of the VM and the container moves: 266 calls out of this
+    # process, 174 (function, kind) pairs in 159 functions; 46 of them guarded at the
+    # exit and 93 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 264 and len(EXITS) == 172
-    assert len({(f, q) for f, q, _k in EXITS}) == 157
-    assert by['guard'] == 46 and by['client'] == 91
+    assert sum(n for n, _v in EXITS.values()) == 266 and len(EXITS) == 174
+    assert len({(f, q) for f, q, _k in EXITS}) == 159
+    assert by['guard'] == 46 and by['client'] == 93
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
@@ -1022,6 +1027,9 @@ AUTOMATIONS = {
     # and one whose answer was lost while the guest could not be read: a job reads it again and
     # starts it where it is (the move is never sent again)
     ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._mig_lost'): (1, 'job'),
+    # MK Dec 2026 - phase 4a (#542): Move Disk with restart whose shutdown outlasts the request,
+    # as _mig_restart: a job that waits for the stop, moves the disk and starts the guest
+    ('pegaprox/core/incus_migrate.py', 'IncusMigrateMixin._pool_restart'): (1, 'job'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),

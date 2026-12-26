@@ -22,6 +22,11 @@ The excluded members are a column of the cluster's own row: walked with the entr
 Now runs a check on the walk's one member, which finds nothing to move; the SPICE socket
 refuses the walk's session id before Incus is asked.
 
+Phase 4a lists the two moves of storage inside the cluster: Move Disk of a guest's root disk
+and the move of a custom volume. With the walk's empty bodies both are refused by their Incus
+arm before anything is read; the moves to other clusters are global routes the gate does not
+cover.
+
 MK Dec 2026 (#542)
 """
 import contextlib
@@ -241,6 +246,8 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     assert {e: statuses[e] for e in read} == dict.fromkeys(read, 200)
     assert statuses['incus_cluster.set_healing'] == 400 and statuses['users.add_pool_permission_api'] == 400
     assert statuses['users.get_pool_details'] == 404 and statuses['incus_projects.get_project_limits'] == 404
+    # MK Dec 2026 - phase 4a: both moves want a target pool, which the empty body does not name
+    assert statuses['vms.move_disk_api'] == 400 and statuses['incus_infra.move_volume'] == 400
 
     # the rolling run starts with the walk's empty body: its worker pauses at the member it
     # cannot evacuate (the last one) and is cancelled, and nothing but reads went to Incus
@@ -306,9 +313,10 @@ PHASE3A = frozenset((
     'incus_backups.export_backup', 'incus_backups.import_backup',
 ))
 # what 3a leaves out: a restore over the guest (Incus has no such verb), a file of a backup,
-# the PVE migration preflight, a disk moved on its own, the node's bulk actions
+# the PVE migration preflight, the node's bulk actions. MK Dec 2026 - the disk moved on its own
+# came with phase 4a (PHASE4A)
 NOT_IN_3A = frozenset(('vms.restore_vm_backup', 'vms.restore_backup_file', 'vms.migration_preflight_api',
-                       'vms.move_disk_api', 'vms.node_guests_action_api'))
+                       'vms.node_guests_action_api'))
 
 
 def test_the_routes_of_phase_3a_are_listed_and_what_it_leaves_out_is_not(gate):
@@ -355,6 +363,33 @@ def test_the_routes_of_phase_3b_are_listed_and_what_it_leaves_out_is_not(gate):
     assert not NOT_IN_3B & incus_routes.INCUS_ENDPOINTS, sorted(NOT_IN_3B & incus_routes.INCUS_ENDPOINTS)
     # the two rules of GET .../ha answer alike, so neither is let through without the other
     assert {'clusters.get_ha_status', 'nodes.get_pool_ha_api'} <= incus_routes.INCUS_ENDPOINTS
+
+
+# MK Dec 2026 - phase 4a: storage moved inside the cluster, cold, the root disk of a guest and a
+# custom volume. What 4a leaves out: the remote migration of Proxmox VE (an Incus guest moves to
+# another cluster with Hypervisor Migration, a global route), the storage balancer's moves and
+# the transfer network, which names a second cluster
+PHASE4A = frozenset(('vms.move_disk_api', 'incus_infra.move_volume'))
+NOT_IN_4A = frozenset(('vms.remote_migrate_vm_api', 'storage.execute_storage_migration',
+                       'clusters.check_transfer_network'))
+
+
+def test_the_moves_of_phase_4a_are_listed_and_reach_their_incus_arm(gate, fake):
+    """Both moves go through the gate to the manager, which refuses what it is sent here before
+    anything is written: web1's root disk is on local already, a pool the cluster lacks is not
+    found. The route that came out of NOT_IN_3A answers from Incus, not with NOT_ON_INCUS."""
+    api, admin, mgr = gate
+    assert not PHASE4A - incus_routes.INCUS_ENDPOINTS, sorted(PHASE4A - incus_routes.INCUS_ENDPOINTS)
+    endpoints = {r[2] for r in _routes(api.app)}
+    assert PHASE4A <= endpoints and NOT_IN_4A <= endpoints, sorted((PHASE4A | NOT_IN_4A) - endpoints)
+    assert not NOT_IN_4A & incus_routes.INCUS_ENDPOINTS
+    vmid = mgr.get_vm_resources()[0]['vmid']
+    fake.clear_calls()
+    r = admin.post(f'/api/clusters/{CID}/vms/incus1/lxc/{vmid}/disks/root/move', json={'storage': 'local'})
+    assert (r.status_code, r.get_json().get('code')) == (400, 'INCUS_SAME_POOL'), r.get_json()
+    r = admin.post(f'/api/clusters/{CID}/incus/storage-pools/local/volumes/nosuch/move', json={'target_pool': 'x1'})
+    assert r.status_code == 404 and r.get_json().get('code') == 'INCUS_NO_POOL', r.get_json()
+    assert [c for c in fake.calls if c.method != 'GET'] == []
 
 
 def _until(cond, timeout=20.0):
@@ -506,14 +541,13 @@ def test_other_clusters_are_not_gated_and_their_registry_is_not_asked(gate, monk
 def test_the_power_and_task_routes_are_let_through_and_act(gate, fake):
     """Phase 1 lists the power route and the task routes: a stop goes to Incus through the
     gate and its task is listed, while the PVE routes next to them that act on guests stay
-    refused before they run (the node's bulk actions, the move of a disk, a restore over the
-    guest and a file of a backup, which phase 3a leaves out). MK Dec 2026 - a migration to a
-    name that is no member is refused by its Incus arm, before anything goes out."""
+    refused before they run (the node's bulk actions, a restore over the guest and a file of a
+    backup, which phase 3a leaves out). MK Dec 2026 - a migration to a name that is no member
+    is refused by its Incus arm, before anything goes out; the move of a disk is phase 4a's."""
     _api, admin, mgr = gate
     vmid = mgr.get_vm_resources()[0]['vmid']
     fake.clear_calls()
     for path, body in (('/nodes/incus1/guests/stopall', {'vmids': [vmid]}),
-                       (f'/vms/incus1/lxc/{vmid}/disks/root/move', {'storage': 'local'}),
                        (f'/vms/incus1/lxc/{vmid}/backups/restore', {'archive': 'x'}),
                        (f'/vms/incus1/lxc/{vmid}/backups/file-restore', {'archive': 'x'})):
         r = admin.post(f'/api/clusters/{CID}{path}', json=body)
