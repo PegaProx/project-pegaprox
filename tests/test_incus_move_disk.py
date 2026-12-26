@@ -331,10 +331,10 @@ def test_a_backup_made_after_the_first_read_stops_a_cold_move(m, lab, monkeypatc
         lab.add_backup('web1', 'nightly')
     vmid, real = vmid_of(m, 'web1'), m._pool_hold
 
-    def hold(v, n):
+    def hold(v, n, **kw):
         if n == 1:
             lab.add_backup('web1', 'scheduled')
-        return real(v, n)
+        return real(v, n, **kw)
     monkeypatch.setattr(m, '_pool_hold', hold)
     lab.clear_calls()
     out = m.move_root_pool(vmid, 'lxc', 'l0pool', drop_backups=drop, caller=ADMIN)
@@ -420,8 +420,10 @@ def test_an_operation_list_that_tells_nothing_is_no_move_that_did_not_run(m, lab
     if how == 'the list':
         blind = _blind(m, monkeypatch, {'/1.0/operations'}, lab)
     else:
+        # an unread list refuses the move before it goes out now (test_an_operation_list_not_read_before_
+        # the_move_refuses_it): the list from before is taken away past that check
         blind = [False]
-        monkeypatch.setattr(im, 'op_ids', lambda client, **q: None)
+        monkeypatch.setattr(m, '_pool_last_look', lambda client, ref, extra: (None, None))
     out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
     assert out['code'] == 'INCUS_MOVE_UNKNOWN' and 'whether a move of it runs' in out['error'], out
     time.sleep(0.5)
@@ -440,9 +442,9 @@ def test_a_guest_moved_with_restart_is_held_until_it_was_started_again(m, lab, m
     vmid, seen = vmid_of(m, 'web1'), []
     real = m._mig_start_again
 
-    def start_again(ref, user=None, ip=None):
+    def start_again(ref, user=None, ip=None, **kw):
         seen.append(m.pool_move_running(vmid))
-        return real(ref, user, ip)
+        return real(ref, user, ip, **kw)
     monkeypatch.setattr(m, '_mig_start_again', start_again)
     out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
     assert out['success'], out
@@ -517,4 +519,198 @@ def test_a_disk_move_under_way_is_seen_by_a_move_of_the_guest_to_another_cluster
     assert m.pool_move_running(vmid) == out['task'] and m.pool_move_running(vmid + 1) is None
     lab.finish_operation(next(i for i, o in list(lab.operations.items()) if o.plan.hold))
     assert _ended(m, out['task'])
+    assert m.pool_move_running(vmid) is None
+
+
+# -- follow-ups on Testing -------------------------------------------------------------------
+
+COPY = 'move-of-13252550855803240333'
+
+
+def _fast(monkeypatch):
+    from pegaprox.core import incus_migrate as im
+    monkeypatch.setattr(im, 'RECOVER_WAITS', (0.05, 0.05, 0.05, 0.05))
+    monkeypatch.setattr(im, 'RECOVER_SLOW', 0.1)
+
+
+def _twin(fake, name, new, project='default'):
+    """A second instance with the uuid of `name`: the copy Incus makes while a disk moves."""
+    import copy
+    with fake.lock:
+        twin = copy.deepcopy(fake.instances[(project, name)])
+        twin['name'] = new
+        fake.instances[(project, new)] = twin
+
+
+def test_a_move_that_ends_while_the_guest_cannot_be_read_starts_it_once_it_can_be(m, lab, monkeypatch):
+    """The move ended while every read of the guest failed: the start could not check the guest and
+    sent nothing, the task counted the restart as done and the hold went. Nobody started it once
+    the reads worked again."""
+    _fast(monkeypatch)
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation()                    # the shutdown
+    lab.plan_operation(hold=True)           # the move
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['success'] and out['task'], out
+    guest = _blind(m, monkeypatch, {'/1.0/instances/web1'}, lab)
+    ops = _blind(m, monkeypatch, {'/1.0/operations'}, lab)
+    lab.finish_operation(out['task'])
+    assert wait_for(lambda: m._ops[out['task']]['_extra'].get('restart_done'), timeout=15)
+    time.sleep(0.5)
+    assert m.pool_move_running(vmid) == 'pending' and _starts(lab) == []
+    # the name holds another guest for a while, and the operation list tells nothing: no start
+    uid = lab.instance('web1')['config']['volatile.uuid']
+    lab.instance('web1')['config']['volatile.uuid'] = '0badc0de-0000-4000-8000-000000000000'
+    guest[0] = False
+    time.sleep(0.5)
+    assert m.pool_move_running(vmid) == 'pending' and _starts(lab) == []
+    lab.instance('web1')['config']['volatile.uuid'] = uid
+    ops[0] = False
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    assert len(_starts(lab)) == 1 and _root_pool(lab, 'web1') == 'l0pool'
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
+
+
+def test_a_404_inside_the_move_window_is_no_guest_that_is_gone(m, lab, monkeypatch):
+    """Incus deletes the original before it renames the copy back: a recovery that met the 404 of
+    that window took the guest as gone, let the hold go and left it stopped."""
+    _fast(monkeypatch)
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation()
+    lab.plan_operation(hold=True)
+    lab.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    blind = _blind(m, monkeypatch, {'/1.0/instances/web1', '/1.0/operations'}, lab)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['code'] == 'INCUS_MOVE_UNKNOWN', out
+    (op,) = [o for o in lab.operations.values() if o.description == 'Migrating instance']
+    # inside the window: the original gone, the copy under a name of its own, the move running
+    lab.rename_instance('web1', COPY)
+    blind[0] = False
+    assert wait_for(lambda: m.pool_move_running(vmid) == op.id, timeout=15)
+    assert _starts(lab) == []
+    lab.rename_instance(COPY, 'web1')
+    lab.finish_operation(op.id)
+    assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    assert len(_starts(lab)) == 1 and _root_pool(lab, 'web1') == 'l0pool' and len(_pool_posts(lab)) == 1
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
+
+
+def test_a_guest_gone_for_good_ends_the_recovery_audited_as_not_started(m, lab, monkeypatch):
+    """Gone is proven by a list that names no move of it and no copy that has its uuid; a guest shut
+    down for the move was left without a word (no audit of the start that never came)."""
+    _fast(monkeypatch)
+    vmid = vmid_of(m, 'web1')
+    real, why = m._mig_not_started, []
+
+    def not_started(ref, user, ip, text):
+        why.append(text)
+        return real(ref, user, ip, text)
+    monkeypatch.setattr(m, '_mig_not_started', not_started)
+    lab.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+    blind = _blind(m, monkeypatch, {'/1.0/instances/web1', '/1.0/operations'}, lab)
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
+    assert out['code'] == 'INCUS_MOVE_UNKNOWN', out
+    # deleted, while a copy of its move still has its uuid: not gone yet
+    _twin(lab, 'web1', COPY)
+    lab.delete_instance('web1')
+    blind[0] = False
+    time.sleep(0.5)
+    assert m.pool_move_running(vmid) == 'pending' and why == []
+    lab.delete_instance(COPY)
+    assert wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
+    assert len(why) == 1 and 'gone' in why[0], why
+    from pegaprox.core.db import get_db
+    rows = get_db().get_audit_log(limit=5, action='vm.start_failed')
+    assert rows and 'did not start again' in rows[0]['details'], rows
+
+
+@pytest.mark.parametrize('how', ['running', 'not known'])
+def test_one_disk_move_of_a_guest_at_a_time(m, lab, monkeypatch, how):
+    """A second Move Disk went out beside one whose outcome was not known yet, and a lost answer of
+    it got a recovery of its own: two jobs held the guest and each could start it."""
+    _stop(lab, 'web1')
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation(hold=True)
+    if how == 'not known':
+        lab.fail('/1.0/instances/web1', kind='lost', method='POST', exact=True)
+        monkeypatch.setattr(m, '_pool_where', lambda ref, **kw: None)
+        _blind(m, monkeypatch, {'/1.0/operations'}, lab)
+    first = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)
+    assert first['success'] if how == 'running' else first['code'] == 'INCUS_MOVE_UNKNOWN', first
+    held = m.pool_move_running(vmid)
+    assert held == (first['task'] if how == 'running' else 'pending'), held
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_DISK_MOVING', 409), out
+    assert len(_pool_posts(lab)) == 1 and m.pool_move_running(vmid) == held
+
+
+def test_a_backup_between_its_check_and_its_post_is_seen_by_the_move(m, lab, monkeypatch):
+    """A backup through PegaProx passed its check just before the move was held, and its POST went
+    out after the last read of the move: the move deleted it."""
+    import threading
+    _stop(lab, 'web1')
+    vmid = vmid_of(m, 'web1')
+    real, entered, go, got = m._client.get, threading.Event(), threading.Event(), {}
+
+    def get(path, **kw):
+        # the backup is held between its check and its POST: in its read of the backups there
+        if path == '/1.0/instances/web1/backups' and kw.get('recursion') == 1 \
+                and threading.current_thread().name == 'backup' and not go.is_set():
+            entered.set()
+            go.wait(10)
+        return real(path, **kw)
+    monkeypatch.setattr(m._client, 'get', get)
+    backup = threading.Thread(target=lambda: got.update(b=m.backup_vm(None, vmid, 'lxc', caller=ADMIN)),
+                              name='backup')
+    backup.start()
+    assert entered.wait(10)
+    move = threading.Thread(target=lambda: got.update(m=m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)),
+                            name='move')
+    move.start()
+    move.join(1.0)
+    go.set()
+    backup.join(15)
+    move.join(15)
+    assert got['b']['success'], got
+    assert not got['m']['success'] and got['m']['code'] in ('INCUS_HAS_BACKUPS', 'INCUS_BACKUP_RUNNING'), got
+    assert _pool_posts(lab) == [] and m.pool_move_running(vmid) is None
+    assert wait_for(lambda: got['b']['name'] in lab.instance('web1')['_backups'], timeout=15)
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_a_backup_that_is_being_made_stops_the_move(m, lab, restart):
+    """Its operation still ran when the backups were read, so it was not listed yet, and the move
+    went out and deleted it once it was made."""
+    if not restart:
+        _stop(lab, 'web1')
+    vmid = vmid_of(m, 'web1')
+    lab.plan_operation(hold=True)
+    b = m.backup_vm(None, vmid, 'lxc', caller=ADMIN)
+    assert b['success'] and b['task'] and lab.instance('web1')['_backups'] == {}, b
+    lab.clear_calls()
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=restart, caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_BACKUP_RUNNING', 409), out
+    assert b['task'] in out['error'] and _pool_posts(lab) == []
+    if restart:
+        assert wait_for(lambda: lab.instance('web1')['status'] == 'Running', timeout=15)
+    lab.finish_operation(b['task'])
+    assert wait_for(lambda: b['name'] in lab.instance('web1')['_backups'], timeout=15)
+    assert _root_pool(lab, 'web1') == 'local'
+
+
+def test_an_operation_list_not_read_before_the_move_refuses_it(m, lab, monkeypatch):
+    """Whether a backup of the guest was being made could not be told, and the move went out."""
+    from pegaprox.core.incus_client import IncusError
+    _stop(lab, 'web1')
+    vmid, real = vmid_of(m, 'web1'), m._client.get
+
+    def get(path, **kw):
+        if path == '/1.0/operations':
+            raise IncusError('database is locked', status=500)
+        return real(path, **kw)
+    monkeypatch.setattr(m._client, 'get', get)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid, 'lxc', 'l0pool', caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_UNREAD', 502), out
+    assert 'operation list' in out['error'] and writes(lab) == []
     assert m.pool_move_running(vmid) is None

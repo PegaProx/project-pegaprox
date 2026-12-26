@@ -997,6 +997,9 @@ AUTOMATIONS = {
     # and the follower of an operation a user started: /wait on it, a GET of its guest, the
     # audit line of one that failed. The write itself went out in the request
     ('pegaprox/core/incus_tasks.py', 'IncusTasksMixin._spawn_follower'): (1, 'read'),
+    # MK Dec 2026 - phase 4a: the guest list read again after a read before a task said OK
+    # failed (the instances step of the pass, GETs only)
+    ('pegaprox/core/incus_tasks.py', 'IncusTasksMixin._reread_soon'): (1, 'read'),
     # MK Dec 2026 - Incus phase 2: the event stream (GET /1.0/events) and the passes it
     # asks for, reads only; the page's side of a terminal relay and the pings of its control
     # socket, a console the guarded POST started
