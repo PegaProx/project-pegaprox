@@ -1167,15 +1167,15 @@ whole guest, its disks and its secrets, so it is an admin's only:
   bridges before it goes into a property string, where a `,` would add options. The free space of
   the Incus members is read with one constant command (`df -P -B1 /var/lib/incus/backups`).
 - **Temporary objects.** The temporary backup of a move out of Incus is deleted on every exit and
-  expires after 6 hours otherwise; one whose create got no answer is looked for an hour and deleted
-  once Incus made it. The scratch directory is new for each move (`mkdir` `0700`, owned
-  by PegaProx, never followed through a link, for a VM as for a container) and removed on every exit;
-  a lock file in it marks it in use, and the next move removes those whose lock no process holds (a
-  PegaProx that was killed), never one without the mark or of another user; the spool files in it are
-  made with `O_EXCL | O_NOFOLLOW`, mode `0600`, and the host keeps 1 GiB free. A disk streams in
-  pieces of 4 MiB and is never held whole. The registry of moves is held in memory: what a move made
-  when PegaProx stopped under it stays until the 6-hour expiry or an admin removes it
-  ([incus.md](incus.md#through-the-pegaprox-host)).
+  expires after 6 hours otherwise; one whose create got no answer is looked for until it would
+  expire and deleted once Incus made it, never while its create may run. The scratch directory is
+  new for each move (`mkdir` `0700`, owned by PegaProx, never followed through a link, for a VM as
+  for a container) and removed on every exit; a lock file in it marks it in use, and the next move
+  removes those whose lock no process holds (a PegaProx that was killed), never one without the mark
+  or of another user; the spool files in it are made with `O_EXCL | O_NOFOLLOW`, mode `0600`, and
+  the host keeps 1 GiB free. A disk streams in pieces of 4 MiB and is never held whole. The registry
+  of moves is held in memory: what a move made when PegaProx stopped under it stays until the 6-hour
+  expiry or an admin removes it ([incus.md](incus.md#through-the-pegaprox-host)).
 - **Between two Incus clusters** PegaProx makes two REST calls and the target dials the source. The
   migration secrets are in the answer of the source request only; PegaProx hands them, the URL of the
   source operation and the pinned certificate of the source to the target in one request body and
@@ -1189,10 +1189,14 @@ whole guest, its disks and its secrets, so it is an admin's only:
 - **Move Disk** of an Incus guest: `vm.config`, not confined, and `vm.stop` with `restart` (route);
   the manager refuses a missing, portal or confined caller as well. Backups of the guest are never
   deleted unasked: Incus deletes them with a pool move, so the move needs `drop_backups`, and they
-  are read again right before the move goes out. `drop_backups` is a backup delete and asks what the
-  backup delete asks (`backup.delete` of the role or a grant carrying `vm.backup`, and `vm.backup` on
-  the guest). No move while the guest is the source of a running Hypervisor Migration (its temporary
-  backup would go with it), and no such migration while its disk moves.
+  are read again right before the move goes out, on both paths (one not let go stops it). No backup
+  is made through PegaProx while the disk moves (`409 INCUS_DISK_MOVING`); one made directly against
+  Incus between that last read and the move still goes with it. `drop_backups` is a backup delete
+  and asks what the backup delete asks (`backup.delete` of the role or a grant carrying `vm.backup`,
+  and `vm.backup` on the guest). No move while the guest is the source of a running Hypervisor
+  Migration (its temporary backup would go with it), and no such migration while its disk moves,
+  also while the outcome of a move whose answer was lost is not known (no start is sent then
+  either).
 - **The volume move:** `storage.config`, not confined; a caller who is no admin needs `vm.config` on
   each guest the volume is attached to, and moves none a profile uses. Every user of the volume is
   checked: one with more than 1000 users is refused, not checked in part. A guest that runs is named
