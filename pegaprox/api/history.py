@@ -19,7 +19,7 @@ from pegaprox.utils.audit import log_audit
 from pegaprox.background.scheduler import (load_scheduled_tasks, save_scheduled_tasks, execute_scheduled_task,
                                             task_refusal)
 from pegaprox.utils.sanitization import validate_storage_name, validate_hostname, not_one_path_segment
-from pegaprox.api.helpers import bounded_limit, get_connected_manager, check_cluster_access
+from pegaprox.api.helpers import bounded_limit, get_connected_manager, check_cluster_access, incus_side_refusal
 
 bp = Blueprint('history', __name__)
 
@@ -583,6 +583,11 @@ def create_affinity_rule(cluster_id=None):
     vms_data = data.get('vm_ids') or data.get('vms', [])
     # NS: cluster_id from URL takes priority over body
     rule_cluster_id = cluster_id or data.get('cluster_id', '')
+    # MK Dec 2026 - the rule of an Incus cluster in the body, which the gate of the cluster
+    # route refuses: its balancer keeps no affinity rules (#542)
+    refused = incus_side_refusal((rule_cluster_id,))
+    if refused:
+        return refused
     new_rule = {
         'id': str(uuid.uuid4())[:8],
         'name': data.get('name', 'New Rule'),
@@ -615,9 +620,13 @@ def update_affinity_rule(rule_id, cluster_id=None):
         if rule['id'] == rule_id:
             # MK: try every possible source for the vm list
             vms_data = data.get('vm_ids') or data.get('vms') or rule.get('vms') or rule.get('vm_ids', [])
+            rule_cluster_id = cluster_id or data.get('cluster_id', rule.get('cluster_id', ''))
+            refused = incus_side_refusal((rule_cluster_id,))
+            if refused:
+                return refused
             rule.update({
                 'name': data.get('name', rule['name']),
-                'cluster_id': cluster_id or data.get('cluster_id', rule.get('cluster_id', '')),
+                'cluster_id': rule_cluster_id,
                 'type': data.get('type', rule['type']),
                 'vms': vms_data,
                 'vm_ids': vms_data,

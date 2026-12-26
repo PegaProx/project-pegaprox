@@ -33,6 +33,8 @@ _xcrepl_inflight_lock = threading.Lock()
 _held_logged = set()
 # jobs left out while a cluster of theirs is paused, said once as well
 _paused_logged = set()
+# jobs with an Incus side, left out and said once (MK Dec 2026, #542)
+_incus_logged = set()
 
 
 def _paused_cluster_of(job):
@@ -41,6 +43,17 @@ def _paused_cluster_of(job):
     for cid in (job.get('source_cluster'), job.get('target_cluster')):
         mgr = cluster_managers.get(cid or '')
         if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            return cid
+    return None
+
+
+def _incus_cluster_of(job):
+    """The source or target of `job` that is an Incus cluster, None when neither is. A job
+    stored before the create route refused one: a run snapshots and migrates over the
+    Proxmox VE API."""
+    from pegaprox.globals import cluster_managers
+    for cid in (job.get('source_cluster'), job.get('target_cluster')):
+        if getattr(cluster_managers.get(cid or ''), 'cluster_type', None) == 'incus':
             return cid
     return None
 
@@ -189,11 +202,25 @@ def _xcrepl_loop():
             live = {j['id'] for j in jobs}
             _held_logged.intersection_update(live)
             _paused_logged.intersection_update(live)
+            _incus_logged.intersection_update(live)
 
             if jobs:
                 now = time.time()
                 for job in jobs:
                     job = dict(job)
+                    incus = _incus_cluster_of(job)
+                    if incus:
+                        if job['id'] not in _incus_logged:
+                            _incus_logged.add(job['id'])
+                            why = f"cluster {incus} is an Incus cluster: replication is not available there"
+                            logger.warning(f"[XCREPL] Job {job['id']} (VM {job['vmid']}) skipped: {why}")
+                            try:
+                                # the job list says it too
+                                db.execute('UPDATE cross_cluster_replications SET last_status = ?, last_error = ? '
+                                           'WHERE id = ?', ('error', why, job['id']))
+                            except Exception as e:
+                                logger.debug(f"[XCREPL] Job {job['id']}: status not stored: {e}")
+                        continue
                     # the worker lease check: a job of a cluster enrolled in the federation
                     # runs only while this instance holds a live lease on it - source and
                     # target both, the copy writes on either. Not asked while it is off

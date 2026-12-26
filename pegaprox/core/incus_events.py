@@ -25,8 +25,10 @@ lab (Incus 7.0.2, 23.12.2026):
     server that leaks them
 
 Only what an event says about a refresh step is kept of it (Event): the type, the
-lifecycle action, the project, the operation id, class and status. The metadata of an
-operation is dropped on parse, websocket and token ones alike, and no frame is logged.
+lifecycle action, the project, the operation id, class and status, and the member of a
+cluster-member-* event (a cluster-member-healed one goes to the healing status, incus_ha).
+The metadata of an operation is dropped on parse, websocket and token ones alike, and no
+frame is logged.
 
 PEGAPROX_INCUS_EVENTS=0 turns the listener off.
 """
@@ -42,7 +44,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from pegaprox.core.incus_client import IncusCertChanged, IncusError, scrub, valid_operation_id
+from pegaprox.core.incus_client import IncusCertChanged, IncusError, scrub, valid_member, valid_operation_id
 from pegaprox.core.incus_console import socket_readable
 
 EVENTS_ON = str(os.environ.get('PEGAPROX_INCUS_EVENTS', '1')).strip().lower() not in ('0', 'false', 'off', 'no')
@@ -62,6 +64,7 @@ EVENT_MIN_GAP = 1.0             # a step runs at most once a second for events
 YIELD_EVERY = 200               # frames read before the hub gets a turn
 
 _ACTION_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}\Z')
+_MEMBER_SOURCE = '/1.0/cluster/members/'
 _OP_CLASSES = ('task', 'websocket', 'token')
 # lifecycle actions of an instance that change nothing its row shows
 _QUIET_PREFIXES = ('instance-console', 'instance-exec', 'instance-file-', 'instance-log-',
@@ -81,6 +84,7 @@ class Event(NamedTuple):
     op_id: str = ''
     op_class: str = ''
     status_code: int = 0
+    member: str = ''                # the member a cluster-member-* event names (its source)
 
 
 def parse_event(raw):
@@ -102,7 +106,14 @@ def parse_event(raw):
         action = md.get('action')
         if not isinstance(action, str) or not _ACTION_RE.match(action):
             return None
-        return Event('lifecycle', action=action, project=project)
+        # MK Dec 2026 - the source of a member event is /1.0/cluster/members/<name>; a name
+        # PegaProx would not take from the member list (or one sent quoted) is none (#542)
+        member = ''
+        src = md.get('source')
+        if action.startswith('cluster-member-') and isinstance(src, str) and src.startswith(_MEMBER_SOURCE):
+            name = src[len(_MEMBER_SOURCE):]
+            member = name if valid_member(name) else ''
+        return Event('lifecycle', action=action, project=project, member=member)
     if etype == 'operation':
         op_id = md.get('id') if valid_operation_id(md.get('id')) else ''
         cls = md.get('class') if md.get('class') in _OP_CLASSES else ''
@@ -381,6 +392,8 @@ class IncusEventsMixin:
 
     def _event_steps(self, event):
         if event.type == 'lifecycle':
+            if event.action == 'cluster-member-healed' and event.member:
+                self._ha_note_healed(event.member)
             return steps_of(event)
         if event.op_class == 'token':
             return ()

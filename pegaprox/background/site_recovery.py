@@ -3205,6 +3205,13 @@ def _heartbeat_check():
                             f"holds no live lease on its target cluster")
             continue
         _held_logged.discard(plan_id)
+        # MK Dec 2026 - a plan with an Incus side (stored before the create refused one) never
+        # fails over: its replicas and moves are Proxmox VE's (#542)
+        if any(getattr(cluster_managers.get(plan.get(k) or ''), 'cluster_type', None) == 'incus'
+               for k in ('source_cluster', 'target_cluster')):
+            _last_fail_times.pop(plan_id, None)
+            logger.debug(f"[SR] Auto-failover for '{_sl(plan['name'])}' skipped: an Incus cluster is in the plan")
+            continue
 
         src_mgr = cluster_managers.get(plan['source_cluster'])
         if src_mgr is None:

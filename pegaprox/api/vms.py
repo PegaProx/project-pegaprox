@@ -114,7 +114,7 @@ from pegaprox.api.helpers import UPSTREAM_AUTH, UPSTREAM_AUTH_STATUSES, pve_refu
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable, _checkbox
 from pegaprox.api.helpers import (is_incus, incus_caller, incus_method, incus_missing, incus_failed, IncusMissing,
                                   incus_read as _incus_read)
-from pegaprox.api.helpers import incus_member_refusal, unread_failure
+from pegaprox.api.helpers import incus_member_refusal, unread_failure, incus_side_refusal
 from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
@@ -12674,6 +12674,9 @@ def _root_only_features_refusal(mgr, node, upid, vmid, cfg):
             f"(Proxmox: {said}).")
 
 
+_XCREPL_NOT_ON_INCUS = 'Cross-cluster replication with an Incus cluster is not in this release'
+
+
 @bp.route('/api/cross-cluster-replications/preflight', methods=['POST'])
 @require_auth(perms=['cluster.config'])
 def preflight_cross_cluster_replication():
@@ -12705,6 +12708,9 @@ def preflight_cross_cluster_replication():
         return jsonify({'error': 'vmid must be a number'}), 400
     if target_cluster and caller_is_scoped(_xu, target_cluster):
         return jsonify({'error': 'Access denied to the target cluster'}), 403
+    refused = incus_side_refusal((source_cluster, target_cluster), _XCREPL_NOT_ON_INCUS)
+    if refused:
+        return refused
     warnings = []
     # a job inside one cluster clones and migrates there, no feature flag is set anew
     if data.get('vm_type') == 'lxc' and target_cluster != source_cluster:
@@ -12773,6 +12779,10 @@ def create_cross_cluster_replication():
         return jsonify({'error': 'vmid must be a number'}), 400
     if caller_is_scoped(_xu, target_cluster):
         return jsonify({'error': 'Access denied to the target cluster'}), 403
+    # MK Dec 2026 - the job snapshots and remote-migrates over the Proxmox VE API (#542)
+    refused = incus_side_refusal((source_cluster, target_cluster), _XCREPL_NOT_ON_INCUS)
+    if refused:
+        return refused
 
     # NS: Mar 2026 - same-cluster snapshot replication for non-ZFS (Issue #103)
     # target_node required when source == target cluster
@@ -13120,6 +13130,9 @@ def run_cross_cluster_replication(job_id):
     # NS Oct 2026 - a run writes the replica on the target, as create would have (#1068)
     if caller_is_scoped(_xu, _job.get('target_cluster') or ''):
         return jsonify({'error': 'Access denied to the target cluster'}), 403
+    refused = incus_side_refusal((_job.get('source_cluster'), _job.get('target_cluster')), _XCREPL_NOT_ON_INCUS)
+    if refused:
+        return refused
     # MK Oct 2026 - its guest is failed over: the replica is the running guest now
     from pegaprox.background.site_recovery import replication_held_by
     if replication_held_by(_job, db):

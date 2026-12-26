@@ -106,6 +106,11 @@ def run_cross_cluster_balance_check(group):
             continue
         if not mgr:
             continue
+        if getattr(mgr, 'cluster_type', None) == 'incus':
+            # MK Dec 2026 - a move between clusters is a Proxmox VE remote migration, an Incus
+            # cluster has none: its guests stay out of this balancer (#542)
+            logger.debug(f"[XCLB] cluster {r['id']} is an Incus cluster - skipped")
+            continue
         score = compute_cluster_score(mgr)
         if score is not None:
             scored.append((r['id'], mgr, score))

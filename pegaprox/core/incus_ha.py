@@ -11,7 +11,7 @@ healClusterMember, internal/server/cluster/config):
 
   get_ha_status   {'enabled', 'healing_threshold', 'effective_threshold',
                   'offline_threshold', 'remote_pools', 'nodes', 'protected_vms',
-                  'protected_error', 'recovery_in_progress', 'healing_operation',
+                  'protected_error', 'recovery_in_progress', 'healed', 'healing_operation',
                   'clustered', 'rebalance', 'warnings'}: the cluster keys of GET /1.0 (read
                   again after SERVER_TTL seconds), the members and pools of the cache, and
                   the guests whose root disk is on a remote pool (one volume list per
@@ -52,6 +52,8 @@ HEALING_MAX = 7 * 86400         # what the route takes, in seconds
 SERVER_TTL = 30.0               # GET /1.0 is read again after this
 PROTECTED_TTL = 60.0
 HEAL_OP = 'Healing cluster'     # the description of operationtype.ClusterHeal
+HEAL_SEEN_KEEP = 900.0          # a heal operation listed this long ago still names the members down
+HEALED_MAX = 256                # members kept as healed
 LOST_CODES = ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
 SETTING_KEYS = frozenset(('healing_threshold', 'accept_local'))
 _GUEST_VOLUMES = ('container', 'virtual-machine')
@@ -179,7 +181,10 @@ class IncusHaMixin:
         {status (online, offline), incus_status, message, guests, protected}}; guests and
         protected are None while the guests were not read. protected_vms is None, with
         protected_error, when a volume list failed. recovery_in_progress: the members
-        Incus heals right now (down and Evacuating, or down while a healing operation runs)."""
+        Incus heals right now (down and Evacuating, or down while a healing operation runs).
+        healed: the members Incus healed that wait for a restore (Evacuated, and named by a
+        cluster-member-healed event or down while a heal operation was listed in the last
+        HEAL_SEEN_KEEP seconds); nodes[m]['healed'] is True for each."""
         from pegaprox.core.manager import UnreadDict
         if not self.is_connected or self._client is None:
             return UnreadDict('the cluster is not connected', offline=True)
@@ -222,10 +227,28 @@ class IncusHaMixin:
                                 'protected': held.get(m['name'], 0) if protected is not None else None}
         with self._task_lock:
             listed = list(self._listed_ops.values())
+            named, heal_seen = dict(self._ha_healed), self._ha_heal_seen
         healing_op = any(r.get('description') == HEAL_OP and r.get('status') == 'running' for r in listed)
         recovering = sorted(m['name'] for m in members if m['status'] == 'Evacuating' and m['name'] in down)
         if healing_op and not recovering:
             recovering = sorted(m['name'] for m in members if m['name'] in down and m['status'] != 'Evacuated')
+        # MK Dec 2026 - on local pools a heal goes from Evacuating to Evacuated in one pass and
+        # its operation is gone 5 s later: what Incus took out is said once it is done (#542)
+        state = {m['name']: m['status'] for m in members}
+        now = self._mono()
+        recent = heal_seen > 0 and now - heal_seen <= HEAL_SEEN_KEEP
+        healed = sorted(n for n, st in state.items() if st == 'Evacuated' and (n in named or (recent and n in down)))
+        read_at = self._step_ok.get('members', 0)
+        with self._task_lock:
+            for n, at in list(self._ha_healed.items()):
+                # restored, or gone: once the member list was read after the event
+                if at < read_at and state.get(n) not in ('Evacuated', 'Evacuating'):
+                    del self._ha_healed[n]
+            for n in healed:
+                if n in self._ha_healed or len(self._ha_healed) < HEALED_MAX:
+                    self._ha_healed.setdefault(n, now)
+        for n in healed:
+            nodes[n]['healed'] = True
         effective = effective_threshold(healing, offline)
         warnings = []
         if not clustered:
@@ -238,8 +261,15 @@ class IncusHaMixin:
         return {'enabled': bool(healing) and clustered, 'healing_threshold': healing,
                 'effective_threshold': effective, 'offline_threshold': offline, 'remote_pools': pools,
                 'nodes': nodes, 'protected_vms': protected, 'protected_error': protected_error,
-                'recovery_in_progress': recovering, 'healing_operation': healing_op, 'clustered': clustered,
+                'recovery_in_progress': recovering, 'healed': healed, 'healing_operation': healing_op,
+                'clustered': clustered,
                 'rebalance': self._ha_rebalance(cfg), 'warnings': warnings}
+
+    def _ha_note_healed(self, member):
+        """A cluster-member-healed event named this member (incus_events)."""
+        with self._task_lock:
+            if member in self._ha_healed or len(self._ha_healed) < HEALED_MAX:
+                self._ha_healed[member] = self._mono()
 
     # -- the threshold -------------------------------------------------------------------
 

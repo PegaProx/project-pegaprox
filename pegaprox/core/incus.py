@@ -207,6 +207,10 @@ class IncusCore:
         # the operations as tasks (incus_tasks): ours by id, the cluster's as last listed
         self._ops = {}
         self._listed_ops = {}
+        # the members Incus healed, as its event named them, and when a heal operation was
+        # last listed (incus_ha, under _task_lock)
+        self._ha_healed = {}
+        self._ha_heal_seen = 0.0
         self._followers = 0
         self._op_checks = 0                 # passes that asked about unfollowed ones (incus_tasks)
 

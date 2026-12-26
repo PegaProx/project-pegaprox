@@ -1000,6 +1000,18 @@ _scans_running = set()
 _scans_running_lock = threading.Lock()
 
 
+# MK Dec 2026 - _fetch_state reads the Proxmox VE API at mgr.api_port, which an Incus cluster, an
+# XCP-ng pool and an ESXi host have none of: each scan of one ended in an AttributeError, the
+# scheduled one logged at debug (#542)
+_NOT_SCANNED = {'incus': 'an Incus cluster', 'xcpng': 'an XCP-ng pool', 'esxi': 'an ESXi host'}
+
+
+def _not_scanned(mgr):
+    """Why drift detection leaves this cluster out, None for a Proxmox VE one."""
+    what = _NOT_SCANNED.get(getattr(mgr, 'cluster_type', None))
+    return f'drift detection is not available on {what}' if what else None
+
+
 def _scan_cluster(cluster_id, autobaseline=False):
     """Snapshot + diff for one cluster. Returns dict with counts/events.
     If autobaseline=True and no baseline exists yet, set one without firing
@@ -1020,6 +1032,9 @@ def _scan_cluster_once(cluster_id, autobaseline):
     if cluster_id not in cluster_managers:
         return {'error': 'cluster not found'}
     mgr = cluster_managers[cluster_id]
+    why = _not_scanned(mgr)
+    if why:
+        return {'error': why, 'status': 'skipped'}
     if not getattr(mgr, 'is_connected', False):
         return {'error': 'cluster offline', 'status': 'skipped'}
 
@@ -1388,6 +1403,10 @@ def _scanner_loop():
                 if not ha.is_active():
                     break
                 try:
+                    why = _not_scanned(cluster_managers.get(cid))
+                    if why:
+                        logging.debug(f"[drift] scheduled scan of {cid} skipped: {why}")
+                        continue
                     # a manual scan of this cluster may be running: then this pass leaves it be
                     res = _scan_cluster(cid, autobaseline=True)
                     if isinstance(res, dict) and res.get('error') == SCAN_ALREADY_RUNNING:
@@ -1673,6 +1692,9 @@ def reset_baseline(cluster_id):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'cluster not found'}), 404
     mgr = cluster_managers[cluster_id]
+    why = _not_scanned(mgr)
+    if why:
+        return jsonify({'error': why}), 400
     user = _current_user()
     state = _fetch_state(mgr, cluster_id)
     # what this fetch could not read keeps its baseline: a guest list that timed out

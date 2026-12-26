@@ -1686,6 +1686,18 @@ def incus_missing():
     return jsonify(dict(NOT_ON_INCUS)), 400
 
 
+def incus_side_refusal(cluster_ids, error=None):
+    """400 NOT_ON_INCUS when one of `cluster_ids` is an Incus cluster, None otherwise. MK Dec
+    2026 - for the routes outside /api/clusters/<id>, which the gate of core/incus_routes.py
+    never sees; asked after their access checks (#542)."""
+    from flask import jsonify
+    from pegaprox.core.incus_routes import NOT_ON_INCUS
+    for cid in cluster_ids:
+        if isinstance(cid, str) and is_incus(cluster_managers.get(cid)):
+            return jsonify(dict(NOT_ON_INCUS, error=error) if error else dict(NOT_ON_INCUS)), 400
+    return None
+
+
 def incus_failed(result, fallback='The Incus cluster refused it', **more):
     """(response, status) for a manager answer of an Incus write or read that did not go
     through: its http_status (403 a refused caller, 404 a guest that is gone, 409 a changed

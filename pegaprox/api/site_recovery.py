@@ -18,7 +18,7 @@ from pegaprox.utils.audit import log_audit
 # scanner can't tell — apply _sl consistently with the other log-injection
 # fixes so future grep stays clean.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
-from pegaprox.api.helpers import check_cluster_access
+from pegaprox.api.helpers import check_cluster_access, incus_side_refusal
 
 bp = Blueprint('site_recovery', __name__)
 
@@ -556,6 +556,15 @@ def _diverged_unacknowledged(body, diverged):
 
 # ---- CRUD: Plans ----
 
+# MK Dec 2026 - a plan fails over with Proxmox VE replicas and remote migrations: not with an
+# Incus side, a plan stored before the create refused one included (#542)
+_SR_NOT_ON_INCUS = 'Site recovery with an Incus cluster is not in this release'
+
+
+def _incus_plan_refusal(plan):
+    return incus_side_refusal((plan.get('source_cluster'), plan.get('target_cluster')), _SR_NOT_ON_INCUS)
+
+
 @bp.route('/api/site-recovery/plans', methods=['GET'])
 @require_auth(perms=['site_recovery.view'])
 def list_plans():
@@ -646,6 +655,9 @@ def create_plan():
     ok, err = check_cluster_access(data['target_cluster'])
     if not ok:
         return err
+    refused = _incus_plan_refusal(data)
+    if refused:
+        return refused
 
     _perr, provider_kind, provider_id = _resolved_provider(data)
     if _perr:
@@ -724,6 +736,9 @@ def update_plan(plan_id):
     ok, err = _authz_plan_vms(plan)
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
 
     data = request.json or {}
     switches = False
@@ -1086,6 +1101,9 @@ def check_readiness(plan_id):
     ok, err = _authz_plan_vms(plan)   # sec (audit): per-VM gate, matching the read/failover routes
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
 
     issues = []
     vms = _get_plan_vms(plan_id)
@@ -1243,6 +1261,9 @@ def execute_planned_failover(plan_id):
     ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
 
     if plan['status'] in ('running', 'cancelling'):
         return jsonify({'error': 'Failover already in progress'}), 409
@@ -1335,6 +1356,9 @@ def execute_emergency_failover(plan_id):
     ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
     picked, err = _picked_vmids(plan)
     if err:
         return err
@@ -1411,6 +1435,9 @@ def execute_test_failover(plan_id):
     ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
 
     if plan['status'] in ('running', 'testing', 'cancelling'):
         return jsonify({'error': 'Action already in progress'}), 409
@@ -1516,6 +1543,9 @@ def execute_failback(plan_id):
     ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
+    refused = _incus_plan_refusal(plan)
+    if refused:
+        return refused
     picked, err = _picked_vmids(plan)
     if err:
         return err

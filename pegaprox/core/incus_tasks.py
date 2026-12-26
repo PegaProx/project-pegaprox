@@ -41,6 +41,7 @@ from pegaprox.core.incus_client import (
     valid_member, valid_operation_id, valid_project,
 )
 from pegaprox.core.incus_guests import _epoch, _text
+from pegaprox.core.incus_ha import HEAL_OP
 
 TASKS_KEPT = 500
 DONE_KEPT_S = 1800
@@ -435,6 +436,10 @@ class IncusTasksMixin:
                 if row['endtime'] and seen and seen.get('endtime'):
                     row['endtime'] = seen['endtime']
             self._listed_ops = rows
+            # MK Dec 2026 - a heal lives while it runs plus 5 s: seen once is kept for the
+            # healing status, the stream may be off (incus_ha)
+            if any(r.get('description') == HEAL_OP for r in rows.values()):
+                self._ha_heal_seen = self._mono()
             # ours that nobody follows (more than FOLLOWERS_MAX at once, or a wait that kept
             # failing), CHECKS_PER_PASS of them a pass: the ones asked about longest ago first,
             # or the first ones in the map would be the only ones ever asked about

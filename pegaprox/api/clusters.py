@@ -6318,6 +6318,9 @@ def ha_status_answer(cluster_id, mgr):
     if isinstance(status.get('recovery_in_progress'), list):
         # keyed by the node that failed
         out['recovery_in_progress'] = [n for n in status['recovery_in_progress'] if n in mine]
+    if isinstance(status.get('healed'), list):
+        # MK Dec 2026 - the members Incus healed, scoped the same way (#542)
+        out['healed'] = [n for n in status['healed'] if n in mine]
     if isinstance(status.get('protected_vms'), list):
         out['protected_vms'] = scope_vm_rows(cluster_id, status['protected_vms'])
     elif getattr(mgr, 'cluster_type', None) == 'incus' and status.get('protected_error'):

@@ -12,7 +12,7 @@ from pegaprox.globals import cluster_managers, _xhm_migrations
 from pegaprox.utils.auth import require_auth, load_users, build_authz_user
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.rbac import user_can_access_vm
-from pegaprox.api.helpers import check_cluster_access, caller_is_scoped
+from pegaprox.api.helpers import check_cluster_access, caller_is_scoped, incus_side_refusal
 from pegaprox.utils.sanitization import validate_hostname
 from pegaprox.core.xhm import (
     XHMigrationTask, plan_xcpng_to_pve, plan_pve_to_xcpng,
@@ -35,6 +35,7 @@ _XHM_MAX_FINISHED = 100
 # and the Proxmox check found no ACL there and fell through to the role. Its guests are
 # governed by the vmware:<id> ACLs and the vmware.vm.* permissions instead.
 _ESXI_PERMS = {'vm.migrate': 'vmware.vm.migrate', 'vm.delete': 'vmware.vm.manage'}
+_XHM_NOT_ON_INCUS = 'A migration between hypervisors to or from an Incus cluster is not in this release'
 
 
 def _may_migrate_source(user, cluster_id, vmid, perm='vm.migrate'):
@@ -113,6 +114,10 @@ def xhm_plan():
 
     src_type = getattr(src_mgr, 'cluster_type', 'proxmox')
     tgt_type = getattr(tgt_mgr, 'cluster_type', 'proxmox')
+    # MK Dec 2026 - an Incus source toward XCP-ng ran the Proxmox VE leg (#542)
+    refused = incus_side_refusal((source_cluster, target_cluster), _XHM_NOT_ON_INCUS)
+    if refused:
+        return refused
 
     if src_type == tgt_type:
         return jsonify({'error': f'Both clusters are {src_type} - use native migration instead'}), 400
@@ -210,6 +215,9 @@ def xhm_start():
 
     src_type = getattr(src_mgr, 'cluster_type', 'proxmox')
     tgt_type = getattr(tgt_mgr, 'cluster_type', 'proxmox')
+    refused = incus_side_refusal((data['source_cluster'], data['target_cluster']), _XHM_NOT_ON_INCUS)
+    if refused:
+        return refused
 
     if src_type == 'esxi' and tgt_type == 'proxmox':
         direction = 'esxi_to_pve'

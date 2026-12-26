@@ -423,7 +423,8 @@ def plan_xcpng_to_pve(source_cluster_id, source_vmid, target_cluster_id):
 def plan_pve_to_xcpng(source_cluster_id, source_node, source_vmid, target_cluster_id):
     """Build a migration plan for Proxmox -> XCP-ng."""
     src = cluster_managers.get(source_cluster_id)
-    if not src or getattr(src, 'cluster_type', 'proxmox') == 'xcpng':
+    # MK Dec 2026 - Proxmox VE only: an Incus source got this plan of a PVE guest (#542)
+    if not src or getattr(src, 'cluster_type', 'proxmox') != 'proxmox':
         return {'error': 'Source must be a Proxmox cluster'}
 
     tgt = cluster_managers.get(target_cluster_id)
