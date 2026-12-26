@@ -299,6 +299,7 @@ def resolve_and_pin_url(
     *,
     allowed_schemes: Iterable[str] = ('https',),
     allow_private: bool = False,
+    allow_loopback: bool = True,
     tls_verified: bool = True,
 ) -> str:
     """Close the validate-then-refetch DNS-rebinding window (GHSA-hmcf-9q7f-vx35 / senti-man):
@@ -321,11 +322,14 @@ def resolve_and_pin_url(
                                        instead break that legitimate cert check.
 
     Pass tls_verified=False whenever the eventual fetch does NOT verify the server certificate.
+    allow_loopback as in :func:`is_safe_outbound_url`; with False no loopback address is pinned
+    either, whatever the second lookup answers.
 
     Raises :class:`SsrfError` if the URL is unsafe, or resolves to no safe address.
     """
     ok, reason = is_safe_outbound_url(
-        url, allowed_schemes=allowed_schemes, allow_private=allow_private, require_resolution=True
+        url, allowed_schemes=allowed_schemes, allow_private=allow_private,
+        allow_loopback=allow_loopback, require_resolution=True
     )
     if not ok:
         logging.warning(
@@ -358,6 +362,8 @@ def resolve_and_pin_url(
         if str(ip) in _METADATA_HOSTS:
             continue
         if not allow_private and _is_private_or_special(ip):
+            continue
+        if not allow_loopback and _is_loopback(ip):
             continue
         pinned = ip
         break

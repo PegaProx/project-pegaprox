@@ -370,24 +370,44 @@ def _origin(parts):
     return parts.scheme.lower(), (parts.hostname or '').lower(), port
 
 
+def _wget_target(url, vetted):
+    """The end of a wget command line for one fetch of `url`: the Host header when there is
+    one, then the URL, both quoted. vetted(url) gives (url to fetch, Host header or '').
+
+    MK Dec 2026 - the guard resolved the name here and wget resolved it again on the node, so
+    a name that answered a public address to the one and 127.0.0.1 to the other passed the
+    check and was fetched from the node's loopback. Plain http now goes to the address the
+    guard took, with the name in the Host header for the server's virtual hosts. https keeps
+    the name: wget checks the certificate against it (--check-certificate, should a wgetrc
+    have turned that off), and nothing on the node's loopback holds a certificate for a name
+    somebody else registered."""
+    target, host = vetted(url)
+    head = f"--header {shlex.quote('Host: ' + host)} " if host else ''
+    return head + shlex.quote(target)
+
+
 def _final_image_url(url, probe, check):
     """Follow the redirects of `url` and return the URL they end at.
 
     probe(cmd) runs cmd on the node and returns its output, so each hop is asked with the
-    node's own DNS, proxy and network position. check(url) raises for a hop the first URL
-    would not have been allowed to be. A login in the URL only goes to its own origin.
+    node's proxy and network position. check(url) raises for a hop the first URL would not
+    have been allowed to be, and returns what wget is handed for it (see _wget_target); the
+    first URL goes through it too. A login in the URL only goes to its own origin.
     Empty output (nothing answered) counts as the end; the download then says why."""
     first = urlsplit(url)
     login = first.netloc.rpartition('@')[0]
     home = _origin(first)
     hop, hops = url, 0
     while True:
-        q = shlex.quote(hop)
-        status, loc = _wget_answer(probe(f"LC_ALL=C wget --max-redirect=0 -S --spider -T 20 -t 1 {q} 2>&1"))
+        q = _wget_target(hop, check)
+        status, loc = _wget_answer(probe(
+            f"LC_ALL=C wget --max-redirect=0 --check-certificate -S --spider -T 20 -t 1 {q} 2>&1"))
         if status is not None and status >= 400:
-            # some servers refuse HEAD; the first byte of a GET answers the same question
+            # some servers refuse HEAD; the first byte of a GET answers the same question.
+            # Asked for the address again: each lookup is checked on its own
+            q = _wget_target(hop, check)
             status, loc = _wget_answer(probe(
-                f"LC_ALL=C timeout 60 wget --max-redirect=0 -S -T 20 -t 1 "
+                f"LC_ALL=C timeout 60 wget --max-redirect=0 --check-certificate -S -T 20 -t 1 "
                 f"--header 'Range: bytes=0-0' -O /dev/null {q} 2>&1"))
         if status is None or not 300 <= status < 400 or not loc:
             return hop
@@ -401,7 +421,6 @@ def _final_image_url(url, probe, check):
         except ValueError:
             raise RuntimeError(f"bad redirect target: {_shown_url(urlunsplit(nxt))}")
         hop = urlunsplit(nxt._replace(netloc=f"{login}@{host}" if login and same else host))
-        check(hop)
 
 
 def _imported_volume(out, storage, vmid):
@@ -506,12 +525,16 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
             raise RuntimeError(f"image_url rejected by SSRF guard: {_se}")
 
         def _check_hop(url):
-            # same rule as the first URL, for every hop of its redirect chain
+            # same rule as the first URL, for every hop of its redirect chain and every fetch:
+            # the address wget is to use is the one checked here (see _wget_target)
+            from pegaprox.utils.url_security import resolve_and_pin_url
             try:
-                sanitize_outbound_url(url, allowed_schemes=('https', 'http'),
-                                      allow_private=True, allow_loopback=False)
+                target = resolve_and_pin_url(url, allowed_schemes=('https', 'http'), allow_private=True,
+                                             allow_loopback=False, tls_verified=True)
             except SsrfError as _se:
-                raise RuntimeError(f"redirect to {_shown_url(url)} rejected by SSRF guard: {_se}")
+                what = 'image_url' if url == tpl['image_url'] else f"redirect to {_shown_url(url)}"
+                raise RuntimeError(f"{what} rejected by SSRF guard: {_se}")
+            return target, ('' if target == url else urlsplit(url).netloc.rpartition('@')[2])
 
         # the download below follows no redirect, so it gets the end of the chain
         final_url = _final_image_url(tpl['image_url'],
@@ -521,14 +544,14 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
 
         vmid_i = int(vmid)
         q_img_path = shlex.quote(img_path)
-        q_url = shlex.quote(final_url)
+        q_url = _wget_target(final_url, _check_hop)
         q_vm_name = shlex.quote(vm_name)
         q_storage = shlex.quote(storage)
 
         # 1. download
         # MK: -nc skip if exists, -q quiet output. show-progress would flood log
         run(f"mkdir -m 700 -p {shlex.quote(_img_dir)}", 'staging dir', weight=1)
-        run(f"wget -q --max-redirect=0 -O {q_img_path} {q_url}", 'download')
+        run(f"wget -q --max-redirect=0 --check-certificate -O {q_img_path} {q_url}", 'download')
         _update_dep(dep_id, progress=35, log_append='download done')
         # MK Dec 2026 - a custom image with a checksum: the download has to have it
         want_sum = (tpl.get('sha256') or '').strip().lower()
