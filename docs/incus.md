@@ -15,6 +15,9 @@ route written for Proxmox VE.
   another member itself. The other members' addresses become fallback hosts (below), so
   PegaProx should reach them too.
 - Nothing from the browser to Incus: every call goes through PegaProx.
+- For Hypervisor Migration to or from Proxmox VE, Incus **7.0 or newer** (`409
+  XHM_INCUS_TOO_OLD` below), and from PegaProx SSH to the Proxmox VE nodes. Between two Incus
+  clusters, the members of the target reach the source on its API port.
 - For the image catalogue, the PegaProx host reaches the image remote over https itself
   (no proxy of the environment). The pull of an image is made by an Incus member, which has
   to reach the remote (or its `core.proxy_https`).
@@ -263,14 +266,22 @@ another guest.
   read and custom volumes in the tenant quota; the healing status of Incus and its
   threshold; the balancer of PegaProx for VMs that move live; the graphical (SPICE) console
   of a VM. Each has a section below.
+- Moving a guest to another cluster with Hypervisor Migration, cold and an admin's: VMs and
+  containers from Proxmox VE to Incus and back, and between two Incus clusters; the root disk of
+  a guest and a custom volume to another pool. Each has a section below.
 
 Not in this release:
 - a restore of a backup over its guest, a file restore from a backup, backups to another
   target, and an export or import for anyone but an admin;
-- moves to or from another cluster, the hypervisor migration to or from Proxmox VE or
-  XCP-ng, `targetstorage` (a guest always moves with its storage), a live move of a
-  container, the migration preflight of Proxmox VE, the evacuation mode `refresh-migrate`
-  and cancelling an evacuation under way;
+- a move between XCP-ng and Incus and from ESXi to Incus; a move to or from another cluster by
+  anyone but an admin, of a running guest (but between two Incus clusters with restart), and of
+  more than the root disk (a guest with more disks is refused); its snapshots, EFI variables and
+  TPM state to or from Proxmox VE; an Incus to Incus move relayed through PegaProx; the migration
+  between clusters (`/api/cross-cluster-migrate`) and between sites of the federation for an
+  Incus guest;
+- `targetstorage` (a guest always moves with its storage), a live move of a container, the
+  migration preflight of Proxmox VE, the evacuation mode `refresh-migrate` and cancelling an
+  evacuation under way;
 - members without apt, and the DNS, hosts and time settings of a member;
 - making, renaming or removing a project, setting or changing its limits, and profile
   management (making, changing or removing a profile);
@@ -280,11 +291,13 @@ Not in this release:
   drift detection;
 - a graphical console of a container, and clipboard, file transfer, USB redirection, shared
   folders and audio input in the graphical console;
-- moving a disk to another pool, a profile choice for anyone but an admin, snapshots and
-  backups of custom volumes, and publishing, deleting or aliasing images.
+- a button in the storage views for the move of a custom volume (the route is there), a profile
+  choice for anyone but an admin, snapshots and backups of custom volumes, and publishing,
+  deleting or aliasing images.
 
 Where one of them has a route, it answers `NOT_ON_INCUS`, also where the cluster is named in the
-body or query (`/api/xhm/*`, `/api/cross-cluster-replications*`, `/api/site-recovery/plans*`,
+body or query (`/api/xhm/*` with XCP-ng or ESXi on the other side, `/api/cross-cluster-migrate*`,
+`/api/cross-cluster-replications*`, `/api/site-recovery/plans*`,
 `/api/affinity-rules`): an Incus cluster on either side is refused after the access checks. A
 replication job or a recovery plan stored with an Incus cluster before is not run: the
 replication scheduler skips the job and says why in its status, the auto-failover leaves the plan
@@ -756,7 +769,8 @@ the header `X-PegaProx-Cut: 20000`. The ISO list is not cut by that number.
 Only custom volumes are deleted here. A guest's own disk goes with the guest, an image's
 volume with the image. A volume that a guest or a profile still uses is not deleted (`409`).
 Only an admin deletes an ISO volume, because several guests may use one. A confined user
-deletes a volume by removing the disk with its data from the guest.
+deletes a volume by removing the disk with its data from the guest. A custom volume moves to
+another pool with the [volume move](#moving-a-custom-volume-to-another-pool).
 
 ### ISO upload
 
@@ -934,9 +948,383 @@ offline meanwhile (it is asked again after the shutdown); the guest then starts 
 was. It is started only while its name still holds it (its uuid). A bulk run waits for each
 shutdown itself.
 
-Moves to or from another cluster (`/api/cross-cluster-migrate`, its preflight, and
-`/api/federation/migrate` for a guest of an Incus cluster at this site) answer `400
-NOT_ON_INCUS`.
+A guest moves to another cluster with [Hypervisor
+Migration](#moving-a-guest-to-another-cluster-hypervisor-migration), its root disk to another
+pool with [Move Disk](#move-disk-of-an-incus-guest).
+
+## Moving a root disk or a volume to another pool
+
+### Move Disk of an Incus guest
+
+The root disk of an Incus guest has Move Disk in the Devices tab of its configuration (Modern,
+Corporate Redesigned and Cloud): `POST /api/clusters/<id>/vms/<member>/<type>/<vmid>/disks/<disk>/move`
+with `storage` (the pool), `restart` and `drop_backups` (`true` or `false`). The disk moves to
+another pool of the member the guest is on, with its snapshots; the guest keeps its uuid and its
+VM ID. Incus keeps no copy on the old pool, so `delete: false` is refused (`400
+INCUS_MOVE_KEEPS_NO_COPY`).
+
+- **Cold.** A running guest moves only with `restart: true` ("Stop it, move it and start it
+  again" in the dialog): PegaProx shuts it down cleanly (at most 120 seconds; nothing moves when it
+  does not stop), moves the disk and starts it again where it is, also when the move failed.
+  Without `restart` the move is refused (`409 INCUS_RUNNING`). A request waits 20 seconds for the
+  shutdown; then the move goes on as a job of its own, and the answer carries the task of the
+  shutdown (`stop_task`).
+- **Backups.** Incus deletes the backups of a guest when its disk moves to another pool (seen on
+  Incus 7.0.2; a rename keeps them). A guest with backups is refused with their names (`409
+  INCUS_HAS_BACKUPS`, `backups`) unless the request says `drop_backups: true`; the dialog reads them
+  first, names them and asks for the tick that drops them. `drop_backups` deletes them, so it needs
+  what a backup delete needs: `backup.delete` of the role (or a grant carrying `vm.backup` on the
+  guest) and `vm.backup` on it (`403` before anything is read). They are read again right before the
+  move goes out: one made meanwhile (a schedule while the guest shut down) stops the move, and a
+  guest shut down for it starts again. Backups that cannot be read refuse the move (`502
+  INCUS_UNREAD`). The temporary backup of a move to another cluster refuses it even with
+  `drop_backups` (`409 INCUS_XHM_BACKUP`), and so does a running move of the guest to another
+  cluster (`409 XHM_SOURCE_BUSY`). The other way round, a move of the guest to another cluster is
+  refused while its disk moves (`409 INCUS_DISK_MOVING`), from the check of the Move Disk request
+  on, through the shutdown and the move, until a guest shut down for it was started again.
+- **Refused as well:** a disk that is no root disk (`400 INCUS_NOT_ROOT_DISK`; a data volume and
+  the CD-ROM have no Move Disk), the pool the disk is on already (`400 INCUS_SAME_POOL`), a pool the
+  member does not have (`409 INCUS_POOL_NOT_ON_MEMBER`) or the cluster does not have (`404
+  INCUS_NO_POOL`), a paused guest.
+- A lost answer is read back (where the disk is, the operation list), never sent again. A guest
+  that cannot be read then is read again for about two minutes (the move counts as under way
+  meanwhile), and one shut down for the move is started where it is.
+- PegaProx holds a Move Disk in memory: when PegaProx restarts while a guest is shut down for its
+  move, the move Incus took still ends, but nobody starts the guest again. Look at where its disk
+  is and start it.
+
+Rights: `vm.config` on the guest, `vm.stop` as well with `restart`, and not for a confined caller
+(the move stops and starts the guest and rewrites where its disk lives). The audit log has
+`vm.disk_moved` with the request user.
+
+### Moving a custom volume to another pool
+
+`POST /api/clusters/<id>/incus/storage-pools/<pool>/volumes/<volume>/move` with `target_pool`,
+`project` (`default` when left out) and `node` (the member, for a pool each member has on its own;
+left out: the only member with a volume of that name). The operation is the task (`202`). The
+storage views have no button for it in this release; it is a call of the API.
+
+- A volume a running guest uses is refused (`409 INCUS_VOLUME_IN_USE`, `in_use` names the guests).
+  Incus answers such a move with HTTP 500 "Volume is still in use by running instances", which
+  PegaProx answers as the same `409`.
+- A stopped guest that has the volume keeps it: Incus points its disk device at the new pool.
+- A volume of that name on the target pool is refused before anything is sent (`409
+  INCUS_VOLUME_EXISTS`).
+- A volume with more than 1000 users (guests and profiles) is refused (`409
+  INCUS_TOO_MANY_USERS`): PegaProx checks each of them, so it moves no volume past that.
+- A lost answer is read back, and nothing is sent again: the volume on the target pool and gone
+  from the source pool is moved. Anything else is `504 INCUS_MOVE_UNKNOWN`. When Incus lists a
+  volume move that started since, its id is in `operation`: Incus names no volume in it, so it
+  may be the move of another volume, and PegaProx does not follow it as the task.
+
+Rights: `storage.config`, not for a confined caller. A caller who is no admin needs `vm.config` on
+every guest that uses the volume (`403 INCUS_VOLUME_FOREIGN`, which names none of them; only then
+does a running one refuse with its name) and moves no volume a profile uses (that changes the
+profile for each of its guests). The audit log has `incus.volume_moved` with the
+request user, the volume, the pools and the guests that use it. Another site of the federation
+does not relay this route: the move is started at the site that holds the cluster.
+
+## Moving a guest to another cluster (Hypervisor Migration)
+
+Hypervisor Migration (`GET /api/xhm/plan`, `POST /api/xhm/migrate`, the sidebar entry of the same
+name) moves a guest to a cluster of another kind, and between two Incus clusters:
+
+| From | To | `vm_type` |
+|---|---|---|
+| Proxmox VE | Incus | `qemu` (a VM) or `lxc` (a container) |
+| Incus | Proxmox VE | `qemu` or `lxc` |
+| Incus | another Incus cluster of this PegaProx | `qemu` or `lxc` |
+
+`vm_type` is `qemu` when left out. Both clusters are clusters of this PegaProx; the same Incus
+cluster on both sides is refused (`400 XHM_SAME_CLUSTER`: between its members a guest moves with
+Migrate). A move between XCP-ng and Incus, and from ESXi to Incus, is not in this release (`400
+NOT_ON_INCUS`), and the dialog offers no such pair.
+
+**Only an admin** moves a guest to or from an Incus cluster (`403 INCUS_ADMIN_ONLY`, the rule of the
+backup export and import): the copy holds the whole guest. The plan and the start ask this before
+they read anything of either cluster. Every other check of Hypervisor Migration holds as well
+(`vm.migrate` on the source, `vm.delete` with `remove_source`, access to both clusters, the tenant
+quota, which counts a container as a container). A tenant, a confined user and an operator without
+the admin role get nothing new here, and for them an Incus cluster is on neither side of the
+dialog.
+
+### The dialog
+
+- **The guest.** On a move with an Incus side the list has the stopped VMs and containers of the
+  source, each marked as one or the other; the other directions list VMs as before. Between two
+  Incus clusters a running guest is listed too: it moves with restart, which the dialog then asks
+  for.
+- **The plan** (Analyze) gives the guest's CPUs, memory and root disk, what the plan warns of, the
+  firmware a VM gets on the target, and what refuses the move whatever is picked (a second disk, a
+  device bound to its member): in red, and the move does not start. A plan the server refused is
+  said in the dialog, with the disks it names.
+- **An Incus target:** the project (`default` unless another is picked), the member, the pool and
+  the guest's name there (a host name). Its members, projects, pools and networks are read from
+  that cluster as the create wizard reads them; a list that could not be read takes a typed name,
+  and the dialog says so.
+- **The network of each NIC.** Every NIC gets a network: an Incus network, or a bridge of the target
+  node toward Proxmox VE. Two NICs on one bridge of the source are two entries. The move does not
+  start before every NIC has one. Between two Incus clusters a network of the same name on the
+  target is picked already.
+- **A container toward Proxmox VE** goes there as a template first, on the first template storage
+  of the node unless another one is picked.
+- **What the start must say:** a running guest between two Incus clusters moves with "Stop it,
+  move it and start it again"; a guest whose source is removed takes its backups along with the
+  source, and the dialog names them and asks for the tick that drops them.
+- **The list of moves** names each direction, marks a container, and shows the project, member and
+  pool of an Incus target. A running move with an Incus side has **Cancel**.
+
+### The start
+
+The fields every direction takes (`source_cluster`, `source_vmid`, `target_cluster`,
+`target_storage`, `network_map`, `remove_source`, `start_after`, `vm_name`), and:
+
+- `vm_type`;
+- toward Incus: `target_storage` is the pool, `target_project` the project (`default` when left
+  out), `target_member` the member, `vm_name` a host name, the values of `network_map` Incus
+  networks. Without `target_member`, a move from Proxmox VE goes to the online member with the
+  most room on the pool, a move from another Incus cluster to the member Incus picks;
+- from Proxmox VE: `source_node`, the node the guest is on;
+- toward Proxmox VE: `target_node`, as for every move to Proxmox VE (the OCFS2 fill limit holds as
+  well), and for a container `template_storage` (a storage of that node with content `vztmpl`;
+  without it the node's first one);
+- between two Incus clusters: `restart` and `drop_backups` (`true` or `false`), where the plan asks
+  for them (`needs`);
+- `remove_source` and `start_after` are `true` or `false` (a text is refused: `remove_source`
+  destroys the source once the copy stands).
+
+`network_map` has an entry for every NIC, else the move is refused before anything is read or
+written. A NIC is named by the bridge or network it is on, or by its place among the NICs (`0`,
+`1`; for a Proxmox VE source the number of `netN`); between two Incus clusters also by its device
+name (`eth0`). A network the target does not have, a bridge the target node does not have, and two
+NICs on one bridge network of Incus (Incus starts no such guest) are refused the same way.
+
+**One move of a guest at a time.** While a move with an Incus side of a guest runs, a second move
+of that guest (any direction) is refused with `409 XHM_SOURCE_BUSY` and the id of the running one,
+and while any move of a guest runs, a move of it with an Incus side is refused the same way. Moves
+between Proxmox VE, XCP-ng and ESXi run side by side as before.
+
+The record of such a move (`GET /api/xhm/migrations`, `.../<id>` and its live updates) is shown to
+admins only. It carries `vm_type`, `target_project` and `target_member` on top of the usual fields.
+`POST /api/xhm/migrations/<id>/cancel` (admin) asks a running move with an Incus side to stop: it
+takes away what it made so far and ends failed, and the source stays. The other directions have no
+cancel (`400 XHM_NO_CANCEL`); a move that has ended answers `409 XHM_ENDED`. Incus cannot stop a
+backup or an import it is making: a cancel asked meanwhile takes effect once that operation ended
+(the backup is then deleted unread, the imported guest deleted again).
+
+### What moves
+
+- **The root disk only.** A guest with another disk is refused in the plan with the list
+  (`XHM_DISKS_REFUSED`, the keys in `disks`): on Proxmox VE a second disk of a VM (`scsi1`,
+  `virtio2`, ...), a mount point (`mp0`, ...) or a device passthrough (`dev0`, ...) of a
+  container; on Incus an attached custom volume or a host path disk. CD drives (a cloud-init drive
+  is one) and ISO disks stay behind, the plan names them.
+- **Snapshots** stay behind on a move to or from Proxmox VE (on the source, they go when the
+  source is removed). Between two Incus clusters they go along.
+- **A running source** is refused (`409 XHM_SOURCE_RUNNING`): stop it first. Between two Incus
+  clusters `restart` shuts it down for the move instead.
+- **MAC addresses** go along only with `remove_source`; otherwise the new guest gets new ones, as
+  two live copies on one network must not share one. Between two Incus clusters the same holds for
+  the cloud-init instance id.
+- **The name** is the source's (in the characters the target takes), or what `vm_name` says.
+- **Carried:** cores (cores times sockets of Proxmox VE), memory, the description, the
+  architecture, and the NICs on their mapped networks. A VLAN tag of Proxmox VE is not carried (the
+  plan says so). **Not carried** to or from Proxmox VE: unused volumes and passthrough devices (the
+  plan lists them; with `remove_source` they go with the source), the agent settings.
+
+### VMs between Proxmox VE and Incus
+
+- **Raw disks only** from Proxmox VE: LVM, LVM-thin, ZFS and raw files. A qcow2 or vmdk image and a
+  Ceph RBD image are refused (`XHM_DISK_FORMAT`) with the advice of the move to XCP-ng: Move Disk
+  onto an LVM or ZFS storage first, or `qm disk move ... --format raw`. The run asks again on what
+  `pvesm path` names then. A VM of an architecture the other side does not run is refused
+  (`XHM_ARCH_REFUSED`; Proxmox VE as a target takes x86_64).
+- **Firmware.** Incus boots a BIOS guest only with `security.csm=true` and
+  `security.secureboot=false` together, and turns secure boot on unless told otherwise. So a
+  seabios guest of Proxmox VE gets both keys, an OVMF guest UEFI, with secure boot only where its
+  EFI disk has the keys pre-enrolled (`pre-enrolled-keys=1`); a BIOS guest with secure boot on is
+  refused (`XHM_FIRMWARE_REFUSED`). The other way, `security.csm` becomes seabios, anything else
+  OVMF with an EFI disk (`efitype=4m`) whose keys are pre-enrolled where secure boot was on. The EFI
+  variables (the boot entries) and the TPM state stay behind: a UEFI guest boots from the fallback
+  path `/EFI/BOOT/BOOTX64.EFI`, or is given its boot entry again.
+- **Bus.** Incus has no IDE or SATA bus: the disk is on virtio-scsi there, on Proxmox VE it is
+  `scsi0` on `virtio-scsi-single`, and every NIC is virtio. A Windows guest gets a warning (it boots
+  only with the virtio drivers installed), and so does a disk that was not on SCSI before (a boot
+  loader or `fstab` that names it by device may not find it; a UUID or a label does).
+- **From Proxmox VE:** PegaProx reads the size of the disk on the node (`blockdev --getsize64`,
+  `stat` for a file) and the disk with `dd` over SSH (the cluster's SSH key or password; SSH
+  switched off for the cluster refuses the move). The read starts only once Incus took the import:
+  nothing runs on the node while the target still refuses (a name in use, no room where the import
+  spools).
+- **To Proxmox VE:** PegaProx reads the disk out of the temporary backup as it comes and writes it
+  with `dd` onto a raw volume it allocates on the target node (`pvesm alloc --format raw`; an RBD
+  image is mapped for the write and unmapped after it). Then it makes the VM with the next free VM
+  ID: the copied volume as `scsi0`, the firmware above, the mapped bridges. The OCFS2 fill limit and
+  the VM start guard of an OCFS2 datastore hold as for every move to Proxmox VE (a VM whose guard
+  could not be set stays, not started).
+
+### Containers between Proxmox VE and Incus
+
+- **Unprivileged containers only**, both ways: a privileged Proxmox VE container (no
+  `unprivileged: 1`) or an Incus container with `security.privileged` is refused
+  (`XHM_PRIVILEGED_REFUSED`). A Proxmox VE container with an id map of its own (`lxc.idmap`,
+  `XHM_IDMAP_REFUSED`), a template (`XHM_TEMPLATE_REFUSED`), a locked one (`XHM_SOURCE_LOCKED`) or
+  one of an architecture the other side does not run is refused too.
+- **Carried as well:** nesting (`features: nesting=1` on Proxmox VE is `security.nesting=true` on
+  Incus, and back). The OS type of Proxmox VE comes from the Incus image's `image.os` (`unmanaged`
+  for one Proxmox VE does not know); toward Incus the `ostype` becomes `image.os`. **Not carried:**
+  other features (`keyctl`, `fuse`, `mount`, ...), raw LXC keys, the hookscript and the protection
+  of a Proxmox VE container. The network inside the guest stays as its root file system has it, and
+  so does its host name: neither side writes into the guest on the way. Toward Proxmox VE the
+  container is made `unmanaged` and gets its OS type right after: the setup Proxmox VE runs inside
+  a container it creates with a known OS type would set the password of root to `*` (none was
+  given) and write the host name and the DNS servers. From its first start Proxmox VE does for it
+  what it does at each start of a container of that type.
+- **From Proxmox VE:** PegaProx runs `vzdump <vmid> --mode stop --compress 0 --stdout` on the node
+  over SSH, reads the dump as it comes, checks every entry and compresses the root file system into
+  the move's scratch directory on the PegaProx host (below). A dump that stops early (vzdump's exit
+  code is not 0) is no root file system: nothing is imported.
+- **Owners.** vzdump runs tar inside the container's user namespace, so its dump holds the ids the
+  guest sees (0 for its root), and an Incus backup holds those as well: they go as they are. A dump
+  that holds the host's ids instead (100000 up) has them taken back to the guest's; an id outside
+  the container's map becomes 65534, the nobody the guest sees for it. No owner past 65535 reaches
+  either side: toward Proxmox VE, which maps the ids from 100000 up, a file owned past 65535 refuses
+  the move before the container is made.
+- **To Proxmox VE:** PegaProx writes the root file system as a gzip template
+  (`xhm-<id>-<random>.tar.gz`) into the template storage of the target node and creates the
+  container from it with `unprivileged=1` on the storage the move names (content `rootdir`). The
+  root volume gets what the files take and a quarter more, at the least the size of the root disk
+  on Incus. The template storage needs 1 GiB free at the least. The template is deleted once the
+  create ended, also when it failed or the move was cancelled; a template name that is taken on the
+  node already is never overwritten.
+
+### Between two Incus clusters
+
+The move uses the migration of Incus itself, in pull mode: PegaProx asks the source for a migration
+and at once asks the target to create the guest from it. A member of the target dials the source
+and copies the guest; no byte of it passes PegaProx. There is no relay through PegaProx in this
+release.
+
+- **Reachability.** The target members must reach the source at the address PegaProx uses for the
+  source cluster (its host, or the fallback host it is connected to), on the API port (8443). When
+  they cannot, the move fails with the error Incus gives (for example `dial tcp
+  203.0.113.10:8443: connect: connection refused`), and the source stays as it was.
+- **30 seconds.** The source waits 30 seconds for the target to dial in. PegaProx sends the second
+  request right after the first and reads nothing in between.
+- **What the copy gets:** the profile `default` of the target, the config of the guest as it runs
+  (the keys of its profiles included, no `volatile.*` key), its root disk on the pool of the move,
+  each NIC on the network the map gives it. Special disks (cloud-init, agent), `tpm`, `proxy` and
+  `none` devices go as they are. The copy gets a uuid PegaProx makes for the move and a new VM ID.
+- **The member.** `target_member` names the member (sent as `?target=`). A member that is evacuated,
+  evacuating, restoring or in maintenance in PegaProx is refused (Incus itself would take it), as
+  are an offline one and one of another architecture.
+- **Running guests** move with `restart`: shut down cleanly for the move, started again once the copy
+  stands when the source stays, and started again when the move fails.
+- **Backups.** Incus does not ask about backups here. They stay with a source that stays. A move with
+  `remove_source` of a guest with backups is refused with their names (`409 INCUS_HAS_BACKUPS`,
+  `backups`) unless the start says `drop_backups: true`: they go with the source. A temporary backup
+  of a move to another hypervisor (`xhm-...`) refuses the move always.
+- **Refused before anything is sent:** a paused guest; a disk besides the root disk (`400
+  XHM_DISKS_REFUSED`); a device bound to the hardware of its member (gpu, usb, pci, unix devices:
+  `400 XHM_DEVICES_REFUSED`); a config key PegaProx does not write (`raw.*`); a NIC without a network
+  or with one the target lacks; a project or pool the target lacks; a name taken in that project; a
+  guest protected from deletion when the source is to be removed (`INCUS_PROTECTED`); a source
+  member that is not online.
+- The plan also lists what the target offers (its projects, pools, members, each with whether it
+  takes the guest and why not, and its managed networks) and warns of a proxy device and of what the
+  default profile of the target adds.
+
+### The source goes last
+
+With `remove_source`, the source is deleted only once the new guest was read back (running, when the
+move started it) and is the one the move made: on Incus by the uuid the import answered or the move
+gave it, on Proxmox VE by its name, the mark of the move in its description and the copied volume.
+The source must still be the guest that was copied, and stopped: on Proxmox VE its `smbios1`,
+`vmgenid`, meta and disks (a disk attached during the copy keeps it; a container: its config), on
+Incus its uuid, and an Incus VM or container toward Proxmox VE must have no backups besides the
+move's own (a move with `remove_source` of one that has backups fails before anything is made, and
+names them; the plan warns of them, and they are read again before the delete). Between two Incus
+clusters the backups are read again before the delete as well: one that `drop_backups` did not let
+go (a schedule made it during the pull) keeps the source, and the move's warnings name it. A target that does not run, or a source that changed, stays where it is, and the move's log
+says why; when the copy cannot be read back between two Incus clusters, nothing is deleted (`504
+XHM_MOVE_UNKNOWN`). A Proxmox VE source is destroyed over the API with its unreferenced disks. A
+delete whose answer was lost is read back, never sent again.
+
+**What a failed or cancelled move leaves:** nothing it made, while PegaProx runs. A cancel (or a
+failure) during the copy frees the partial volume, ends the upload or the Incus migration, deletes
+the temporary backup, the template and the scratch directory; once the new guest exists, a cancel
+before the source goes deletes it again (stopped first). Once the source is being removed, a cancel
+is too late for that move. Where something could not be taken back, the error names it. A lost
+answer of Incus is never sent again: on the source of a move between two Incus clusters the
+operation it may have made is cancelled (`504 XHM_MOVE_LOST`); on a target the operation or the
+guest tells what happened, and when nothing tells, nothing is deleted on either side.
+
+### Through the PegaProx host
+
+A move to or from Proxmox VE goes through the PegaProx host: every byte of the disk or the root file
+system passes it, read from one side and sent to the other. Its disk room, its CPU (gzip) and the
+bandwidth to both clusters set the pace, and a move of a large guest is a long task.
+
+- **Out of Incus**, PegaProx makes a temporary backup of the stopped guest, `xhm-<id of the move>`:
+  the instance only (no snapshots), not optimized, gzip, expiring after 6 hours as a safety net. It
+  reads the disk of a VM or the root file system of a container from it as it comes, and deletes it
+  once that is read and on every other exit. When the delete does not go through, the task says so
+  and the backup expires on its own. When Incus did not answer its create and nothing tells whether
+  it was made (`504 INCUS_BACKUP_UNKNOWN`), the move ends, and PegaProx looks for that backup for an
+  hour and deletes it once Incus made it (never while its create runs). The member needs room for
+  that tarball. A move out of Incus
+  takes the one export of its admin at a time (`409 INCUS_EXPORT_RUNNING` for a second one), and
+  `PEGAPROX_INCUS_EXPORTS_MAX` counts it.
+- **Into Incus**, PegaProx writes an instance backup tarball of its own and imports it as a restore
+  is imported ([the import](#restore-a-backup-as-a-new-guest-import)): one import per cluster at a
+  time, the name held until the guest was checked, the room where Incus spools it, the same checks
+  of the new guest (a config PegaProx does not write or a uuid another guest has: it is deleted
+  again and the move fails). The new guest gets a uuid of its own (PegaProx sends none), no
+  profiles, and the root disk and NICs of the move. It is sent to the chosen member's own address,
+  since Incus makes an imported guest on the member that receives the upload. The tarball is
+  written in the layout of Incus 7.0: a cluster below 7.0 is refused (`409 XHM_INCUS_TOO_OLD`).
+- **The scratch directory** of a move is `/tmp/xhm-<id>-<random>`, made `0700` for the move and
+  removed at its end, whatever the end. A container's root file system is always compressed into it
+  first, since its length is not known before (it needs 1 GiB and 64 MiB free at the least and is
+  read again as it fills; 1 GiB always stays free). A VM disk is compressed into it when that file
+  system has room for the whole disk and 1 GiB more; Incus then spools what the disk holds. Without
+  that room the disk goes raw, at its whole size, and Incus writes all of it to the member's
+  `/var/lib/incus/backups` before it reads a byte of it. On a slow member disk such a write can cost
+  the member its cluster heartbeat for minutes (a raw 10 GiB import did in testing), so give the
+  PegaProx host the room, or set `storage.backups_volume` on the members. `/tmp` may be a tmpfs:
+  then the compressed disk or file system is held in memory, as far as the tmpfs takes it. The
+  writes, reads and the sync of that file run beside the requests of PegaProx, not in their way.
+- **What a root file system may hold**, both ways: files, directories, links, fifos and of the
+  character devices only those a container is given anyway (`null`, `zero`, `full`, `random`,
+  `urandom`, `tty`, `console`, `ptmx`, `tun`, `fuse`, and the whiteout `0:0` of an overlay); a block
+  device or another device node refuses the move, as do more than 4,194,304 files and links by name
+  (`INCUS_TARBALL_REFUSED`). Directories count toward the size cap below, as every byte of the tar
+  does.
+- `PEGAPROX_INCUS_XHM_MAX_GB` (100 by default, at most 2048) caps the disk of a VM and the tar of a
+  container's root file system (`413 INCUS_IMPORT_TOO_LARGE`). A move sends no request body, so
+  `PEGAPROX_INCUS_BACKUP_MAX_GB` and the body cap of the app do not apply to it.
+- **When PegaProx stops in the middle of a move.** The record of a move is held in memory. A
+  restart of PegaProx ends a move where it was, and nothing that ran it takes away what it made:
+  the temporary backup on Incus expires after 6 hours, an import Incus is still unpacking keeps its
+  stored hold and its guest is checked as a restore's is (one that is refused stays without a VM ID,
+  and the audit log says to delete it). A partial volume on the Proxmox VE node, a guest made but
+  not started and the template on the node's template storage stay, and are removed by hand. The
+  scratch directory on the PegaProx host goes with the restart where PegaProx runs as the shipped
+  service (its `/tmp` is private, `PrivateTmp=true`); elsewhere (a container, a start by hand) the
+  next move with an Incus side removes it, as it removes every scratch directory whose PegaProx is
+  gone (a lock file in it says which are still in use). The template and the scratch directory carry the id of the
+  move (`xhm-<id>`), a container or a VM made on Proxmox VE has `(migration <id>)` in its
+  description. A move takes back only a guest with that mark: the VM ID was free when the move
+  began, nothing holds it during the copy, and a guest someone made under it meanwhile is left
+  alone. The source is not removed by a move that did not reach its last step.
+
+The audit log has `xhm.migration.started`, `.completed` and `.failed` with the user who started the
+move and the address the request came from (for every direction), and
+`xhm.migration.cancel_requested` with who asked.
+
+The migration between clusters (`/api/cross-cluster-migrate`, its preflight) and the one between
+sites (`/api/federation/migrate`) refuse an Incus guest with `400 NOT_ON_INCUS`, and the answer
+names Hypervisor Migration.
 
 ## Maintenance of a member
 
@@ -1231,7 +1619,9 @@ exported.
 
 **Incus moves no guest that has a backup**: a migration of it is refused, and the restore after
 an evacuation leaves it where the evacuation moved it. Delete the backups (or let them expire)
-before a guest has to move.
+before a guest has to move. A move of its root disk to another pool **deletes** its backups:
+[Move Disk](#move-disk-of-an-incus-guest) names them and moves only once you said they may go,
+and so does a move to another Incus cluster that removes the source.
 
 ### Download a backup (export)
 
@@ -1264,9 +1654,19 @@ default profile. The dialog takes the name from the file name until you type one
 Refused before a byte of the body is read: no length (`411`), more than
 `PEGAPROX_INCUS_BACKUP_MAX_GB` (32 GiB by default, at most 100; `413 INCUS_IMPORT_TOO_LARGE`),
 another import on the cluster (`409 INCUS_IMPORT_RUNNING`, one at a time), a name in use (`409
-INCUS_NAME_TAKEN`), a member in maintenance (`409 INCUS_MEMBER_EVACUATED`), less than twice the
-size free on the pool (`507 INCUS_NO_SPACE`). An upload that breaks off, or sends nothing for 60
-seconds, makes no guest.
+INCUS_NAME_TAKEN`), a member in maintenance (`409 INCUS_MEMBER_EVACUATED`), too little room where
+Incus puts the import (`507 INCUS_NO_SPACE`, the text names the place). An upload that breaks off,
+or sends nothing for 60 seconds, makes no guest.
+
+Incus writes the whole tarball to `/var/lib/incus/backups` on the member first and reads it only
+then, so that place needs the size of the file, and the pool needs the size of the guest. That
+place is the volume of `storage.backups_volume` when the member has one, else the member's own
+root file system, which PegaProx reads with `df` over SSH. A `dir` pool on that same file system
+needs both. When PegaProx cannot read that place (no SSH key stored for the cluster, SSH switched
+off, the member does not answer), the import is refused (`409 INCUS_SPOOL_UNCHECKED`): store the
+SSH key (Re-configure > SSH) or set `storage.backups_volume` of the member. Earlier releases asked
+for twice the size on the pool, which let an import through to a member whose root file system was
+full.
 
 The guest keeps what the backup holds: its uuid, its MAC addresses and its config. Once Incus
 made it, PegaProx checks it as a create of yours: a config PegaProx does not write (`raw.*`) or
@@ -1360,6 +1760,9 @@ checked.
 | Excluded members (read) | `cluster.view`, not for a confined user |
 | Balance now, the balancer settings, excluded members (set) | `cluster.config`, not for a confined user |
 | Exclude a VM from balancing | `cluster.config`, and `vm.config` on the guest |
+| Hypervisor Migration with an Incus side (plan, start, record, cancel) | admin, with `vm.migrate` on the source (`vm.delete` with `remove_source`) |
+| Move Disk of an Incus guest | `vm.config` on the guest (`vm.stop` with restart; with `drop_backups` also `vm.backup` and `backup.delete` of the role unless a grant carries `vm.backup`), not for a confined user |
+| Move a custom volume to another pool | `storage.config`, not for a confined user; `vm.config` on every guest that uses it; one a profile uses is an admin's |
 
 `vm.exec` opens a root shell inside the guest without its password. Admins have it; it is in
 no other built-in role and no role template, a VM permission row that inherits the role never

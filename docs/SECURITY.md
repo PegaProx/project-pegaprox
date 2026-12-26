@@ -1017,7 +1017,9 @@ itself, and its channels come to the same instance.
   NOT_ON_INCUS` after their access checks; the federation move refuses a guest of an Incus
   cluster of this site the same way, after the checks of the source and before the target site
   is asked for a token, and an Incus cluster of this site takes no guest from another site
-  (`400`, as any cluster that is not Proxmox VE).
+  (`400`, as any cluster that is not Proxmox VE). The answer names Hypervisor Migration (below),
+  which moves a guest between the clusters of one PegaProx; `/api/xhm/*` is outside the gate as
+  well and checks the cluster types itself.
 
 **Healing.** `cluster.healing_threshold` is an admin's: the route asks the admin role, `ha.config`
 and that the caller is not confined, and the manager refuses any caller that is no admin of this
@@ -1108,6 +1110,94 @@ before anything is sent. The rows of an update task reach a caller confined to t
 member (the node progress and status), so they name neither the SSH login nor the member's
 address ("SSH connection established", "<member> refused the login with the stored SSH key");
 the detail is in the server log. The apt routes, which are unconfined only, keep it.
+
+**Moves to and from other clusters (Hypervisor Migration).** A move with an Incus side copies the
+whole guest, its disks and its secrets, so it is an admin's only:
+
+- `/api/xhm/plan`, `/api/xhm/migrate` and `/api/xhm/migrations/<id>/cancel` ask `acts_as_admin`
+  before anything of either cluster is read. Each Incus side gets a Caller of its own
+  (`incus_caller`), which must be an admin's, else `403 INCUS_NO_CALLER` (fail closed); the plan and
+  the run of each leg ask for it again themselves. The task keeps both Callers next to the user and
+  the address of the request; neither reaches the record of the task, its log or its live updates.
+  Every other gate of Hypervisor Migration holds as before: `vm.migrate` on the source, `vm.delete`
+  with `remove_source`, access to both clusters, not confined on the target, the federation lease
+  on both, the tenant quota. One move of a guest at a time, decided where the task is registered
+  (under the lock of the registry).
+- The record of such a move and its SSE frames reach admins only. `xhm.migration.started`,
+  `.completed` and `.failed` name the user who started the move and the address of the request, for
+  every direction (the terminal rows said `system` before); `xhm.migration.cancel_requested` names
+  who asked.
+- **The source goes last**, after two identity checks: the new guest is read back and is the one
+  the move made (the uuid of the import or the one PegaProx gave the copy on Incus, the name, the
+  mark of the move in its description and the copied volume on Proxmox VE), and the source is still
+  the guest that was copied, and stopped (its uuid on Incus; `smbios1`, `vmgenid`, meta and its
+  disks, or the config of a container, on Proxmox VE). The backups of an Incus source are read again
+  right before it goes: one the move did not let go keeps it. A lost answer is read back from both
+  sides, never sent again. Once the delete of the source may have gone out, nothing that is not
+  known (an answer lost, a read-back that broke) lets a move take the copy back: it stays, and the
+  move says the state of the source is not known.
+- **What a failed move takes back** is only what it made: on Proxmox VE a VM or a container whose
+  description carries the mark of the move (the VM ID was free when the move began, nothing holds
+  it during the copy, and a guest made meanwhile under it is left alone), on Incus the guest of the
+  move's uuid. One that cannot be read is named as left, never taken for gone.
+- **Tarballs, both ways.** PegaProx checks every tarball of a move before it sends or uses a byte of
+  its data: a name that is absolute, holds `..` or lies behind a symlink, a hard link to what the
+  tree does not hold before it, a symlink whose own target climbs out of the tree (an absolute one
+  points into the guest's own root and is kept; a chain of links is resolved by the guest, in its own
+  root, and nothing is written behind a link), a block device, a character device other than those
+  a container is given anyway (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
+  `ptmx`, `tun`, `fuse`, and the whiteout `0:0` of an overlay), more than 4,194,304 files and links
+  by name (the hard link check keeps a hash of each; directories and a name that comes again count
+  toward the size cap of the move only, as every byte of the tar does), a global pax header and a header record past 64 KiB are refused, in a vzdump read from a Proxmox VE node and in a backup read from Incus, before anything
+  of the guest is made. The `index.yaml` of an export is read up to 1 MiB (as Incus reads it), and
+  only its top-level fields are parsed. What vzdump writes in front of the root (`pct.conf`,
+  `pct.fw`) is never passed on as the guest's, and an entry before the root is refused. The index
+  PegaProx writes holds no `volatile.*` key and is checked against the layout Incus 7.0.2 imported
+  before the upload starts, since Incus refuses a bad tarball only after the whole upload is spooled
+  on its member.
+- **Owners.** No id past 65535 is passed on toward either side: an unprivileged container of
+  Proxmox VE maps 65536 ids, and a tree with host ids passed as it is would give the guest's files to
+  nobody or to a range of host ids.
+- **Node commands** are constants with validated values, each quoted as one word (`pvesm path`,
+  `lvchange -ay`, `blockdev --getsize64`, `stat -L -c %s`, `dd if=`, `dd of=`, `pvesm alloc`, `pvesm
+  free`, `vzdump <int>`, `test -e`, `rm -f --` of a path `pvesm path` named and that is checked:
+  absolute, plain characters, no `..`, ending in the move's own file name). A volume id from a guest
+  config and a path pvesm printed never reach a shell as code. Guests on Proxmox VE are made,
+  started and destroyed over its API. A bridge of the network map is checked against the node's
+  bridges before it goes into a property string, where a `,` would add options. The free space of
+  the Incus members is read with one constant command (`df -P -B1 /var/lib/incus/backups`).
+- **Temporary objects.** The temporary backup of a move out of Incus is deleted on every exit and
+  expires after 6 hours otherwise; one whose create got no answer is looked for an hour and deleted
+  once Incus made it. The scratch directory is new for each move (`mkdir` `0700`, owned
+  by PegaProx, never followed through a link, for a VM as for a container) and removed on every exit;
+  a lock file in it marks it in use, and the next move removes those whose lock no process holds (a
+  PegaProx that was killed), never one without the mark or of another user; the spool files in it are
+  made with `O_EXCL | O_NOFOLLOW`, mode `0600`, and the host keeps 1 GiB free. A disk streams in
+  pieces of 4 MiB and is never held whole. The registry of moves is held in memory: what a move made
+  when PegaProx stopped under it stays until the 6-hour expiry or an admin removes it
+  ([incus.md](incus.md#through-the-pegaprox-host)).
+- **Between two Incus clusters** PegaProx makes two REST calls and the target dials the source. The
+  migration secrets are in the answer of the source request only; PegaProx hands them, the URL of the
+  source operation and the pinned certificate of the source to the target in one request body and
+  keeps them nowhere else. Every text of a move (its answer, log lines, the task record and its live
+  updates, the audit rows) passes a scrubber that holds the secrets, the operation id and its URL,
+  also when Incus echoes them in a failure text. The wire log of the HTTP library at DEBUG level
+  (urllib3) names the path of every request, the operation's too, but no secret.
+
+**Storage moves inside the cluster.**
+
+- **Move Disk** of an Incus guest: `vm.config`, not confined, and `vm.stop` with `restart` (route);
+  the manager refuses a missing, portal or confined caller as well. Backups of the guest are never
+  deleted unasked: Incus deletes them with a pool move, so the move needs `drop_backups`, and they
+  are read again right before the move goes out. `drop_backups` is a backup delete and asks what the
+  backup delete asks (`backup.delete` of the role or a grant carrying `vm.backup`, and `vm.backup` on
+  the guest). No move while the guest is the source of a running Hypervisor Migration (its temporary
+  backup would go with it), and no such migration while its disk moves.
+- **The volume move:** `storage.config`, not confined; a caller who is no admin needs `vm.config` on
+  each guest the volume is attached to, and moves none a profile uses. Every user of the volume is
+  checked: one with more than 1000 users is refused, not checked in part. A guest that runs is named
+  only to a caller who passed those checks. Audit `incus.volume_moved`.
+  Another site of the federation does not relay it (`FED_RELAY_RULE`, `move`).
 
 ---
 

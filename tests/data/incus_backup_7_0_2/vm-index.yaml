@@ -1,0 +1,118 @@
+name: vm1
+backend: dir
+pool: local
+optimized: false
+optimized_header: false
+type: virtual-machine
+config:
+  container:
+    architecture: x86_64
+    config:
+      image.architecture: amd64
+      image.description: Alpine 3.22 amd64 (20261218_13:00)
+      image.os: Alpine
+      image.release: "3.22"
+      image.requirements.secureboot: "false"
+      image.serial: "20261218_13:00"
+      image.type: disk-kvm.img
+      image.variant: default
+      limits.cpu: "1"
+      limits.memory: 384MiB
+      security.secureboot: "false"
+      volatile.base_image: 91d756cadf7b6cdc88913f8d8792496a901e2f69e01890546414a9c807eae260
+      volatile.cloud-init.instance-id: 0d1d4a2d-3104-4928-b45c-8624d46f0ec7
+      volatile.eth0.host_name: tap0fe09fc7
+      volatile.eth0.hwaddr: 10:66:6a:33:d3:19
+      volatile.last_state.agent: STARTED
+      volatile.last_state.agent.once: "true"
+      volatile.last_state.power: RUNNING
+      volatile.last_state.ready: "false"
+      volatile.uuid: 861c4801-13b0-4dda-9cfb-fad93e1df916
+      volatile.uuid.generation: 861c4801-13b0-4dda-9cfb-fad93e1df916
+      volatile.vm.rtc_adjustment: "-23"
+      volatile.vm.rtc_offset: "0"
+      volatile.vsock_id: "2639057414"
+    devices: {}
+    ephemeral: false
+    profiles:
+      - default
+    stateful: false
+    description: ""
+    created_at: 2026-12-22T20:11:11.086607464Z
+    expanded_config:
+      image.architecture: amd64
+      image.description: Alpine 3.22 amd64 (20261218_13:00)
+      image.os: Alpine
+      image.release: "3.22"
+      image.requirements.secureboot: "false"
+      image.serial: "20261218_13:00"
+      image.type: disk-kvm.img
+      image.variant: default
+      limits.cpu: "1"
+      limits.memory: 384MiB
+      security.secureboot: "false"
+      volatile.base_image: 91d756cadf7b6cdc88913f8d8792496a901e2f69e01890546414a9c807eae260
+      volatile.cloud-init.instance-id: 0d1d4a2d-3104-4928-b45c-8624d46f0ec7
+      volatile.eth0.host_name: tap0fe09fc7
+      volatile.eth0.hwaddr: 10:66:6a:33:d3:19
+      volatile.last_state.agent: STARTED
+      volatile.last_state.agent.once: "true"
+      volatile.last_state.power: RUNNING
+      volatile.last_state.ready: "false"
+      volatile.uuid: 861c4801-13b0-4dda-9cfb-fad93e1df916
+      volatile.uuid.generation: 861c4801-13b0-4dda-9cfb-fad93e1df916
+      volatile.vm.rtc_adjustment: "-23"
+      volatile.vm.rtc_offset: "0"
+      volatile.vsock_id: "2639057414"
+    expanded_devices:
+      eth0:
+        name: eth0
+        network: incusbr0
+        type: nic
+      root:
+        path: /
+        pool: local
+        type: disk
+    name: vm1
+    status: Running
+    status_code: 103
+    last_used_at: 2026-12-25T13:30:46.890593415Z
+    location: incus-2
+    type: virtual-machine
+    project: default
+  pool:
+    config: {}
+    description: ""
+    name: local
+    driver: dir
+    used_by: []
+    status: Created
+    locations:
+      - incus-1
+      - incus-2
+      - incus-3
+  profiles:
+    - config: {}
+      description: Default Incus profile
+      devices:
+        eth0:
+          name: eth0
+          network: incusbr0
+          type: nic
+        root:
+          path: /
+          pool: local
+          type: disk
+      name: default
+      used_by: []
+      project: default
+  volume:
+    config: {}
+    description: ""
+    name: vm1
+    type: virtual-machine
+    used_by: []
+    location: incus-2
+    content_type: block
+    project: default
+    created_at: 2026-12-22T20:11:11.086607464Z

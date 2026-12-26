@@ -35,6 +35,8 @@ run its power tasks and refuses them on Incus until they are wired (phase 2).
 """
 
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 
 from pegaprox.core.incus_client import (
@@ -357,13 +359,23 @@ class IncusGuestsMixin:
                 want = mapped.get(uid)
             keep = next((i for i in idx if key(i) == want), min(idx, key=key))
             drop.update(i for i in idx if i != keep)
-            if uid not in said:
+            if uid not in said and not self._pool_copy(uid, [key(i)[1] for i in idx if i != keep]):
                 said.add(uid)
                 names = ', '.join(f'{p}/{n}' for p, n in sorted(key(i) for i in idx))
                 self.logger.warning(f'Instances {names} share the uuid {uid}: only {"/".join(key(keep))} '
                                     f'is listed, the others get no vmid until one of them has a uuid of its own')
         said.intersection_update(dups)
         return [inst for i, inst in enumerate(rows) if i not in drop]
+
+    def _pool_copy(self, uid, others):
+        """True when the other instances of `uid` are the copy Incus makes while an operation
+        of ours runs on the guest (a pool move goes as a copy to move-of-<n>, see
+        read_guests_before_ok): Incus' own way, nothing to warn about."""
+        if not others or not all(n.startswith('move-of-') for n in others):
+            return False
+        with self._task_lock:
+            return any(e['status'] == 'running' and (e.get('_ref') or {}).get('uuid') == uid
+                       for e in self._ops.values())
 
     def _instances_per_project(self, client):
         """(instances, projects that failed other than 403) of a restricted certificate.
@@ -868,12 +880,29 @@ def _power_refusal(action, vm_type, vmid, status):
     return f'{kind} {vmid} is {_text(status, 32).lower() or "in an unknown state"} right now'
 
 
+# MK Dec 2026 - phase 4a (#542): the job of a move across hypervisors writes outside a request, for
+# the user who started it (api/xhm.py runs its leg in acting_for)
+_acting = threading.local()
+
+
+@contextmanager
+def acting_for(user, ip):
+    """Calls in this thread outside a request name `user` and `ip` as _requester does."""
+    old = getattr(_acting, 'who', None)
+    _acting.who = ((user if isinstance(user, str) and user else None), (ip if isinstance(ip, str) and ip else None))
+    try:
+        yield
+    finally:
+        _acting.who = old
+
+
 def _requester():
-    """(PegaProx user, address) of the request a call came with, (None, None) outside of one."""
+    """(PegaProx user, address) of the request a call came with, or of the job acting_for
+    names; (None, None) outside of both."""
     try:
         from flask import has_request_context, request
         if not has_request_context():
-            return None, None
+            return getattr(_acting, 'who', None) or (None, None)
         from pegaprox.utils.audit import get_client_ip
         user = (getattr(request, 'session', None) or {}).get('user')
         return (user if isinstance(user, str) else None), get_client_ip()

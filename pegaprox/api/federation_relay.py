@@ -634,10 +634,12 @@ def _migrate(data, session, principal):
         _source_gates(src_id, vmid, vm_type, delete_source)
         # MK Dec 2026 - phase 3a (#542): an Incus guest moves between members only. Refused
         # before the target site is asked for a token (a local Incus target is refused by
-        # mint_target, which takes a Proxmox VE cluster only)
+        # mint_target, which takes a Proxmox VE cluster only). Phase 4a: the answer names
+        # Hypervisor Migration, which moves it between the clusters of one PegaProx
         if getattr(src_mgr, 'cluster_type', None) == 'incus':
-            raise fmig.MigrationRefused(400, 'A guest of an Incus cluster does not move to another '
-                                             'cluster in this release', 'NOT_ON_INCUS')
+            raise fmig.MigrationRefused(400, 'A guest of an Incus cluster does not move to another site: '
+                                             'Hypervisor Migration moves it between the clusters of one '
+                                             'PegaProx (an admin\'s, cold)', 'NOT_ON_INCUS')
 
     # the target half: the token, made where the target cluster is led
     footprint, guest = _guest_of(src_mgr, src_remote, source_node, vm_type, vmid, principal)

@@ -903,6 +903,50 @@ class IncusSshFake:
             return 0, f'{name}\n', ''
         return 0, f'uid={uid}({name}) gid={uid}({name}) groups={uid}({name})\n', ''
 
+    def _cmd_df(self, ctx, args, stdin):
+        # MK Dec 2026 - phase 4a: the room where an import spools, IncusFake.set_spool's knob
+        # (_incus_fake_xhm); GNU df's columns, -B1/-k/-P and --output=
+        unit, fields, paths, i = 1024, None, [], 0
+        while i < len(args):
+            a = args[i]
+            if a in ('-B', '--block-size') and i + 1 < len(args):
+                unit, i = int(args[i + 1].rstrip('B') or 1), i + 1
+            elif a.startswith('--block-size='):
+                unit = int(a.split('=', 1)[1].rstrip('B') or 1)
+            elif a.startswith('-B'):
+                unit = int(a[2:].rstrip('B') or 1)
+            elif a.startswith('--output='):
+                fields = a.split('=', 1)[1].split(',')
+            elif a in ('-k',):
+                unit = 1024
+            elif a in ('-P', '--portability', '-l', '--local', '-x'):
+                pass
+            elif a.startswith('-'):
+                return 1, '', f"df: invalid option -- '{a.lstrip('-')[:1]}'\n"
+            else:
+                paths.append(a)
+            i += 1
+        rows = []
+        for path in paths or ['/']:
+            if self.incus is not None and path.startswith('/var/lib/incus/backups'):
+                dev, total, used, avail, mount = self.incus.spool_df(ctx.m.name, path)
+            elif self.incus is not None:
+                dev, total, used, avail, mount = self.incus.spool_df(ctx.m.name, '/')
+            else:
+                dev, total, used, avail, mount = '/dev/sda1', 25149710336, 2944364544, 22205345792, '/'
+            pct = f'{-(-used * 100 // max(1, used + avail))}%'
+            cols = {'source': dev, 'size': str(-(-total // unit)), 'used': str(-(-used // unit)),
+                    'avail': str(avail // unit), 'pcent': pct, 'target': mount, 'fstype': 'ext4'}
+            rows.append(cols)
+        heads = {'source': 'Filesystem', 'size': '1B-blocks' if unit == 1 else '1K-blocks' if unit == 1024
+                 else f'{unit}B-blocks', 'used': 'Used', 'avail': 'Avail' if fields else 'Available',
+                 'pcent': 'Use%', 'target': 'Mounted on', 'fstype': 'Type'}
+        order = fields or ['source', 'size', 'used', 'avail', 'pcent', 'target']
+        if any(f not in heads for f in order):
+            return 1, '', f"df: '{next(f for f in order if f not in heads)}': not a valid field for --output\n"
+        out = [' '.join(heads[f] for f in order)] + [' '.join(r[f] for f in order) for r in rows]
+        return 0, '\n'.join(out) + '\n', ''
+
     def _cmd_whoami(self, ctx, args, stdin):
         return 0, ('root' if ctx.root else ctx.user) + '\n', ''
 
