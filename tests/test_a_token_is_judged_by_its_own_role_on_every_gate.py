@@ -75,7 +75,9 @@ def test_the_owners_global_extras_do_not_reach_a_token_on_the_object_path(api, s
     """build_authz_user path: admin.api as an extra grant on a viewer account lists every
     token for the owner, and listed them for the owner's viewer token as well."""
     owner = seed.user('owner', role='viewer', permissions=['admin.api'])
-    seed.user('other', role='user')
+    # MK Dec 2026 - an account the owner may manage: the tokens of one holding more are not
+    # listed to it (tests/test_api_tokens_of_accounts_the_caller_may_not_manage.py)
+    seed.user('other', role='viewer')
     _token('other')
     token = _token('owner', role='viewer')
 

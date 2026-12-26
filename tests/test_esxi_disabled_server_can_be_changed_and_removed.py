@@ -248,9 +248,11 @@ def test_the_row_is_held_to_the_rule_of_the_gate(api, people, dials, who):
             assert r.status_code in (200, 403), (who, sid, r.status_code, r.get_json())
             answers[sid] = r.status_code
         assert answers[loaded] == answers[parked], (who, name, answers)
-    # and the rule itself, so that a gate refusing everybody cannot pass
+    # and the rule itself, so that a gate refusing everybody cannot pass. MK Dec 2026 - a server
+    # linked to no cluster serves every one, so only an account that sees every cluster changes
+    # it (tests/test_esxi_server_writes_need_the_whole_server.py)
     want = {'admin': {'open', 'mine', 'theirs'}, 'unconfined': {'open', 'mine', 'theirs'},
-            'acme': {'open', 'mine'}, 'pool': {'open', 'mine'}, 'other': {'open', 'theirs'}}[who]
+            'acme': {'mine'}, 'pool': {'mine'}, 'other': {'theirs'}}[who]
     assert {n for n in LINKS if answers[f'off-{n}'] == 200} == want, (who, answers)
 
 

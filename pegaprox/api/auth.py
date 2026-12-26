@@ -2176,17 +2176,24 @@ def _api_token_admin_scope():
     read every other tenant's token inventory (owner, prefix, role, permissions, last
     used IP) and revoke any of it. Same rule the user-management routes use.
     """
-    from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import acts_as_admin
-    u = build_authz_user(request.session.get('user', ''), request.session)
-    if acts_as_admin(u):
-        return None
-    return u.get('tenant_id', DEFAULT_TENANT_ID)
+    from pegaprox.api.users import _caller_tenant_or_none
+    # MK Dec 2026 - the tenant the caller acts in, as the user management reads it
+    return _caller_tenant_or_none()
 
 
-def _token_owner_tenant(owner, users=None):
-    users = users if users is not None else load_users()
-    return (users.get(owner) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+def _manages_token_owner(owner, scope, users, caller=None):
+    """Whether the tokens of `owner` are the caller's to list and revoke, for a caller below a
+    global admin acting in `scope`: its own, and those of an account of that tenant it may
+    manage (api/users.py _caller_can_manage_user).
+
+    MK Dec 2026 - inside its tenant every token was a delegate's, a global admin's stored
+    there or in the default tenant included: it read their inventory and revoked them."""
+    if owner == request.session.get('user'):
+        return True
+    from pegaprox.api.users import _caller_can_manage_user
+    account = users.get(owner)
+    return (isinstance(account, dict) and account.get('tenant_id', DEFAULT_TENANT_ID) == scope
+            and _caller_can_manage_user(account, caller))
 
 
 def _refuse_api_token(what):
@@ -2234,8 +2241,9 @@ def list_api_tokens():
             _scope = _api_token_admin_scope()
             if _scope is not None:
                 _users = load_users()
+                _caller = build_authz_user(username, request.session)
                 tokens = [t for t in tokens
-                          if _token_owner_tenant(t.get('username'), _users) == _scope]
+                          if _manages_token_owner(t.get('username'), _scope, _users, _caller)]
             return jsonify({'tokens': tokens})
         except Exception as e:
             return jsonify({'error': safe_error(e, 'Failed to list tokens')}), 500
@@ -2322,7 +2330,7 @@ def revoke_api_token_endpoint(token_id):
             if row:
                 _scope = _api_token_admin_scope()
                 if (_scope is not None
-                        and _token_owner_tenant(dict(row)['username']) != _scope):
+                        and not _manages_token_owner(dict(row)['username'], _scope, load_users())):
                     return jsonify({'error': 'Token not found'}), 404
                 # Federation Phase 2: a mirrored token is the home's to revoke. Asked after
                 # the tenant check: a delegate learns nothing of another tenant's tokens

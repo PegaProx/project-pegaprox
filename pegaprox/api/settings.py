@@ -35,7 +35,8 @@ from pegaprox.api.helpers import (
     evacuation_options, evacuation_options_said, evacuation_at_once, rolling_options_intro, rolling_node_templates,
     rolling_moved_templates, rolling_rules_give_way, rolling_rules_back_on, rolling_in_maintenance,
     rolling_moved_guests, rolling_wind_down, rolling_guests_left_moved, UI_LANGUAGE_LOCKS,
-    is_incus, unread_failure, rolling_exit_kwargs, incus_rolling_refusal,
+    is_incus, unread_failure, rolling_exit_kwargs, incus_rolling_refusal, refuse_confined,
+    caller_unconfined,
 )
 from pegaprox.api.federation import refuse_mirror_caller
 from pegaprox.app import get_allowed_origins, add_allowed_origin
@@ -148,6 +149,9 @@ def get_openapi_description():
 @require_auth(perms=['security.settings.manage'])
 def get_security_status():
     """Get encryption and security status"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     db = get_db()
     
     # Count items that need migration
@@ -1571,11 +1575,19 @@ def _at_rest_or_error():
         return {'error': 'The check failed, the PegaProx log has the reason'}
 
 
+# MK Dec 2026 - what GET /api/settings/server answers a caller limited to a tenant or to some
+# clusters: the keys a view of its own reads there, the drift switch of the cross-cluster EVPN
+# view (vm_modals.js). The rest is the form of the installation, which it does not save either
+_CONFINED_SETTINGS_READ = ('multi_sdn_drift_reconcile',)
+
+
 @bp.route('/api/settings/server', methods=['GET'])
 @require_auth(perms=['admin.settings'])
 def get_server_settings():
     """Get server settings (admin only)"""
     settings = load_server_settings()
+    if not caller_unconfined():
+        return jsonify({k: settings.get(k) for k in _CONFINED_SETTINGS_READ})
     # Add info about existing cert/key files
     settings['ssl_cert_exists'] = os.path.exists(SSL_CERT_FILE)
     settings['ssl_key_exists'] = os.path.exists(SSL_KEY_FILE)
@@ -2865,6 +2877,11 @@ def _acme_pair_needs_restart():
 @require_auth(perms=['node.certificate'])
 def get_acme_status():
     """Get ACME certificate status and settings"""
+    # MK Dec 2026 - the certificate and the ACME account are the listener's, one for every
+    # tenant; node.certificate inside a tenant is about that tenant's nodes
+    refused = refuse_confined('The certificate of PegaProx')
+    if refused:
+        return refused
     try:
         from pegaprox.core.acme import get_cert_info
         from pathlib import Path
@@ -2917,6 +2934,9 @@ def get_acme_status():
 @require_auth(perms=['node.certificate'])
 def request_acme_certificate():
     """Request a new ACME certificate — supports Let's Encrypt and custom CAs"""
+    refused = refuse_confined('The certificate of PegaProx')
+    if refused:
+        return refused
     try:
         from pegaprox.core.acme import request_certificate
         from pathlib import Path
@@ -3017,6 +3037,9 @@ def request_acme_certificate():
 @require_auth(perms=['node.certificate'])
 def complete_acme_dns_challenge():
     """Complete a pending ACME DNS-01 certificate request."""
+    refused = refuse_confined('The certificate of PegaProx')
+    if refused:
+        return refused
     try:
         from pegaprox.core.acme import complete_dns01_challenge
         from pathlib import Path
@@ -4491,6 +4514,11 @@ def check_ip_whitelist():
 @require_auth(perms=['security.settings.manage'])
 def get_ip_whitelist():
     """Get IP whitelist configuration (admin only)"""
+    # MK Dec 2026 - the reads of what the writes beside them keep from a caller limited to a
+    # tenant or to some clusters: the same installation, the same bar
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     try:
         settings = load_server_settings()
         
@@ -4595,6 +4623,9 @@ def test_ip_whitelist():
     Body:
     - ip: IP address to test
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     try:
         data = request.json or {}
         test_ip = data.get('ip', get_client_ip())
@@ -4855,6 +4886,10 @@ def verify_audit_integrity():
     - legacy: entries from before the chain, and whether they changed since it started
     - intact: none of the above found anything
     """
+    # every tenant's trail is walked, unlike /api/audit, which scopes its rows
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     database = get_db()
     result = database.verify_audit_log_integrity()
     
@@ -4872,6 +4907,9 @@ def verify_audit_integrity():
 @require_auth(perms=['security.settings.manage'])
 def get_encryption_key_info():
     """get info about current encryption key (exists, created, algorithm, backups)"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     database = get_db()
     return jsonify(database.get_key_info())
 
@@ -4926,6 +4964,9 @@ def get_compliance_status():
     is passed, failed or not_checked (with the reason); the score counts the checked ones
     only, checked/total say how many. `checks` maps each control to True, False or None.
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     # MK Oct 2026 - two of the eight checks were the constant True and every check counted,
     # so a fresh install scored a quarter of its points for nothing. Each control now looks
     # at what this instance runs with, or says why it could not.
@@ -5105,6 +5146,9 @@ def get_compliance_status():
 @require_auth(perms=['security.settings.manage'])
 def get_cors_origins():
     """Get configured CORS origins (admin only)"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     env_origins = [o.strip() for o in _cors_origins_env.split(',') if o.strip()] if _cors_origins_env else []
     
     return jsonify({
@@ -5301,6 +5345,10 @@ def generate_support_bundle():
     Collects all relevant diagnostic information into a ZIP file
     Sensitive data (passwords, tokens, secrets) are automatically redacted
     """
+    # MK Dec 2026 - it collects every cluster and every account of the installation
+    refused = refuse_confined('The support bundle')
+    if refused:
+        return refused
     import zipfile
     import io
     import platform

@@ -155,6 +155,91 @@ def _stored_server_access(vmware_id):
         return True, None
     return False, (jsonify({'error': 'Access denied to this ESXi server'}), 403)
 
+
+def _link_refusal(links, new=False):
+    """Why the caller may not link a server to `links` (its linked_clusters), as a response to
+    `return`, or None.
+
+    NS Oct 2026 (#981) - linked_clusters is the list check_vmware_access reads, and an
+    empty one opens the server to everybody. Same rule as the PBS twin: a non-admin may
+    only narrow it, to clusters they reach themselves. MK Dec 2026 - and only link a new
+    one there: POST took any list, an empty one included. A new server linked to nobody
+    stays open to a caller who sees every cluster (the add dialog sends no links), as the
+    edit of such a server is (_refuse_shared_server)."""
+    # a string was stored as its characters and kept raw on the live manager
+    if links is not None and not (isinstance(links, list) and all(isinstance(c, str) for c in links)):
+        return jsonify({'error': 'linked_clusters must be a list of cluster ids'}), 400
+    from pegaprox.utils.rbac import get_user_clusters
+    caller = build_authz_user(request.session.get('user', ''), request.session)
+    if acts_as_admin(caller):
+        return None
+    links = list(links or [])
+    if not links:
+        if new:
+            from pegaprox.api.helpers import caller_unconfined
+            if caller_unconfined():
+                return None
+        return jsonify({'error': 'Access denied: only a global admin may leave an ESXi server '
+                                 'linked to no cluster'}), 403
+    reachable = get_user_clusters(caller, include_pools=False)
+    if reachable is not None:
+        beyond = [c for c in links if c not in set(reachable)]
+        if beyond:
+            return jsonify({'error': 'Access denied: cannot link this ESXi server to '
+                                     + ', '.join(beyond)}), 403
+    return None
+
+
+def _server_links(vmware_id):
+    """The linked_clusters of a server, the loaded one's or else its row's; None when they
+    cannot be read."""
+    import json as _json
+    mgr = vmware_managers.get(vmware_id)
+    if mgr is not None:
+        linked = getattr(mgr, 'linked_clusters', None)
+    else:
+        row = get_db().conn.cursor().execute(
+            "SELECT linked_clusters FROM vmware_servers WHERE id = ?", (vmware_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            linked = _json.loads(row['linked_clusters'] or '[]')
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(linked, (list, tuple, type(None))):
+        return None
+    return list(linked or [])
+
+
+def _refuse_shared_server(vmware_id):
+    """require_pbs_wide of the ESXi side: 403 unless the caller holds the whole server, None
+    when they may change, remove or diagnose it.
+
+    MK Dec 2026 - check_vmware_access lets a caller in who owns ONE linked cluster, and anyone
+    for an unlinked server. That is the question for its guests, not for the server itself:
+    its host, account and stored password serve every tenant it is linked to. A global admin
+    passes, and a caller who holds every linked cluster without being confined on any. An
+    unlinked server serves every cluster, so it is left to one who sees every cluster.
+    Links that cannot be read leave it to a global admin. Fails closed."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.rbac import get_user_clusters
+        user = build_authz_user(request.session.get('user', ''), request.session)
+        if acts_as_admin(user):
+            return None
+        linked = _server_links(vmware_id)
+        if linked == [] and _unconfined(user):
+            return None
+        if linked:
+            mine = get_user_clusters(user, include_pools=False)
+            if (mine is None or all(c in mine for c in linked)) \
+                    and not any(caller_is_scoped(user, c) for c in linked):
+                return None
+    except Exception as e:
+        logging.warning(f"[ESXi] could not tell whether the caller holds {_sl(vmware_id)}: {e}")
+    return jsonify({'error': 'Access denied: this ESXi server also serves clusters outside your '
+                             'scope, and this affects all of them'}), 403
+
 # =============================================================================
 
 @bp.route('/api/vmware', methods=['GET'])
@@ -231,6 +316,9 @@ def add_vmware_server():
     _why = _target_refusal(data.get('host'))
     if _why:
         return jsonify({'error': _why}), 400
+    _links = _link_refusal(data.get('linked_clusters'), new=True)
+    if _links:
+        return _links
     
     vmware_id = str(uuid.uuid4())[:8]
     
@@ -257,29 +345,15 @@ def update_vmware_server(vmware_id):
         ok, err = _stored_server_access(vmware_id)
     if not ok:
         return err
+    refused = _refuse_shared_server(vmware_id)
+    if refused:
+        return refused
     data = request.json or {}
 
-    # NS Oct 2026 (#981) - linked_clusters is the list check_vmware_access reads, and an
-    # empty one opens the server to everybody. Same rule as the PBS twin: a non-admin may
-    # only narrow it, to clusters they reach themselves.
     if 'linked_clusters' in data:
-        _lc = data.get('linked_clusters')
-        # a string was stored as its characters and kept raw on the live manager
-        if _lc is not None and not (isinstance(_lc, list) and all(isinstance(c, str) for c in _lc)):
-            return jsonify({'error': 'linked_clusters must be a list of cluster ids'}), 400
-        from pegaprox.utils.rbac import get_user_clusters, acts_as_admin
-        _caller = build_authz_user(request.session.get('user', ''), request.session)
-        if not acts_as_admin(_caller):
-            _new_links = list(data.get('linked_clusters') or [])
-            if not _new_links:
-                return jsonify({'error': 'Access denied: only a global admin may unlink an ESXi '
-                                         'server from every cluster'}), 403
-            _reachable = get_user_clusters(_caller, include_pools=False)
-            if _reachable is not None:
-                _beyond = [c for c in _new_links if c not in set(_reachable)]
-                if _beyond:
-                    return jsonify({'error': 'Access denied: cannot link this ESXi server to '
-                                             + ', '.join(_beyond)}), 403
+        _links = _link_refusal(data.get('linked_clusters'))
+        if _links:
+            return _links
 
     _bad_port = _port_refusal(data)
     if _bad_port:
@@ -404,6 +478,9 @@ def delete_vmware_server(vmware_id):
         ok, err = _stored_server_access(vmware_id)
     if not ok:
         return err
+    refused = _refuse_shared_server(vmware_id)
+    if refused:
+        return refused
     name = vmware_managers[vmware_id].name if vmware_id in vmware_managers else vmware_id
     if vmware_id in vmware_managers:
         del vmware_managers[vmware_id]
@@ -444,6 +521,9 @@ def diagnose_vmware_connection(vmware_id):
     ok, err = check_vmware_access(vmware_id)  # NS Aug 2026 (Aikido) — object-level authz on diagnose
     if not ok:
         return err
+    refused = _refuse_shared_server(vmware_id)
+    if refused:
+        return refused
     if vmware_id not in vmware_managers:
         return jsonify({'error': 'VMware server not found'}), 404
     mgr = vmware_managers[vmware_id]
