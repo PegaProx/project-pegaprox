@@ -64,6 +64,8 @@ STOP_GRACE = 15.0               # what the wait for that stop adds
 RESTART_HOLD = 60.0             # a Move Disk that ended holds its guest this long at most until its start
 REQUEST_STOP_WAIT = 20.0        # what a request waits for that stop, the rest is a job of its own
 RECOVER_WAITS = (5, 10, 20, 30, 60)     # a guest shut down for a move whose answer was lost is read again
+RECOVER_SLOW = 60.0             # and a disk move whose outcome is still not known after them, this often
+UNREAD = object()               # what _mig_find_op answers, when asked to, for a list that tells nothing
 LOST_CODES = ('INCUS_TIMEOUT', 'INCUS_UNREACHABLE')
 MAINTENANCE_STATES = ('Evacuated', 'Evacuating', 'Restoring')
 OPTION_KEYS = frozenset(('restart', 'with_local_disks', 'targetstorage'))
@@ -625,14 +627,14 @@ class IncusMigrateMixin:
                 return False
             self.stop_event.wait(1.0)
 
-    def _mig_lost(self, client, ref, look, extra, warnings, user, ip, before, recover=True):
+    def _mig_lost(self, client, ref, look, extra, warnings, user, ip, before, recover=True, where=None):
         """The move got no answer: it is not sent again. Where the guest is and what the
         operation list says tell what happened (before: the operation ids listed right before
         it was sent, None when not read). recover: a guest shut down for it whose place cannot
         be read is read again later (_mig_recover)."""
         what = f"{'VM' if ref['itype'] == 'virtual-machine' else 'CT'} {ref['vmid']}"
         self.logger.warning(f"Move of {ref['project']}/{ref['name']}: Incus did not answer, it is not sent again")
-        where = self._mig_where(ref)
+        where = where or self._mig_where(ref)
         if where is None:
             later = ''
             if extra.get('restart') and not recover:
@@ -683,23 +685,29 @@ class IncusMigrateMixin:
             if self.stop_event.wait(pause):
                 break
             client = self._client
-            if client is not None and self._mig_where(ref) is not None:
-                self._mig_lost(client, ref, look, extra, warnings, user, ip, before, recover=False)
+            where = self._mig_where(ref) if client is not None else None
+            if where is not None:
+                # MK Dec 2026 - with what it read: one more read here that failed gave the guest up
+                self._mig_lost(client, ref, look, extra, warnings, user, ip, before, recover=False, where=where)
                 return
         self._mig_not_started(ref, user, ip, 'where it is after its move could not be read')
 
-    def _mig_find_op(self, client, ref, before):
+    def _mig_find_op(self, client, ref, before, unread=None):
         """The operation of a move Incus lists for the guest (a running one first), None. MK Dec
         2026 - only one that was not listed right before this move went out (`before`, the ids
         then): a move of the CLI that still runs, or the one before, is not this one. None when
-        that list was not read, nothing tells this move's apart then."""
+        that list was not read, nothing tells this move's apart then.
+
+        unread: answered instead of None when the list tells nothing: not read now, or not read
+        before the move went out while a move of the guest runs (a disk move holds its guest on
+        that, see _pool_lost)."""
         from pegaprox.core.incus_tasks import instance_of
-        if before is None:
+        if before is None and unread is None:
             return None
         try:
             groups = client.get(api_path('operations'), project=ref['project'], recursion=1)
         except IncusError:
-            return None
+            return unread
         with self._task_lock:
             # MK Dec 2026 - the operation of a move PegaProx followed already is that move's, not this one
             ours = set(self._ops)
@@ -707,13 +715,18 @@ class IncusMigrateMixin:
         for ops in (groups.values() if isinstance(groups, dict) else ()):
             for op in ops if isinstance(ops, list) else ():
                 if not isinstance(op, dict) or not valid_operation_id(op.get('id')) or op['id'] in ours \
-                        or op['id'] in before or op_code(op) is None \
+                        or before is not None and op['id'] in before or op_code(op) is None \
                         or op.get('description') not in ('Migrating instance', 'Live-migrating instance'):
                     continue
                 urls = (op.get('resources') or {}).get('instances') if isinstance(op.get('resources'), dict) else None
                 for url in urls if isinstance(urls, list) else ():
                     hit = instance_of(url)
                     if hit and hit[0] == ref['name'] and (hit[1] or ref['project']) == ref['project']:
+                        if before is None:
+                            # whose it is cannot be told: one that runs keeps it unknown, one that ended is old
+                            if op_code(op) < 200:
+                                return unread
+                            continue
                         # a running one first, else the newest
                         key = (op_code(op) < 200, _epoch(op.get('created_at')) or 0)
                         if found is None or key > best:
@@ -1044,6 +1057,20 @@ class IncusMigrateMixin:
                     + ('' if stopped is False else f': {stopped}'))
             self.logger.warning(f"Disk move of {ref['project']}/{ref['name']}: {text}")
             return dict(_failure(text, 409), code='INCUS_STOP_FAILED', task=upid)
+        got = self._pool_send(client, ref, extra, warnings, user, ip)
+        if upid:
+            got['stop_task'] = upid
+            if not got.get('success'):
+                got.setdefault('task', upid)
+        return got
+
+    def _pool_send(self, client, ref, extra, warnings, user, ip):
+        """Send the pool move once and follow its operation as the task. Its backups are read
+        again first: one that is not among those the caller let go (extra['backups']), or
+        backups that cannot be read, send nothing, and a guest shut down for it starts again."""
+        kind = 'VM' if ref['itype'] == 'virtual-machine' else 'CT'
+        # MK Dec 2026 - right before the POST, on both paths: Incus deletes the backups with the move,
+        # and one made after the first read (a schedule, another admin) was deleted unasked
         try:
             now = self._mig_backups(client, ref)
         except IncusError as e:
@@ -1052,17 +1079,11 @@ class IncusMigrateMixin:
             refused = self._pool_backups_refusal(ref, now, extra['backups'])
         if refused:
             self.logger.warning(f"Disk move of {ref['project']}/{ref['name']}: not sent, {refused['error']}")
+            if not extra['restart']:
+                return refused
             started = self._mig_start_again(ref, user, ip) is not False
             after = 'it starts again' if started else 'it stays stopped, its start failed (see the audit log)'
-            return dict(refused, error=f'Nothing was moved and {after}: {refused["error"]}', task=upid)
-        got = self._pool_send(client, ref, extra, warnings, user, ip)
-        if upid:
-            got['stop_task'] = upid
-        return got
-
-    def _pool_send(self, client, ref, extra, warnings, user, ip):
-        """Send the pool move once and follow its operation as the task."""
-        kind = 'VM' if ref['itype'] == 'virtual-machine' else 'CT'
+            return dict(refused, error=f'Nothing was moved and {after}: {refused["error"]}')
         self.on_op_done(POOL_ACTION, self._pool_done)
         self.read_guests_before_ok(POOL_ACTION)
         before = op_ids(client, project=ref['project'])
@@ -1097,30 +1118,19 @@ class IncusMigrateMixin:
             out['backups_dropped'] = list(extra['backups'])
         return out
 
-    def _pool_lost(self, client, ref, extra, warnings, user, ip, before, recover=True, where=None):
+    def _pool_lost(self, client, ref, extra, warnings, user, ip, before, recover=True, where=None, op=None):
         """The pool move got no answer: it is not sent again. Where the disk is (`where`, read
-        here when not given) and the operation list tell what happened. recover: a guest that
-        cannot be read is read again later (_pool_recover), the move held as pending for a
-        migration meanwhile."""
+        here when not given) and the operation of the move (`op`: an operation, None for none,
+        UNREAD when the list tells nothing; read here on the first call, recover) tell what
+        happened. While neither
+        settles it the outcome is not known: no start is sent, and with recover a job reads
+        both again until they tell (_pool_recover), the move held for a migration meanwhile."""
         what = f"{'VM' if ref['itype'] == 'virtual-machine' else 'CT'} {ref['vmid']}"
         self.logger.warning(f"Disk move of {ref['project']}/{ref['name']}: Incus did not answer, it is not sent again")
         where = where or self._pool_where(ref)
-        if where is None:
-            later = ''
-            if extra['restart'] and not recover:
-                self._mig_not_started(ref, user, ip, 'where its disk is after its move could not be read')
-            elif recover:
-                # MK Dec 2026 - a job reads it again and settles it, as _mig_recover does: a guest shut down
-                # for it starts again, and a stopped one that may still move stays pending (its hold)
-                self._pool_job(self._pool_recover, f"start of {ref['name']} after its disk move", ref, extra,
-                               warnings, user, ip, before)
-                later = ', it starts again once it can be read' if extra['restart'] else \
-                    ', PegaProx reads it again for a while'
-            return dict(_failure(f'Incus did not answer the disk move of {what}, and where its disk is now cannot be '
-                                 f'read: it was not sent again, look at the guest before you retry{later}', 504),
-                        code='INCUS_MOVE_UNKNOWN')
-        op = self._mig_find_op(client, ref, before)
-        if op is not None:
+        if op is None and recover:
+            op = self._mig_find_op(client, ref, before, unread=UNREAD)
+        if op is not None and op is not UNREAD:
             # followed as if the 202 had come: its done-hook reads where the disk ended
             upid = self._track_op(IncusResponse('async', 202, 103, op, None, op['id']), POOL_ACTION, ref,
                                   extra['node'], user=user, ip=ip, extra=extra)
@@ -1129,52 +1139,80 @@ class IncusMigrateMixin:
                                      400), code='INCUS_OP_FAILED', task=upid)
             return self._pool_answer(ref, extra, warnings, upid, f'Incus did not answer the disk move of {what}, it '
                                                                  f'took it (it was not sent again)')
-        if where[0] == extra['to']:
+        if where is not None and where[0] == extra['to']:
             self._pool_done({'_ref': dict(ref), '_extra': extra, 'status': 'OK', 'pegaprox_user': user, '_ip': ip},
                             None)
             return self._pool_answer(ref, extra, warnings, None, f'Incus did not answer the disk move of {what}, its '
                                                                   f'disk is on {extra["to"]} now (it was not sent again)')
+        if where is None or op is UNREAD:
+            # MK Dec 2026 - an operation list that tells nothing is no "no move under way": nothing
+            # starts and the hold stays until a read tells (it was given up after two minutes)
+            later = ''
+            if recover:
+                self._pool_job(self._pool_recover, f"start of {ref['name']} after its disk move", ref, extra,
+                               warnings, user, ip, before)
+                later = (', it starts again once that is known' if extra['restart'] else
+                         ', PegaProx reads it again until that is known') + ' and holds it meanwhile (no migration)'
+            elif extra['restart']:
+                self._mig_not_started(ref, user, ip, 'whether its disk moved could not be read')
+            said = 'where its disk is now cannot be read' if where is None else \
+                'whether a move of it runs cannot be read (the operation list)'
+            return dict(_failure(f'Incus did not answer the disk move of {what}, and {said}: it was not sent again'
+                                 f'{later}. Look at the guest and the operations of its project (incus operation '
+                                 f'list) before you retry', 504), code='INCUS_MOVE_UNKNOWN')
         if extra['restart']:
             self._mig_start_again(ref, user, ip)
         return dict(_failure(f'Incus did not answer the disk move of {what}, and its disk is still on {where[0]} with '
                              f'no move under way: it was not sent again, try once more', 504), code='INCUS_MOVE_LOST')
 
     def _pool_recover(self, ref, extra, warnings, user, ip, before):
-        """A disk move whose answer was lost while the guest could not be read: read again for
-        a while (RECOVER_WAITS), then settled as _pool_lost settles it with what was read (no
-        read of its own that may fail again), never sent again. One that stays unread is
-        logged, and audited as not started when it was shut down for the move."""
+        """A disk move whose outcome is not known (its answer lost, and the guest or the
+        operation list not read): both read again, RECOVER_WAITS first and then every
+        RECOVER_SLOW s, until they settle it (_pool_lost with what was read), never sent again.
+        It stays held for a migration meanwhile and no start is sent; a guest that is gone ends
+        it, and so does the manager stopping (a guest shut down for the move is then audited
+        as not started)."""
+        from itertools import chain, repeat
         from pegaprox.utils.concurrent import clock_now
-        for pause in RECOVER_WAITS:
+        what = f"{ref['project']}/{ref['name']}"
+        for n, pause in enumerate(chain(RECOVER_WAITS, repeat(RECOVER_SLOW))):
+            if n == len(RECOVER_WAITS):
+                self.logger.warning(f'Disk move of {what}: whether it moved is still not known, the guest stays held '
+                                    f'(no migration, no start) and is read again every {RECOVER_SLOW:.0f} s')
             clock_now()
             if self.stop_event.wait(pause):
                 break
             client = self._client
-            where = self._pool_where(ref) if client is not None else None
-            if where is not None:
-                self._pool_lost(client, ref, extra, warnings, user, ip, before, recover=False, where=where)
+            if client is None:
+                continue
+            where = self._pool_where(ref, gone=True)
+            if where == 'gone':
+                self.logger.warning(f'Disk move of {what}: the guest is gone (or its name holds another), nothing to '
+                                    f'settle')
+                return
+            op = self._mig_find_op(client, ref, before, unread=UNREAD)
+            if op is not None and op is not UNREAD or where is not None and (op is None or where[0] == extra['to']):
+                self._pool_lost(client, ref, extra, warnings, user, ip, before, recover=False, where=where, op=op)
                 return
         if extra['restart']:
-            self._mig_not_started(ref, user, ip, 'where its disk is after its move could not be read')
-        else:
-            self.logger.warning(f"Disk move of {ref['project']}/{ref['name']}: where its disk is could not be read "
-                                f"again, look at the guest")
+            self._mig_not_started(ref, user, ip, 'whether its disk moved could not be read')
 
-    def _pool_where(self, ref):
+    def _pool_where(self, ref, gone=False):
         """(pool of its root disk, status) of the guest of ref as Incus has it now; None when
-        it cannot be read or the name holds another guest."""
+        it cannot be read or the name holds another guest (with gone: 'gone' for that, and when
+        Incus says it is not there)."""
         client = self._client
         if client is None:
             return None
         try:
             inst = client.get(instance_path(ref['name']), project=ref['project'])
-        except IncusError:
-            return None
+        except IncusError as e:
+            return 'gone' if gone and e.status == 404 else None
         if not isinstance(inst, dict):
             return None
         cfg = inst.get('config') if isinstance(inst.get('config'), dict) else {}
         if str(cfg.get('volatile.uuid') or '').lower() != ref['uuid']:
-            return None
+            return 'gone' if gone else None
         devs = inst.get('expanded_devices') if isinstance(inst.get('expanded_devices'), dict) else {}
         root = next((d for _n, d in sorted(devs.items()) if pol.is_root(d)), {})
         return _text(root.get('pool'), 64) or None, _text(inst.get('status'), 32)

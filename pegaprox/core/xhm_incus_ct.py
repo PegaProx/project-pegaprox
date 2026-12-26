@@ -1124,9 +1124,9 @@ def _incus_delete_source(mgr, task, vmid, uuid, own):
     said = '' if r.get('success') else _clean(r.get('error'), 200)
     # MK Dec 2026 - one without an answer may have gone through (and a 404 may be one that went):
     # read back as well, never sent again
-    if said and r.get('http_status') not in (404, 502, 503, 504) or not _incus_until(mgr, vmid, uuid, 'gone',
-                                                                                     DELETE_WAIT):
-        if said and r.get('http_status') not in (404, 502, 503, 504):
+    refused = bool(said) and r.get('http_status') not in (404, 502, 503, 504)
+    if refused or not _incus_until(mgr, vmid, uuid, 'gone', DELETE_WAIT):
+        if refused:
             task.log(f'Source CT {vmid} could not be deleted on Incus: {said}')
         elif _incus_state(mgr, vmid, uuid) is None:
             task.log(f'Whether source CT {vmid} was deleted on Incus could not be read' + (f' ({said})' if said else '')

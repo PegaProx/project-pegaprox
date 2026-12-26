@@ -620,7 +620,7 @@ class IncusRemoteMixin:
         if _set(cancel):
             return dict(_failure('The move was cancelled before the source was removed: the copy is taken back', 409),
                         code=CANCELLED)
-        warnings = list(look['warnings'])
+        warnings, after = list(look['warnings']), ' (the source stays)'
         if not keep_source:
             # MK Dec 2026 - from here on the copy stays whatever happens: once the delete of the
             # source may have gone out, nothing uncertain takes back the other half (_rmt_undo)
@@ -631,12 +631,14 @@ class IncusRemoteMixin:
             except Exception as e:
                 gone, why = None, _text(f'{type(e).__name__}: {e}', 300)
             if gone:
-                st.gone = True
+                st.gone, after = True, ''
                 say(f'{what} was removed from the source')
             elif gone is False:
                 warnings.append(f'{what} could not be removed from the source ({why}): it stays stopped there, '
                                 f'delete it once the copy is checked')
             else:
+                # MK Dec 2026 - and the last line of the task says so too, not "the source stays"
+                after = ' (whether the source was removed is not known: look at it)'
                 warnings.append(f'Whether {what} was removed from the source is not known ({why}): the copy stays, '
                                 f'look at the source before you start or delete it')
         elif st.stopped:
@@ -646,7 +648,7 @@ class IncusRemoteMixin:
         return {'success': True, 'vmid': landed['vmid'], 'uuid': st.uid, 'name': look['tname'],
                 'project': look['project'], 'node': landed['node'], 'pool': look['devices'][look['root']]['pool'],
                 'source_removed': st.gone, 'warnings': warnings,
-                'message': f'{what} moved to {where_to} as {look["tname"]}' + ('' if st.gone else ' (the source stays)')}
+                'message': f'{what} moved to {where_to} as {look["tname"]}{after}'}
 
     def _rmt_body(self, look, uid, keep_source):
         """The create on the target, without its source: the guest's config (a uuid of the
