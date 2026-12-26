@@ -9413,12 +9413,15 @@ def _incus_move_disk(cluster_id, manager, vmid, vm_type, disk_id, data):
     def ok(result):
         body = {'message': result.get('message') or f'Disk move of {vm_type} {vmid} started',
                 'task': result.get('task') or (result.get('data') if isinstance(result.get('data'), str) else None)}
-        body.update({k: result[k] for k in ('warnings', 'backups_dropped') if k in result})
+        # MK Dec 2026 - stop_task too: after a slow shutdown the task is the shutdown's
+        body.update({k: result[k] for k in ('warnings', 'backups_dropped', 'stop_task') if k in result})
         return body
     how = (' (restart)' if restart else '') + (' (its backups dropped)' if drop else '')
+    # asked again by the manager once the move counts as pending for a migration (pool_move_running)
     return _incus_write(cluster_id, manager, user, 'move_root_pool', (vmid, vm_type, pool),
-                        kw={'restart': restart, 'drop_backups': drop, 'disk': disk_id},
-                        what=f'disk move of {vm_type} {vmid}', carry=('backups',),
+                        kw={'restart': restart, 'drop_backups': drop, 'disk': disk_id,
+                            'busy': lambda: xhm_source_busy(cluster_id, vmid)},
+                        what=f'disk move of {vm_type} {vmid}', carry=('backups', 'migration_id'),
                         audit=('vm.disk_moved', f"{vm_type.upper()} {vmid} - disk {disk_id} moved to {pool}{how}"),
                         ok=ok)
 

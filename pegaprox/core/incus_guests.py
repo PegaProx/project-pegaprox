@@ -359,13 +359,23 @@ class IncusGuestsMixin:
                 want = mapped.get(uid)
             keep = next((i for i in idx if key(i) == want), min(idx, key=key))
             drop.update(i for i in idx if i != keep)
-            if uid not in said:
+            if uid not in said and not self._pool_copy(uid, [key(i)[1] for i in idx if i != keep]):
                 said.add(uid)
                 names = ', '.join(f'{p}/{n}' for p, n in sorted(key(i) for i in idx))
                 self.logger.warning(f'Instances {names} share the uuid {uid}: only {"/".join(key(keep))} '
                                     f'is listed, the others get no vmid until one of them has a uuid of its own')
         said.intersection_update(dups)
         return [inst for i, inst in enumerate(rows) if i not in drop]
+
+    def _pool_copy(self, uid, others):
+        """True when the other instances of `uid` are the copy Incus makes while an operation
+        of ours runs on the guest (a pool move goes as a copy to move-of-<n>, see
+        read_guests_before_ok): Incus' own way, nothing to warn about."""
+        if not others or not all(n.startswith('move-of-') for n in others):
+            return False
+        with self._task_lock:
+            return any(e['status'] == 'running' and (e.get('_ref') or {}).get('uuid') == uid
+                       for e in self._ops.values())
 
     def _instances_per_project(self, client):
         """(instances, projects that failed other than 403) of a restricted certificate.

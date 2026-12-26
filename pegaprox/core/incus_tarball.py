@@ -607,7 +607,7 @@ class _Spool(_Sink):
 
     def __init__(self, path, cap=None, compress=True, cancel=None, progress=None, total=None):
         super().__init__(None, cap, cancel, progress, total)
-        self.path, self.written, self._room_at = path, 0, 0
+        self.path, self.written, self._room_at, self._held = path, 0, 0, bytearray()
         self._z = zlib.compressobj(GZIP_LEVEL, zlib.DEFLATED, 31) if compress else None
         try:
             self._fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
@@ -653,10 +653,17 @@ class _Spool(_Sink):
     # MK Dec 2026 - the zlib, the write (which waits once the page cache is full) and the fsync
     # of a spool of many GB go to gevent's threadpool: on the hub they would hold every request
     def _out(self, data):
-        _off_hub(self._put, bytes(data))
+        # MK Dec 2026 - gathered up to a PIECE: a header, a pad or a small file went alone
+        self._held += data
+        if len(self._held) >= PIECE:
+            held, self._held = bytes(self._held), bytearray()
+            _off_hub(self._put, held)
 
     def finish(self):
         self.write(_end(self.raw))
+        if self._held:
+            held, self._held = bytes(self._held), bytearray()
+            _off_hub(self._put, held)
         _off_hub(self._seal)
         self.close()
         return Spooled(self.written, self.raw, 0, self._z is not None)
@@ -890,6 +897,9 @@ def _members(tar):
             raise
         except (tarfile.TarError, EOFError, zlib.error) as e:
             raise TarballError(f'The tarball could not be read on ({str(e)[:120] or type(e).__name__})') from None
+        # MK Dec 2026 - TarFile keeps each header it read, of a stream too: a tree of millions of
+        # entries (a directory is none of TREE_MAX) held them all until the end
+        tar.members.clear()
         if info is None:
             return
         yield info

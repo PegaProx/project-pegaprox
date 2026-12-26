@@ -481,7 +481,8 @@ class IncusRemoteMixin:
         st = types.SimpleNamespace(src_op=None, made=False, unknown=False, stopped=False, gone=False, uid=None)
         out = None
         try:
-            out = self._rmt_run(look, tgt, st, hide, say, cancel, step, keep_source, start, caller, ip)
+            out = self._rmt_run(look, tgt, st, hide, say, cancel, step, keep_source, start, drop_backups, caller,
+                                ip)
         except Exception as e:
             from pegaprox.core.federation import LeaseRefused
             from pegaprox.core.ha import NoLease
@@ -493,11 +494,14 @@ class IncusRemoteMixin:
             else:
                 out = dict(_failure('The move broke off, see the server log', 500), code='XHM_MOVE_BROKE')
         finally:
-            if out is None or not out.get('success'):
-                left = self._rmt_undo(look, tgt, st, hide, caller, target_caller, ip)
-                if out is not None and left:
-                    out = dict(out, error=f"{out.get('error')}. Left: {'; '.join(left)}", left=left)
-            tgt._lc_release(key, claim)
+            try:
+                if out is None or not out.get('success'):
+                    left = self._rmt_undo(look, tgt, st, hide, caller, target_caller, ip)
+                    if out is not None and left:
+                        out = dict(out, error=f"{out.get('error')}. Left: {'; '.join(left)}", left=left)
+            finally:
+                # MK Dec 2026 - also when the undo raised: the claim of the name has no end of its own
+                tgt._lc_release(key, claim)
         return self._rmt_scrubbed(out, hide)
 
     @staticmethod
@@ -511,7 +515,7 @@ class IncusRemoteMixin:
                 out[k] = [hide(x) if isinstance(x, str) else x for x in out[k]]
         return out
 
-    def _rmt_run(self, look, tgt, st, hide, say, cancel, step, keep_source, start, caller, ip):
+    def _rmt_run(self, look, tgt, st, hide, say, cancel, step, keep_source, start, drop_backups, caller, ip):
         """The steps of a move, in order. st says what they made, for _rmt_undo."""
         ref, what = look['ref'], look['what']
         src, dst = self._client, tgt._client
@@ -617,7 +621,8 @@ class IncusRemoteMixin:
                         code=CANCELLED)
         warnings = list(look['warnings'])
         if not keep_source:
-            left = self._rmt_delete_source(ref, look['itype'], caller)
+            left = self._rmt_backups_now(ref, look['backups'] if drop_backups else ()) \
+                or self._rmt_delete_source(ref, look['itype'], caller)
             if left is None:
                 st.gone = True
                 say(f'{what} was removed from the source')
@@ -681,6 +686,8 @@ class IncusRemoteMixin:
                 return client.wait(upid, timeout=min(WAIT_ROUND, left), check=False)
             except IncusError as e:
                 if e.code == 'INCUS_OP_TIMEOUT':
+                    # it still runs: a miss before this one is no miss in a row
+                    misses = 0
                     continue
                 if e.status == 404:
                     return {'gone': True}
@@ -700,6 +707,9 @@ class IncusRemoteMixin:
         except IncusError as e:
             if e.status != 404:
                 self.logger.info(hide(f'The source operation of a move was not cancelled: {e.message}'))
+        except Exception as e:
+            # refused at the exit: it ends after 30 s without a target anyway
+            self.logger.info(hide(f'The source operation of a move was not cancelled: {type(e).__name__}: {e}'))
 
     def _rmt_source_lost(self, client, ref, before, hide):
         """The source half got no answer: its secrets came with it only, so the operation it
@@ -788,12 +798,30 @@ class IncusRemoteMixin:
         status = _text(inst.get('status') if isinstance(inst, dict) else '', 32)
         return None if status in _UP else f'it is {status.lower() or "in no known state"} after its start'
 
+    def _rmt_backups_now(self, ref, dropped):
+        """Why the source may not go for its backups, read again right before: one the move
+        did not let go (a schedule made it during the pull), or they could not be read. None
+        when it may. MK Dec 2026 - they were read before the pull only."""
+        client = self._client
+        if client is None:
+            return 'the source cluster is not connected'
+        try:
+            now = self._mig_backups(client, ref)
+        except IncusError as e:
+            return f'its backups could not be read again: {e.message}'
+        new = [b for b in now if b not in dropped]
+        return f'it has backups the move did not let go: {named(new)}' if new else None
+
     def _rmt_delete_source(self, ref, itype, caller):
-        """Delete the source once the copy stands: None once it is gone, else why not."""
+        """Delete the source once the copy stands: None once it is gone, else why not. A
+        delete that got no answer is read back until it went (DELETE_WAIT), never sent again."""
         vm_type = 'qemu' if itype == 'virtual-machine' else 'lxc'
         r = self.delete_vm(None, ref['vmid'], vm_type, caller=caller)
+        lost = None
         if not r.get('success'):
-            return _text(r.get('error'), 300) or 'the delete was refused'
+            lost = _text(r.get('error'), 300) or 'the delete was refused'
+            if r.get('http_status') not in (502, 503, 504):
+                return lost
         upid, end = r.get('task'), time.monotonic() + DELETE_WAIT
         while upid:
             with self._task_lock:
@@ -802,12 +830,23 @@ class IncusRemoteMixin:
             if status != 'running' or time.monotonic() >= end or self.stop_event.is_set():
                 break
             self.stop_event.wait(WAIT_STEP)
+        while True:
+            gone = self._rmt_gone(ref)
+            if gone is True:
+                return None
+            if not lost or time.monotonic() >= end or self.stop_event.is_set():
+                return lost or gone or 'it is still there'
+            self.stop_event.wait(1.0)
+
+    def _rmt_gone(self, ref):
+        """True once the source is gone (its name holds no guest of its uuid), else '' while
+        it is there or the text of why it was not read."""
         try:
             inst = self._client.get(instance_path(ref['name']), project=ref['project'])
         except IncusError as e:
-            return None if e.status == 404 else e.message
+            return True if e.status == 404 else e.message
         cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
-        return 'it is still there' if str(cfg.get('volatile.uuid') or '').lower() == ref['uuid'] else None
+        return str(cfg.get('volatile.uuid') or '').lower() != ref['uuid'] or ''
 
     def _rmt_undo(self, look, tgt, st, hide, caller, target_caller, ip):
         """What a move that failed made goes again: the source operation, the copy (only one
@@ -851,6 +890,10 @@ class IncusRemoteMixin:
                     return _text(op.get('err'), 300) or 'its delete failed'
         except IncusError as e:
             return None if e.status == 404 else e.message
+        except Exception as e:
+            # MK Dec 2026 - refused at the exit (the lease of the target went): the undo goes on, the
+            # source still starts again
+            return _text(f'{type(e).__name__}: {e}', 300)
         from pegaprox.core.db import get_db
         try:
             # it may have its vmid already: retired with it, as a delete through PegaProx does

@@ -905,8 +905,13 @@ def _pve_ct_mine(mgr, node, vmid, marker):
 
 
 def _pve_ct_drop(mgr, task, node, vmid, marker):
-    """Delete the CT this move made on PVE: '' once it is gone, else what stays."""
-    if _pve_ct_mine(mgr, node, vmid, marker) is None:
+    """Delete the CT this move made on PVE: '' once it is gone (or vmid holds none of this
+    move), else what stays."""
+    raw = _pve_ct_config(mgr, node, vmid)
+    if raw is None and _pve_ct_gone(mgr, node, vmid) is not True:
+        # MK Dec 2026 - not read is no "not there": the CT and its volume may stay
+        return f' - CT {vmid} on {node} could not be read: if this move made it, delete it there'
+    if raw is None or marker not in str(raw.get('description') or ''):
         return ''
     try:
         if _pve_ct_status(mgr, node, vmid) == 'running':
@@ -947,6 +952,25 @@ def _pve_ct_create(mgr, task, node, data, marker, timeout):
         return None
     return f'The create of CT {vmid} on {node} did not end well, the source stays' \
            + _pve_ct_drop(mgr, task, node, vmid, marker)
+
+
+def _pve_ct_ostype(mgr, task, node, vmid, ostype):
+    """Give the CT made as unmanaged the OS type of its image.
+
+    MK Dec 2026 - a create with a managed OS type runs the setup of PVE in the guest (the
+    post-create hook of PVE::LXC::Setup): without a password it sets the one of root to '*',
+    and it writes the host name and resolv.conf. Set afterwards, the OS type changes nothing
+    in the guest until it starts, and then what PVE does at each start of such a CT."""
+    if ostype == 'unmanaged':
+        return
+    try:
+        resp = mgr._api_put(_pve_url(mgr, f'nodes/{node}/lxc/{int(vmid)}/config'), data={'ostype': ostype})
+        ok = resp.status_code == 200
+    except Exception as e:
+        _reraise_lease(e)
+        ok = False
+    task.log(f'  OS type {ostype}' if ok else f'  The OS type {ostype} was not set: CT {vmid} stays unmanaged, set '
+                                              f'it on Proxmox VE')
 
 
 def _pve_ct_settled(mgr, node, vmid, marker, timeout):
@@ -1011,7 +1035,12 @@ def _pve_ct_destroy_source(mgr, task, node, vmid, identity):
         ok = resp.status_code == 200 and _pve_wait(mgr, node, resp, 600)
     except Exception as e:
         _reraise_lease(e)
-        ok = False
+        # MK Dec 2026 - no answer: the destroy may be under way, it is read back and never sent again
+        task.log(f'  The answer to the destroy of CT {vmid} was lost ({type(e).__name__}): reading it back')
+        end = time.monotonic() + DELETE_WAIT
+        while _pve_ct_gone(mgr, node, vmid) is not True and time.monotonic() < end:
+            time.sleep(POLL)
+        ok = True
     if ok and _pve_ct_gone(mgr, node, vmid):
         task.log(f'Source CT {vmid} destroyed on Proxmox VE')
         return True
@@ -1088,11 +1117,12 @@ def _incus_delete_source(mgr, task, vmid, uuid, own):
                  ' - left in place, delete them and the CT by hand')
         return False
     r = mgr.delete_vm(None, vmid, 'lxc', caller=task.caller)
-    if not r.get('success'):
-        task.log(f'Source CT {vmid} could not be deleted on Incus: {_clean(r.get("error"), 200)}')
-        return False
-    if not _incus_until(mgr, vmid, uuid, 'gone', DELETE_WAIT):
-        task.log(f'Source CT {vmid} on Incus was asked to go and is still there - remove it there')
+    said = '' if r.get('success') else _clean(r.get('error'), 200)
+    # MK Dec 2026 - one without an answer may have gone through: read back as well, never sent again
+    if said and r.get('http_status') not in (502, 503, 504) or not _incus_until(mgr, vmid, uuid, 'gone',
+                                                                                DELETE_WAIT):
+        task.log(f'Source CT {vmid} could not be deleted on Incus: {said}' if said else
+                 f'Source CT {vmid} on Incus was asked to go and is still there - remove it there')
         return False
     task.log(f'Source CT {vmid} deleted on Incus')
     return True
@@ -1357,7 +1387,7 @@ def _incus_to_pve(task):
         desc = (spec.get('description') or '').strip()
         data = {'vmid': new_vmid, 'ostemplate': volid, 'hostname': hostname,
                 'rootfs': f'{storage}:{_root_gib(root.get("size_bytes"), tree.raw)}', 'unprivileged': 1,
-                'arch': _PVE_ARCH[spec['arch']], 'ostype': _PVE_OSTYPE.get(os_, 'unmanaged'),
+                'arch': _PVE_ARCH[spec['arch']], 'ostype': 'unmanaged',
                 'memory': spec['memory_mib'] or 512, 'start': 0,
                 'description': (desc + '\n\n' if desc else '') +
                                f"Moved from Incus {spec['project']}/{spec['name']} by PegaProx {marker}"}
@@ -1369,6 +1399,7 @@ def _incus_to_pve(task):
         why = _pve_ct_create(tgt, task, node, data, marker, max(CREATE_WAIT, tree.raw // (20 * MIB)))
         if why:
             raise _Stop(why)
+        _pve_ct_ostype(tgt, task, node, new_vmid, _PVE_OSTYPE.get(os_, 'unmanaged'))
     finally:
         # the create read it (or never will): it goes on every exit, also a failed one
         tail = _drop_template(tgt, task, node, volid, path) if sent else ''

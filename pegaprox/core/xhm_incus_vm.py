@@ -309,7 +309,8 @@ def _pve_bridges(mgr, node):
     try:
         r = mgr._api_get(_api(mgr, f'/nodes/{node}/network'))
         if r.status_code == 200:
-            return [i.get('iface') for i in r.json().get('data') or [] if i.get('type') in ('bridge', 'OVSBridge')]
+            return [i['iface'] for i in r.json().get('data') or [] if i.get('type') in ('bridge', 'OVSBridge')
+                    and i.get('active') and isinstance(i.get('iface'), str)]
     except Exception:
         pass
     return None
@@ -397,25 +398,41 @@ class _NodeDisk:
                 pass
 
 
+def _vm_marker(task):
+    return f'(migration {task.id})'
+
+
 def _pve_take_back(mgr, task, node, vmid, vol_id=''):
     """Delete the PVE VM a failed or cancelled move made (vmid None: it has none), and its
-    volume: '' once both are gone (read back), else what stayed."""
+    volume: '' once both are gone (read back), else what stayed. MK Dec 2026 - only the VM
+    whose description names this move (_vm_marker): the VM ID was free when the move began
+    and is held by nothing during the copy, so a VM made meanwhile may have it."""
     left = []
     if vmid:
         url = _api(mgr, f'/nodes/{node}/qemu/{int(vmid)}')
-        try:
-            if _pve_exists(mgr, node, vmid) is not False:
+        raw, _why = _pve_raw(mgr, node, vmid)
+        if raw is None and _pve_exists(mgr, node, vmid) is not False:
+            left.append(f'VM {vmid} (it could not be read: if this move made it, delete it there)')
+        elif raw is not None and _vm_marker(task) not in str(raw.get('description') or ''):
+            logger.warning(f'[XHM:{task.id}] VM {vmid} on {node} is no VM of this move: left as it is')
+        elif raw is not None:
+            try:
                 if _pve_status(mgr, node, vmid) == 'running':
                     _pve_task(mgr, node, mgr._api_post(url + '/status/stop', data={}))
                 _pve_task(mgr, node, mgr._api_delete(url, params={'purge': 1, 'destroy-unreferenced-disks': 1}))
-        except Exception as e:
-            logger.warning(f'[XHM:{task.id}] the delete of VM {vmid} on {node}: {type(e).__name__}: {e}')
-        if _pve_exists(mgr, node, vmid) is not False:
-            left.append(f'VM {vmid}')
+            except Exception as e:
+                logger.warning(f'[XHM:{task.id}] the delete of VM {vmid} on {node}: {type(e).__name__}: {e}')
+            if _pve_exists(mgr, node, vmid) is not False:
+                left.append(f'VM {vmid}')
     if vol_id:
         try:
-            rc, out, _err = xhm._pve_node_exec(mgr, node, f'pvesm path {shlex.quote(vol_id)}', timeout=NODE_WAIT)
-            if rc == 0 and out.strip():
+            rc, out, err = xhm._pve_node_exec(mgr, node, f'pvesm path {shlex.quote(vol_id)}', timeout=NODE_WAIT)
+            said = str(err or '').strip()
+            if rc != 0 and 'no such volume' not in said and 'does not exist' not in said:
+                # MK Dec 2026 - a lookup that failed is no volume that is gone
+                left.append(f"the volume {vol_id} (pvesm path: {said[:160] or f'exit {rc}'}): remove it with "
+                            f"'pvesm free {vol_id}'")
+            elif rc == 0 and out.strip():
                 ssh = _pve_login_ssh(mgr, node)
                 try:
                     why = xhm._free_partial(ssh, vol_id)
@@ -444,12 +461,22 @@ def _pve_task(mgr, node, resp, timeout=None):
     return True
 
 
+def _copied_as(raw):
+    """What tells the PVE source was not changed since its copy: the keys of its identity
+    (xhm._pve_guest_identity) and its disks with their volumes, the unused ones too. MK Dec
+    2026 - a disk attached during the copy went with the destroy of the source, and the
+    copy has the root disk only."""
+    disks, _cds = pve_disks(raw or {})
+    unused = sorted((k, str(v)) for k, v in (raw or {}).items() if re.match(r'^unused\d+$', str(k)))
+    return dict(xhm._pve_guest_identity(raw), disks=[(d['key'], d['volume']) for d in disks] + unused)
+
+
 def _destroy_pve_source(task, src, identity):
     """Destroy the stopped PVE source once its identity is still the one copied: True when it
     is gone (read back), else False, the log says why it stays."""
     node, vmid = task.source_node, int(task.source_vmid)
     raw, _why = _pve_raw(src, node, vmid)
-    if raw is None or xhm._pve_guest_identity(raw) != identity:
+    if raw is None or _copied_as(raw) != identity:
         task.log(f'Source VM {vmid} is no longer the guest that was copied - left in place, remove it by hand if '
                  f'needed')
         return False
@@ -709,7 +736,7 @@ def _pve_to_incus(task):
         return _fail(task, f'VM {vmid} on {node} could not be read: {why}')
     if _pve_status(src, node, vmid) != 'stopped':
         return _fail(task, 'VM must be stopped before cross-hypervisor migration')
-    identity = xhm._pve_guest_identity(raw)
+    identity = _copied_as(raw)
     storages = _pve_storages(src, node)
     if storages is None:
         return _fail(task, f'The storages of node {node} could not be read to check the disk format')
@@ -1186,7 +1213,7 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
     create = {'vmid': new_vmid, 'name': pve_name, 'memory': max(16, int(spec.get('memory_mib') or 1024)),
               'cores': max(1, int(spec.get('cpus') or 1)), 'sockets': 1, 'ostype': vm['ostype'],
               'bios': vm['firmware']['bios'], 'scsihw': 'virtio-scsi-single', 'boot': 'order=scsi0',
-              'description': f"Moved from Incus {spec['project']}/{spec['name']} by PegaProx"}
+              'description': f"Moved from Incus {spec['project']}/{spec['name']} by PegaProx {_vm_marker(task)}"}
     if vm['firmware']['bios'] == 'ovmf':
         create['efidisk0'] = f"{task.target_storage}:1,efitype=4m,pre-enrolled-keys={vm['firmware']['keys']}"
     for i, (nic, bridge) in enumerate(mapped):
@@ -1199,7 +1226,7 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
         if left:
             return f'{text} - the source VM stays; left on {node}: {left}', False
         task.target_vmid = None
-        return f'{text} - VM {new_vmid} and its volume were deleted again, the source VM stays', False
+        return f'{text} - what the move made on {node} was deleted again, the source VM stays', False
 
     try:
         resp = tgt._api_post(_api(tgt, f'/nodes/{node}/qemu'), data=create)
@@ -1211,8 +1238,16 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
         return back(f'Failed to create VM {new_vmid}: HTTP {resp.status_code} - {xhm._pve_said(resp)}')
     if resp is not None and not _pve_task(tgt, node, resp):
         return back(f'Creating VM {new_vmid} did not finish')
+    if resp is None:
+        # MK Dec 2026 - a create under way holds its lock (and has no name yet): it is waited for
+        end = time.monotonic() + OP_WAIT
+        while time.monotonic() < end:
+            raw, _why = _pve_raw(tgt, node, new_vmid)
+            if raw is not None and not raw.get('lock') or raw is None and _pve_exists(tgt, node, new_vmid) is False:
+                break
+            time.sleep(POLL)
     raw, _why = _pve_raw(tgt, node, new_vmid)
-    if raw is None or raw.get('name') != pve_name:
+    if raw is None or raw.get('name') != pve_name or _vm_marker(task) not in str(raw.get('description') or ''):
         return back(f'VM {new_vmid} is not on {node} after its create')
     task.log(f'Created VM {new_vmid} on {node}')
     task.progress = 85

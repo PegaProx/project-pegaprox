@@ -816,12 +816,15 @@ class IncusMigrateMixin:
 
     # -- Move Disk: the root disk to another pool ----------------------------------------
 
-    def move_root_pool(self, vmid, vm_type, pool, *, restart=False, drop_backups=False, disk=None, caller=None):
+    def move_root_pool(self, vmid, vm_type, pool, *, restart=False, drop_backups=False, disk=None, caller=None,
+                       busy=None):
         """Move the root disk of the guest of vmid to the pool `pool` of its member (module
         docstring). disk: the device the caller named (root or rootfs, or the device's name),
         None for the root disk; a disk that is no root disk is refused, a custom volume moves
         on its own (move_volume). restart: a running guest is shut down, moved and started
-        again. drop_backups: its backups may go (Incus deletes them with the move).
+        again. drop_backups: its backups may go (Incus deletes them with the move). busy():
+        the id of a running migration of the guest to another cluster, None for none (asked
+        once pool_move_running() names this move, see there).
         {'success': True, 'task', 'data', 'message', 'warnings'[, 'backups_dropped',
         'stop_task']} or a failure dict with http_status and code; INCUS_HAS_BACKUPS and
         INCUS_XHM_BACKUP carry 'backups', the names of the guest's backups."""
@@ -870,19 +873,57 @@ class IncusMigrateMixin:
         extra = {'from': look['from'], 'to': pool, 'device': look['device'], 'node': look['node'],
                  'restart': status in _UP, 'backups': list(look['backups'])}
         user, ip = _requester()
-        if extra['restart']:
-            return self._pool_restart(client, ref, extra, warnings, user, ip)
-        return self._pool_send(client, ref, extra, warnings, user, ip)
+        self._pool_hold(ref['vmid'], 1)
+        try:
+            # MK Dec 2026 - asked once the hold is up: a migration that starts after this sees the hold
+            mid = busy() if callable(busy) else None
+            if mid:
+                return dict(_failure(f'{kind} {vmid} is moving to another cluster (migration {mid}): move its disk '
+                                     f'once that has ended', 409), code='XHM_SOURCE_BUSY', migration_id=mid)
+            if extra['restart']:
+                return self._pool_restart(client, ref, extra, warnings, user, ip)
+            return self._pool_send(client, ref, extra, warnings, user, ip)
+        finally:
+            self._pool_hold(ref['vmid'], -1)
 
     def pool_move_running(self, vmid):
-        """The operation of a Move Disk of the guest vmid while it runs, None for none: a move
-        across hypervisors does not start meanwhile (the pool move would take its temporary
-        backup along, and its export would read a volume that moves)."""
+        """The operation of a Move Disk of the guest vmid while it runs, 'pending' from its last
+        check until that operation is sent and followed (a shutdown first, a lost answer read
+        back), None for none: a move across hypervisors does not start meanwhile (the pool move
+        would take its temporary backup along, and its export would read a volume that moves)."""
         with self._task_lock:
             for upid, ent in self._ops.items():
                 if ent.get('_action') == POOL_ACTION and ent.get('status') == 'running' and ent.get('vmid') == vmid:
                     return upid
+            if (self.__dict__.get('_pool_holds') or {}).get(vmid):
+                return 'pending'
         return None
+
+    def _pool_hold(self, vmid, n):
+        """A Move Disk of vmid into (n=1) or out of (n=-1) the time pool_move_running() names
+        it as pending. MK Dec 2026 - the migration checked for an operation of the move only,
+        and a shutdown of up to 120 s came before it."""
+        with self._task_lock:
+            holds = self.__dict__.setdefault('_pool_holds', {})
+            holds[vmid] = holds.get(vmid, 0) + n
+            if holds[vmid] <= 0:
+                del holds[vmid]
+
+    def _pool_job(self, fn, what, ref, *args):
+        """fn(ref, *args) as a job of its own that holds the move as pending until it ends."""
+        from pegaprox.core import ha
+
+        def held():
+            try:
+                fn(ref, *args)
+            finally:
+                self._pool_hold(ref['vmid'], -1)
+        self._pool_hold(ref['vmid'], 1)
+        try:
+            threading.Thread(target=ha.as_job(held, what), daemon=True).start()
+        except BaseException:
+            self._pool_hold(ref['vmid'], -1)
+            raise
 
     def _pool_look(self, client, inst, ref, pool, disk):
         """{'device', 'from', 'to', 'node', 'backups'} of a pool move of the guest's root disk,
@@ -961,9 +1002,8 @@ class IncusMigrateMixin:
         first = min(deadline, time.monotonic() + REQUEST_STOP_WAIT) if _in_request() else deadline
         stopped = self._mig_wait_stopped(client, ref, upid, first)
         if stopped is False and first < deadline:
-            from pegaprox.core import ha
-            threading.Thread(target=ha.as_job(self._pool_after_stop, f"disk move of {ref['name']} after its shutdown"),
-                             args=(ref, extra, warnings, user, ip, upid, deadline), daemon=True).start()
+            self._pool_job(self._pool_after_stop, f"disk move of {ref['name']} after its shutdown", ref, extra,
+                           warnings, user, ip, upid, deadline)
             return {'success': True, 'task': upid, 'data': upid, 'stop_task': upid, 'warnings': warnings,
                     'message': f"{kind} {ref['vmid']} is shutting down: its disk moves to {extra['to']} once it is "
                                f"down, then it starts again (nothing moves when it does not stop within "
@@ -1014,6 +1054,7 @@ class IncusMigrateMixin:
         """Send the pool move once and follow its operation as the task."""
         kind = 'VM' if ref['itype'] == 'virtual-machine' else 'CT'
         self.on_op_done(POOL_ACTION, self._pool_done)
+        self.read_guests_before_ok(POOL_ACTION)
         before = op_ids(client, project=ref['project'])
         try:
             resp = client.post(instance_path(ref['name']), {'migration': True, 'pool': extra['to']},
@@ -1046,18 +1087,25 @@ class IncusMigrateMixin:
             out['backups_dropped'] = list(extra['backups'])
         return out
 
-    def _pool_lost(self, client, ref, extra, warnings, user, ip, before):
+    def _pool_lost(self, client, ref, extra, warnings, user, ip, before, recover=True):
         """The pool move got no answer: it is not sent again. Where the disk is and the
-        operation list tell what happened."""
+        operation list tell what happened. recover: a guest shut down for it that cannot be
+        read is read again later (_pool_recover)."""
         what = f"{'VM' if ref['itype'] == 'virtual-machine' else 'CT'} {ref['vmid']}"
         self.logger.warning(f"Disk move of {ref['project']}/{ref['name']}: Incus did not answer, it is not sent again")
         where = self._pool_where(ref)
         if where is None:
-            if extra['restart']:
-                # it reads the guest first and starts nothing it cannot read
-                self._mig_start_again(ref, user, ip)
+            later = ''
+            if extra['restart'] and not recover:
+                self._mig_not_started(ref, user, ip, 'where its disk is after its move could not be read')
+            elif extra['restart']:
+                # MK Dec 2026 - it was shut down for this move: a job reads it again and settles it, as
+                # _mig_recover does (one start here read nothing and left it stopped for good)
+                self._pool_job(self._pool_recover, f"start of {ref['name']} after its disk move", ref, extra,
+                               warnings, user, ip, before)
+                later = ', it starts again once it can be read'
             return dict(_failure(f'Incus did not answer the disk move of {what}, and where its disk is now cannot be '
-                                 f'read: it was not sent again, look at the guest before you retry', 504),
+                                 f'read: it was not sent again, look at the guest before you retry{later}', 504),
                         code='INCUS_MOVE_UNKNOWN')
         op = self._mig_find_op(client, ref, before)
         if op is not None:
@@ -1078,6 +1126,21 @@ class IncusMigrateMixin:
             self._mig_start_again(ref, user, ip)
         return dict(_failure(f'Incus did not answer the disk move of {what}, and its disk is still on {where[0]} with '
                              f'no move under way: it was not sent again, try once more', 504), code='INCUS_MOVE_LOST')
+
+    def _pool_recover(self, ref, extra, warnings, user, ip, before):
+        """A disk move with restart whose answer was lost while the guest could not be read:
+        read again for a while (RECOVER_WAITS), then settled as _pool_lost settles it, never
+        sent again. One that stays unread is logged and audited as not started."""
+        from pegaprox.utils.concurrent import clock_now
+        for pause in RECOVER_WAITS:
+            clock_now()
+            if self.stop_event.wait(pause):
+                break
+            client = self._client
+            if client is not None and self._pool_where(ref) is not None:
+                self._pool_lost(client, ref, extra, warnings, user, ip, before, recover=False)
+                return
+        self._mig_not_started(ref, user, ip, 'where its disk is after its move could not be read')
 
     def _pool_where(self, ref):
         """(pool of its root disk, status) of the guest of ref as Incus has it now; None when

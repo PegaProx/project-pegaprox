@@ -46,11 +46,13 @@ whose end is not seen is a 504 that deletes nothing. The waits run in the caller
 
 import os
 import re
+import threading
 import time
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core import incus_tarball as tb
-from pegaprox.core.incus_backups import (IMPORT_REFUSED, IMPORT_TOO_LARGE, IMPORT_UNKNOWN, NAME_TAKEN, UPLOAD_SHORT,
+from pegaprox.core.incus_backups import (BACKUP_UNKNOWN, IMPORT_REFUSED, IMPORT_TOO_LARGE, IMPORT_UNKNOWN, NAME_TAKEN,
+                                         UPLOAD_SHORT,
                                          _give_export_slot, _take_export_slot, rfc3339, valid_backup_name,
                                          xhm_max_bytes)
 from pegaprox.core.incus_client import (UPLOAD_TOTAL_MAX, IncusError, instance_path, valid_instance_name,
@@ -65,6 +67,8 @@ BACKUP_WAIT = 6 * 3600.0                # the lab made 10 GiB raw in 14 min, gzi
 DELETE_WAIT = 300.0
 SETTLE_WAIT = 6 * 3600.0
 WAIT_STEP = 0.25
+LATE_WAIT = 3600.0                      # a temp backup whose create got no answer is looked for so long
+LATE_STEP = 15.0
 EXPORT_SLACK = 64 << 20                 # what a tarball holds besides the disk or the rootfs
 CANCELLED = tb.CANCELLED
 SOURCE_RUNNING = 'XHM_SOURCE_RUNNING'
@@ -329,6 +333,11 @@ class IncusTransferMixin:
         made = self.backup_vm(None, vmid, vm_type, caller=caller, name=name, expires_in=XHM_EXPIRY,
                               instance_only=True, optimized=False, compression='gzip')
         if not made.get('success'):
+            if made.get('code') == BACKUP_UNKNOWN:
+                # MK Dec 2026 - Incus may make it yet, and nothing deleted it before its expiry
+                from pegaprox.core import ha
+                threading.Thread(target=ha.as_job(self._xfer_drop_late, f'the temporary backup {name}'),
+                                 args=(ref, vm_type, name, caller), daemon=True).start()
             return made
         exp = TempExport(self, ref, vm_type, name, caller, made.get('expires_at'))
         try:
@@ -365,6 +374,28 @@ class IncusTransferMixin:
                             code='INCUS_OP_TIMEOUT')
             return failure_of(e, f'The backup {name} of {ref["project"]}/{ref["name"]} is not there: ')
         return None
+
+    def _xfer_drop_late(self, ref, vm_type, name, caller):
+        """The temporary backup `name` whose create got no answer and that was not seen: looked
+        for every LATE_STEP s for LATE_WAIT s, and deleted once it is there and no create of
+        it runs (a delete races the write of its tarball). Its create is never sent again."""
+        path = instance_path(ref['name'], 'backups', name)
+        end = time.monotonic() + LATE_WAIT
+        while not self.stop_event.wait(LATE_STEP) and time.monotonic() < end:
+            client = self._client
+            if client is None:
+                continue
+            op = self._bk_op(client, ref['project'], 'Backing up instance', path)
+            if op is not None and int(op.get('status_code') or 0) < 200:
+                continue
+            try:
+                client.get(path, project=ref['project'])
+            except IncusError as e:
+                if op is not None and e.status == 404:
+                    return          # its create ended, and there is none: it failed
+                continue
+            self._xfer_drop_backup(ref, vm_type, name, caller, None)
+            return
 
     def _xfer_drop_backup(self, ref, vm_type, name, caller, expires_at):
         """Delete the temporary backup `name`: None once it is gone (read back), else the text
@@ -546,13 +577,22 @@ class IncusTransferMixin:
             return dict(failure_of(e, f'The imported {project}/{name} could not be read back: '), task=upid)
         cfg = inst.get('config') if isinstance(inst, dict) and isinstance(inst.get('config'), dict) else {}
         uid = str(cfg.get('volatile.uuid') or '').lower()
+        from pegaprox.core.db import get_db
         if vmid is None and uid and not upid:
             # answered at once: checked already, its vmid is the one of its uuid
-            from pegaprox.core.db import get_db
             try:
                 vmid = get_db().incus_get_vmid(self.id, uid, project, name, inst.get('type'), create=False)
             except Exception as e:
                 self.logger.warning(f'No vmid read for the imported {project}/{name}: {type(e).__name__}')
+        elif vmid is not None and uid:
+            # MK Dec 2026 - the vmid is the one of the guest the import made; the name may hold another one now
+            try:
+                same = get_db().incus_get_vmid(self.id, uid, project, name, inst.get('type'), create=False) == vmid
+            except Exception:
+                same = False
+            if not same:
+                return dict(_failure(f'{project}/{name} is not the guest the import made any more: it was not checked',
+                                     502), code=IMPORT_UNKNOWN, task=upid)
         if vmid is None or not uid:
             return dict(_failure(f'{project}/{name} was imported but has no vmid yet: it was not checked', 502),
                         code=IMPORT_UNKNOWN, task=upid)
