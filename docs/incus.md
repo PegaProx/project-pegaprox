@@ -267,21 +267,29 @@ another guest.
 Not in this release:
 - a restore of a backup over its guest, a file restore from a backup, backups to another
   target, and an export or import for anyone but an admin;
-- moves to or from another cluster, `targetstorage` (a guest always moves with its
-  storage), a live move of a container, the migration preflight of Proxmox VE, the
-  evacuation mode `refresh-migrate` and cancelling an evacuation under way;
+- moves to or from another cluster, the hypervisor migration to or from Proxmox VE or
+  XCP-ng, `targetstorage` (a guest always moves with its storage), a live move of a
+  container, the migration preflight of Proxmox VE, the evacuation mode `refresh-migrate`
+  and cancelling an evacuation under way;
 - members without apt, and the DNS, hosts and time settings of a member;
 - making, renaming or removing a project, setting or changing its limits, and profile
   management (making, changing or removing a profile);
 - the HA of Proxmox VE (fencing, HA groups, the recovery worker), `cluster.offline_threshold`
   and `cluster.evacuate` of a guest; balancing containers, the predictive balancer, affinity
-  rules and the cross-cluster balancer;
+  rules and the cross-cluster balancer; cross-cluster replication, site recovery plans and
+  drift detection;
 - a graphical console of a container, and clipboard, file transfer, USB redirection, shared
   folders and audio input in the graphical console;
 - moving a disk to another pool, a profile choice for anyone but an admin, snapshots and
   backups of custom volumes, and publishing, deleting or aliasing images.
 
-Where one of them has a route, it answers `NOT_ON_INCUS`. The updates overview of all
+Where one of them has a route, it answers `NOT_ON_INCUS`, also where the cluster is named in the
+body or query (`/api/xhm/*`, `/api/cross-cluster-replications*`, `/api/site-recovery/plans*`,
+`/api/affinity-rules`): an Incus cluster on either side is refused after the access checks. A
+replication job or a recovery plan stored with an Incus cluster before is not run: the
+replication scheduler skips the job and says why in its status, the auto-failover leaves the plan
+alone. The cross-cluster balancer and the drift scanner leave an Incus cluster out (the drift
+scan an XCP-ng pool and an ESXi host as well). The updates overview of all
 clusters does not list Incus clusters in this release; each Incus cluster has its own
 update manager (below).
 
@@ -1017,12 +1025,16 @@ reads the healing status, `GET /api/clusters/<id>/ha/status` (also `.../ha`):
 | `protected_vms` | The guests whose root disk is on a remote pool. `null` with `protected_error` when a volume list failed. |
 | `nodes` | Each member: online or offline, its Incus status, its guests and how many of them are on a remote pool. A confined user gets the members their guests run on, with their own guests counted. |
 | `recovery_in_progress` | The members Incus heals right now (down and Evacuating). |
+| `healed` | The members Incus healed that wait for a restore: Evacuated, and named by the `cluster-member-healed` event, or down while a heal operation was in the operation list in the last 15 minutes (without the event stream). Each has `healed: true` in `nodes`. A confined user gets the members their guests run on. |
 | `rebalance` | Incus' own balancer (`cluster.rebalance.*`, see [The balancer](#the-balancer)). |
 | `warnings` | No remote pool while healing is on; a threshold below the offline threshold. |
 
 A member Incus healed while it is still down is listed as Evacuated by Incus, and PegaProx shows
 it offline until it answers again; it stays Evacuated until it is restored
-(`incus cluster restore <member>`).
+(`incus cluster restore <member>`). On local pools a heal moves no guest and goes from Evacuating
+to Evacuated at once, so `recovery_in_progress` is mostly empty: the card and the Datacenter line
+say "Healed by Incus, restore it once it is back" with the members of `healed` instead, until the
+restore. A member an admin evacuated is not listed there.
 
 `protected_vms` counts every guest on a remote pool: PegaProx cannot tell `cluster.evacuate`
 without reading each guest, so a guest that has it set to `stop` is counted too. A status
