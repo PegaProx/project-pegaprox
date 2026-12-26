@@ -1200,6 +1200,35 @@ def require_unconfined(cluster_id, user=None):
     return None
 
 
+def caller_unconfined():
+    """Whether the caller of this request sees every cluster and no tenant override lowers
+    them where they live: the bar of the banners, the interface lock and the HA routes
+    (api/ha._unconfined). False when that cannot be told."""
+    from flask import request
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        session = getattr(request, 'session', None) or {}
+        return _unconfined(build_authz_user(session.get('user', ''), session)) is True
+    except Exception as e:
+        logging.warning(f"[authz] could not resolve the caller's cluster scope: {e}")
+        return False
+
+
+def refuse_confined(what):
+    """403 for a caller limited to a tenant or to specific clusters (caller_unconfined), None
+    for one who may go on. `what` opens the answer: "<what> is for accounts that ...".
+
+    MK Dec 2026 - for a route that acts on the whole installation or reads what belongs to all
+    of it (plugins, the alert channels, the support bundle): a permission held inside one
+    tenant, or for some clusters, is no say over what every tenant shares."""
+    from flask import jsonify
+    if caller_unconfined():
+        return None
+    return jsonify({'error': f'{what} is for accounts that are not limited to a tenant '
+                             'or to specific clusters'}), 403
+
+
 def tenant_quota_gate(user, what, adds, cluster='', hold=None):
     """The tenant quota for an operation that adds guests or resources: (refusal, warning).
 

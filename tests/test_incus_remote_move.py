@@ -490,6 +490,8 @@ def test_a_source_delete_that_did_not_end_clearly_never_takes_the_copy_back(mgrs
         a._client = saved
     assert out['success'] and not out['source_removed'], out
     assert any(w.startswith('Whether CT ') and 'is not known' in w for w in out['warnings']), out
+    # and the last line says so too: the source may be gone
+    assert 'the source stays' not in out['message'] and 'is not known' in out['message'], out['message']
     assert two.b.instance('web1')['config']['volatile.uuid'] == out['uuid']
     # the delete Incus took ends all the same: without the copy both would be gone
     assert wait_for(lambda: two.a._tick() or ('default', 'web1') not in two.a.instances)

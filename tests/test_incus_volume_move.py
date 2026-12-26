@@ -292,3 +292,48 @@ def test_the_route_is_no_route_of_a_proxmox_cluster(api, seed):
     r = admin.post('/api/clusters/pve7vm/incus/storage-pools/local/volumes/v1/move', json={'target_pool': 'x'})
     assert r.status_code == 400 and r.get_json()['code'] == 'ONLY_ON_INCUS'
     assert not pve.move_volume.called
+
+
+# -- a disk attached while the volume moves (follow-up on Testing) -------------------------------
+
+def _attach(m, lab, name='web1', **kw):
+    _set_status(lab.instance(name), 'Stopped', lab.now())
+    return m.add_disk(None, vmid_of(m, name), 'lxc', dict({'storage': 'local', 'volume': 'free1'}, **kw),
+                      caller=ADMIN)
+
+
+def _puts(fake, name='web1'):
+    return [c for c in fake.calls if c.method == 'PUT' and c.path == f'/1.0/instances/{name}']
+
+
+@pytest.mark.parametrize('pool', ['local', 'l0pool'])
+def test_no_disk_is_attached_from_a_volume_that_moves(m, lab, pool):
+    """Incus points the devices of the volume's users at the new pool as it moves and deletes it on
+    the old one: a disk PegaProx attached meanwhile pointed at a volume that was gone."""
+    lab.plan_operation(hold=True)
+    out = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
+    assert out['success'] and out['task'], out
+    lab.clear_calls()
+    got = _attach(m, lab, storage=pool)
+    assert _puts(lab) == [], got
+    assert not got['success'] and (got.get('code'), got['http_status']) == ('INCUS_VOLUME_MOVING', 409), got
+    assert m.volume_moving('local', 'free1') == out['task']
+    lab.finish_operation(out['task'])
+    assert _ended(m, out['task']) and m.volume_moving('local', 'free1') is None
+    assert _attach(m, lab, storage='l0pool')['success']
+
+
+def test_a_volume_being_attached_does_not_start_to_move(m, lab, monkeypatch):
+    """The attach checked that no move held the volume, the move read its users before the attach
+    was written, and the device of that attach pointed at the old pool."""
+    real, got = m._cfg_devices_refusal, {}
+
+    def meanwhile(*a, **kw):
+        got['move'] = m.move_volume('local', 'free1', 'l0pool', caller=ADMIN)
+        return real(*a, **kw)
+    monkeypatch.setattr(m, '_cfg_devices_refusal', meanwhile)
+    out = _attach(m, lab)
+    assert not got['move']['success'] and (got['move']['code'], got['move']['http_status']) == \
+        ('INCUS_VOLUME_BUSY', 409), got
+    assert out['success'], out
+    assert _moves(lab, '/1.0/storage-pools/local/volumes/custom/free1') == [] and _on(lab, 'local', 'free1')

@@ -59,7 +59,6 @@ from pegaprox.core.incus_client import (UPLOAD_TOTAL_MAX, IncusError, instance_p
                                         valid_project)
 from pegaprox.core.incus_guests import STATUS, VM_DEFAULT_CPUS, VM_DEFAULT_MEM, _failure, _text, cpu_count, parse_bytes
 from pegaprox.core.incus_identity import server_version
-from pegaprox.core.incus_migrate import op_ids
 from pegaprox.core.incus_storage import failure_of
 
 MIB = 1 << 20
@@ -70,6 +69,7 @@ SETTLE_WAIT = 6 * 3600.0
 WAIT_STEP = 0.25
 LATE_WAIT = XHM_EXPIRY                  # a temp backup whose create got no answer is looked for so long
 LATE_STEP = 15.0
+_UNREAD = object()
 EXPORT_SLACK = 64 << 20                 # what a tarball holds besides the disk or the rootfs
 CANCELLED = tb.CANCELLED
 SOURCE_RUNNING = 'XHM_SOURCE_RUNNING'
@@ -387,12 +387,10 @@ class IncusTransferMixin:
             client = self._client
             if client is None:
                 continue
-            # MK Dec 2026 - _bk_op says None for a list it did not read as well: read first, an unread list
-            # is no "no create runs"
-            if op_ids(client, project=ref['project']) is None:
-                continue
-            op = self._bk_op(client, ref['project'], 'Backing up instance', path)
-            if op is not None and int(op.get('status_code') or 0) < 200:
+            # MK Dec 2026 - one read of the list, that tells unread apart: an unread list is no "no create
+            # runs" (a first read to check, then a second one that failed, still let it delete)
+            op = self._bk_op(client, ref['project'], 'Backing up instance', path, unread=_UNREAD)
+            if op is _UNREAD or op is not None and int(op.get('status_code') or 0) < 200:
                 continue
             try:
                 client.get(path, project=ref['project'])

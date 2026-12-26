@@ -33,9 +33,9 @@ from pegaprox.utils.rbac import (
     load_vm_acls, save_vm_acls, get_vm_acls, invalidate_vm_acls_cache,
     user_can_access_vm, get_user_vms,
     get_pool_membership_cache, invalidate_pool_cache, get_vm_pool_cached,
-    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin,
+    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin, acting_tenant, UNRESOLVED_TENANT,
 )
-from pegaprox.api.helpers import load_server_settings, save_server_settings, get_login_settings, check_cluster_access, safe_error, caller_acts_as_admin, find_user_key, unambiguous_account, ui_lock, ui_lock_holds, UI_LOCKED
+from pegaprox.api.helpers import load_server_settings, save_server_settings, get_login_settings, check_cluster_access, safe_error, caller_acts_as_admin, find_user_key, unambiguous_account, ui_lock, ui_lock_holds, UI_LOCKED, refuse_confined, acting_user
 
 bp = Blueprint('users', __name__)
 
@@ -57,8 +57,11 @@ def _caller_tenant_or_none():
     # to scope to, or None when the caller is a global admin (no restriction).
     if caller_acts_as_admin():
         return None
-    caller = get_db().get_user(request.session.get('user', '')) or {}
-    return caller.get('tenant_id', DEFAULT_TENANT_ID)
+    # MK Dec 2026 - the tenant the caller acts in, as its permissions and clusters resolve it
+    # (rbac.acting_tenant). The stored one made an account of the default tenant holding a role
+    # another tenant defines a delegate of the default tenant and of its global admins. A role
+    # that resolves nowhere acts in no tenant, so it manages nobody
+    return acting_tenant(dict(acting_user() or {})) or UNRESOLVED_TENANT
 
 
 _ROLE_LEVEL = {ROLE_ADMIN: 3, ROLE_USER: 2, ROLE_VIEWER: 1}
@@ -148,7 +151,8 @@ def grant_refusal(caller, cluster_id, subjects=(), permissions=(), groups=()):
     if caller_is_scoped(caller, cluster_id):
         return 'Access denied: you cannot manage access rules on this cluster'
     # the caller's own tenant, as _caller_tenant_or_none reads it for one below a global admin
-    _ct = (get_db().get_user(caller.get('username', '')) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+    # (MK Dec 2026 - the one it acts in, no longer the one stored on its account)
+    _ct = acting_tenant(caller) or UNRESOLVED_TENANT
     # MK Sep 2026 - a GROUP subject is the wildcard case wearing a different hat. Group
     # names come from LDAP or OIDC and carry no tenant association at all; the grant is
     # matched by name, so a delegate can hand pool permissions to a group whose members
@@ -248,7 +252,7 @@ def _acl_row_is(seen, stored) -> bool:
     return seen.get('inherit_role', True) == bool(stored.get('inherit_role', True))
 
 
-def _caller_can_manage_user(target_user):
+def _caller_can_manage_user(target_user, caller=None):
     # NS Aug 2026 (audit re-verify) — for account-takeover-capable ops (password reset, 2FA clear) the
     # guard must weigh the target's EFFECTIVE permissions (role + direct permissions +
     # tenant_permissions), not just the role label: a global admin can legitimately give a low-role
@@ -257,8 +261,15 @@ def _caller_can_manage_user(target_user):
     # the target has.
     if caller_acts_as_admin():
         return True
-    from pegaprox.utils.auth import build_authz_user
-    caller = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Dec 2026 - nor an administrator by its own role, whatever tenant it is stored in or an
+    # override lowers it in (one DELETE away, #998): a tenant admin holds every permission name
+    # there, and the comparison below took the account for its peer
+    if (target_user or {}).get('role') == ROLE_ADMIN:
+        return False
+    if caller is None:
+        # a caller asking about many accounts at once builds itself once (the token list)
+        from pegaprox.utils.auth import build_authz_user
+        caller = build_authz_user(request.session.get('user', ''), request.session)
     return all(has_permission(caller, p) for p in _account_reach(target_user))
 
 
@@ -3060,6 +3071,13 @@ def rm_pool(cluster_id, pool_id):
 
 # ─── User Folders ─── LW Apr 2026
 # simple grouping for the user management UI
+# MK Dec 2026 - one list for every tenant (no tenant column), and a delete clears the folder
+# on every account that has it: changed by an account that sees the whole installation
+
+
+def _refuse_confined_folders():
+    return refuse_confined('Changing the user folders')
+
 
 @bp.route('/api/user-folders', methods=['GET'])
 @require_auth(perms=['admin.users'])
@@ -3076,6 +3094,9 @@ def list_user_folders():
 @require_auth(perms=['admin.users'])
 def create_user_folder():
     import uuid
+    refused = _refuse_confined_folders()
+    if refused:
+        return refused
     data = request.get_json() or {}
     name = data.get('name', '').strip()
     if not name:
@@ -3096,6 +3117,9 @@ def create_user_folder():
 @bp.route('/api/user-folders/<folder_id>', methods=['PUT'])
 @require_auth(perms=['admin.users'])
 def update_user_folder(folder_id):
+    refused = _refuse_confined_folders()
+    if refused:
+        return refused
     data = request.get_json() or {}
     db = get_db()
     sets, vals = [], []
@@ -3117,6 +3141,9 @@ def update_user_folder(folder_id):
 @bp.route('/api/user-folders/<folder_id>', methods=['DELETE'])
 @require_auth(perms=['admin.users'])
 def delete_user_folder(folder_id):
+    refused = _refuse_confined_folders()
+    if refused:
+        return refused
     db = get_db()
     try:
         users_db = load_users()

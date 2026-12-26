@@ -1199,6 +1199,10 @@ def deployment_status(dep_id):
         # gate the response on the requester's actual access to the originating cluster.
         ok, err = check_cluster_access(d.get('cluster_id'))
         if not ok: return err
+        # MK Dec 2026 - and the guest, as the list above and the blueprint deployments: the
+        # cluster gate admits a guest ACL or a pool grant
+        if not scope_vm_rows(d.get('cluster_id'), [d]):
+            return jsonify({'error': 'not found'}), 404
         return jsonify(d)
     except Exception as e:
         logging.exception('handler error in templates_lib.py'); return jsonify({'error': 'internal error'}), 500

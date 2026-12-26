@@ -138,3 +138,32 @@ def _copy(lab, name, new, project='default'):
         twin = copy.deepcopy(lab.instances[(project, name)])
         twin['name'] = new
         lab.instances[(project, new)] = twin
+
+
+def _reread_fails(mgr, lab, monkeypatch):
+    """A held move whose task ends while the map names the copy and the read of the guest list
+    before OK fails (Incus busy, say)."""
+    vmid, task, seen = _held_move(mgr, lab, monkeypatch)
+    _window(mgr, lab, vmid)
+    lab.fail('/1.0/instances', status=500, method='GET', exact=True)
+    lab.finish_operation(task)
+    assert wait_for(lambda: seen, timeout=15)
+    assert seen == [('OK', COPY)], seen
+    return vmid
+
+
+def test_a_guest_action_while_the_map_still_names_the_copy_is_a_409_not_a_404(mgr, lab, monkeypatch):
+    """The read of the guests before OK failed (the task must not stay running through an outage):
+    the Move Disk back of the lab got 404 "VM 111 not found" until the next pass."""
+    monkeypatch.setattr(incus_tasks, 'REREAD_RETRIES', (60.0,), raising=False)
+    vmid = _reread_fails(mgr, lab, monkeypatch)
+    got = mgr.move_root_pool(vmid, 'lxc', 'local', caller=ADMIN)
+    assert not got['success'] and (got['http_status'], got.get('code')) == (409, 'INCUS_DISK_MOVING'), got
+    assert 'ending' in got['error'], got
+
+
+def test_a_failed_read_of_the_guests_after_the_move_is_read_again_soon(mgr, lab, monkeypatch):
+    monkeypatch.setattr(incus_tasks, 'REREAD_RETRIES', (0.1, 0.1, 0.1), raising=False)
+    vmid = _reread_fails(mgr, lab, monkeypatch)
+    assert wait_for(lambda: _name(mgr, vmid) == 'web1', timeout=10)
+    assert mgr.move_root_pool(vmid, 'lxc', 'local', caller=ADMIN)['success']

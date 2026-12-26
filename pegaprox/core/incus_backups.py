@@ -64,6 +64,7 @@ import re
 import threading
 import time
 import weakref
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -100,6 +101,7 @@ TAKE_BACK_WAIT = 120.0
 BACKUP_ACTION, DELETE_ACTION, IMPORT_ACTION = 'backup', 'delbackup', 'import'
 BACKUPS_BLOCKED = 'INCUS_BACKUPS_BLOCKED'
 BACKUP_EXISTS = 'INCUS_BACKUP_EXISTS'
+DISK_MOVING = 'INCUS_DISK_MOVING'        # the code a migration answers with for the same reason (api/xhm.py)
 BACKUP_UNKNOWN = 'INCUS_BACKUP_UNKNOWN'
 EXPORT_RUNNING = 'INCUS_EXPORT_RUNNING'
 EXPORTS_BUSY = 'INCUS_EXPORTS_BUSY'
@@ -403,13 +405,13 @@ class IncusBackupsMixin:
     def _bk_failed(err):
         return _failure('The Incus cluster is not connected', 503) if getattr(err, 'unavailable', False) else err
 
-    def _bk_op(self, client, project, description, path):
+    def _bk_op(self, client, project, description, path, unread=None):
         """The operation of `description` whose resources name `path`, a running one before one
-        that ended; None for none, and when the list did not come."""
+        that ended; None for none, and `unread` (None by default) when the list did not come."""
         try:
             groups = client.get(api_path('operations'), project=project, recursion=1)
         except IncusError:
-            return None
+            return unread
         found = None
         for ops in groups.values() if isinstance(groups, dict) else ():
             for op in ops if isinstance(ops, list) else ():
@@ -472,6 +474,23 @@ class IncusBackupsMixin:
         inst, _etag, ref, err = self._bk_guest(vmid, vm_type)
         if err is not None:
             return self._bk_failed(err)
+        # MK Dec 2026 - the check of a Move Disk below and the POST under the lock of the guest that the
+        # last read of that move takes too: a backup that passed the check just before the move was held
+        # went out after that read, and the move deleted it
+        guard = getattr(self, 'pool_guard', None)
+        with guard(ref['vmid']) if callable(guard) else nullcontext():
+            return self._bk_create(inst, ref, vmid, storage, name, expires_in, instance_only, optimized, compression)
+
+    def _bk_create(self, inst, ref, vmid, storage, name, expires_in, instance_only, optimized, compression):
+        """The rest of backup_vm, its arguments checked: under the guest's pool_guard."""
+        # MK Dec 2026 - Incus deletes the backups of a guest with the move of its disk to another pool:
+        # none is made through PegaProx while a Move Disk holds the guest (incus_migrate.pool_move_running)
+        moving = getattr(self, 'pool_move_running', None)
+        if callable(moving) and moving(ref['vmid']):
+            kind = 'VM' if ref['itype'] == 'virtual-machine' else 'CT'
+            return dict(_failure(f'The disk of {kind} {vmid} moves to another pool right now, and Incus deletes its '
+                                 f'backups with that move: back it up once the move has ended', 409),
+                        code=DISK_MOVING)
         client = self._client
         here = instance_path(ref['name'], 'backups')
         try:

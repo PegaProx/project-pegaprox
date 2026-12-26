@@ -36,7 +36,10 @@ MK Dec 2026 - Incus support, phase 2 (#542). Mixed into IncusManager:
                      HTTP 500 "Volume is still in use by running instances", lab 7.0.2); a
                      stopped guest that has it gets its device pointed at the new pool by
                      Incus. A non-admin needs may_touch(vmid, type) for every guest that uses
-                     it and moves none a profile uses (the profile changes for all its guests)
+                     it and moves none a profile uses (the profile changes for all its guests).
+                     While it runs no disk or CD-ROM of the volume is attached through PegaProx
+                     (volume_moving, 409 INCUS_VOLUME_MOVING), and a move of a volume being
+                     attached is refused (409 INCUS_VOLUME_BUSY)
 
 A volume id (volid) is '<pool>/<name>' for a custom volume of the default project, with
 '@<project>' for another project, and '<pool>/<type>/<name>[@<project>]' for the volume of
@@ -83,6 +86,7 @@ _CONTENT_HELD = ('images', 'rootdir', 'iso')
 # MK Dec 2026 - phase 4a: the volume move. Incus refuses the volume of a running guest with
 # HTTP 500 and this text (storagePoolVolumePost, lab 7.0.2), never with a 409
 MOVE_IN_USE = 'Volume is still in use by running instances'
+VOLUME_ACTION = 'move_volume'   # the action of the task of a volume move
 MOVE_DESCRIPTION = 'Moving storage volume'
 _MOVE_UP = ('Running', 'Ready', 'Frozen', 'Stopping', 'Starting', 'Freezing', 'Thawed')
 LIST_MAX_USERS = 1000           # the used_by of one volume looked at
@@ -669,6 +673,18 @@ class IncusStorageMixin:
         client = self._client
         if client is None or not self.is_connected:
             return _failure('The Incus cluster is not connected', 503)
+        # MK Dec 2026 - held from before its users are read until its operation ends: a disk attach of the
+        # volume meanwhile pointed at the pool the move empties (volume_moving)
+        busy = self._vol_hold(pool, name, target_pool, 1)
+        if busy:
+            return busy
+        try:
+            return self._st_move(client, src, dst, pool, name, target_pool, project, node, caller, may_touch)
+        finally:
+            self._vol_hold(pool, name, target_pool, -1)
+
+    def _st_move(self, client, src, dst, pool, name, target_pool, project, node, caller, may_touch):
+        """The rest of move_volume, while the volume is held for it (volume_moving)."""
         try:
             vol, target, bad = self._st_locate(client, src, name, project, node)
             if bad:
@@ -710,12 +726,66 @@ class IncusStorageMixin:
                 return dict(_failure(f'{pool}/{name} is in use by a running guest: stop it before the volume moves',
                                      409), code='INCUS_VOLUME_IN_USE', in_use=True)
             return failure_of(e, f'Moving {pool}/{name} to {target_pool} failed: ')
-        task = self._track_new_op(resp, 'move_volume', project, name, None, node_name, user, ip) \
+        task = self._track_new_op(resp, VOLUME_ACTION, project, name, None, node_name, user, ip,
+                                  extra={'volume': name, 'pool': pool, 'to': target_pool}) \
             if resp.kind == 'async' else None
         self.logger.info(f'Storage volume {pool}/{name} ({project}) moves to {target_pool} -> operation '
                          f'{task or "done"}')
         return {'success': True, 'task': task, 'users': users,
                 'message': f'Moving {pool}/{name} to {target_pool}' if task else f'Moved {pool}/{name} to {target_pool}'}
+
+    def volume_moving(self, pool, name):
+        """The operation of a volume move of ours that has the custom volume `name` on `pool`,
+        as its source or its target, while it runs; 'pending' from the start of its check
+        until that operation is followed; None for none."""
+        with self._task_lock:
+            return self._vol_moving(pool, name)
+
+    def _vol_moving(self, pool, name):
+        """volume_moving(pool, name), under _task_lock."""
+        for upid, ent in self._ops.items():
+            extra = ent.get('_extra') if isinstance(ent.get('_extra'), dict) else {}
+            if ent.get('_action') == VOLUME_ACTION and ent.get('status') == 'running' \
+                    and extra.get('volume') == name and pool in (extra.get('pool'), extra.get('to')):
+                return upid
+        if any(n == name and pool in (p, to) for p, n, to in self.__dict__.get('_vol_holds') or {}):
+            return 'pending'
+        return None
+
+    def _vol_hold(self, pool, name, to, n):
+        """A volume move into (n=1) or out of (n=-1) the time volume_moving() names it as
+        pending. n=1 is refused (the 409 answered) while an attach of the volume is under way,
+        on either pool (_vol_attach)."""
+        with self._task_lock:
+            attaching = self.__dict__.setdefault('_vol_attaching', {})
+            if n > 0 and (attaching.get((pool, name)) or attaching.get((to, name))):
+                return dict(_failure(f'{name} is being attached to a guest right now: move it once that has ended',
+                                     409), code='INCUS_VOLUME_BUSY')
+            holds = self.__dict__.setdefault('_vol_holds', {})
+            key = (pool, name, to)
+            holds[key] = holds.get(key, 0) + n
+            if holds[key] <= 0:
+                del holds[key]
+        return None
+
+    def _vol_attach(self, pool, name, n):
+        """An attach of the custom volume `name` of `pool` to a guest into (n=1) or out of
+        (n=-1) the time a volume move of it is refused (_vol_hold). n=1 is refused (the 409
+        answered) while volume_moving() names a move of it. MK Dec 2026 - Incus points the
+        devices of the volume's users at the new pool and deletes it on the old one: one
+        attached meanwhile pointed at a volume that was gone."""
+        with self._task_lock:
+            if n > 0:
+                moving = self._vol_moving(pool, name)
+                if moving:
+                    task = '' if moving == 'pending' else f' (task {moving})'
+                    return dict(_failure(f'{pool}/{name} moves to another pool right now{task}: attach it once the '
+                                         f'move has ended', 409), code='INCUS_VOLUME_MOVING')
+            attaching = self.__dict__.setdefault('_vol_attaching', {})
+            attaching[(pool, name)] = attaching.get((pool, name), 0) + n
+            if attaching[(pool, name)] <= 0:
+                del attaching[(pool, name)]
+        return None
 
     def _st_users(self, vol, caller, may_touch):
         """(users, None) of a volume that may move for the caller: the guests that use it as

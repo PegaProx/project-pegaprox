@@ -52,6 +52,7 @@ FOLLOW_MAX_S = 6 * 3600
 FOLLOW_MISSES = 5
 CHECKS_PER_PASS = 32            # own operations the step asks about one by one, per pass
 LANDING_TRIES = 30              # passes that look up the vmid of a new guest whose read failed
+REREAD_RETRIES = (1.0, 2.0, 4.0)    # a guest list not read before a task said OK is read again after these
 LOG_LINES_MAX = 200
 TEXT_MAX = 500
 
@@ -215,16 +216,55 @@ class IncusTasksMixin:
 
     def _reread_guests(self, in_pass):
         """The guest list, read now: in the refresh pass, which holds its lock, directly;
-        elsewhere as a refresh of that one step (it waits for a pass under way)."""
+        elsewhere as a refresh of that one step (it waits for a pass under way). One that
+        fails is read again shortly (_reread_soon)."""
+        ok = False
         try:
             if in_pass:
                 client = self._client
                 if client is not None:
                     self._refresh_instances(client)
+                    ok = True
             else:
-                self.refresh_now('instances')
+                ok = bool(self.refresh_now('instances'))
         except Exception as e:
             self.logger.debug(f'The guests were not read again before the task said OK: {scrub(e)[:200]}')
+        if not ok:
+            self._reread_soon()
+
+    def _reread_soon(self):
+        """The guest list read again after each of REREAD_RETRIES until one read works, in a
+        thread of its own, one per manager at a time. MK Dec 2026 - the task says OK all the
+        same (it may not stay running through an outage of Incus), and until a pass read the
+        list the vmid could still name the copy of a disk move (incus_guests._fetch_guest
+        answers 409 for it meanwhile)."""
+        from pegaprox.utils.concurrent import clock_now
+        with self._task_lock:
+            if self.__dict__.get('_rereading'):
+                return
+            self.__dict__['_rereading'] = True
+
+        def run():
+            try:
+                for pause in REREAD_RETRIES:
+                    clock_now()
+                    if self.stop_event.wait(pause):
+                        return
+                    try:
+                        if self.refresh_now('instances'):
+                            return
+                    except Exception as e:
+                        self.logger.debug(f'The guests were not read again: {scrub(e)[:200]}')
+                self.logger.info('The guest list was not read again after a task ended: the next pass reads it')
+            finally:
+                with self._task_lock:
+                    self.__dict__['_rereading'] = False
+        try:
+            threading.Thread(target=run, daemon=True, name='incus-reread').start()
+        except Exception as e:
+            self.logger.warning(f'The guest list is left to the next pass: no thread ({type(e).__name__})')
+            with self._task_lock:
+                self.__dict__['_rereading'] = False
 
     def _keep_ops(self):
         """Under _task_lock: a finished operation goes DONE_KEPT_S after it ended (by our

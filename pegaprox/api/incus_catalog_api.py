@@ -33,7 +33,7 @@ import logging
 from flask import Blueprint, jsonify, request
 
 from pegaprox.api.helpers import (
-    check_cluster_access, get_connected_manager, require_unconfined, unread_failure,
+    check_cluster_access, get_connected_manager, refuse_confined, require_unconfined, unread_failure,
 )
 from pegaprox.core import incus_catalog
 from pegaprox.core.db import get_db
@@ -220,6 +220,11 @@ def _remotes_answer(remotes):
 @require_auth(perms=['admin.settings'])
 def get_image_remotes():
     """The image remotes of the Incus clusters: name, url, allow_private, and what is kept of each catalogue"""
+    # MK Dec 2026 - every Incus cluster pulls from these, whoever's tenant it is in; read by an
+    # account that sees every cluster, set by an admin among those (_refuse_confined_admin)
+    refused = refuse_confined('Reading the Incus image remotes')
+    if refused:
+        return refused
     return jsonify(_remotes_answer(incus_catalog.image_remotes()))
 
 

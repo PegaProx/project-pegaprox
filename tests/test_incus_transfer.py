@@ -206,6 +206,41 @@ def test_the_late_cleanup_deletes_nothing_while_the_operations_cannot_be_read(mg
     assert wait_for(lambda: lab.instance('vm1')['_backups'] == {}, timeout=15)
 
 
+def test_the_late_cleanup_reads_the_operations_once_a_round(mgr, lab, monkeypatch):
+    """A first read of the list to check it came, then a second one inside the lookup that
+    failed, and that None let a backup be deleted while its create still ran."""
+    from pegaprox.core.incus_client import IncusError
+    monkeypatch.setattr(tr, 'LATE_STEP', 0.05)
+    lab.set_disk('vm1', size=MIB, seed=b'vm1')
+    _stopped(lab, mgr, 'vm1')
+    real, made = mgr.backup_vm, []
+
+    def unknown(*args, **kw):
+        made.append(real(*args, **kw)['task'])
+        return {'success': False, 'http_status': 504, 'code': 'INCUS_BACKUP_UNKNOWN', 'error': 'not known'}
+    monkeypatch.setattr(mgr, 'backup_vm', unknown)
+    real_get, reads = mgr._client.get, []
+
+    def get(path, **kw):
+        if path == '/1.0/operations' and made:
+            reads.append(1)
+            if len(reads) % 2 == 0:
+                raise IncusError('database is locked', status=500)
+        if path == f'/1.0/instances/vm1/backups/{MOVE}' and made:
+            # Incus lists a backup while it is being written
+            return {'name': MOVE}
+        return real_get(path, **kw)
+    monkeypatch.setattr(mgr._client, 'get', get)
+    lab.plan_operation(hold=True)
+    r = mgr.xhm_export(_vmid(mgr, 'vm1'), 'qemu', caller=ADMIN, name=MOVE)
+    assert r['code'] == 'INCUS_BACKUP_UNKNOWN', r
+    assert wait_for(lambda: len(reads) >= 6, timeout=5)
+    assert lab.operations[made[0]].status_code < 200
+    assert [c for c in lab.calls if c.method == 'DELETE'] == []
+    lab.finish_operation(made[0])
+    assert wait_for(lambda: [c for c in lab.calls if c.method == 'DELETE'], timeout=15)
+
+
 def _boom(exp):
     raise RuntimeError('the move broke')
 

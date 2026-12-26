@@ -143,8 +143,9 @@ _VVALID = {'host': 'esxi.example.com', 'port': 443, 'username': 'root',
 def linked_vmware(api, seed):
     from pegaprox.core.vmware import save_vmware_server
     ppglobals.vmware_managers.clear()
-    seed.tenant('tenant_a', clusters=['cluster_1'])
-    seed.tenant('tenant_b', clusters=['cluster_2'])
+    # MK Dec 2026 - the caller holds every cluster the server is linked to: one it shares with
+    # another tenant it changes no more (tests/test_esxi_server_writes_need_the_whole_server.py)
+    seed.tenant('tenant_a', clusters=['cluster_1', 'cluster_2'])
     save_vmware_server('vmw_shared', {
         'name': 'Shared ESXi', 'host': 'esxi.example.com', 'port': 443,
         'username': 'root', 'password': 'realpw', 'server_type': 'esxi',

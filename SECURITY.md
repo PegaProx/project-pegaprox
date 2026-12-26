@@ -175,6 +175,18 @@ PegaProx implements the following security measures:
 - **Role-based access control:** Built-in roles (admin, user, viewer) and custom roles with
   granular permissions.
 - **VM-level ACLs:** Fine-grained per-VM permissions for multi-tenant environments.
+- **Tenants and the installation:** A permission held inside a tenant, or by an account
+  limited to some clusters, reaches that tenant's clusters only, an administrator role
+  given by a tenant override included. What belongs to the whole installation is set and
+  read only by an account that is not limited to a tenant or to specific clusters: among
+  it the server settings, the reads of the security settings (allow and block lists, CORS
+  origins, encryption key, compliance and audit integrity checks), the certificate of
+  PegaProx and its ACME account, the plugins, the alert channels (whoever manages alerts
+  still sees them masked), the user folders, the Incus image remotes and the support
+  bundle. An ESXi server is changed, removed or diagnosed by an account that holds every
+  cluster it is linked to; one linked to no cluster serves every cluster. A delegate
+  manages accounts and API tokens of the tenant it acts in only, and never a global
+  administrator's.
 - **Audit logging:** User actions are recorded in an HMAC-signed hash chain that can be
   verified, with a configurable retention period, and can be forwarded to a SIEM (syslog,
   Splunk, Elasticsearch or HTTP).

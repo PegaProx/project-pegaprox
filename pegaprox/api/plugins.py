@@ -30,7 +30,7 @@ from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.core.db import get_db
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
-from pegaprox.api.helpers import safe_error
+from pegaprox.api.helpers import safe_error, refuse_confined, caller_unconfined, acting_user
 
 bp = Blueprint('plugins', __name__)
 
@@ -58,6 +58,12 @@ _PLUGIN_ID_RE = _re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
 
 def _valid_plugin_id(pid):
     return isinstance(pid, str) and bool(_PLUGIN_ID_RE.match(pid))
+
+
+def _refuse_confined():
+    # MK Dec 2026 - one plugin folder serves every tenant and a plugin runs with the rights of
+    # the whole process: plugins.manage held inside a tenant is no say over it
+    return refuse_confined('Managing plugins')
 
 
 # ---- Plugin Route Registration (used by plugins) ----
@@ -495,6 +501,12 @@ def list_plugins():
     """List all discovered plugins with their enabled/disabled state"""
     discovered = _discover_plugins()
     states = _get_plugin_states()
+    # MK Dec 2026 - a caller limited to a tenant or to some clusters sees its own clusters of a
+    # plugin's scope, and no plugin limited to none of them: [] is every cluster to the page
+    reach = None
+    if not caller_unconfined():
+        from pegaprox.utils.rbac import get_user_clusters
+        reach = set(get_user_clusters(acting_user() or {}) or [])
 
     result = []
     # snapshot the registries so the list is consistent even if enable/disable runs mid-request
@@ -505,6 +517,11 @@ def list_plugins():
     for plugin in discovered:
         pid = plugin['_id']
         state = states.get(pid, {})
+        scope = state.get('clusters') or []
+        if reach is not None and scope:
+            scope = [c for c in scope if c in reach]
+            if not scope:
+                continue
         # NS May 2026 (#381) — surface the manifest's frontend hook so the
         # dashboard can build a plugin tab without core changes per plugin.
         # Sanitize: route must be a string starting with /api/plugins/<pid>/
@@ -562,7 +579,7 @@ def list_plugins():
             'has_frontend': has_frontend,
             'frontend_route': frontend_route,
             # #642 - empty list = every cluster; the frontend filters on this
-            'clusters': state.get('clusters') or [],
+            'clusters': scope,
         })
 
     return jsonify(result)
@@ -573,6 +590,9 @@ def list_plugins():
 def reload_plugin(plugin_id):
     """Force-reload a plugin (unload + load). Helps when a plugin crashed
     and the user wants to retry without a full server restart."""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     plugins_path = Path(PLUGINS_DIR) / plugin_id
@@ -599,6 +619,9 @@ def reload_plugin(plugin_id):
 @require_auth(perms=['plugins.manage'])
 def enable_plugin(plugin_id):
     """Enable and load a plugin at runtime"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     plugins_path = Path(PLUGINS_DIR) / plugin_id
@@ -627,6 +650,9 @@ def enable_plugin(plugin_id):
 @require_auth(perms=['plugins.manage'])
 def disable_plugin(plugin_id):
     """Disable and unload a plugin"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     unload_plugin(plugin_id)
@@ -642,6 +668,9 @@ def disable_plugin(plugin_id):
 @require_auth(perms=['plugins.manage'])
 def rescan_plugins():
     """Rescan plugins/ directory for new or removed plugins"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     discovered = _discover_plugins()
     usr = getattr(request, 'session', {}).get('user', 'system')
     log_audit(usr, 'plugins.rescan', f"Rescanned plugins directory: {len(discovered)} found")
@@ -652,6 +681,9 @@ def rescan_plugins():
 @require_auth(perms=['plugins.manage'])
 def delete_plugin(plugin_id):
     """Unload, remove state, and delete plugin from disk"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     import shutil
@@ -717,6 +749,9 @@ def set_plugin_clusters(plugin_id):
     offline or added later, and dropping its id here would silently widen the scope
     back to everything the next time somebody saved.
     """
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     if not any(p['_id'] == plugin_id for p in _discover_plugins()):
@@ -1250,6 +1285,9 @@ def _write_config(path, raw):
 @require_auth(perms=['plugins.manage'])
 def get_plugin_config(plugin_id):
     """Read plugin config.json as raw text"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     config_path = _safe_plugin_path(plugin_id)
@@ -1275,6 +1313,9 @@ def get_plugin_config(plugin_id):
 @require_auth(perms=['plugins.manage'])
 def save_plugin_config(plugin_id):
     """Write plugin config.json — validates JSON before saving"""
+    refused = _refuse_confined()
+    if refused:
+        return refused
     if not _valid_plugin_id(plugin_id):
         return jsonify({'error': 'Invalid plugin id'}), 400
     config_path = _safe_plugin_path(plugin_id)

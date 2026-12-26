@@ -637,6 +637,9 @@ class IncusGuestsMixin:
             inst, etag = client.get_etag(instance_path(ref['name']), project=ref['project'],
                                          recursion=recursion or None)
         except IncusError as e:
+            if e.status == 404 and self._moved_copy(ref):
+                return None, None, None, dict(_failure(f'The disk move of VM {vmid} is ending: try again in a moment',
+                                                       409), code='INCUS_DISK_MOVING')
             if e.status == 404:
                 return None, None, None, _failure(f'VM {vmid} not found', 404)
             return None, None, None, _failure(e.message, 403 if e.status == 403 else 502)
@@ -645,6 +648,18 @@ class IncusGuestsMixin:
             # deleted and made again under that name: another guest
             return None, None, None, _failure(f'VM {vmid} not found', 404)
         return inst, etag, ref, None
+
+    def _moved_copy(self, ref):
+        """Whether the map names the guest of ref by the copy of a disk move of ours
+        (move-of-<n>, see incus_tasks.read_guests_before_ok). MK Dec 2026 - a read of the
+        guests after that move that failed left the map on the copy, which Incus renamed back:
+        the guest answered 404 until a pass read the list again."""
+        from pegaprox.core.incus_migrate import POOL_ACTION, POOL_COPY
+        if not str(ref.get('name') or '').startswith(POOL_COPY):
+            return False
+        with self._task_lock:
+            return any(e.get('_action') == POOL_ACTION and (e.get('_ref') or {}).get('uuid') == ref['uuid']
+                       for e in self._ops.values())
 
     def get_vm_config(self, node, vmid, vm_type='qemu') -> dict:
         """{'success': True, 'config': ...} of one guest, read from Incus now: general,

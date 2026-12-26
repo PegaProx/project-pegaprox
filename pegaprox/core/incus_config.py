@@ -738,7 +738,8 @@ class IncusConfigMixin:
             return instance_put(inst, devices=local), f'Disk {name} added'
         # an attach that goes on as a task takes the volume back once it failed
         self.on_op_done('config', self._cfg_attach_done)
-        got = self._cfg_write(vmid, vm_type, caller, build, extra={'made': made})
+        got = self._cfg_attaching(spec['pool'], spec['volume'], self._cfg_write, vmid, vm_type, caller, build,
+                                  extra={'made': made})
         if made and not got.get('success'):
             got = dict(got)
             if not self._cfg_take_back(made):
@@ -927,7 +928,22 @@ class IncusConfigMixin:
             if refused:
                 return refused.result()
             return instance_put(inst, devices=local), 'CD-ROM mounted'
-        return self._cfg_write(vmid, 'qemu', caller, build)
+        return self._cfg_attaching(*(iso or (None, None)), self._cfg_write, vmid, 'qemu', caller, build)
+
+    def _cfg_attaching(self, pool, volume, write, *args, **kw):
+        """write(*args, **kw) of an attach of the custom volume `volume` of `pool` (None for
+        none that exists yet): refused while a volume move of it runs, and no volume move of
+        it starts meanwhile (incus_storage._vol_attach)."""
+        hold = getattr(self, '_vol_attach', None)
+        if volume is None or not callable(hold):
+            return write(*args, **kw)
+        busy = hold(pool, volume, 1)
+        if busy:
+            return busy
+        try:
+            return write(*args, **kw)
+        finally:
+            hold(pool, volume, -1)
 
     # -- NICs ----------------------------------------------------------------------------
 

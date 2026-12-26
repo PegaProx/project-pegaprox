@@ -51,9 +51,9 @@ def _delegate(seed):
 
 
 def _settings_admin(seed):
-    seed.tenant('acme', clusters=['cluster_1'])
-    return seed.user('opsadmin', role='user', tenant_id='acme',
-                     permissions=['alert.manage', 'admin.settings'])
+    # MK Dec 2026 - not limited to a tenant: managing the list takes that as well now
+    # (tests/test_alert_channel_writes_take_the_installation_wide_bar.py)
+    return seed.user('opsadmin', role='user', permissions=['alert.manage', 'admin.settings'])
 
 
 # --- the test notification (#989) ------------------------------------------------------

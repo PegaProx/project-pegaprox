@@ -344,8 +344,10 @@ _VBODY = {'host': 'esxi.example.com', 'port': 443, 'username': 'root',
 @pytest.fixture
 def shared_esxi(api, seed):
     from pegaprox.core.vmware import save_vmware_server
-    seed.tenant('tenant_a', clusters=[SRC])
-    seed.tenant('tenant_b', clusters=[TGT])
+    # MK Dec 2026 - a_admin holds every cluster the server is linked to, so the refusals below
+    # are the link rule's: one it shares with another tenant it changes no more at all
+    # (tests/test_esxi_server_writes_need_the_whole_server.py)
+    seed.tenant('tenant_a', clusters=[SRC, TGT])
     seed.tenant('tenant_c', clusters=['cluster_3'])
     save_vmware_server('vmw_shared', {
         'name': 'Shared ESXi', 'host': 'esxi.example.com', 'port': 443,

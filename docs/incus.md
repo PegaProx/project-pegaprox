@@ -975,20 +975,39 @@ INCUS_MOVE_KEEPS_NO_COPY`).
   first, names them and asks for the tick that drops them. `drop_backups` deletes them, so it needs
   what a backup delete needs: `backup.delete` of the role (or a grant carrying `vm.backup` on the
   guest) and `vm.backup` on it (`403` before anything is read). They are read again right before the
-  move goes out: one made meanwhile (a schedule while the guest shut down) stops the move, and a
-  guest shut down for it starts again. Backups that cannot be read refuse the move (`502
-  INCUS_UNREAD`). The temporary backup of a move to another cluster refuses it even with
-  `drop_backups` (`409 INCUS_XHM_BACKUP`), and so does a running move of the guest to another
-  cluster (`409 XHM_SOURCE_BUSY`). The other way round, a move of the guest to another cluster is
-  refused while its disk moves (`409 INCUS_DISK_MOVING`), from the check of the Move Disk request
-  on, through the shutdown and the move, until a guest shut down for it was started again.
+  move goes out, with and without restart, and so is the operation list: a backup made meanwhile (a
+  schedule while the guest shut down) or one still being made (`409 INCUS_BACKUP_RUNNING`) stops the
+  move, and a guest shut down for it starts again. Backups or an operation list that cannot be read
+  refuse the move (`502 INCUS_UNREAD`). While the disk moves PegaProx makes no backup of the guest
+  (the backup route and the schedules answer `409 INCUS_DISK_MOVING`), and a backup it started just
+  before is sent before that last read, which sees it. A backup made directly against Incus after
+  that last read still goes with the move. The temporary backup of a move
+  to another cluster refuses it even with `drop_backups` (`409 INCUS_XHM_BACKUP`), and so does a
+  running move of the guest to another cluster (`409 XHM_SOURCE_BUSY`). The other way round, a move
+  of the guest to another cluster is refused while its disk moves (`409 INCUS_DISK_MOVING`), from
+  the check of the Move Disk request on, through the shutdown and the move, until a guest shut down
+  for it was started again.
 - **Refused as well:** a disk that is no root disk (`400 INCUS_NOT_ROOT_DISK`; a data volume and
   the CD-ROM have no Move Disk), the pool the disk is on already (`400 INCUS_SAME_POOL`), a pool the
   member does not have (`409 INCUS_POOL_NOT_ON_MEMBER`) or the cluster does not have (`404
-  INCUS_NO_POOL`), a paused guest.
-- A lost answer is read back (where the disk is, the operation list), never sent again. A guest
-  that cannot be read then is read again for about two minutes (the move counts as under way
-  meanwhile), and one shut down for the move is started where it is.
+  INCUS_NO_POOL`), a paused guest, and a guest whose disk moves already (`409 INCUS_DISK_MOVING`:
+  one Move Disk of a guest at a time, also while the outcome of one is not known).
+- A lost answer is read back (where the disk is, the operation list), never sent again. A disk read
+  on the target pool has moved, also when the operation list cannot be read (with restart the guest
+  starts where it is), and a move of the guest the list names is followed as the task. Otherwise,
+  when the guest or the operation list cannot be read, the outcome is not known (`504
+  INCUS_MOVE_UNKNOWN`, which says what to look at): PegaProx sends no start, holds the guest against
+  a migration, and reads both again, for two minutes and then every minute, until they tell. Then it
+  follows the move, or starts a guest shut down for it where it is. Incus 7.0.2 moves the disk as a
+  copy (`move-of-<n>`), deletes the guest and renames the copy back: a name that answers 404 counts
+  as a guest that is gone only once the operation list was read and names no move of it that runs,
+  and no such copy has its uuid. A guest shut down for the move is then audited as not started.
+- A guest shut down for its move that cannot be read when the move ends is held and read again the
+  same way, and started once it reads stopped under its uuid.
+- Right after the move PegaProx reads the guest list again before the task says OK (the copy holds
+  the VM ID until then). When that read fails it is read again after 1, 2 and 4 seconds, and a guest
+  action that meets the copy's name meanwhile answers `409 INCUS_DISK_MOVING` ("the disk move is
+  ending"), not 404.
 - PegaProx holds a Move Disk in memory: when PegaProx restarts while a guest is shut down for its
   move, the move Incus took still ends, but nobody starts the guest again. Look at where its disk
   is and start it.
@@ -1008,6 +1027,10 @@ storage views have no button for it in this release; it is a call of the API.
   Incus answers such a move with HTTP 500 "Volume is still in use by running instances", which
   PegaProx answers as the same `409`.
 - A stopped guest that has the volume keeps it: Incus points its disk device at the new pool.
+  While the move runs, PegaProx attaches the volume to no guest, from its old or its new pool (a
+  disk or a CD-ROM: `409 INCUS_VOLUME_MOVING`); Incus would leave that device pointing at the pool
+  the move empties. A move of a volume being attached right then is refused (`409
+  INCUS_VOLUME_BUSY`). After a lost answer the hold ends with the request.
 - A volume of that name on the target pool is refused before anything is sent (`409
   INCUS_VOLUME_EXISTS`).
 - A volume with more than 1000 users (guests and profiles) is refused (`409
@@ -1270,8 +1293,9 @@ bandwidth to both clusters set the pace, and a move of a large guest is a long t
   reads the disk of a VM or the root file system of a container from it as it comes, and deletes it
   once that is read and on every other exit. When the delete does not go through, the task says so
   and the backup expires on its own. When Incus did not answer its create and nothing tells whether
-  it was made (`504 INCUS_BACKUP_UNKNOWN`), the move ends, and PegaProx looks for that backup for an
-  hour and deletes it once Incus made it (never while its create runs). The member needs room for
+  it was made (`504 INCUS_BACKUP_UNKNOWN`), the move ends, and PegaProx looks for that backup until
+  it would expire (6 hours) and deletes it once Incus made it (never while its create runs, nor
+  while the list of operations cannot be read). The member needs room for
   that tarball. A move out of Incus
   takes the one export of its admin at a time (`409 INCUS_EXPORT_RUNNING` for a second one), and
   `PEGAPROX_INCUS_EXPORTS_MAX` counts it.

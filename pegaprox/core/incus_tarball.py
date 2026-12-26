@@ -737,6 +737,21 @@ def _rel(name):
     return '/'.join(parts)
 
 
+_ROLL = 1000003
+_KEY_MASK = (1 << 61) - 1
+
+
+def _keys(parts):
+    """A key for each leading run of parts (parts[:1], parts[:2], ...), in one pass: a rolling
+    hash over the hashes of the names. MK Dec 2026 - each prefix was joined and hashed again,
+    quadratic in the depth of a path, for every entry; a collision only refuses more."""
+    key, out = 0, []
+    for p in parts:
+        key = (key * _ROLL + hash(p)) & _KEY_MASK
+        out.append(key)
+    return out
+
+
 class _Tree:
     """What a tree has shown so far, to check each next entry: no name behind a symlink, no
     hardlink to what it does not hold before it, no symlink whose own target climbs out of it
@@ -752,7 +767,7 @@ class _Tree:
         raise TarballError(f'{self.what}: {text}')
 
     def _behind(self, parts):
-        return any(hash('/'.join(parts[:i])) in self.links for i in range(1, len(parts)))
+        return any(k in self.links for k in _keys(parts)[:-1])
 
     def check(self, rel, info):
         shown = (rel or '.')[:200]
@@ -785,7 +800,7 @@ class _Tree:
                             self.refuse(f'{shown} is a symlink out of the tree')
                     elif seg not in ('', '.'):
                         depth += 1
-            self.links.add(hash(rel))
+            self.links.add(_keys(parts)[-1])
         elif kind == 'hardlink':
             target = _rel(info.linkname)
             if target is None or hash(target) not in self.files or self._behind(target.split('/')):

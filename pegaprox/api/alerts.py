@@ -17,7 +17,7 @@ from pegaprox.core.db import get_db
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.api.helpers import (bounded_limit, check_cluster_access, safe_error, scope_vm_rows,
-                                  require_unconfined, alert_scope)
+                                  require_unconfined, alert_scope, refuse_confined)
 from pegaprox.background.alerts import load_alerts_config, save_alerts_config
 from pegaprox.background import alert_events
 
@@ -1060,13 +1060,16 @@ def _require_settings_admin():
     """Writing to an installation-wide list is a settings-admin act, not a tenant one.
 
     Returns an error response to `return`, or None. MK Sep 2026
+
+    MK Dec 2026 - and one of an account not limited to a tenant or to some clusters: a tenant
+    admin holds admin.settings inside its tenant, the list is every tenant's.
     """
     from pegaprox.utils.rbac import has_permission
     from pegaprox.utils.auth import build_authz_user
     _caller = build_authz_user(request.session.get('user', ''), request.session)
     if not has_permission(_caller, 'admin.settings'):
         return jsonify({'error': 'Permission denied: admin.settings'}), 403
-    return None
+    return refuse_confined('Managing the alert channels')
 
 
 @bp.route('/api/alert-channels', methods=['GET'])
@@ -1079,11 +1082,9 @@ def list_alert_channels():
     # (a delegable, tenant-scoped permission) every tenant's raw webhook URLs and tokens. A webhook
     # URL is a bearer capability. Keep the edit flow, but require the settings-admin permission.
     if request.args.get('full', '').lower() in ('1', 'true', 'yes'):
-        from pegaprox.utils.rbac import has_permission
-        from pegaprox.utils.auth import build_authz_user
-        if not has_permission(build_authz_user(request.session.get('user', ''), request.session),
-                              'admin.settings'):
-            return jsonify({'error': 'Permission denied: admin.settings'}), 403
+        _serr = _require_settings_admin()
+        if _serr:
+            return _serr
         return jsonify(channels)
     # a row that is no object has no id to edit it by, as in the server settings read
     return jsonify([_mask_channel(ch) for ch in channels if isinstance(ch, dict)])
