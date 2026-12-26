@@ -70,15 +70,18 @@ def _timed(client, runs=3):
 
 
 def test_the_links_are_resolved_in_linear_time(api, admin):
-    _cluster(api, 1500)
-    small, body = _timed(admin)
-    assert sum(1 for l in body['links'] if l['kind'] == 'attached') == 1500
-    _cluster(api, 6000)
-    large, body = _timed(admin)
+    # MK Dec 2026 - at 1500 guests the small run took under 5 ms on CI and a little noise
+    # in the larger one made 8x; more guests and the best of five keep the ratio about the
+    # lookup. Linear stays near 4, the old loop near 16
+    _cluster(api, 2500)
+    small, body = _timed(admin, runs=5)
+    assert sum(1 for l in body['links'] if l['kind'] == 'attached') == 2500
+    _cluster(api, 10000)
+    large, body = _timed(admin, runs=5)
     attached = [l for l in body['links'] if l['kind'] == 'attached']
-    assert len(attached) == 6000
+    assert len(attached) == 10000
     ratio = large / small
-    assert ratio < 8, f'4x the guests took {ratio:.1f}x as long ({small:.2f} s -> {large:.2f} s)'
+    assert ratio < 10, f'4x the guests took {ratio:.1f}x as long ({small:.3f} s -> {large:.3f} s)'
 
 
 def test_the_links_still_go_where_they_went(api, admin):
