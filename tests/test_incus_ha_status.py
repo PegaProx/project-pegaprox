@@ -7,14 +7,22 @@ out as a PATCH /1.0 with the ETag of the read right before it, for an admin only
 refused without a remote pool unless accept_local, read again after a 412, and a lost
 answer is read back, never sent twice. A Proxmox VE cluster answers its HA status as before.
 
+A heal on local pools takes a member from Evacuating to Evacuated in one pass and moves no
+guest, and its operation is listed while it runs plus 5 s: nothing is in progress, and healed
+names the member until it is restored, from the cluster-member-healed event or, without the
+event stream, from a heal operation seen in the list while the member was down.
+
 MK Dec 2026 (#542)
 """
+import json
+
 import pytest
 
 import pegaprox.globals as ppglobals
 from _incus_balance_env import Clock, stateful_vm
 from _incus_env import lab_fake, manager_from_db, stop_incus_managers, store, trusted_identity
 from _incus_fake import IncusFake
+from pegaprox.core import incus_events as ev
 from pegaprox.core import incus_ha as iha
 from pegaprox.core import incus_policy as pol
 from pegaprox.core import incus_routes
@@ -123,6 +131,167 @@ def test_the_members_incus_heals_now(mgr, fake):
     fake.members['incus-1']['status'] = 'Evacuating'
     assert mgr.refresh_cache(force=True)
     assert mgr.get_ha_status()['recovery_in_progress'] == []
+
+
+def _stream(mgr, fake):
+    """What the event stream does with each message the fake sent (incus_events._events_read)."""
+    for raw in [json.dumps(e) for e in fake.event_log]:
+        event = ev.parse_event(raw)
+        if event is not None:
+            mgr._event_steps(event)
+
+
+def _heal_done(fake, member='incus-3', hold=False):
+    """A heal of `member` on the lab's dir pool, Incus' answer of R3 (h): Evacuated, nothing moved."""
+    fake.server_config['cluster.healing_threshold'] = '30'
+    fake.member_down(member)
+    if hold:
+        fake.plan_heal(hold=True)
+    fake.clock.advance(fake.heal_every + 61)
+    fake.tick()
+    if not hold:
+        assert fake.settle()
+        assert fake.members[member]['status'] == 'Evacuated' and fake.heals
+
+
+def _op_gone(fake):
+    """The heal operation is listed 5 s after it ended, then it is gone."""
+    fake.clock.advance(fake.op_linger + 1)
+    fake.tick()
+    assert not any(o.description == iha.HEAL_OP for o in fake.operations.values())
+
+
+def test_a_heal_on_a_local_pool_is_said_once_it_is_done(mgr, fake):
+    """(a) The event names the member: healed, and nothing in progress."""
+    _heal_done(fake)
+    _op_gone(fake)
+    _stream(mgr, fake)
+    assert mgr.refresh_cache(force=True)
+    mgr._ha_forget()
+    got = mgr.get_ha_status()
+    assert got['healed'] == ['incus-3'] and got['recovery_in_progress'] == [], got
+    assert got['healing_operation'] is False and got['nodes']['incus-3']['healed'] is True
+    assert got['nodes']['incus-3']['incus_status'] == 'Evacuated' and 'healed' not in got['nodes']['incus-2']
+
+
+def test_without_the_stream_a_heal_seen_in_the_list_names_the_member(mgr, fake):
+    """(b) No event read: the heal operation in the list while the member was down."""
+    _heal_done(fake, hold=True)
+    assert mgr.refresh_cache(force=True)
+    mgr._ha_forget()
+    got = mgr.get_ha_status()
+    assert got['recovery_in_progress'] == ['incus-3'] and got['healed'] == [], got
+    for op in [o for o in fake.operations.values() if o.description == iha.HEAL_OP]:
+        fake.finish_operation(op.id)
+    assert fake.members['incus-3']['status'] == 'Evacuated'
+    _op_gone(fake)
+    assert mgr.refresh_cache(force=True)
+    got = mgr.get_ha_status()
+    assert got['healed'] == ['incus-3'] and got['recovery_in_progress'] == [], got
+    # remembered while it waits for its restore, past the time a heal operation counts
+    fake.clock.advance(iha.HEAL_SEEN_KEEP + 1)
+    assert mgr.refresh_cache(force=True)
+    assert mgr.get_ha_status()['healed'] == ['incus-3']
+
+
+def test_an_admin_evacuation_of_a_member_that_goes_down_is_no_heal(mgr, fake):
+    """(c) Evacuated by an admin, then down: Incus heals nothing and says Evacuated (the
+    maintenance state wins over the heartbeat, internal/server/db/node.go)."""
+    fake.server_config['cluster.healing_threshold'] = '30'
+    fake.members['incus-3']['status'] = 'Evacuated'
+    fake.member_down('incus-3')
+    fake.members['incus-3']['status'] = 'Evacuated'
+    fake.clock.advance(fake.heal_every + 61)
+    fake.tick()
+    assert fake.heals == []
+    assert mgr.refresh_cache(force=True)
+    _stream(mgr, fake)
+    mgr._ha_forget()
+    got = mgr.get_ha_status()
+    assert got['nodes']['incus-3']['status'] == 'offline' and got['nodes']['incus-3']['incus_status'] == 'Evacuated'
+    assert got['healed'] == [] and got['recovery_in_progress'] == [], got
+
+
+def test_a_heal_seen_long_ago_names_no_member_that_goes_down_later(mgr, fake):
+    """The heal operation of the list counts HEAL_SEEN_KEEP seconds: a member an admin
+    evacuated that goes down after that is no heal, the one healed before stays said."""
+    _heal_done(fake, hold=True)
+    assert mgr.refresh_cache(force=True)
+    for op in [o for o in fake.operations.values() if o.description == iha.HEAL_OP]:
+        fake.finish_operation(op.id)
+    _op_gone(fake)
+    assert mgr.refresh_cache(force=True)
+    assert mgr.get_ha_status()['healed'] == ['incus-3']
+    fake.clock.advance(iha.HEAL_SEEN_KEEP + 1)
+    fake.members['incus-2']['status'] = 'Evacuated'
+    fake.member_down('incus-2', pingable=True)
+    fake.members['incus-2']['status'] = 'Evacuated'
+    assert mgr.refresh_cache(force=True)
+    got = mgr.get_ha_status()
+    assert got['nodes']['incus-2']['status'] == 'offline' and got['healed'] == ['incus-3'], got
+
+
+def test_a_restore_ends_it(mgr, fake):
+    """(d) Back and still Evacuated it is said; restored it is gone, and an admin evacuation
+    after that is no heal."""
+    _heal_done(fake)
+    _op_gone(fake)
+    _stream(mgr, fake)
+    fake.member_up('incus-3')
+    assert fake.members['incus-3']['status'] == 'Evacuated'
+    assert mgr.refresh_cache(force=True)
+    mgr._ha_forget()
+    got = mgr.get_ha_status()
+    assert got['healed'] == ['incus-3'] and got['nodes']['incus-3']['status'] == 'online', got
+    fake.members['incus-3']['status'] = 'Online'           # incus cluster restore incus-3
+    fake.clock.advance(1)
+    assert mgr.refresh_cache(force=True)
+    assert mgr.get_ha_status()['healed'] == [] and mgr._ha_healed == {}
+    fake.members['incus-3']['status'] = 'Evacuated'
+    fake.clock.advance(1)
+    assert mgr.refresh_cache(force=True)
+    assert mgr.get_ha_status()['healed'] == []
+
+
+def test_an_event_that_came_before_the_member_list_is_kept_for_it(mgr, fake):
+    """The event is read before the member list says Evacuated: the name waits for the list."""
+    _heal_done(fake)
+    _op_gone(fake)
+    assert mgr._cache['members'] and {m['name']: m['status'] for m in mgr._cache['members']}['incus-3'] == 'Online'
+    fake.clock.advance(1)
+    _stream(mgr, fake)
+    mgr._ha_forget()
+    assert mgr.get_ha_status()['healed'] == [] and 'incus-3' in mgr._ha_healed
+    assert mgr.refresh_cache(force=True)
+    assert mgr.get_ha_status()['healed'] == ['incus-3']
+
+
+@pytest.mark.parametrize('action, source, member', [
+    ('cluster-member-healed', '/1.0/cluster/members/incus-3', 'incus-3'),
+    # Incus renames a member to at most 64 characters (validate.IsAPIName)
+    ('cluster-member-healed', '/1.0/cluster/members/' + 'm' * 64, 'm' * 64),
+    ('cluster-member-healed', '/1.0/instances/x', ''),
+    ('cluster-member-healed', '/1.0/cluster/members/../x', ''),
+    ('cluster-member-healed', '/1.0/cluster/members/..', ''),
+    ('cluster-member-healed', '/1.0/cluster/members/a%2Fb', ''),
+    ('cluster-member-healed', '/1.0/cluster/members/incus-3/state', ''),
+    ('cluster-member-healed', '/1.0/cluster/members/' + 'm' * 254, ''),
+    ('cluster-member-healed', None, ''),
+    ('instance-created', '/1.0/cluster/members/incus-3', ''),
+])
+def test_an_event_keeps_only_a_member_name(action, source, member):
+    """(e)"""
+    got = ev.parse_event(json.dumps({'type': 'lifecycle', 'metadata': {'action': action, 'source': source}}))
+    assert got.member == member and got.action == action
+
+
+def test_an_event_without_a_member_names_nobody_and_the_names_are_capped(mgr):
+    mgr._event_steps(ev.parse_event(json.dumps({'type': 'lifecycle', 'metadata': {
+        'action': 'cluster-member-healed', 'source': '/1.0/cluster/members/../x'}})))
+    assert mgr._ha_healed == {}
+    for i in range(iha.HEALED_MAX + 40):
+        mgr._event_steps(ev.Event('lifecycle', action='cluster-member-healed', member=f'm{i}'))
+    assert len(mgr._ha_healed) == iha.HEALED_MAX and 'm0' in mgr._ha_healed
 
 
 def test_the_guests_are_read_without_a_call_per_guest_and_once_in_the_ttl(mgr, fake):
@@ -472,6 +641,29 @@ def test_a_confined_caller_counts_only_its_own_guests_on_a_member(served, seed, 
     assert whole['protected'] == 2 and whole['guests'] > 2, whole
     body = narrow.get(f'/api/clusters/{CID}/ha').get_json()
     assert body['nodes'] == {'incus-1': dict(whole, guests=1, protected=1)}, body
+
+
+def test_a_confined_caller_is_told_of_the_members_of_its_guests_healed(served, seed, fake):
+    """(f) healed is scoped like recovery_in_progress: the members the caller's guests are on."""
+    api, m = served
+    ids = {(r['project'], r['name']): r['vmid'] for r in m.get_vm_resources()}
+    _heal_done(fake)
+    _op_gone(fake)
+    _stream(m, fake)
+    assert m.refresh_cache(force=True)
+    m._ha_forget()
+    from pegaprox.utils.rbac import invalidate_vm_acls_cache
+    there = api.as_user(seed.user('there', role='viewer'))
+    seed.vm_acl(CID, ids[('default', 'alp1')], ['there'])           # on incus-3
+    elsewhere = api.as_user(seed.user('elsewhere', role='viewer'))
+    seed.vm_acl(CID, ids[('default', 'web1')], ['elsewhere'])       # on incus-1
+    invalidate_vm_acls_cache()
+    assert _admin(api, seed).get(f'/api/clusters/{CID}/ha').get_json()['healed'] == ['incus-3']
+    body = there.get(f'/api/clusters/{CID}/ha').get_json()
+    assert body['healed'] == ['incus-3'] and set(body['nodes']) == {'incus-3'}, body
+    assert body['nodes']['incus-3']['healed'] is True
+    body = elsewhere.get(f'/api/clusters/{CID}/ha').get_json()
+    assert body['healed'] == [] and set(body['nodes']) == {'incus-1'}, body
 
 
 def test_a_status_not_read_is_an_error_and_not_an_empty_answer(served, seed, fake):

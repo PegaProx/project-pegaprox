@@ -146,6 +146,14 @@ def test_an_operation_of_another_client_shows_as_a_task_at_once(running, fake):
         cli.close()
 
 
+def test_the_member_a_heal_event_names_reaches_the_healing_status(running, fake):
+    """MK Dec 2026 - cluster-member-healed names the member Incus took out (incus_ha healed)."""
+    fake.lifecycle('cluster-member-updated', '/1.0/cluster/members/incus2')
+    fake.lifecycle('cluster-member-healed', '/1.0/cluster/members/incus3')
+    assert wait_for(lambda: 'incus3' in running._ha_healed, 4), running._ha_healed
+    assert list(running._ha_healed) == ['incus3']
+
+
 def test_quiet_events_run_no_step(running, fake):
     before = dict(running._refreshed)
     for action in ('instance-console', 'instance-exec', 'instance-file-pushed', 'instance-log-retrieved',

@@ -129,6 +129,61 @@ def test_runtime_healing_in_progress_is_said(open_app):
     assert 'incus-3' in card.locator('[data-incus-heal-recovering]').inner_text()
 
 
+def test_runtime_the_members_incus_healed_are_said_until_they_are_restored(open_app):
+    """LW Dec 2026 - healed (core/incus_ha.py): the members Incus took out, Evacuated until someone
+    restores them. Said in the card of Modern and Corporate Redesigned and on the Datacenter line,
+    beside a heal in progress; none when the list is empty."""
+    said = say3a('incusHealHealed')
+    assert said != 'incusHealHealed'
+    ha = dict(copy.deepcopy(HA_STATUS), healed=['incus-3'])
+    ha['nodes']['incus-3']['healed'] = True
+    app = open_app(layout='modern', ha=ha)
+    card = _heal(_settings(app))
+    line = card.locator('[data-incus-heal-healed]')
+    assert line.count() == 1 and line.inner_text().strip() == f'{said}: incus-3'
+    assert card.locator('[data-incus-heal-recovering]').count() == 0
+    assert not app.errors, app.errors
+
+    cr = open_app(layout='corporate-redesigned', ha=ha)
+    page = cr.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="settings"]').first.click()
+    assert _heal(page).locator('[data-incus-heal-healed]').inner_text().strip() == f'{said}: incus-3'
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    dc = page.locator('[data-cr-dc-line="healed"]')
+    dc.wait_for(timeout=8000)
+    assert dc.inner_text().strip() == f'{said}: incus-3'
+    assert page.locator('[data-cr-dc-line="healing-now"]').count() == 0
+    assert not _refused(cr), _refused(cr)
+    assert not cr.errors, cr.errors
+
+    # restored: the list is empty and nothing is said
+    app = open_app(layout='corporate-redesigned', ha=dict(copy.deepcopy(HA_STATUS), healed=[]))
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    page.locator('[data-cr-dc-line="healing"]').wait_for(timeout=8000)
+    page.wait_for_timeout(400)
+    assert page.locator('[data-cr-dc-line="healed"]').count() == 0
+    page.locator('[data-cr-tab="settings"]').first.click()
+    assert _heal(page).locator('[data-incus-heal-healed]').count() == 0
+
+
+def test_runtime_a_proxmox_cluster_says_no_healed_member(open_app):
+    """Counterproof: the PVE cluster of the same page has no healing line and no card to say it in."""
+    app = open_app(layout='modern', ha=dict(copy.deepcopy(HA_STATUS), healed=['incus-3']))
+    page = _settings(app, cluster='Testi')
+    page.get_by_text(say3a('proxmoxNativeHa'), exact=True).first.wait_for(timeout=8000)
+    assert page.locator('[data-incus-heal-healed]').count() == 0
+    cr = open_app(layout='corporate-redesigned', ha=dict(copy.deepcopy(HA_STATUS), healed=['incus-3']))
+    cr.page.locator('.corp-tree-item', has_text='Testi').first.click()
+    cr.page.locator('[data-cr-tab="datacenter"]').first.click()
+    cr.page.locator('[data-cr-dc-sum]').first.wait_for(timeout=8000)
+    cr.page.wait_for_timeout(800)
+    assert cr.page.locator('[data-cr-dc-line="healed"]').count() == 0
+    assert not app.errors and not cr.errors, (app.errors, cr.errors)
+
+
 def test_runtime_cloud_an_account_that_is_no_admin_reads_the_healing_and_sets_nothing(open_app):
     from test_incus_cluster_views_ui import INCUS, VM
     app = open_app(layout='cloud', clusters=[INCUS], resources=[VM], admin=False)
