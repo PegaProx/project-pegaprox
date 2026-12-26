@@ -200,7 +200,7 @@ def via_proxy_of(config) -> bool:
 
 
 def failover_hosts_of(config) -> list:
-    """The fallback hosts the cluster's API may be dialled at. None behind a reverse proxy:
+    """The fallback hosts the cluster's API may be dialled at. An empty list behind a reverse proxy:
     the proxy is the only door there, and a node address the cluster reports is one the
     proxy hides (or one that reaches pveproxy past it). MK Dec 2026"""
     if via_proxy_of(config):
