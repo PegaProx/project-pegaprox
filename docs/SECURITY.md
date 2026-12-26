@@ -1189,18 +1189,25 @@ whole guest, its disks and its secrets, so it is an admin's only:
 - **Move Disk** of an Incus guest: `vm.config`, not confined, and `vm.stop` with `restart` (route);
   the manager refuses a missing, portal or confined caller as well. Backups of the guest are never
   deleted unasked: Incus deletes them with a pool move, so the move needs `drop_backups`, and they
-  are read again right before the move goes out, on both paths (one not let go stops it). No backup
-  is made through PegaProx while the disk moves (`409 INCUS_DISK_MOVING`); one made directly against
-  Incus between that last read and the move still goes with it. `drop_backups` is a backup delete
+  are read again right before the move goes out, on both paths (one not let go stops it), with the
+  operation list (a backup of the guest that runs stops it, and so does a list that cannot be
+  read). No backup is made through PegaProx while the disk moves (`409 INCUS_DISK_MOVING`); a
+  backup through PegaProx and that last read hold the same lock of the guest from their check to
+  their POST, so one cannot slip between the other's check and its POST. A backup made directly
+  against Incus after that last read still goes with the move. `drop_backups` is a backup delete
   and asks what the backup delete asks (`backup.delete` of the role or a grant carrying `vm.backup`,
   and `vm.backup` on the guest). No move while the guest is the source of a running Hypervisor
-  Migration (its temporary backup would go with it), and no such migration while its disk moves,
-  also while the outcome of a move whose answer was lost is not known (no start is sent then
-  either).
+  Migration (its temporary backup would go with it), and no such migration while its disk moves.
+  One Move Disk of a guest at a time. After a lost answer the outcome is settled by a read only: a
+  disk read on the target pool has moved (with restart the guest is started there), a move the
+  operation list names is followed; while neither tells, the guest stays held and no start is sent.
+  A guest counts as gone only once the operation list was read and names no move of it that runs
+  (inside Incus' move window its name answers 404).
 - **The volume move:** `storage.config`, not confined; a caller who is no admin needs `vm.config` on
   each guest the volume is attached to, and moves none a profile uses. Every user of the volume is
   checked: one with more than 1000 users is refused, not checked in part. A guest that runs is named
-  only to a caller who passed those checks. Audit `incus.volume_moved`.
+  only to a caller who passed those checks. While the move runs PegaProx attaches the volume to no
+  guest (`409 INCUS_VOLUME_MOVING`). Audit `incus.volume_moved`.
   Another site of the federation does not relay it (`FED_RELAY_RULE`, `move`).
 
 ---
