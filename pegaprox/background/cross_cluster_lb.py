@@ -106,10 +106,13 @@ def run_cross_cluster_balance_check(group):
             continue
         if not mgr:
             continue
-        if getattr(mgr, 'cluster_type', None) == 'incus':
-            # MK Dec 2026 - a move between clusters is a Proxmox VE remote migration, an Incus
-            # cluster has none: its guests stay out of this balancer (#542)
-            logger.debug(f"[XCLB] cluster {r['id']} is an Incus cluster - skipped")
+        kind = getattr(mgr, 'cluster_type', None)
+        if kind in ('incus', 'xcpng', 'esxi'):
+            # MK Dec 2026 - a move between clusters here is a Proxmox VE remote migration (an API
+            # token of the target, its remote-migrate endpoint). Incus has none, and an XCP-ng pool
+            # took neither the candidate lookup nor the move this way: as the busiest it raised a
+            # TypeError on every pass. Only Proxmox VE clusters are balanced against each other
+            logger.debug(f"[XCLB] cluster {r['id']} is a {kind} cluster - skipped")
             continue
         score = compute_cluster_score(mgr)
         if score is not None:

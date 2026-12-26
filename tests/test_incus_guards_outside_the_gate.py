@@ -190,7 +190,8 @@ def test_g2_the_scheduler_skips_a_stored_job_with_an_incus_side_and_says_why(clu
 
 # -- G3 the cross-cluster balancer -------------------------------------------------------------
 
-@pytest.mark.parametrize('lo_kind, picked', [('incus', False), ('proxmox', True), ('xcpng', True)])
+@pytest.mark.parametrize('lo_kind, picked', [('incus', False), ('proxmox', True), ('xcpng', False),
+                                             ('esxi', False)])
 def test_g3_the_balancer_leaves_an_incus_cluster_out(monkeypatch, lo_kind, picked):
     import pegaprox.background.cross_cluster_lb as xclb
     from unittest.mock import MagicMock
@@ -208,6 +209,33 @@ def test_g3_the_balancer_leaves_an_incus_cluster_out(monkeypatch, lo_kind, picke
                                           'cross_cluster_dry_run': 0, 'cross_cluster_include_containers': 0})
     assert (lo in scored) is picked
     assert asked == ([lo] if picked else [])
+
+
+def test_g3_a_busy_xcpng_pool_is_left_out_not_asked_with_arguments_it_does_not_take(monkeypatch):
+    """The busiest of the group is an XCP-ng pool: its candidate lookup takes no target_mgr or
+    include_containers and its move needs a pool, so the balancer leaves it out instead of
+    raising a TypeError on every pass."""
+    import pegaprox.background.cross_cluster_lb as xclb
+    from unittest.mock import MagicMock
+    asked = []
+
+    def xcp_candidate(source_node, target_node=None, exclude_vmids=None):
+        asked.append(source_node)
+
+    hi, lo, lo2 = (MagicMock(cluster_type='xcpng'), MagicMock(cluster_type='proxmox'),
+                   MagicMock(cluster_type='proxmox'))
+    hi.find_migration_candidate = xcp_candidate
+    lo.find_migration_candidate = lo2.find_migration_candidate = lambda *a, **kw: None
+    monkeypatch.setattr(xclb, 'cluster_managers', {'hi': hi, 'lo': lo, 'lo2': lo2})
+    scored = []
+    monkeypatch.setattr(xclb, 'compute_cluster_score',
+                        lambda m: scored.append(m) or {id(hi): 95.0, id(lo): 40.0, id(lo2): 38.0}[id(m)])
+    monkeypatch.setattr(xclb, '_pick_node', lambda m, highest: 'n1')
+    monkeypatch.setattr(xclb, 'get_db', lambda: types.SimpleNamespace(
+        query=lambda *a, **kw: [{'id': 'hi'}, {'id': 'lo'}, {'id': 'lo2'}], execute=lambda *a, **kw: None))
+    xclb.run_cross_cluster_balance_check({'id': 'g1', 'name': 'group', 'cross_cluster_threshold': 50,
+                                          'cross_cluster_dry_run': 0, 'cross_cluster_include_containers': 0})
+    assert hi not in scored and asked == []
 
 
 # -- G4 site recovery --------------------------------------------------------------------------
