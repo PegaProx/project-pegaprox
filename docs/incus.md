@@ -224,7 +224,8 @@ Incus refuses it).
   answers `503`. A rename PegaProx sent before it stopped holds no claim after a start, and Incus
   names no project on a rename operation: while Incus runs a rename of any project of the cluster,
   no grant goes on (`409 INCUS_PROJECT_BUSY`; a certificate restricted to projects renames none and
-  is not asked).
+  is not asked). That is asked before whether the project is there, so a rename that ends between
+  the two reads leaves no grant on the old name, and a read that fails lets go of the project.
 
 ### Changing the limits
 
@@ -2117,7 +2118,10 @@ five kinds of objects:
   certificate. An object in a project the certificate does not have is never reported as removed, and
   a kind with a baseline in such a project shows as partial, not checked.
 - "Scan now" writes the audit row `drift.scanned` and a baseline reset `drift.baseline_reset`, each
-  with the account that asked; the baselines a seeded scan makes name that account too.
+  with the account that asked; the baselines a seeded scan makes name that account too. A seeding
+  whose write fails is rolled back whole and counts no baseline (`seeded_baselines` 0), and an
+  event promoted to the baseline (Promote) whose write fails is not acknowledged either (`500`), as on
+  Proxmox VE.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
 
@@ -2163,7 +2167,9 @@ where `debsecan` is installed, its CVEs in the shape of the Proxmox VE scan, plu
   so is a member without package lists (`409 INCUS_APT_NO_LISTS`: `apt-get update` never went through
   there, so its plan knows nothing; Refresh on its updates page, or `apt-get update`, fixes it). A
   member whose last refresh failed while its old lists are still there is not scanned until a
-  refresh goes through (`502 INCUS_APT_FAILED`, as its package list says). A
+  refresh goes through (`502 INCUS_APT_FAILED`, as its package list says). PegaProx keeps that mark
+  in memory: after a restart, a re-configure or a hand-over to another instance a scan reads the
+  lists as they are until the next refresh. A
   scan that did not finish within 120 s, or answered more than 2 MiB, shows nothing of itself
   (`INCUS_SCAN_INCOMPLETE`). It runs as the login, without sudo.
 - Bounds: 4000 CVEs with a fix, or 500 of the full list when none has a fix (the caps of the Proxmox
@@ -2224,7 +2230,8 @@ instance who is limited to no tenant and to no clusters
 was added, which can differ from the name shown after a rename. PegaProx then:
 
 1. makes a new key and certificate, and stores them as pending (the key sealed like the current
-   one) before Incus is asked anything;
+   one), synced to disk, before Incus is asked anything; a sync that fails ends the rotation there
+   (`500 INCUS_ROTATE_FAILED`, the old certificate in use);
 2. adds the certificate to the trust store of Incus under the name of the old one;
 3. checks that it signs in with it, and stores it as the certificate it signs in with;
 4. only then removes the old one.
@@ -2232,10 +2239,18 @@ was added, which can differ from the name shown after a rename. PegaProx then:
 A certificate restricted to projects replaces itself instead. Should PegaProx stop between the swap
 in Incus and step 3, the next connect finds the stored certificate refused, signs in with the pending
 one and stores it (audit row `incus.identity.rotation_completed`); that is so when the host does not
-answer and a fallback host refuses the stored certificate, too. A pending one that never reached
+answer and a fallback host refuses the stored certificate, too; an Incus that is too old or no Incus
+at all does not make it try the pending one. A pending one that never reached
 Incus is dropped then, and an unrestricted one that may have reached it is removed again. While the
 pending certificate signs in but could not be stored yet, a rotation stores it first and is refused
-while that fails (`409 INCUS_ROTATION_NOT_STORED`), so no new pending one takes its place. The answer and the page give the new
+while that fails (`409 INCUS_ROTATION_NOT_STORED`), so no new pending one takes its place. A pending
+one left beside the stored certificate that signs in (its drop could not be stored) is settled first
+as well: unrestricted, it goes on the list of old certificates below unless Incus shows it gone
+(`incus.identity.new_listed`); restricted, it is dropped once the stored one is seen to sign in. While
+that cannot be done, the rotation is refused the same way. Finish or settle a rotation that stopped
+half way on this version before a downgrade or a hand-over to an older standby: an older PegaProx
+does not read the pending certificate, which after a restricted swap is the only one Incus takes.
+Otherwise re-configure the cluster there with a new trust token. The answer and the page give the new
 fingerprint and whether Incus confirmed that the old certificate left its trust store. If Incus did
 not confirm it, PegaProx reads it back; if the read does not tell either, the page says the old
 certificate may still be trusted and names its fingerprint for `incus config trust remove`, and a
@@ -2252,6 +2267,11 @@ reads each one once: one Incus shows gone leaves the list (`incus.identity.old_g
 unrestricted certificate can remove is removed (`incus.identity.old_removed`). An admin takes one off
 the list with `DELETE /api/clusters/<id>/incus/identity/old-certificates/<fingerprint>`, which removes
 it from Incus first where it can (`incus.identity.old_cleared` when Incus may still trust it). A
+re-configure with a trust token that pins another server certificate (another Incus, or this one
+after its certificate changed) leaves the certificates listed until then to the server they were
+listed under: the new server cannot say they are gone from the other trust store, so none is read or
+removed there and each stays until an admin clears it (`state: cleared`). The cluster list names
+that server for each under `incus_old_certificates_elsewhere`. A
 re-configure without a trust token waits for a rotation and a rotation for it
 (`409 INCUS_ROTATE_BUSY`): it takes the certificate in use into the new manager. A rotation that failed
 while PegaProx could not tell whether the old certificate still signs in writes
@@ -2267,7 +2287,9 @@ wrong. A rotation stores its new certificate only while its manager is still the
 the lock the re-configure swaps the manager under: after a re-configure with a token meanwhile it
 answers `409 CLUSTER_CHANGED`, nothing of it is stored and its new certificate is taken back or
 listed. The re-configure removes the certificate the old manager signed in with last, a rotation's
-new one included.
+new one included. A re-configure with a token whose settings cannot be stored rolls back and leaves
+the stored certificate as it was, one a rotation stored meanwhile and a pending one included; it
+writes the old one back only where the rollback did not take its own.
 
 Replacing the cluster's own server certificate is not in this release
 ([When the certificate of the cluster changes](#when-the-certificate-of-the-cluster-changes)).

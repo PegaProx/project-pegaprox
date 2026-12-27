@@ -1246,30 +1246,40 @@ A lost answer is read back, never sent again; an unknown outcome keeps the claim
 project for up to 300 s and is audited as `<object>.<verb>_unknown`, never as a change. A grant is
 keyed by the project's name: a create, a rename (both names) and a delete are refused while a grant
 names the project, and the grant route takes the same claim and checks with Incus, under it, that
-the project exists. A delete never carries `?force`. Reads are masked for every caller, and a
+no rename runs and then that the project exists (a rename that ends between the two leaves no grant
+on the old name); every way out but the grant, an error included, lets go of the claim. A delete
+never carries `?force`. Reads are masked for every caller, and a
 confined caller reads only the projects it holds a grant on and sees no guest of another tenant
 among a profile's users. Audit rows name keys and devices, never a value; `limits_changed` holds
 old and new values.
 
 **The client certificate.** The rotation needs the cluster's name as its confirm and runs once per
 cluster at a time; a re-configure without a token takes the same claim, so it never installs a
-manager with a certificate a rotation is retiring. The new pair is stored as pending, sealed, before
-Incus is asked; it becomes the identity only once it signed in, at once or, after a stop of
+manager with a certificate a rotation is retiring. The new pair is stored as pending, sealed and
+synced to disk, before Incus is asked (a sync that fails ends the rotation there); it becomes the identity only once it signed in, at once or, after a stop of
 PegaProx in between, at the next connect, which tries it only when a host that presented the pinned
 certificate refused the stored one (each host's pin is checked on each try); while it signs in and
-is not stored yet, no rotation stages another (`409 INCUS_ROTATION_NOT_STORED`). The
+is not stored yet, no rotation stages another (`409 INCUS_ROTATION_NOT_STORED`), nor while a
+pending pair left beside the stored one could not be settled first (unrestricted it is listed below
+unless Incus shows it gone, restricted it is dropped once the stored pair is seen to sign in). The
 new certificate is stored before the old one leaves the trust store; a lost add is taken back by its
 own fingerprint, never sent again, and a removal that cannot be read back keeps the claim up to
 300 s and says the old certificate may still be trusted. An old certificate not seen removed stays
 on a list the cluster list shows (`incus_old_certificates`) until a read after a start shows it gone,
 PegaProx removes it, or an admin limited to no tenant or clusters takes it off; each writes its audit
-row (`incus.identity.old_gone`, `old_removed`, `old_cleared`). A new certificate Incus took in a rotation
+row (`incus.identity.old_gone`, `old_removed`, `old_cleared`). One listed under the server pinned
+before a re-configure with a token pinned another is never settled by what the new server shows:
+only an admin takes it off, and the cluster list names its server
+(`incus_old_certificates_elsewhere`). A new certificate Incus took in a rotation
 that failed and is not seen to have dropped again goes on that list too (`incus.identity.new_listed`).
 None leaves the list unseen: with 16 on it a rotation is refused before Incus is asked
 (`409 INCUS_OLD_CERTIFICATES_FULL`). A rotation stores its pair only while its manager is still the
 installed one, under the lock a re-configure swaps managers under, so it never writes over a
 re-enrolment with a token (`409 CLUSTER_CHANGED`); that re-enrolment stays free of the rotation's
-claim, it is the way back. A standby tries a pending pair to sign in and writes nothing.
+claim, it is the way back. Its failure path reads the identity to restore under that lock and
+writes it back only where its own rollback did not take the new one, so it never writes a pair a
+rotation retired over the rotation's commit, nor clears a pending pair. A standby tries a pending
+pair to sign in and writes nothing.
 `incus.identity.rotated` names the request user and the first 12 characters of both fingerprints,
 never a key or a PEM; a rotation that failed writes no row while the old certificate still signs
 in; where that cannot be told, `incus.identity.rotate_unknown` names the request user and the first
