@@ -146,9 +146,10 @@ class Phase4aServer(Phase3bServer):
 
     plans: {direction or (direction, vm_type): body | (status, body)} over PLANS. runs: the records of GET
     /api/xhm/migrations. i2_reads: {path below /api/clusters/i2: body | (status, body)} over I2_READS.
-    cancel: (status, body) of a cancel; start: (status, body) of a start."""
+    cancel: (status, body) of a cancel; start: (status, body) of a start. hold: a regex on the URL, the
+    requests it matches wait in .held until release() answers them (an answer that comes late). MK Dec 2026"""
 
-    def __init__(self, plans=None, runs=(), i2_reads=None, cancel=None, start=None, **kw):
+    def __init__(self, plans=None, runs=(), i2_reads=None, cancel=None, start=None, hold=None, **kw):
         kw.setdefault('clusters', [CLUSTER, INCUS, XCP, INCUS2])
         kw.setdefault('resources', PVE_GUESTS)
         kw.setdefault('metrics', NODE_METRICS)
@@ -164,6 +165,16 @@ class Phase4aServer(Phase3bServer):
         self.started = []      # the body of each start
         self.cancels = []      # the id of each cancel
         self.i2_seen = []      # (method, path below /api/clusters/i2)
+        self.hold = hold
+        self.held = []         # the routes that wait for release()
+        self._let = []         # the held routes release() answers (kept, so none is taken for another)
+
+    def release(self):
+        """Answer the requests that were held, as they would have been answered at once."""
+        held, self.held = self.held, []
+        for route in held:
+            self._let.append(route)
+            self.handle(route)
 
     def _plan(self, q):
         src, tgt = KINDS.get(q.get('source_cluster')), KINDS.get(q.get('target_cluster'))
@@ -181,6 +192,9 @@ class Phase4aServer(Phase3bServer):
 
     def handle(self, route):
         req = route.request
+        if self.hold and not any(r is route for r in self._let) and re.search(self.hold, req.url):
+            self.held.append(route)
+            return None
         if not req.url.startswith(BASE):
             return super().handle(route)
         path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]

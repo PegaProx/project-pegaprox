@@ -5,9 +5,10 @@ On the lab fake with a second dir pool. Incus 7.0.2 moves no running container's
 running VM's only with a member change (lab texts in the fake), so a running guest moves
 only with restart: shut down, moved, started again where it is, also when the move failed.
 The move DELETES the guest's backups (lab): one with backups is refused with their names
-unless drop_backups, and they are read again right before the move goes out (one a schedule
-made while the guest shut down stops it); the temporary backup of a move to another
-hypervisor refuses it always. A lost answer is read back, never sent again. A Proxmox VE
+unless drop_backups names each of them (the names the dialog showed: a backup made after that
+read is not among them, and true names none), and they are read again right before the move
+goes out (one a schedule made while the guest shut down stops it); the temporary backup of a
+move to another hypervisor refuses it always. A lost answer is read back, never sent again. A Proxmox VE
 cluster moves its disks as before.
 
 MK Dec 2026 (#542, phase 4a)
@@ -105,17 +106,33 @@ def test_backups_refuse_the_move_with_their_names_unless_dropped(m, lab):
     out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', caller=ADMIN)
     assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_HAS_BACKUPS', 409), out
     assert out['backups'] == ['nightly', 'weekly'] and writes(lab) == []
-    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['nightly', 'weekly'], caller=ADMIN)
     assert out['success'] and out['backups_dropped'] == ['nightly', 'weekly'], out
     assert any('go with the move' in w for w in out['warnings'])
     assert _ended(m, out['task']) and _root_pool(lab, 'web1') == 'l0pool' and lab.instance('web1')['_backups'] == {}
+
+
+def test_a_backup_the_names_miss_refuses_the_move_and_nothing_is_sent(m, lab):
+    """MK Dec 2026 - drop_backups names the backups the dialog showed: weekly, made after that
+    read, is not among them and refuses the move with every name; sent with both, it goes."""
+    _stop(lab, 'web1')
+    lab.add_backup('web1', 'nightly')
+    lab.add_backup('web1', 'weekly')
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['nightly'], caller=ADMIN)
+    assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_HAS_BACKUPS', 409), out
+    assert out['backups'] == ['nightly', 'weekly'] and '(weekly)' in out['error'], out
+    assert writes(lab) == [] and sorted(lab.instance('web1')['_backups']) == ['nightly', 'weekly']
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['weekly', 'nightly'], caller=ADMIN)
+    assert out['success'] and out['backups_dropped'] == ['nightly', 'weekly'], out
+    assert _ended(m, out['task']) and _root_pool(lab, 'web1') == 'l0pool'
 
 
 def test_the_temporary_backup_of_a_hypervisor_move_refuses_even_with_drop_backups(m, lab):
     _stop(lab, 'web1')
     lab.add_backup('web1', 'xhm-0a1b2c3d')
     lab.clear_calls()
-    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['xhm-0a1b2c3d'], caller=ADMIN)
     assert not out['success'] and out['code'] == 'INCUS_XHM_BACKUP' and out['backups'] == ['xhm-0a1b2c3d'], out
     assert writes(lab) == []
 
@@ -139,7 +156,7 @@ def test_backups_that_cannot_be_read_refuse_the_move(m, lab):
     _stop(lab, 'web1')
     lab.fail('/1.0/instances/web1/backups', status=500, method='GET')
     lab.clear_calls()
-    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=True, caller=ADMIN)
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['nightly'], caller=ADMIN)
     assert not out['success'] and (out['code'], out['http_status']) == ('INCUS_UNREAD', 502), out
     assert writes(lab) == []
 
@@ -152,6 +169,10 @@ def test_backups_that_cannot_be_read_refuse_the_move(m, lab):
     ('l0pool', {'disk': 'nope'}, 'INCUS_NO_DISK', 404),
     ('l0pool', {'restart': 'yes'}, 'INCUS_BAD_REQUEST', 400),
     ('l0pool', {'drop_backups': 1}, 'INCUS_BAD_REQUEST', 400),
+    # MK Dec 2026 - the backups that may go are named: true names none, and is refused
+    ('l0pool', {'drop_backups': True}, 'INCUS_BAD_REQUEST', 400),
+    ('l0pool', {'drop_backups': 'nightly'}, 'INCUS_BAD_REQUEST', 400),
+    ('l0pool', {'drop_backups': ['']}, 'INCUS_BAD_REQUEST', 400),
 ])
 def test_what_a_disk_move_refuses_sends_nothing(m, lab, pool, kw, code, status):
     _stop(lab, 'web1')
@@ -322,10 +343,12 @@ def test_a_stopped_guest_whose_move_was_taken_unread_is_followed_by_its_operatio
     assert wait_for(lambda: m.pool_move_running(vmid) is None and _root_pool(lab, 'web1') == 'l0pool', timeout=15)
 
 
-@pytest.mark.parametrize('drop', [False, True])
+@pytest.mark.parametrize('drop', [[], ['nightly'], ['nightly', 'scheduled']])
 def test_a_backup_made_after_the_first_read_stops_a_cold_move(m, lab, monkeypatch, drop):
     """The backups were read in the plan of the move only, and Incus deleted one made after it
-    with the move, also without drop_backups."""
+    with the move, also without drop_backups. The last read takes the names the first one
+    found and the caller named: a name sent for a backup that only came after the first read
+    does not let it go."""
     _stop(lab, 'web1')
     if drop:
         lab.add_backup('web1', 'nightly')
@@ -489,6 +512,8 @@ def test_the_route_moves_the_root_disk_and_says_the_backups_it_would_delete(app_
     r = admin.post(_url(vmid), json={'storage': 'l0pool'})
     assert r.status_code == 409 and r.get_json()['backups'] == ['nightly'], r.get_json()
     r = admin.post(_url(vmid), json={'storage': 'l0pool', 'drop_backups': True})
+    assert r.status_code == 400 and r.get_json()['field'] == 'drop_backups', r.get_json()
+    r = admin.post(_url(vmid), json={'storage': 'l0pool', 'drop_backups': ['nightly']})
     assert r.status_code == 200 and r.get_json()['backups_dropped'] == ['nightly'], r.get_json()
     assert wait_for(lambda: _root_pool(lab, 'web1') == 'l0pool', timeout=15)
     rows = db.get_audit_log(limit=10, action='vm.disk_moved')

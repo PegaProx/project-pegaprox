@@ -246,6 +246,10 @@ def test_an_incus_target_takes_the_default_project_and_lets_incus_pick_the_membe
     ('pve_to_incus', {'remove_source': 'false'}, 'remove_source'),
     ('incus_to_pve', {'start_after': 1}, 'start_after'),
     ('incus_to_incus', {'remove_source': 'yes'}, 'remove_source'),
+    # MK Dec 2026 - the backups that may go are named as the plan showed them: true names none
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': True}, 'drop_backups'),
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': 'backup0'}, 'drop_backups'),
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': [None]}, 'drop_backups'),
 ])
 def test_a_field_an_incus_leg_cannot_take_is_400_and_nothing_starts(env, direction, over, field):
     src, tgt = PAIRS[direction]
@@ -253,6 +257,14 @@ def test_a_field_an_incus_leg_cannot_take_is_400_and_nothing_starts(env, directi
     body = r.get_json()
     assert r.status_code == 400 and body.get('field') == field, body
     assert env.calls == [] and env.reg == {}
+
+
+@pytest.mark.parametrize('drop', [['backup0', 'nightly'], [], False])
+def test_the_names_of_the_backups_that_may_go_reach_the_run(env, drop):
+    r = _start(env.admin, INC, INC2, remove_source=True, drop_backups=drop)
+    assert r.status_code == 202, r.get_data(as_text=True)
+    (_name, task), = env.calls
+    assert task.config['drop_backups'] == drop
 
 
 @pytest.mark.parametrize('direction, drop, word', [('pve_to_incus', 'source_node', 'source_node'),

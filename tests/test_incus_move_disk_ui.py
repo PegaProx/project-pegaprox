@@ -3,10 +3,11 @@
 The root disk row of an Incus guest's devices has Move Disk where the gate serves it (INCUS_FEATURES.moveDisk,
 vms.move_disk_api); a data volume and the CD-ROM have none. The dialog picks another pool of the guest's
 member and sends POST .../disks/<disk>/move with {storage, restart, drop_backups}, never delete: false
-(Incus keeps no copy). A guest that runs moves only with restart, which the dialog asks for. A pool move
-deletes the guest's backups (Incus does that): the dialog reads them first, names them and sends nothing
-before the tick that drops them; a refusal that names backups asks the same, and a list that was not read
-is said, not taken for none. Modern, Corporate Redesigned and Cloud; the Proxmox VE guest is the
+(Incus keeps no copy). A guest that runs moves only with restart, which the dialog asks for; a paused one
+not at all (resume or stop it first). A pool move deletes the guest's backups (Incus does that): the dialog
+reads them first, names them and sends nothing before the tick that drops them, and then their names
+(drop_backups); a refusal that names backups asks the same, and a list that was not read is said, not
+taken for none. A long list scrolls inside the dialog. Modern, Corporate Redesigned and Cloud; the Proxmox VE guest is the
 counterproof: its own Move Disk sends {storage, delete} as before.
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui3b.py, and the source flag
@@ -16,6 +17,7 @@ import re
 
 import pytest
 
+from _incus_ui3a import say3a
 from _incus_ui3b import open_app  # noqa: F401
 from test_ha_ui import CLUSTER, _App, _classes, _read, browser  # noqa: F401
 from test_incus_cluster_views_ui import INCUS, _refused, _wait
@@ -67,7 +69,9 @@ def test_runtime_modern_the_root_disk_moves_to_another_pool_and_its_backups_are_
     assert not _go(dlg).is_disabled()
     _go(dlg).click()
     assert _wait(page, lambda: _moves(app))
-    assert _moves(app) == [('/vms/incus-1/lxc/103/disks/root/move', {'storage': 'fast', 'restart': False, 'drop_backups': True})]
+    # the names it showed, not a flag: a backup made after that read is the server's to refuse (MK Dec 2026)
+    assert _moves(app) == [('/vms/incus-1/lxc/103/disks/root/move',
+                            {'storage': 'fast', 'restart': False, 'drop_backups': ['backup0', 'nightly']})]
     # done: the dialog closes and the guest is read again
     assert _wait(page, lambda: page.locator('[data-incus-dev-dialog="move"]').count() == 0)
     assert not _refused(app), _refused(app)
@@ -89,7 +93,7 @@ def test_runtime_a_running_guest_moves_only_with_restart(open_app):
     assert not _go(dlg).is_disabled()
     _go(dlg).click()
     assert _wait(page, lambda: _moves(app))
-    assert _moves(app) == [('/vms/incus-2/qemu/102/disks/root/move', {'storage': 'fast', 'restart': True, 'drop_backups': False})]
+    assert _moves(app) == [('/vms/incus-2/qemu/102/disks/root/move', {'storage': 'fast', 'restart': True, 'drop_backups': []})]
     assert not app.errors, app.errors
 
 
@@ -114,8 +118,8 @@ def test_runtime_a_refusal_that_names_backups_asks_for_them_and_an_unread_list_i
     app.server.answers = {}
     _go(dlg).click()
     assert _wait(page, lambda: len(_moves(app)) == 2)
-    assert [b for _p, b in _moves(app)] == [{'storage': 'fast', 'restart': False, 'drop_backups': False},
-                                            {'storage': 'fast', 'restart': False, 'drop_backups': True}]
+    assert [b for _p, b in _moves(app)] == [{'storage': 'fast', 'restart': False, 'drop_backups': []},
+                                            {'storage': 'fast', 'restart': False, 'drop_backups': ['made-meanwhile']}]
     assert not app.errors, app.errors
 
 
@@ -151,7 +155,7 @@ def test_runtime_corporate_redesigned_moves_the_root_disk(open_app):
     _wait(page, lambda: not _go(dlg).is_disabled())
     _go(dlg).click()
     assert _wait(page, lambda: _moves(app))
-    assert _moves(app)[0][1] == {'storage': 'fast', 'restart': True, 'drop_backups': False}
+    assert _moves(app)[0][1] == {'storage': 'fast', 'restart': True, 'drop_backups': []}
     assert not app.errors, app.errors
 
 
@@ -173,7 +177,7 @@ def test_runtime_cloud_moves_the_root_disk(open_app):
     _wait(page, lambda: not _go(dlg).is_disabled())
     _go(dlg).click()
     assert _wait(page, lambda: _moves(app))
-    assert _moves(app)[0] == ('/vms/incus-1/lxc/103/disks/root/move', {'storage': 'fast', 'restart': False, 'drop_backups': False})
+    assert _moves(app)[0] == ('/vms/incus-1/lxc/103/disks/root/move', {'storage': 'fast', 'restart': False, 'drop_backups': []})
     assert not app.errors, app.errors
 
 
@@ -215,7 +219,10 @@ def test_the_new_code_keeps_the_house_rules_and_ships_its_classes():
     cfg = _read('web', 'src', 'vm_config.js')
     dash = _read('web', 'src', 'dashboard.js')
     blocks = [_function(cfg, 'IncusMoveDiskDialog'), _function(dash, 'XhmNicMap'), _function(dash, 'XhmIncusTarget')]
-    view = dash[dash.index('/* NS: Mar 2026 - Cross-Hypervisor Migration view */'):dash.index('/* #612')]
+    # MK Dec 2026 - the end after the start: the first '/* #612' is the sidebar's, long before (the view was empty)
+    start = dash.index('/* NS: Mar 2026 - Cross-Hypervisor Migration view */')
+    view = dash[start:dash.index('/* #612', start)]
+    assert 'data-xhm-incus-note' in view
     names = set()
     for block in blocks + [view]:
         names |= _classes(block)
@@ -232,10 +239,10 @@ def test_the_new_code_keeps_the_house_rules_and_ships_its_classes():
 
 def test_a_move_sends_no_delete_and_a_running_guest_no_move_without_restart():
     block = _function(_read('web', 'src', 'vm_config.js'), 'IncusMoveDiskDialog')
-    assert "{ storage: pool, restart: running && restart, drop_backups: dropping.length > 0 && drop }" in block
+    assert "{ storage: pool, restart: running && restart, drop_backups: dropping.length > 0 && drop ? dropping : [] }" in block
     go = block[block.index('const go = '):block.index('const field = ')]
     assert 'delete' not in re.sub(r'//[^\n]*', '', go)
-    assert '(!running || restart)' in block and '(!dropping.length || drop)' in block
+    assert '(!running || restart)' in block and '(!dropping.length || drop)' in block and '&& still &&' in block
 
 
 def test_the_move_disk_flag_names_the_route_the_gate_lets_through(_integration_app):
@@ -262,3 +269,88 @@ def test_runtime_a_standby_moves_no_disk(open_app):
     assert modal.locator('[data-incus-dev="root"]').count() == 1
     assert modal.locator('[data-incus-dev-move]').count() == 0
     assert not _moves(app)
+
+
+# -- MK Dec 2026: what the first review of the dialog found -----------------------------------------------
+
+LAYOUTS = ['modern', 'corporate-redesigned', 'cloud']
+
+
+def _app_in(open_app, layout, **kw):
+    if layout == 'cloud':
+        from test_ha_ui import VM
+        kw.setdefault('clusters', [INCUS])
+        kw.setdefault('resources', [VM])
+    return open_app(layout=layout, **kw)
+
+
+def _move_in(app, layout, guest, vmid):
+    """The Move Disk dialog of the guest's root disk, from its configuration in the layout."""
+    page = app.page
+    if layout == 'modern':
+        from test_incus_config_devices_ui import _modern_cluster
+        _modern_cluster(app)
+        page.locator('button', has_text='Resources').first.click()
+        page.locator('button[title="List View"]').first.click()
+        page.get_by_text(guest, exact=True).first.wait_for(timeout=8000)
+        page.locator('tr', has=page.get_by_text(guest, exact=True)).first.locator('button[title="Configuration"]').first.click()
+    elif layout == 'corporate-redesigned':
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('.corp-tree-child', has_text=guest).first.click()
+        head = page.locator('[data-cr-objhead]').first
+        head.wait_for(timeout=10000)
+        head.locator('[data-incus-tool="config"]').first.click()
+    else:
+        page.locator('.cloud-shell').first.wait_for(timeout=10000)
+        page.get_by_text('Containers').first.click()
+        page.get_by_text(guest, exact=True).first.wait_for(timeout=8000)
+        page.locator('tr', has=page.get_by_text(guest, exact=True)).first.locator('button[title="Actions"]').first.click()
+        menu = page.locator('.cloud-menu').first
+        menu.wait_for(timeout=3000)
+        menu.locator('.cloud-menu-item', has_text='Edit').first.click()
+    modal = page.locator(f'[data-incus-config="{vmid}"]')
+    modal.wait_for(timeout=8000)
+    _tab(modal, 'devices')
+    modal.locator('[data-incus-dev="root"]').wait_for(timeout=8000)
+    return page, _dialog(modal)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_long_list_of_backups_scrolls_and_move_stays_in_the_window(open_app, layout):
+    """60 backups on a laptop screen: Move and the tick that drops them stay reachable (the Modern frame
+    grew past the window, with nothing to scroll)."""
+    from _incus_ui3a import BACKUPS
+    many = [dict(BACKUPS[0], volid=f'backup{i}', name=f'backup{i}') for i in range(60)]
+    app = _app_in(open_app, layout, backups=many)
+    app.page.set_viewport_size({'width': 1366, 'height': 768})
+    page, dlg = _move_in(app, layout, 'alp1', 103)
+    box = dlg.locator('[data-incus-move-backups]')
+    box.wait_for(timeout=5000)
+    assert box.locator('[data-incus-move-backup]').count() == 60
+    go = _go(dlg).bounding_box()
+    assert go and go['y'] >= 0 and go['y'] + go['height'] <= 768, go
+    drop = box.locator('[data-incus-move-drop]')
+    drop.scroll_into_view_if_needed()
+    tick = drop.bounding_box()
+    assert tick and tick['y'] >= 0 and tick['y'] + tick['height'] <= 768, tick
+    drop.check()
+    _go(dlg).click()
+    assert _wait(page, lambda: _moves(app))
+    assert _moves(app)[0][1]['drop_backups'] == [f'backup{i}' for i in range(60)]
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_paused_guest_is_told_to_resume_or_stop_it_and_moves_nothing(open_app, layout):
+    """Incus refuses a paused guest (Frozen) even with restart: no restart is offered for it, the dialog
+    says to resume or stop it first, and Move stays off. A running guest keeps its restart (above)."""
+    app = _app_in(open_app, layout, backups=[])
+    page, dlg = _move_in(app, layout, 'cold1', 104)
+    _wait(page, lambda: dlg.locator('select[data-incus-move-pool]').count() == 1)
+    assert dlg.locator('[data-incus-move-restart]').count() == 0
+    note = dlg.locator('[data-incus-move-paused]')
+    note.wait_for(timeout=5000)
+    assert say3a('incusMoveDiskPaused') in note.inner_text()
+    page.wait_for_timeout(300)
+    assert _go(dlg).is_disabled()
+    assert not _moves(app) and not app.errors, app.errors

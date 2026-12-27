@@ -12,6 +12,7 @@ Drives the built bundle in headless Chromium with the fake server of the pixel g
 skips where Playwright is not installed. LW Nov 2026
 """
 import pathlib
+import sys
 
 import pytest
 
@@ -37,8 +38,13 @@ def _dialog(browser, **kw):
     }, **kw)
     srv.clusters = [PVE, ESXI, XCP, INCUS]
     app = _GuardApp(browser, srv)
-    app.page.get_by_role('button', name='Hypervisor Migration').first.click()
-    app.page.locator('label:has-text("Source Cluster") + select').first.wait_for(timeout=10000)
+    # MK Dec 2026 - a setup that fails closes its context: the callers' cleanup starts once this returned
+    try:
+        app.page.get_by_role('button', name='Hypervisor Migration').first.click()
+        app.page.locator('label:has-text("Source Cluster") + select').first.wait_for(timeout=10000)
+    except BaseException:
+        app.close()
+        raise
     return app
 
 
@@ -84,3 +90,33 @@ def test_runtime_an_incus_cluster_is_no_side_for_anyone_else(browser):
         assert not app.errors, app.errors
     finally:
         app.close()
+
+
+class _NoButton:
+    """The page of an app whose Hypervisor Migration button is not there: the first step of the setup fails."""
+
+    def __init__(self, page):
+        self._page = page
+
+    def get_by_role(self, *a, **kw):
+        raise RuntimeError('no Hypervisor Migration button')
+
+    def __getattr__(self, name):
+        return getattr(self._page, name)
+
+
+def test_a_setup_that_fails_leaves_no_context_open(browser, monkeypatch):
+    """MK Dec 2026 - the setup of _dialog fails: its browser context is closed before the error goes on (the
+    fixture's finally only runs once _dialog returned, and the context stayed until the browser closed)."""
+    class App(_GuardApp):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.page = _NoButton(self.page)
+    before = {id(c) for c in browser.contexts}
+    monkeypatch.setattr(sys.modules[__name__], '_GuardApp', App)
+    with pytest.raises(RuntimeError, match='no Hypervisor Migration button'):
+        _dialog(browser)
+    left = [c for c in browser.contexts if id(c) not in before]
+    for ctx in left:
+        ctx.close()
+    assert not left, 'the context of the setup that failed stayed open'

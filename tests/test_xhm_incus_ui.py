@@ -93,9 +93,13 @@ def test_runtime_modern_a_pve_vm_to_incus_maps_each_nic_and_sends_its_target(ope
     assert _start(page).is_disabled()
     rows.nth(1).locator('select').select_option('incusbr1')
     assert not _start(page).is_disabled()
-    # another member: its pools and networks are read there
+    # another member: its pools and networks are read there, and the NICs are mapped again (MK Dec 2026)
     member.select_option('incus-2')
     assert _wait(page, lambda: any(p.endswith('/nodes/incus-2/storage') for _m, p, _q, _b in app.server.seen))
+    assert [rows.nth(i).locator('select').input_value() for i in (0, 1)] == ['', '']
+    assert _start(page).is_disabled()
+    rows.nth(0).locator('select').select_option('incusbr0')
+    rows.nth(1).locator('select').select_option('incusbr1')
     target.locator('[data-xhm-incus-project]').select_option('tenant-a')
     _start(page).click()
     assert _wait(page, lambda: app.server.started)
@@ -243,7 +247,7 @@ def test_runtime_corporate_redesigned_a_container_between_two_incus_clusters(ope
         'source_cluster': 'i1', 'source_node': 'incus-1', 'source_vmid': '103', 'target_cluster': 'i2', 'target_node': '',
         'target_storage': 'local', 'network_map': {'0': 'incusbr0', '1': 'incusbr9'}, 'start_after': True,
         'remove_source': True, 'vm_name': 'alp1', 'vm_type': 'lxc', 'target_project': 'default', 'target_member': '',
-        'drop_backups': True}]
+        'drop_backups': ['backup0']}]
     # the target is only read: the move is the start's
     assert {m for m, _p in app.server.i2_seen} == {'GET'}, app.server.i2_seen
     assert not app.errors, app.errors
@@ -593,8 +597,198 @@ def test_runtime_a_pool_the_next_member_does_not_have_is_no_pick_any_more(open_a
     _wait(page, lambda: target.locator('[data-xhm-incus-pool]').input_value() == '')
     assert _start(page).is_disabled()
     target.locator('[data-xhm-incus-pool]').select_option('local')
+    # the networks are the member's too: mapped again
+    assert _start(page).is_disabled()
+    rows.nth(0).locator('select').select_option('incusbr0')
+    rows.nth(1).locator('select').select_option('incusbr1')
     assert not _start(page).is_disabled()
     _start(page).click()
     assert _wait(page, lambda: app.server.started)
     assert (app.server.started[0]['target_storage'], app.server.started[0]['target_member']) == ('local', 'incus-2')
     assert not app.errors, app.errors
+
+
+# -- MK Dec 2026: what the first review of the dialog found -----------------------------------------------
+
+LAYOUTS = ['modern', 'corporate-redesigned']
+GONE = (503, {'error': 'The Incus cluster did not answer'})
+
+
+def _to_i2_typed(app, layout):
+    """Incus to Incus, to i2 with a list of it not read (open_app's i2_reads): its field is typed."""
+    page = _open_xhm(app, layout=layout)
+    _pick(page, 'Source Cluster', 'i1')
+    _pick(page, 'Target Cluster', 'i2')
+    _wait(page, lambda: '103' in _options(_guest_select(page)))
+    _guest_select(page).select_option('103')
+    _analyze(page)
+    target = page.locator('[data-xhm-incus-target="i2"]')
+    target.wait_for(timeout=8000)
+    target.locator('[data-xhm-incus-unread]').wait_for(timeout=5000)
+    return page, target
+
+
+def _pve_vm_to_i1(app, layout):
+    page = _open_xhm(app, layout=layout)
+    _pick(page, 'Source Cluster', 'c1')
+    _pick(page, 'Target Cluster', 'i1')
+    _pick(page, 'Source Node', 'pve1')
+    _guest_select(page).select_option('110')
+    _analyze(page)
+    target = page.locator('[data-xhm-incus-target="i1"]')
+    target.wait_for(timeout=8000)
+    _wait(page, lambda: target.locator('select[data-xhm-incus-pool] option').count() > 1)
+    return page, target
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_typed_member_the_server_refuses_keeps_the_move_back(open_app, layout):
+    """valid_member takes no member of digits only and none with '..': the typed name keeps Start off,
+    as the server would refuse the start with a 400."""
+    app = open_app(layout=layout, i2_reads={'/nodes-status': GONE, '/incus/projects': GONE})
+    page, target = _to_i2_typed(app, layout)
+    target.locator('[data-xhm-incus-pool]').fill('local')
+    target.locator('[data-xhm-nic] input').nth(0).fill('incusbr0')
+    target.locator('[data-xhm-nic] input').nth(1).fill('incusbr9')
+    member = target.locator('[data-xhm-incus-member]')
+    for bad in ('1234', 'incus..4'):
+        member.fill(bad)
+        assert _start(page).is_disabled(), bad
+    member.fill('incus-4')
+    assert not _start(page).is_disabled()
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert app.server.started[0]['target_member'] == 'incus-4'
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_another_member_maps_the_nics_again_and_a_network_it_lacks_is_no_pick(open_app, layout):
+    from _incus_ui2 import NETS
+    holder = {}
+
+    def nets():
+        managed = [n for n in NETS if n['managed']]
+        url = holder['app'].server.urls[-1]
+        return (200, managed if '/nodes/incus-1/' in url else [n for n in managed if n['iface'] != 'incusbr1'])
+    app = open_app(layout=layout, reads={'networks': nets})
+    holder['app'] = app
+    page, target = _pve_vm_to_i1(app, layout)
+    member = target.locator('[data-xhm-incus-member]')
+    rows = target.locator('[data-xhm-nic]')
+    member.select_option('incus-1')
+    _wait(page, lambda: _options(rows.nth(1).locator('select')) == ['incusbr0', 'incusbr1'])
+    target.locator('[data-xhm-incus-pool]').select_option('local')
+    rows.nth(0).locator('select').select_option('incusbr0')
+    rows.nth(1).locator('select').select_option('incusbr1')
+    assert not _start(page).is_disabled()
+    # incus-2 has no incusbr1: the NICs are mapped again, nothing starts with a network it does not list
+    member.select_option('incus-2')
+    _wait(page, lambda: _options(rows.nth(1).locator('select')) == ['incusbr0'])
+    assert [rows.nth(i).locator('select').input_value() for i in (0, 1)] == ['', '']
+    assert _start(page).is_disabled()
+    rows.nth(0).locator('select').select_option('incusbr0')
+    rows.nth(1).locator('select').select_option('incusbr0')
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    sent = app.server.started[0]
+    assert (sent['network_map'], sent['target_member']) == ({'0': 'incusbr0', '1': 'incusbr0'}, 'incus-2')
+    assert not app.errors, app.errors
+
+
+def test_runtime_nothing_starts_while_the_lists_of_the_member_picked_are_out(open_app):
+    """A guest without a NIC: the pool of the member before stays in its field while the pools of the
+    next one are read, and Start takes it only once that list holds it."""
+    plan = copy.deepcopy(PLANS[('pve_to_incus', 'qemu')])
+    plan['source']['networks'] = []
+    app = open_app(layout='modern', plans={('pve_to_incus', 'qemu'): plan})
+    page, target = _pve_vm_to_i1(app, 'modern')
+    member = target.locator('[data-xhm-incus-member]')
+    member.select_option('incus-1')
+    _wait(page, lambda: _options(target.locator('[data-xhm-incus-pool]')) == ['local', 'fast'])
+    target.locator('[data-xhm-incus-pool]').select_option('local')
+    assert not _start(page).is_disabled()
+    app.server.hold = r'/nodes/incus-2/storage(\?|$)'
+    member.select_option('incus-2')
+    assert _wait(page, lambda: app.server.held)
+    page.wait_for_timeout(300)
+    assert _start(page).is_disabled()
+    app.server.release()
+    assert _wait(page, lambda: not _start(page).is_disabled())
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert (app.server.started[0]['target_storage'], app.server.started[0]['target_member']) == ('local', 'incus-2')
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_plan_that_comes_back_after_another_guest_was_picked_is_dropped(open_app, layout):
+    app = open_app(layout=layout, hold=r'/api/xhm/plan\?')
+    page = _open_xhm(app, layout=layout)
+    _pick(page, 'Source Cluster', 'c1')
+    _pick(page, 'Target Cluster', 'i1')
+    _pick(page, 'Source Node', 'pve1')
+    _guest_select(page).select_option('110')
+    _analyze(page)
+    assert _wait(page, lambda: app.server.held)
+    # the container while the plan of the VM db01 is out
+    _guest_select(page).select_option('120')
+    app.server.release()
+    assert _wait(page, lambda: app.server.plans)
+    page.wait_for_timeout(600)
+    assert page.locator('[data-xhm-plan]').count() == 0
+    analyze = page.get_by_role('button', name=re.compile('Analyze')).first
+    assert not analyze.is_disabled()
+    app.server.hold = None
+    _analyze(page)
+    page.locator('[data-xhm-plan-type="lxc"]').wait_for(timeout=8000)
+    assert [q['source_vmid'] for q in app.server.plans] == ['110', '120']
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_each_nic_field_is_named_by_its_nic(open_app, layout):
+    app = open_app(layout=layout, i2_reads={'/nodes/incus-4/networks': GONE})
+    page, target = _pve_vm_to_i1(app, layout)
+    for name, net in (('net0 (vmbr0)', 'incusbr0'), ('net1 (vmbr0)', 'incusbr1')):
+        field = page.get_by_role('combobox', name=name, exact=True)
+        assert field.count() == 1, name
+        field.select_option(net)
+    # a network typed where the list was not read
+    page.reload(wait_until='load')
+    app.wait_for_app()
+    page, target = _to_i2_typed(app, layout)
+    for name in ('eth0 (incusbr0)', 'eth1 (incusbr1)'):
+        assert page.get_by_role('textbox', name=name, exact=True).count() == 1, name
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_incus_note_takes_the_blue_of_the_light_theme(open_app):
+    """The note was the pale blue of the dark palette on the white card (text-blue-300/90 has no light
+    rule, and the light rule of text-blue-300 loses to the Clarity blue of the corporate layouts)."""
+    app = open_app(layout='corporate-redesigned')
+    app.page.evaluate("localStorage.setItem('corp-theme', 'light')")
+    app.page.reload(wait_until='load')
+    app.wait_for_app()
+    assert app.page.evaluate('document.body.dataset.corpTheme') == 'light'
+    page = _open_xhm(app, layout='corporate-redesigned')
+    _pick(page, 'Source Cluster', 'c1')
+    _pick(page, 'Target Cluster', 'i1')
+    note = page.locator('[data-xhm-incus-note]')
+    note.wait_for(timeout=5000)
+    # the dark blue of body[data-corp-theme="light"] .text-blue-300, not the pale one of the dark palette
+    assert note.evaluate('e => getComputedStyle(e).color') == 'rgb(37, 99, 235)'
+    assert not app.errors, app.errors
+
+
+def test_the_hints_of_the_view_use_a_blue_the_light_theme_overrides():
+    """The ESXi hint had the same 90 % blue no light rule names; both notes have a light rule of their own."""
+    from test_ha_ui import _read
+    dash = _read('web', 'src', 'dashboard.js')
+    start = dash.index('/* NS: Mar 2026 - Cross-Hypervisor Migration view */')
+    view = dash[start:dash.index('/* #612', start)]
+    assert 'text-blue-300/90' not in view
+    assert 'data-xhm-incus-note' in view and 'data-xhm-esxi-hint' in view
+    light = _read('web', 'index.html.original')
+    assert ('body[data-corp-theme="light"] [data-xhm-incus-note].text-blue-300, body[data-corp-theme="light"] '
+            '[data-xhm-esxi-hint] .text-blue-300 { color: #2563eb !important; }') in light

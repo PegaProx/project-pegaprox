@@ -4,7 +4,8 @@ The arm hands the root disk's pool move to the manager (move_root_pool, a stand-
 the pool, restart, drop_backups and the disk device the caller named, with the caller it
 checked. vm.config on the guest, not a confined caller, vm.stop for a move with restart. A
 pool move deletes the guest's backups, so the manager refuses a guest with backups unless
-drop_backups was sent, and the answer carries the backups it names. No move while the
+drop_backups names each of them (a list of names, true is refused), and the answer carries the
+backups it names. No move while the
 guest is the source of a running hypervisor migration: the move would take that run's
 temporary backup along. A Proxmox VE cluster moves its disks as before.
 
@@ -55,13 +56,13 @@ def _moved(env):
 
 
 def test_the_root_disk_moves_with_what_the_caller_asked(env):
-    r = env.admin.post(_url(), json={'storage': 'fast', 'restart': True, 'drop_backups': True})
+    r = env.admin.post(_url(), json={'storage': 'fast', 'restart': True, 'drop_backups': ['nightly-1', 'pre-update']})
     assert r.status_code == 200, r.get_data(as_text=True)
     assert r.get_json() == {'message': 'Moving', 'task': 'incus:op1'}
     (args, kw), = _moved(env)
     assert args == (105, 'qemu', 'fast')
     busy = kw.pop('busy')
-    assert kw == {'restart': True, 'drop_backups': True, 'disk': 'root',
+    assert kw == {'restart': True, 'drop_backups': ['nightly-1', 'pre-update'], 'disk': 'root',
                   'caller': Caller(ADMIN, 'root4d', INC, 'default', None)}
     assert busy() is None
     (user, action, text, *_), = env.audit
@@ -73,7 +74,7 @@ def test_a_container_root_moves_cold_by_default(env):
     r = env.admin.post(_url(kind='lxc', disk='rootfs'), json={'storage': 'fast'})
     assert r.status_code == 200, r.get_data(as_text=True)
     (args, kw), = _moved(env)
-    assert args == (105, 'lxc', 'fast') and (kw['restart'], kw['drop_backups'], kw['disk']) == (False, False, 'rootfs')
+    assert args == (105, 'lxc', 'fast') and (kw['restart'], kw['drop_backups'], kw['disk']) == (False, [], 'rootfs')
 
 
 def test_a_guest_with_backups_is_refused_with_the_backups_named(env):
@@ -93,6 +94,11 @@ def test_a_guest_with_backups_is_refused_with_the_backups_named(env):
     ({'storage': 'a/b'}, 'root'),
     ({'storage': 'fast', 'restart': 'yes'}, 'root'),
     ({'storage': 'fast', 'drop_backups': 1}, 'root'),
+    # MK Dec 2026 - the names of the backups that may go, not a flag
+    ({'storage': 'fast', 'drop_backups': True}, 'root'),
+    ({'storage': 'fast', 'drop_backups': 'nightly-1'}, 'root'),
+    ({'storage': 'fast', 'drop_backups': ['nightly-1', 7]}, 'root'),
+    ({'storage': 'fast', 'drop_backups': ['x' * 65]}, 'root'),
     ({'storage': 'fast', 'delete': False}, 'root'),
     ({'storage': 'fast'}, 'root$'),
 ])
@@ -129,7 +135,7 @@ def test_no_disk_move_while_the_guest_moves_to_another_cluster(env, monkeypatch)
     monkeypatch.setattr(xhm_core, 'log_audit', lambda *a, **k: None)
     t = env.reg['a1b2c3d4'] = xhm_core.XHMigrationTask('a1b2c3d4', 'incus_to_pve', INC, 'incus-1', '105',
                                                        PVE, 'pve1', 'local')
-    r = env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': True})
+    r = env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': ['nightly-1']})
     assert r.status_code == 409, r.get_data(as_text=True)
     assert r.get_json()['code'] == 'XHM_SOURCE_BUSY' and r.get_json()['migration_id'] == 'a1b2c3d4'
     assert _moved(env) == []
@@ -182,11 +188,24 @@ def test_a_proxmox_cluster_moves_its_disk_as_before(env, monkeypatch):
 
 def test_dropping_the_backups_needs_what_a_backup_delete_needs(env):
     op = env.api.as_user(env.seed.user('ops4e', role='user', denied=['backup.delete']))
-    r = op.post(_url(), json={'storage': 'fast', 'drop_backups': True})
+    r = op.post(_url(), json={'storage': 'fast', 'drop_backups': ['nightly-1']})
     assert r.status_code == 403 and r.get_json()['code'] == 'MISSING_PERMISSION', r.get_data(as_text=True)
     assert r.get_json()['required'] == 'backup.delete'
     assert _moved(env) == [] and env.audit == []
-    # a guest without backups moves for vm.config, and so does the admin's drop
-    assert op.post(_url(), json={'storage': 'fast'}).status_code == 200
-    assert env.admin.post(_url(vmid=106), json={'storage': 'fast', 'drop_backups': True}).status_code == 200
-    assert [kw['drop_backups'] for _a, kw in _moved(env)] == [False, True]
+    # a guest without backups moves for vm.config (an empty list names none), and so does the admin's drop
+    assert op.post(_url(), json={'storage': 'fast', 'drop_backups': []}).status_code == 200
+    assert env.admin.post(_url(vmid=106), json={'storage': 'fast', 'drop_backups': ['nightly-1']}).status_code == 200
+    assert [kw['drop_backups'] for _a, kw in _moved(env)] == [[], ['nightly-1']]
+
+
+def test_drop_backups_true_is_refused_before_anything_is_asked(env):
+    """MK Dec 2026 - true let a backup made between the dialog's read and the request go unnamed.
+    No released client sends it: it is refused, and names go to the manager as they came (once)."""
+    r = env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': True})
+    assert r.status_code == 400, r.get_data(as_text=True)
+    assert (r.get_json()['code'], r.get_json()['field']) == ('INVALID_FIELD', 'drop_backups')
+    assert 'names' in r.get_json()['error']
+    assert _moved(env) == [] and env.audit == []
+    r = env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': ['b1', 'b2', 'b1']})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert [kw['drop_backups'] for _a, kw in _moved(env)] == [['b1', 'b2']]
