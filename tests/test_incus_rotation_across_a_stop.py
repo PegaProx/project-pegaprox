@@ -610,6 +610,93 @@ def test_a_late_drop_of_a_pending_pair_leaves_another_one_alone(fake, db):
         assert idn.fingerprint(db.incus_get_identity(CID)['client_cert_pem']) == theirs.fingerprint
 
 
+def test_a_store_of_another_pair_lists_the_pending_pair_it_drops(fake, db):
+    """A re-configure with a token stores its own pair over the pending one of a rotation that
+    may have added it to Incus: that one is listed under the server pinned before, so a stop
+    before the rotation lists it leaves a record. The rotation's own store lists nothing."""
+    from _incus_env import lab_fake
+    store(db, CID, fake, trusted_identity(fake))
+    mine = idn.generate_identity('pegaprox')
+    db.incus_stage_identity(CID, mine.cert_pem, mine.key_pem)
+    row = db.incus_get_identity(CID)
+    db.incus_save_identity(CID, mine.cert_pem, mine.key_pem, row['server_cert_pem'], row['server_fingerprint'])
+    assert db.incus_revocations(CID) == [] and 'pending_cert_pem' not in db.incus_get_identity(CID)
+    # the same server: a plain entry
+    again = idn.generate_identity('pegaprox')
+    db.incus_stage_identity(CID, again.cert_pem, again.key_pem)
+    store(db, CID, fake, trusted_identity(fake))
+    assert 'pending_cert_pem' not in db.incus_get_identity(CID)
+    assert db.incus_revocations(CID) == [again.fingerprint] and db.incus_revocations_elsewhere(CID) == {}
+    # another server: under the one before
+    third = idn.generate_identity('pegaprox')
+    db.incus_stage_identity(CID, third.cert_pem, third.key_pem)
+    with lab_fake() as other:
+        store(db, CID, other, trusted_identity(other))
+    assert db.incus_revocations(CID) == [again.fingerprint, third.fingerprint]
+    assert db.incus_revocations_elsewhere(CID) == {again.fingerprint: fake.fingerprint,
+                                                   third.fingerprint: fake.fingerprint}
+
+
+def test_a_rotation_a_re_configure_overtook_stays_listed_when_its_own_listing_is_lost(app_lab, seed, db,
+                                                                                       monkeypatch):
+    """A re-configure with a token pins another server while a rotation has its new certificate
+    trusted by the first one, and the rotation's own listing of it never reaches the database
+    (a stop of PegaProx right then): the re-configure listed it already, under the first server."""
+    import pegaprox.globals as ppglobals
+    from _incus_env import lab_fake
+    from test_ha_api import _admin
+    api, mgr, fake = app_lab
+    client = _admin(api, seed)
+    old_fp, real, seen = mgr.client_fingerprint, idn._trusted, {}
+    with lab_fake() as other:
+        def trusted_then_re_configured(twin):
+            ok = real(twin)
+            if ok and twin.client_fingerprint != old_fp and not seen:
+                seen['rotated'] = twin.client_fingerprint
+                seen['answer'] = client.post(f'/api/clusters/{PCID}/reconfigure', json=_token_body(other))
+                monkeypatch.setattr(db, 'incus_drop_pending', _locked)
+            return ok
+        monkeypatch.setattr(idn, '_trusted', trusted_then_re_configured)
+        try:
+            r = client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'})
+        finally:
+            mgr.stop()
+        monkeypatch.undo()
+        assert seen['answer'].status_code == 200, seen['answer'].get_json()
+        assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED', r.get_json()
+        now = ppglobals.cluster_managers[PCID]
+        try:
+            assert seen['rotated'] in fake.trusted and audit(db, 'incus.identity.new_listed') == []
+            assert db.incus_revocations_elsewhere(PCID) == {seen['rotated']: fake.fingerprint}
+            assert now._settle_old_certificates() and db.incus_revocations(PCID) == [seen['rotated']]
+        finally:
+            now.stop()
+
+
+def test_a_rotation_stages_nothing_once_the_cluster_was_re_configured(fake, db):
+    """The stage of the new pair is fenced like its store: a re-configure that installed another
+    manager meanwhile does not get it as its pending pair, and Incus is asked nothing."""
+    from pegaprox.core.incus_client import IncusError
+    store(db, CID, fake, trusted_identity(fake))
+    mgr = manager_from_db(db, CID)
+    try:
+        assert mgr.connect(), mgr.connection_error
+        was, fenced = mgr.client_fingerprint, []
+
+        def fence():
+            fenced.append(1)
+            raise IncusError('The cluster was re-configured while its certificate was rotated', code='CLUSTER_CHANGED')
+        fake.clear_calls()
+        with pytest.raises(IncusError) as e:
+            mgr.rotate_identity(fence=fence)
+        assert e.value.code == 'CLUSTER_CHANGED' and fenced == [1]
+        assert 'pending_cert_pem' not in db.incus_get_identity(CID)
+        assert [c for c in fake.calls if c.method != 'GET'] == [] and _clients(fake) == [was]
+        assert db.incus_revocations(CID) == []
+    finally:
+        mgr.stop()
+
+
 def test_a_list_entry_follows_the_server_it_was_recorded_under(fake, db):
     """A plain entry is of the server stored with it; a store of another server marks the ones
     before with theirs, and a store of the first one again makes them its own once more."""

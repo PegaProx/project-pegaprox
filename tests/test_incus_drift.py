@@ -475,9 +475,9 @@ def test_the_seeded_baselines_of_a_scan_go_in_one_write(mgr, lab, db, quiet, mon
     real = getattr(drift, '_set_baselines', None)
     monkeypatch.setattr(drift, '_set_baseline', lambda *a, **k: per_scope.append(a[1:3]))
 
-    def batch(cid, rows, user):
+    def batch(cid, rows, user, **kw):
         batches.append(len(rows))
-        return real(cid, rows, user)
+        return real(cid, rows, user, **kw)
     monkeypatch.setattr(drift, '_set_baselines', batch, raising=False)
     assert drift._scan_cluster(CID, autobaseline=True, by='root')['seeded_baselines'] == 12
     assert per_scope == [] and batches == [12]
