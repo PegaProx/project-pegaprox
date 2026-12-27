@@ -140,6 +140,7 @@
     "pegaprox/api/helpers.py",
     "pegaprox/api/history.py",
     "pegaprox/api/host_status.py",
+    "pegaprox/api/incus_admin_openapi.py",
     "pegaprox/api/incus_backups_api.py",
     "pegaprox/api/incus_backups_openapi.py",
     "pegaprox/api/incus_catalog_api.py",
