@@ -128,6 +128,23 @@ def test_a_backup_the_names_miss_refuses_the_move_and_nothing_is_sent(m, lab):
     assert _ended(m, out['task']) and _root_pool(lab, 'web1') == 'l0pool'
 
 
+def test_a_backup_name_is_compared_as_the_dialog_shows_it_and_whole(m, lab):
+    """MK Dec 2026 - the backups were read as the tails of the URL list, as they came and cut to 64: a name with
+    a ';' (escaped in that list) was refused under the name the dialog showed, and two long names that share
+    their first 64 characters were one. Read as records, they are the names of the backup list, whole."""
+    _stop(lab, 'web1')
+    one, two = 'x' * 64 + '-one', 'x' * 64 + '-two'
+    for name in ('pre;update', one, two):
+        lab.add_backup('web1', name)
+    lab.clear_calls()
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['pre;update', one], caller=ADMIN)
+    assert not out['success'] and out['code'] == 'INCUS_HAS_BACKUPS', out
+    assert sorted(out['backups']) == sorted(['pre;update', one, two]) and f'({two})' in out['error'], out
+    assert writes(lab) == []
+    out = m.move_root_pool(vmid_of(m, 'web1'), 'lxc', 'l0pool', drop_backups=['pre;update', one, two], caller=ADMIN)
+    assert out['success'] and sorted(out['backups_dropped']) == sorted(['pre;update', one, two]), out
+
+
 def test_the_temporary_backup_of_a_hypervisor_move_refuses_even_with_drop_backups(m, lab):
     _stop(lab, 'web1')
     lab.add_backup('web1', 'xhm-0a1b2c3d')

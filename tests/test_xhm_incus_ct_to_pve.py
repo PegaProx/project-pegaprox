@@ -400,3 +400,25 @@ def test_a_template_path_pvesm_names_that_is_not_plain_is_refused_before_any_wri
     assert t.status == 'failed' and 'named no path' in t.error, t.error
     assert [r for r in pve.runs if r.argv and r.argv[0] in ('dd', 'test')] == [] and _new(pve) == {}
     assert lab.instance('web1')['_backups'] == {} and not [c for c in lab.calls if c.method == 'POST']
+
+
+# -- MK Dec 2026: the NICs by their device name (#542, review of phase 4a) --------------------------------
+
+def test_the_nics_of_an_incus_ct_go_by_their_device_name_and_a_new_one_is_refused():
+    nics = [{'id': 'eth1', 'network': 'incusbr0', 'name': 'eth1', 'hwaddr': ''},
+            {'id': 'eth0', 'network': 'incusbr1', 'name': 'eth0', 'hwaddr': ''}]
+    nets, why = ct._pve_nets(nics, {'eth0': 'vmbr0', 'eth1': 'vmbr1'}, False, {'vmbr0', 'vmbr1'})
+    assert why is None and nets == {'net0': 'name=eth1,bridge=vmbr1,type=veth',
+                                    'net1': 'name=eth0,bridge=vmbr0,type=veth'}
+    nets, why = ct._pve_nets(nics + [{'id': 'eth9', 'network': 'incusbr0', 'name': 'eth9'}],
+                             {'eth0': 'vmbr0', 'eth1': 'vmbr1'}, False, {'vmbr0', 'vmbr1'})
+    assert nets is None and 'eth9 (incusbr0)' in why
+
+
+def test_the_nics_of_a_pve_ct_go_by_the_number_of_their_netn():
+    """The dialog sends the number of netN for a Proxmox VE source (the plan row says net0, net2): the worker
+    takes it, also with a gap in the numbers."""
+    nics = [{'key': 'net0', 'index': 0, 'name': 'eth0', 'bridge': 'vmbr0', 'hwaddr': ''},
+            {'key': 'net2', 'index': 2, 'name': 'eth2', 'bridge': 'vmbr0', 'hwaddr': ''}]
+    rows, why = ct._incus_nics(nics, {'0': 'incusbr0', '2': 'incusbr1'}, False, {'incusbr0', 'incusbr1'})
+    assert why is None and [(r['id'], r['network']) for r in rows] == [('eth0', 'incusbr0'), ('eth2', 'incusbr1')]

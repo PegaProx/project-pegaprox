@@ -354,3 +354,38 @@ def test_runtime_a_paused_guest_is_told_to_resume_or_stop_it_and_moves_nothing(o
     page.wait_for_timeout(300)
     assert _go(dlg).is_disabled()
     assert not _moves(app) and not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_the_list_of_a_refusal_takes_the_place_of_the_first_read(open_app, layout):
+    """The refusal names the backups Incus holds now: backup0 expired, made-meanwhile came. The dialog shows that
+    list instead of adding it to the first read (an expired name stayed, and the list could pass what the server
+    takes), asks for the tick again and sends those names."""
+    refused = (409, {'error': 'CT 103 has backups (made-meanwhile), and a pool move deletes them',
+                     'code': 'INCUS_HAS_BACKUPS', 'backups': ['nightly', 'made-meanwhile']})
+    app = _app_in(open_app, layout, answers={('POST', MOVE): refused})
+    page, dlg = _move_in(app, layout, 'alp1', 103)
+    box = dlg.locator('[data-incus-move-backups]')
+    box.wait_for(timeout=5000)
+    assert box.locator('[data-incus-move-backup]').all_inner_texts() == ['backup0', 'nightly']
+    drop = box.locator('[data-incus-move-drop]')
+    drop.check()
+    _go(dlg).click()
+    shown = box.locator('[data-incus-move-backup]')
+    assert _wait(page, lambda: shown.all_inner_texts() == ['nightly', 'made-meanwhile'])
+    assert not drop.is_checked() and _go(dlg).is_disabled()
+    app.server.answers = {}
+    drop.check()
+    _go(dlg).click()
+    assert _wait(page, lambda: len(_moves(app)) == 2)
+    assert [b['drop_backups'] for _p, b in _moves(app)] == [['backup0', 'nightly'], ['nightly', 'made-meanwhile']]
+    assert not app.errors, app.errors
+
+
+def test_the_paused_note_says_how_the_disk_moves():
+    """A running guest is stopped for the move and started again: resumed, it moves with a restart."""
+    src = _read('web', 'src', 'translations.js')
+    lines = re.findall(r"^ {16}incusMoveDiskPaused: '((?:[^'\\]|\\.)*)',$", src, re.M)
+    assert len(lines) == 10, lines
+    assert 'Resume it to move its disk with a restart, or stop it first' in say3a('incusMoveDiskPaused')
+    assert not [t for t in lines if 'runs or is stopped' in t or 'läuft oder gestoppt' in t]

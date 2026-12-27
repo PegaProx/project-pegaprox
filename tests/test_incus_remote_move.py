@@ -645,3 +645,51 @@ def test_the_plan_shows_the_guest_what_it_needs_and_what_the_target_offers(mgrs,
     refused = leg.plan_incus_to_incus(CA, '', str(_vmid(a, 'web1')), CB, vm_type='lxc',
                                       caller=Caller('user', 'ursula', CA), target_caller=DST)
     assert refused['code'] == 'INCUS_ADMIN_ONLY' and refused['http_status'] == 403
+
+
+# -- MK Dec 2026: the review of the 4a dialogs (#542) ------------------------------------------------------
+
+def test_the_nics_go_by_their_device_name_and_one_added_after_the_plan_is_refused(mgrs, two):
+    """The dialog keys each NIC by its device name, which the move takes first: a NIC added to the source after
+    the plan (a0, which sorts first and would have taken place 0) is unmapped and refused before anything is
+    sent; without it each device gets its own network wherever it sits."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    two.b.add_network('incusbr7')
+    assert b.refresh_cache(force=True)
+    devs = two.a.instance('web1')['devices']
+    devs['eth1'] = {'type': 'nic', 'network': 'incusbr0', 'name': 'eth1'}
+    devs['a0'] = {'type': 'nic', 'network': 'incusbr0', 'name': 'a0'}
+    names = {'eth0': 'incusbr7', 'eth1': 'incusbr0'}
+    two.a.clear_calls()
+    two.b.clear_calls()
+    out = _move(a, b, network_map=names)
+    assert not out['success'] and out['code'] == 'XHM_NETWORK_UNMAPPED' and 'a0' in out['error'], out
+    assert _writes(two.a) == [] and _writes(two.b) == []
+    del devs['a0']
+    out = _move(a, b, network_map=names)
+    assert out['success'], out
+    copy = two.b.instance('web1')['devices']
+    assert (copy['eth0']['network'], copy['eth1']['network']) == ('incusbr7', 'incusbr0')
+
+
+def test_the_start_refuses_a_backup_it_does_not_name_with_every_name(mgrs, two, monkeypatch):
+    """What the start route asks before it answers (remote_backups_refusal): the plan showed nightly, weekly came
+    after it; the start that names nightly only is refused with both, nothing is written."""
+    a, b = mgrs
+    monkeypatch.setitem(ppglobals.cluster_managers, CA, a)
+    monkeypatch.setitem(ppglobals.cluster_managers, CB, b)
+    _stop(two.a, 'web1')
+    two.a.add_backup('web1', 'nightly')
+    vmid = _vmid(a, 'web1')
+    plan = leg.plan_incus_to_incus(CA, 'incus-1', str(vmid), CB, vm_type='lxc', caller=SRC, target_caller=DST)
+    (need,) = [n for n in plan['needs'] if n['code'] == 'INCUS_HAS_BACKUPS']
+    assert need['backups'] == ['nightly']
+    two.a.add_backup('web1', 'weekly')
+    two.a.clear_calls()
+    out = a.remote_backups_refusal(vmid, 'lxc', need['backups'], caller=SRC)
+    assert (out['code'], out['http_status'], out['backups']) == ('INCUS_HAS_BACKUPS', 409, ['nightly', 'weekly']), out
+    assert '(weekly)' in out['error'] and _writes(two.a) == []
+    assert a.remote_backups_refusal(vmid, 'lxc', ['weekly', 'nightly'], caller=SRC) is None
+    assert a.remote_backups_refusal(vmid, 'lxc', True, caller=SRC)['code'] == 'INCUS_BAD_REQUEST'
+    assert a.remote_backups_refusal(vmid, 'lxc', [], caller=Caller('user', 'ursula', CA))['code'] == 'INCUS_ADMIN_ONLY'

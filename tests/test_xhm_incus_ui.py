@@ -175,7 +175,7 @@ def test_runtime_an_incus_vm_to_proxmox_maps_its_nics_to_the_bridges_of_the_node
     assert _wait(page, lambda: app.server.started)
     assert app.server.started == [{
         'source_cluster': 'i1', 'source_node': 'incus-2', 'source_vmid': '105', 'target_cluster': 'c1',
-        'target_node': 'pve1', 'target_storage': 'local-zfs', 'network_map': {'0': 'vmbr1'}, 'start_after': True,
+        'target_node': 'pve1', 'target_storage': 'local-zfs', 'network_map': {'eth0': 'vmbr1'}, 'start_after': True,
         'remove_source': False, 'vm_name': 'vm2', 'vm_type': 'qemu'}]
     assert not app.errors, app.errors
 
@@ -245,7 +245,7 @@ def test_runtime_corporate_redesigned_a_container_between_two_incus_clusters(ope
     assert _wait(page, lambda: app.server.started)
     assert app.server.started == [{
         'source_cluster': 'i1', 'source_node': 'incus-1', 'source_vmid': '103', 'target_cluster': 'i2', 'target_node': '',
-        'target_storage': 'local', 'network_map': {'0': 'incusbr0', '1': 'incusbr9'}, 'start_after': True,
+        'target_storage': 'local', 'network_map': {'eth0': 'incusbr0', 'eth1': 'incusbr9'}, 'start_after': True,
         'remove_source': True, 'vm_name': 'alp1', 'vm_type': 'lxc', 'target_project': 'default', 'target_member': '',
         'drop_backups': ['backup0']}]
     # the target is only read: the move is the start's
@@ -316,16 +316,19 @@ def test_runtime_a_container_to_proxmox_picks_its_template_storage(open_app):
     assert _wait(page, lambda: app.server.started)
     sent = app.server.started[0]
     assert (sent['vm_type'], sent['template_storage'], sent['network_map'], sent['target_node']) == \
-        ('lxc', 'nfs-tpl', {'0': 'vmbr0'}, 'pve1')
+        ('lxc', 'nfs-tpl', {'eth0': 'vmbr0'}, 'pve1')
     assert not app.errors, app.errors
 
 
-def test_runtime_an_incus_nic_goes_by_its_place_whatever_its_device_is_called(open_app):
-    """The number of netN is a Proxmox VE source's: an Incus NIC named net0 in the second place is NIC 1."""
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_an_incus_nic_goes_by_its_device_name(open_app, layout):
+    """The number of netN is a Proxmox VE source's. An Incus NIC is keyed by its device name, which the workers
+    take first (MK Dec 2026: by its place, a NIC added or taken away after Analyze got another one's network);
+    one named net0 is net0, not NIC 0."""
     plan = dict(PLANS[('incus_to_pve', 'qemu')])
-    plan['source'] = dict(plan['source'], networks=[{'id': 'eth0', 'network': 'incusbr0'}, {'id': 'net0', 'network': 'incusbr1'}])
-    app = open_app(layout='modern', plans={('incus_to_pve', 'qemu'): plan})
-    page = _open_xhm(app)
+    plan['source'] = dict(plan['source'], networks=[{'id': 'eth1', 'network': 'incusbr0'}, {'id': 'net0', 'network': 'incusbr1'}])
+    app = open_app(layout=layout, plans={('incus_to_pve', 'qemu'): plan})
+    page = _open_xhm(app, layout=layout)
     _pick(page, 'Source Cluster', 'i1')
     _pick(page, 'Target Cluster', 'c1')
     _wait(page, lambda: '105' in _options(_guest_select(page)))
@@ -333,14 +336,14 @@ def test_runtime_an_incus_nic_goes_by_its_place_whatever_its_device_is_called(op
     _analyze(page)
     nics = page.locator('[data-xhm-nic-map]')
     nics.wait_for(timeout=8000)
-    assert nics.locator('[data-xhm-nic]').evaluate_all('rs => rs.map(r => r.getAttribute("data-xhm-nic"))') == ['0', '1']
+    assert nics.locator('[data-xhm-nic]').evaluate_all('rs => rs.map(r => r.getAttribute("data-xhm-nic"))') == ['eth1', 'net0']
     _pick(page, 'Target Node', 'pve1')
     _pick(page, 'Target Storage', 'local-lvm')
-    nics.locator('[data-xhm-nic="0"] select').select_option('vmbr0')
-    nics.locator('[data-xhm-nic="1"] select').select_option('vmbr1')
+    nics.locator('[data-xhm-nic="eth1"] select').select_option('vmbr0')
+    nics.locator('[data-xhm-nic="net0"] select').select_option('vmbr1')
     _start(page).click()
     assert _wait(page, lambda: app.server.started)
-    assert app.server.started[0]['network_map'] == {'0': 'vmbr0', '1': 'vmbr1'}
+    assert app.server.started[0]['network_map'] == {'eth1': 'vmbr0', 'net0': 'vmbr1'}
     assert not app.errors, app.errors
 
 
@@ -376,7 +379,7 @@ def test_runtime_lists_of_the_target_that_were_not_read_take_typed_names(open_ap
     assert _wait(page, lambda: app.server.started)
     sent = app.server.started[0]
     assert (sent['target_storage'], sent['target_member'], sent['vm_name'], sent['network_map']) == \
-        ('local', 'incus-4', 'alp1-copy', {'0': 'incusbr0', '1': 'incusbr9'})
+        ('local', 'incus-4', 'alp1-copy', {'eth0': 'incusbr0', 'eth1': 'incusbr9'})
     assert not app.errors, app.errors
 
 
@@ -564,15 +567,17 @@ def test_runtime_a_size_and_a_memory_an_incus_guest_does_not_set_read_as_a_dash(
     assert not app.errors, app.errors
 
 
+def _incus1_only(rows, gone):
+    """A member read of i1: all of rows on incus-1, the others without the row named gone (MK Dec 2026: by the
+    member of the request, no more from the last URL the fake saw)."""
+    from _incus_ui2 import ByMember
+    return ByMember(lambda member: rows if member == 'incus-1' else
+                    [r for r in rows if (r.get('storage') or r.get('iface')) != gone])
+
+
 def test_runtime_a_pool_the_next_member_does_not_have_is_no_pick_any_more(open_app):
     from _incus_ui2 import POOLS
-    holder = {}
-
-    def pools():
-        url = holder['app'].server.urls[-1]
-        return (200, POOLS if '/nodes/incus-1/' in url else [p for p in POOLS if p['storage'] != 'fast'])
-    app = open_app(layout='modern', reads={'storage': pools})
-    holder['app'] = app
+    app = open_app(layout='modern', reads={'storage': _incus1_only(POOLS, 'fast')})
     page = _open_xhm(app)
     _pick(page, 'Source Cluster', 'c1')
     _pick(page, 'Target Cluster', 'i1')
@@ -665,14 +670,7 @@ def test_runtime_a_typed_member_the_server_refuses_keeps_the_move_back(open_app,
 @pytest.mark.parametrize('layout', LAYOUTS)
 def test_runtime_another_member_maps_the_nics_again_and_a_network_it_lacks_is_no_pick(open_app, layout):
     from _incus_ui2 import NETS
-    holder = {}
-
-    def nets():
-        managed = [n for n in NETS if n['managed']]
-        url = holder['app'].server.urls[-1]
-        return (200, managed if '/nodes/incus-1/' in url else [n for n in managed if n['iface'] != 'incusbr1'])
-    app = open_app(layout=layout, reads={'networks': nets})
-    holder['app'] = app
+    app = open_app(layout=layout, reads={'networks': _incus1_only([n for n in NETS if n['managed']], 'incusbr1')})
     page, target = _pve_vm_to_i1(app, layout)
     member = target.locator('[data-xhm-incus-member]')
     rows = target.locator('[data-xhm-nic]')
@@ -790,5 +788,171 @@ def test_the_hints_of_the_view_use_a_blue_the_light_theme_overrides():
     assert 'text-blue-300/90' not in view
     assert 'data-xhm-incus-note' in view and 'data-xhm-esxi-hint' in view
     light = _read('web', 'index.html.original')
-    assert ('body[data-corp-theme="light"] [data-xhm-incus-note].text-blue-300, body[data-corp-theme="light"] '
-            '[data-xhm-esxi-hint] .text-blue-300 { color: #2563eb !important; }') in light
+    rule = re.search(r'\n((?:\s*body[^{]*\[data-xhm-incus-note\][^{]*)+)\{ color: #2563eb !important; \}', light)
+    assert rule, 'no light rule of the notes'
+    sel = {s.strip() for s in rule.group(1).split(',')}
+    # Corporate light and Modern light (MK Dec 2026: Modern's light palette has no data-corp-theme)
+    assert sel == {'body[data-corp-theme="light"] [data-xhm-incus-note].text-blue-300',
+                   'body[data-corp-theme="light"] [data-xhm-esxi-hint] .text-blue-300',
+                   'body.light-theme [data-xhm-incus-note].text-blue-300',
+                   'body.light-theme [data-xhm-esxi-hint] .text-blue-300'}, sel
+
+
+# -- MK Dec 2026: the second review of the dialog --------------------------------------------------------
+
+def _i1_to_i2(app, layout):
+    """The container alp1 of i1 to i2, analyzed: the target with its lists read, the pool picked and eth1 mapped."""
+    page = _open_xhm(app, layout=layout)
+    _pick(page, 'Source Cluster', 'i1')
+    _pick(page, 'Target Cluster', 'i2')
+    _wait(page, lambda: '103' in _options(_guest_select(page)))
+    _guest_select(page).select_option('103')
+    _analyze(page)
+    target = page.locator('[data-xhm-incus-target="i2"]')
+    target.wait_for(timeout=8000)
+    _wait(page, lambda: target.locator('select[data-xhm-incus-pool] option').count() > 1)
+    target.locator('[data-xhm-incus-pool]').select_option('local')
+    target.locator('[data-xhm-nic]').nth(1).locator('select').select_option('incusbr9')
+    return page, target
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_backups_the_start_did_not_name_take_the_place_of_the_plans_and_are_asked_for(open_app, layout):
+    """The start of a move whose source goes reads the backups before it answers: one made after the plan (and
+    one that expired meanwhile) come back as a 409 with the list Incus holds. The need shows that list in place
+    of the plan's, the tick is asked again, and those names go out with it."""
+    refused = (409, {'error': 'CT 103 has backups (backup1, backup2), and they go with the source once it is removed',
+                     'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup1', 'backup2']})
+    app = open_app(layout=layout, start=refused)
+    page, target = _i1_to_i2(app, layout)
+    page.locator('label', has_text='Remove source').locator('input').check()
+    need = page.locator('[data-xhm-need="INCUS_HAS_BACKUPS"]')
+    need.wait_for(timeout=3000)
+    tick = need.locator('[data-xhm-lift="drop_backups"]')
+    tick.check()
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert app.server.started[0]['drop_backups'] == ['backup0']
+    assert _wait(page, lambda: need.locator('[data-xhm-need-backup]').all_inner_texts() == ['backup1', 'backup2'])
+    assert refused[1]['error'] in need.inner_text()
+    assert not tick.is_checked() and _start(page).is_disabled()
+    app.server.start_answer = None
+    tick.check()
+    _start(page).click()
+    assert _wait(page, lambda: len(app.server.started) == 2)
+    assert app.server.started[1]['drop_backups'] == ['backup1', 'backup2']
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_backup_made_after_a_plan_without_any_is_asked_for(open_app):
+    plan = copy.deepcopy(PLANS[('incus_to_incus', 'lxc')])
+    plan['needs'], plan['guest']['backups'] = [], []
+    refused = (409, {'error': 'CT 103 has backups (backup9)', 'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup9']})
+    app = open_app(layout='modern', plans={('incus_to_incus', 'lxc'): plan}, start=refused)
+    page, target = _i1_to_i2(app, 'modern')
+    page.locator('label', has_text='Remove source').locator('input').check()
+    assert page.locator('[data-xhm-need]').count() == 0
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert 'drop_backups' not in app.server.started[0]
+    need = page.locator('[data-xhm-need="INCUS_HAS_BACKUPS"]')
+    need.wait_for(timeout=5000)
+    assert need.locator('[data-xhm-need-backup]').all_inner_texts() == ['backup9'] and _start(page).is_disabled()
+    app.server.start_answer = None
+    need.locator('[data-xhm-lift="drop_backups"]').check()
+    _start(page).click()
+    assert _wait(page, lambda: len(app.server.started) == 2)
+    assert app.server.started[1]['drop_backups'] == ['backup9']
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_runtime_a_second_plan_keeps_the_only_project_the_target_lists(open_app, layout):
+    only = {'projects': [{'name': 'tenant-a', 'images': 'tenant-a', 'pull': True}], 'default': 'tenant-a'}
+    app = open_app(layout=layout, i2_reads={'/incus/projects': only})
+    page, target = _i1_to_i2(app, layout)
+    assert _options(target.locator('[data-xhm-incus-project]')) == ['tenant-a']
+    assert _wait(page, lambda: not _start(page).is_disabled())
+    # Analyze again: the plan starts its fields afresh, the project is the one the target lists again
+    _analyze(page)
+    assert _wait(page, lambda: target.locator('[data-xhm-nic]').nth(1).locator('select').input_value() == '')
+    target.locator('[data-xhm-nic]').nth(1).locator('select').select_option('incusbr9')
+    assert _wait(page, lambda: not _start(page).is_disabled())
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert app.server.started[0]['target_project'] == 'tenant-a'
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+@pytest.mark.parametrize('what', ['project', 'pool'])
+def test_runtime_a_list_that_came_back_empty_takes_no_typed_name(open_app, layout, what):
+    """The server refuses a project or a pool the target does not hold: a list read empty is no list that was
+    not read, its field takes nothing and says so (the typed name stays for a list that was not read)."""
+    reads = {'/incus/projects': {'projects': [], 'default': 'default'}} if what == 'project' \
+        else {'/nodes/incus-4/storage': []}
+    app = open_app(layout=layout, i2_reads=reads)
+    page = _open_xhm(app, layout=layout)
+    _pick(page, 'Source Cluster', 'i1')
+    _pick(page, 'Target Cluster', 'i2')
+    _wait(page, lambda: '103' in _options(_guest_select(page)))
+    _guest_select(page).select_option('103')
+    _analyze(page)
+    target = page.locator('[data-xhm-incus-target="i2"]')
+    target.wait_for(timeout=8000)
+    field = target.locator(f'input[data-xhm-incus-{what}]')
+    field.wait_for(timeout=5000)
+    _wait(page, lambda: target.locator('[data-xhm-nic]').nth(1).locator('select').count() == 1)
+    if what == 'project':
+        _wait(page, lambda: target.locator('select[data-xhm-incus-pool] option').count() > 1)
+        target.locator('[data-xhm-incus-pool]').select_option('local')
+    target.locator('[data-xhm-nic]').nth(1).locator('select').select_option('incusbr9')
+    page.wait_for_timeout(300)
+    assert field.is_disabled()
+    assert target.locator(f'[data-xhm-incus-none="{what}"]').count() == 1
+    assert target.locator('[data-xhm-incus-unread]').count() == 0
+    assert _start(page).is_disabled()
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_incus_note_takes_the_blue_of_modern_light_too(open_app):
+    """Modern's light palette sets body.light-theme and no data-corp-theme; the dark one keeps its blue."""
+    app = open_app(layout='modern')
+    page = _open_xhm(app)
+    _pick(page, 'Source Cluster', 'c1')
+    _pick(page, 'Target Cluster', 'i1')
+    note = page.locator('[data-xhm-incus-note]')
+    note.wait_for(timeout=5000)
+    assert note.evaluate('e => getComputedStyle(e).color') == 'rgb(147, 197, 253)'
+    # the light palette as the theme picker paints it (the fake's account has no theme of its own)
+    page.evaluate("applyTheme('corporateLight')")
+    assert page.evaluate("document.body.classList.contains('light-theme') && !document.body.dataset.corpTheme")
+    assert note.evaluate('e => getComputedStyle(e).color') == 'rgb(37, 99, 235)'
+    page.evaluate("applyTheme('proxmoxDark')")
+    assert note.evaluate('e => getComputedStyle(e).color') == 'rgb(147, 197, 253)'
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_pve_container_maps_its_nics_by_the_number_of_their_netn(open_app):
+    """The plan names the NICs of a Proxmox VE container net0, net2: the keys that go out are 0 and 2, which the
+    container worker takes (the number of netN), as for a VM."""
+    plan = copy.deepcopy(PLANS[('pve_to_incus', 'lxc')])
+    plan['source']['networks'] = [{'id': 'net0', 'name': 'eth0', 'bridge': 'vmbr0', 'mac': ''},
+                                  {'id': 'net2', 'name': 'eth2', 'bridge': 'vmbr1', 'mac': ''}]
+    app = open_app(layout='modern', plans={('pve_to_incus', 'lxc'): plan})
+    page = _open_xhm(app)
+    _pick(page, 'Source Cluster', 'c1')
+    _pick(page, 'Target Cluster', 'i1')
+    _pick(page, 'Source Node', 'pve1')
+    _guest_select(page).select_option('120')
+    _analyze(page)
+    target = page.locator('[data-xhm-incus-target="i1"]')
+    target.wait_for(timeout=8000)
+    _wait(page, lambda: target.locator('select[data-xhm-incus-pool] option').count() > 1)
+    target.locator('[data-xhm-incus-pool]').select_option('local')
+    target.locator('[data-xhm-nic="0"] select').select_option('incusbr0')
+    target.locator('[data-xhm-nic="2"] select').select_option('incusbr1')
+    _start(page).click()
+    assert _wait(page, lambda: app.server.started)
+    assert app.server.started[0]['network_map'] == {'0': 'incusbr0', '2': 'incusbr1'}
+    assert not app.errors, app.errors

@@ -98,7 +98,9 @@ def test_a_guest_with_backups_is_refused_with_the_backups_named(env):
     ({'storage': 'fast', 'drop_backups': True}, 'root'),
     ({'storage': 'fast', 'drop_backups': 'nightly-1'}, 'root'),
     ({'storage': 'fast', 'drop_backups': ['nightly-1', 7]}, 'root'),
-    ({'storage': 'fast', 'drop_backups': ['x' * 65]}, 'root'),
+    # Incus keeps a backup as a file of its name: 255 bytes at most
+    ({'storage': 'fast', 'drop_backups': ['x' * 256]}, 'root'),
+    ({'storage': 'fast', 'drop_backups': ['\u00e4' * 128]}, 'root'),
     ({'storage': 'fast', 'delete': False}, 'root'),
     ({'storage': 'fast'}, 'root$'),
 ])
@@ -208,4 +210,22 @@ def test_drop_backups_true_is_refused_before_anything_is_asked(env):
     assert _moved(env) == [] and env.audit == []
     r = env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': ['b1', 'b2', 'b1']})
     assert r.status_code == 200, r.get_data(as_text=True)
-    assert [kw['drop_backups'] for _a, kw in _moved(env)] == [['b1', 'b2']]
+    # whole names: one longer than 64, as Incus may keep it
+    long = 'x' * 64 + '-one'
+    assert env.admin.post(_url(), json={'storage': 'fast', 'drop_backups': [long, 'a;b']}).status_code == 200
+    assert [kw['drop_backups'] for _a, kw in _moved(env)] == [['b1', 'b2'], [long, 'a;b']]
+
+
+def test_the_route_docstring_says_a_running_guest_needs_restart_true():
+    """MK Dec 2026 - it said restart true or false, and false answers 409 INCUS_RUNNING for a running guest;
+    docs/openapi.json carries the same text."""
+    import json
+    import os
+    doc = ' '.join(vms.move_disk_api.__doc__.split())
+    assert 'A running guest moves only with restart true' in doc and '409 INCUS_RUNNING' in doc
+    assert 'restart (true or false)' not in doc
+    spec = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'docs', 'openapi.json')
+    path = '/api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}/disks/{disk_id}/move'
+    with open(spec, encoding='utf-8') as fh:
+        op = json.load(fh)['paths'][path]['post']
+    assert 'A running guest moves only with restart true' in ' '.join(op['description'].split())

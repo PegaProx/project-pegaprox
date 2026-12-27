@@ -508,3 +508,28 @@ def test_the_raw_refusal_names_the_target_it_was_asked_for():
     inc = xhm_core._pve_raw_refusal(disks, 'Incus')
     assert inc == xcp.replace('the copy to XCP-ng', 'the copy to Incus')
     assert xhm_core._pve_raw_refusal([{'key': 'scsi0', 'volume': 'lvm:vm-100-disk-0'}], 'Incus') is None
+
+
+def test_a_backup_the_start_does_not_name_is_refused_before_the_task_with_every_name(env):
+    """MK Dec 2026 - the start answered 202 and the move failed later with a text: the source's manager reads
+    the backups first (remote_backups_refusal), and a backup the start does not name answers 409 with the list."""
+    refusal = {'success': False, 'http_status': 409, 'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup0', 'backup1'],
+               'error': 'CT 105 has backups (backup1), and they go with the source once it is removed'}
+    env.m[INC].remote_backups_refusal.return_value = refusal
+    r = _start(env.admin, INC, INC2, vm_type='lxc', remove_source=True, drop_backups=['backup0'])
+    assert r.status_code == 409, r.get_data(as_text=True)
+    assert {k: r.get_json()[k] for k in ('code', 'backups', 'error')} == {
+        'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup0', 'backup1'], 'error': refusal['error']}
+    assert env.calls == [] and env.reg == {}
+    (args, kw), = [(c.args, c.kwargs) for c in env.m[INC].remote_backups_refusal.call_args_list]
+    assert args == (105, 'lxc', ['backup0']) and kw['caller'].kind == ADMIN and kw['caller'].cluster_id == INC
+    # the names it read: the start goes
+    env.m[INC].remote_backups_refusal.return_value = None
+    assert _start(env.admin, INC, INC2, vm_type='lxc', remove_source=True,
+                  drop_backups=['backup0', 'backup1']).status_code == 202
+    env.reg.clear()     # one move of a guest at a time
+    # a source that stays keeps its backups: nothing to ask
+    env.m[INC].remote_backups_refusal.reset_mock()
+    env.m[INC].remote_backups_refusal.return_value = refusal
+    assert _start(env.admin, INC, INC2, vm_type='lxc', remove_source=False).status_code == 202
+    assert not env.m[INC].remote_backups_refusal.called

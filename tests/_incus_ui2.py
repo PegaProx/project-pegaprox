@@ -90,6 +90,14 @@ ISOS = [{'volid': 'local:custom/alpine-virt', 'iso': 'local/alpine-virt', 'name'
 WRITE_OK = {'message': 'done', 'task': None}
 
 
+class ByMember:
+    """A member read (storage, disks, network, networks, isos in reads=) that answers by the member the request
+    names: rows(member) gives the body, or (status, body). MK Dec 2026"""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+
 class Phase2Server(_IncusServer):
     """_IncusServer with the routes of the views let through.
 
@@ -106,9 +114,12 @@ class Phase2Server(_IncusServer):
         self.snaps = {g['vmid']: [dict(s) for s in SNAPS] for g in self.guests}
         self.extra.setdefault(('POST', '/api/ws/token'), (200, {'token': 'wstok'}))
 
-    def _read_of(self, what, good):
+    def _read_of(self, what, good, member=None):
         got = self.reads.get(what)
-        if callable(got):
+        if isinstance(got, ByMember):
+            got = got.rows(member)
+            got = got if isinstance(got, tuple) else (200, got)
+        elif callable(got):
             got = got()
         return got if got is not None else (200, good)
 
@@ -138,7 +149,7 @@ class Phase2Server(_IncusServer):
         if method == 'GET' and m and m.group(1) in self.status_map:
             good = {'storage': POOLS, 'disks': DISKS, 'network': NETS, 'networks': [n for n in NETS if n['managed']],
                     'isos': ISOS}[m.group(2)]
-            return self._read_of(m.group(2), good)
+            return self._read_of(m.group(2), good, m.group(1))
         if method in ('PUT', 'POST', 'DELETE') and re.match(rf'/vms/{_SEG}/(qemu|lxc)/\d+(/|$)', sub) \
                 and not re.fullmatch(rf'/vms/{_SEG}/(qemu|lxc)/\d+/(start|stop|shutdown|reboot|reset|suspend|resume)', sub):
             self.writes.append((method, sub, query, body))
