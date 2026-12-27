@@ -13,6 +13,7 @@ it got before.
 Against the protocol fake and the SSH fake (tests/_incus_ssh_fake.py), real paramiko on
 both ends. MK Dec 2026 (#542)
 """
+import os
 import types
 
 import pytest
@@ -295,6 +296,7 @@ def test_a_repin_keeps_the_other_names_of_a_member_line(ssh_app, seed, tmp_path)
     assert f'[127.0.0.1]:2299 {rest}' in known.read_text() and line not in known.read_text()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='root enters a mode 000 directory')
 def test_a_pin_directory_that_cannot_be_entered_is_no_missing_file(ssh_app, seed, db, tmp_path, monkeypatch):
     """Without search permission on its directory the pin file reads as not there to
     os.path.exists: the pairs of the Incus re-pin raise (a 500, no audit row), the Proxmox VE

@@ -449,6 +449,44 @@ def test_promote_rebaselines_a_new_kind(operator, pve, db):
     assert drift._scan_cluster(CL)['events_count'] == 0
 
 
+def _no_new_ids(monkeypatch):
+    """The INSERT of a baseline write fails after its DELETE ran."""
+    import types
+
+    def broken():
+        raise RuntimeError('disk I/O error')
+    monkeypatch.setattr(drift, 'uuid', types.SimpleNamespace(uuid4=broken))
+
+
+def test_a_promote_whose_baseline_is_not_written_acknowledges_nothing(operator, pve, db, monkeypatch):
+    """The delete of the old baseline is rolled back with the failed insert, so no later commit
+    on the connection takes it alone, and the caller hears of it."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    _no_new_ids(monkeypatch)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 500 and 'not acknowledged' in r.get_json()['error'], r.get_json()
+    # an unrelated commit on the same connection later
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+    import uuid
+    monkeypatch.setattr(drift, 'uuid', uuid)
+    assert drift._set_baselines(CL, [('backup_jobs', 'job1', {'schedule': 'weekly'})], 'root') is True
+    assert drift._set_baselines(CL, [], 'root') is True
+
+
+def test_a_scan_whose_seeding_is_not_written_seeds_nothing(pve, db, monkeypatch):
+    _no_new_ids(monkeypatch)
+    res = drift._scan_cluster(CL, autobaseline=True)
+    db.conn.commit()
+    assert res['seeded_baselines'] == 0 and _baselines() == {}
+    # and no kind it read counts as compared
+    assert res['coverage'] and all(c['baselined'] == 0 for c in res['coverage'].values()), res['coverage']
+    assert res['kinds']['backup_jobs'] == res['kinds']['firewall'] == 'no_baseline', res['kinds']
+
+
 def test_the_policy_is_read_and_set(admin, operator, auditor, db):
     url = f'/api/clusters/{CL}/drift/policy'
     j = auditor.get(url).get_json()

@@ -763,3 +763,47 @@ def test_no_grant_is_stored_while_incus_still_renames_a_project(app_lab, seed):
     assert mgr.refresh_now('storage')
     assert _grant(client, 'tenant-d').status_code == 200
     assert [p['pool_id'] for p in seed.db.get_pool_permissions(CID)] == ['tenant-d']
+
+
+def test_a_rename_that_ends_between_the_two_reads_of_a_grant_grants_nothing(app_lab, seed, monkeypatch):
+    """Whichever of the two reads comes first, the rename ends right after it: the old name
+    must not be granted."""
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    seed.user('tina', role='user')
+    fake.plan_operation(hold=True)
+    mgr._client.post(api_path('projects', 'tenant-c'), {'name': 'tenant-d'})
+    [op] = [o for o in fake.operations.values() if o.description == pj.RENAME_OP]
+    reads = []
+
+    def then_end(name):
+        real = getattr(mgr, name)
+
+        def read(*a, **kw):
+            out = real(*a, **kw)
+            reads.append(name)
+            if len(reads) == 1:
+                fake.finish_operation(op.id)
+            return out
+        monkeypatch.setattr(mgr, name, read)
+    then_end('project_exists')
+    then_end('project_renaming')
+    r = _grant(client, 'tenant-c')
+    assert r.status_code in (404, 409), r.get_json()
+    assert seed.db.get_pool_permissions(CID) == [] and not held('tenant-c')
+    assert reads[0] == 'project_renaming'
+
+
+@pytest.mark.parametrize('which', ['project_exists', 'project_renaming'])
+def test_a_read_of_a_grant_that_raises_lets_go_of_the_claim(app_lab, seed, monkeypatch, which):
+    from pegaprox.api import users
+    api, mgr, fake = app_lab
+    seed.user('tina', role='user')
+
+    def broken(*_a, **_kw):
+        raise RuntimeError('the read broke')
+    monkeypatch.setattr(mgr, which, broken)
+    with api.app.app_context(), pytest.raises(RuntimeError, match='the read broke'):
+        users._incus_grant_claim(mgr, CID, 'tenant-c')
+    assert not held('tenant-c')
+    assert seed.db.get_pool_permissions(CID) == []
