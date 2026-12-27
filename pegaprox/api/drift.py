@@ -41,7 +41,7 @@ from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
-from pegaprox.api.helpers import check_cluster_access, require_unconfined
+from pegaprox.api.helpers import check_cluster_access, is_incus as _is_incus, require_unconfined
 from pegaprox.core.db import get_db
 from pegaprox.core import dbcrypto, ha, changes
 from pegaprox.background import guest_index
@@ -136,10 +136,6 @@ def _not_read(state, kind, scope):
     if callable(hook) and hook(kind, scope):
         return True
     return kind == 'network' and scope.split('/', 1)[0] in getattr(state, 'unread_nodes', ())
-
-
-def _is_incus(mgr):
-    return getattr(mgr, 'cluster_type', None) == 'incus'
 
 
 def _kinds_of(mgr):
@@ -871,6 +867,12 @@ def _kinds_state(state, baselines=None):
     bad_kinds = getattr(state, 'unread_kinds', set())
     unread = {k for k, _ in getattr(state, 'unread_scopes', set())} | \
              {k for k, _ in getattr(state, 'unread_prefixes', set())}
+    # MK Dec 2026 - a baseline of a scope only the state itself knows it did not see (an Incus
+    # project the restricted certificate does not list) leaves its kind partly read
+    hook = getattr(state, 'not_read', None)
+    if callable(hook) and isinstance(baselines, (set, frozenset, dict)):
+        seen = {(k, sc) for k, sc, _ in state}
+        unread |= {k for k, sc in baselines if (k, sc) not in seen and hook(k, sc)}
     cover = _baseline_coverage(state, baselines) if baselines is not None else {}
     out = {}
     # an Incus state names its own kinds (core/incus_drift.py)
@@ -1057,23 +1059,23 @@ def _not_scanned(mgr):
     return f'drift detection is not available on {what}' if what else None
 
 
-def _scan_cluster(cluster_id, autobaseline=False):
+def _scan_cluster(cluster_id, autobaseline=False, by='system'):
     """Snapshot + diff for one cluster. Returns dict with counts/events.
     If autobaseline=True and no baseline exists yet, set one without firing
-    drift events (initial seeding behavior). One scan per cluster at a time, the
-    manual route and the scheduled scanner alike."""
+    drift events (initial seeding behavior), made by `by`. One scan per cluster at
+    a time, the manual route and the scheduled scanner alike."""
     with _scans_running_lock:
         if cluster_id in _scans_running:
             return {'error': SCAN_ALREADY_RUNNING, 'status': 'skipped'}
         _scans_running.add(cluster_id)
     try:
-        return _scan_cluster_once(cluster_id, autobaseline)
+        return _scan_cluster_once(cluster_id, autobaseline, by)
     finally:
         with _scans_running_lock:
             _scans_running.discard(cluster_id)
 
 
-def _scan_cluster_once(cluster_id, autobaseline):
+def _scan_cluster_once(cluster_id, autobaseline, by='system'):
     if cluster_id not in cluster_managers:
         return {'error': 'cluster not found'}
     mgr = cluster_managers[cluster_id]
@@ -1102,7 +1104,7 @@ def _scan_cluster_once(cluster_id, autobaseline):
         bk = baselines.get((kind, scope))
         if not bk:
             if autobaseline:
-                _set_baseline(cluster_id, kind, scope, snap, 'system')
+                _set_baseline(cluster_id, kind, scope, snap, by)
                 have_baseline.add((kind, scope))
                 seeded += 1
             continue
@@ -1193,7 +1195,13 @@ def _scan_cluster_once(cluster_id, autobaseline):
     _last_scan[cluster_id] = {'at': datetime.now().isoformat(), 'kinds': kinds,
                               'coverage': coverage, 'policy': results}
 
-    unread = sorted({kind for kind, _ in not_read})
+    unread = {kind for kind, _ in not_read}
+    if _is_incus(mgr):
+        # MK Dec 2026 - and what the Incus fetch says it did not read, which has no baseline
+        # yet (a first scan): unread names a kind, project or object that was not seen
+        unread |= set(unread_kinds) | {k for k, _ in getattr(state, 'unread_scopes', ())} \
+            | {k for k, _ in getattr(state, 'unread_prefixes', ())}
+    unread = sorted(unread)
     if not_read:
         logging.warning(f"[drift] {cluster_id}: {len(not_read)} object(s) not read this scan "
                         f"({', '.join(unread)}), their baselines are kept")
@@ -1718,7 +1726,9 @@ def manual_scan(cluster_id):
     exists, write current state as baseline silently (initial setup).
 
     On an Incus cluster the scan reads one list per kind; a kind, project or object that
-    did not answer keeps its baseline and is named in unread (unread_why says why)."""
+    did not answer keeps its baseline and is named in unread (unread_why says why), also
+    on a first scan that has no baseline of it yet. A scan that ran writes the audit row
+    drift.scanned with the request user, who is also the one a seeded baseline names."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1733,14 +1743,28 @@ def manual_scan(cluster_id):
     _gone = _no_such_cluster(cluster_id)
     if _gone:
         return _gone
-    return jsonify(_scan_cluster(cluster_id, autobaseline=seed))
+    user = _current_user()
+    res = _scan_cluster(cluster_id, autobaseline=seed, by=user)
+    if res.get('ok'):
+        _audit_drift(user, 'drift.scanned', cluster_id,
+                     f"Drift scan: {res.get('events_count', 0)} event(s), {res.get('seeded_baselines', 0)} "
+                     f"baseline(s) seeded" + (f", not read: {', '.join(res['unread'])}" if res.get('unread') else ''))
+    return jsonify(res)
+
+
+def _audit_drift(user, action, cluster_id, text):
+    from pegaprox.utils.audit import get_client_ip, log_audit
+    mgr = cluster_managers.get(cluster_id)
+    name = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+    log_audit(user, action, text, ip_address=get_client_ip(), cluster=name, cluster_id=cluster_id)
 
 
 @bp.route('/api/clusters/<cluster_id>/drift/baseline', methods=['POST'])
 @require_auth(perms=['admin.audit'])
 def reset_baseline(cluster_id):
     """Reset all baselines for the cluster from current state. Drops outstanding
-    open events implicitly (they reference old baselines)."""
+    open events implicitly (they reference old baselines). The audit row
+    drift.baseline_reset names the request user."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1780,6 +1804,9 @@ def reset_baseline(cluster_id):
                   json.dumps(snap), datetime.now().isoformat(), user))
         get_db().conn.commit()
         _refresh_last_scan(cluster_id, state, {(k, sc) for k, sc, _ in state} | keep)
+        _audit_drift(user, 'drift.baseline_reset', cluster_id,
+                     f"Drift baselines reset: {len(state)} from the current state"
+                     + (f", {len(keep)} not read kept" if keep else ''))
         return jsonify({'ok': True, 'baselines': len(state), 'kept_unread': len(keep),
                         'unread': sorted({kind for kind, _ in keep})})
     except Exception as e:

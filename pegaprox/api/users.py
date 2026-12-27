@@ -2896,9 +2896,9 @@ def add_pool_permission_api(cluster_id, pool_id):
         if _bad:
             return _bad
 
-    db = get_db()
     try:
-        success = db.save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
+        # inside the try: a database that does not open lets go of the claim too
+        success = get_db().save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
     finally:
         if _claimed:
             from pegaprox.core import incus_storage

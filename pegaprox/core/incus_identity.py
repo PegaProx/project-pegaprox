@@ -443,7 +443,8 @@ def _trusted(client):
         return False
 
 
-def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, name=None):
+def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, name=None,
+           stage: Optional[Callable[[ClientIdentity], None]] = None):
     """A new key and certificate for the identity of `client`.
 
     Unrestricted: the new certificate is added with the old entry's name, checked, handed
@@ -451,7 +452,9 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
     identity still works. Restricted (Incus lets it add nothing): the holder replaces its
     own entry, the new one is checked and persisted, and anything that fails from the swap
     on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
-    error should Incus refuse that too). persist() only ever gets an identity Incus accepted."""
+    error should Incus refuse that too). persist() only ever gets an identity Incus accepted.
+    stage() gets the new pair before Incus is asked anything: a stop of PegaProx between
+    the swap and persist() leaves it stored (IncusCore.connect takes it then)."""
     old_fp = client.client_fingerprint
     entry = own_entry(client)
     if entry is None:
@@ -463,6 +466,8 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
     # covered too, a POST or PATCH whose answer was lost may have gone through
     twin = _twin(client, new)
     try:
+        if stage:
+            stage(new)
         if not entry.get('restricted'):
             try:
                 client.post(api_path('certificates'), {

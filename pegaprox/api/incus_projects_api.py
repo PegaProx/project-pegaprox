@@ -35,31 +35,15 @@ core/incus_routes.py refuses it on an Incus cluster until it is listed there.
 
 from flask import Blueprint, jsonify, request
 
-from pegaprox.api.helpers import check_cluster_access, incus_failed, refuse_confined, unread_failure
+from pegaprox.api.helpers import incus_admin_gate, incus_failed, incus_gate as _gate, unread_failure
 from pegaprox.core import incus_projects as pj
 from pegaprox.core.incus_client import valid_project
 from pegaprox.core.incus_policy import caller_of
-from pegaprox.globals import cluster_managers
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.audit import get_client_ip, log_audit
 from pegaprox.utils.auth import build_authz_user, require_auth
 
 bp = Blueprint('incus_projects', __name__)
-
-ONLY_ON_INCUS = {'error': 'Only available on an Incus cluster', 'code': 'ONLY_ON_INCUS'}
-
-
-def _gate(cluster_id):
-    """(manager, None) for an Incus cluster the caller reaches, else (None, the response)."""
-    ok, err = check_cluster_access(cluster_id)
-    if not ok:
-        return None, err
-    mgr = cluster_managers.get(cluster_id)
-    if mgr is None:
-        return None, (jsonify({'error': 'Cluster not found'}), 404)
-    if getattr(mgr, 'cluster_type', None) != 'incus':
-        return None, (jsonify(ONLY_ON_INCUS), 400)
-    return mgr, None
 
 
 def _caller(cluster_id):
@@ -134,10 +118,7 @@ def _admin_gate(cluster_id, body=True):
     """(manager, caller, username, body, None) of a project write of an admin who is not
     limited to a tenant or to clusters, else (None, None, None, None, the response). The
     role is asked by require_auth before; nothing of Incus is read here."""
-    refused = refuse_confined('Managing the projects of an Incus cluster')
-    if refused:
-        return None, None, None, None, refused
-    mgr, err = _gate(cluster_id)
+    mgr, err = incus_admin_gate(cluster_id, 'Managing the projects of an Incus cluster')
     if err:
         return None, None, None, None, err
     data = None
@@ -215,7 +196,7 @@ def create_project(cluster_id):
     if err:
         return err
     name = data.get('name')
-    result = mgr.create_project(name, description=data.get('description') or '', caller=caller)
+    result = mgr.create_project(name, description=data.get('description'), caller=caller)
     if result.get('success'):
         _audit(username, mgr, cluster_id, 'incus.project.created',
                f"Project {name} created (images, profiles and networks of default, volumes and buckets of its own)"

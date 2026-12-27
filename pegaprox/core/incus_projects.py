@@ -93,8 +93,10 @@ _RESOURCE_RE = re.compile(r'^[a-z][a-z0-9.-]{0,127}\Z')
 
 # -- phase 4b: the projects themselves ----------------------------------------------------
 PROJECT_CLAIM = 'project'       # incus_storage.claim(cluster, PROJECT_CLAIM, project)
+# a write whose outcome is not known keeps its claim this long; what a read asked by a held
+# claim may take (both for the profiles too, core/incus_profiles.py)
 LOST_HOLD = 300.0
-SETTLE_READ = 10.0              # what a read asked by a held claim may take
+SETTLE_READ = 10.0
 RENAME_WAIT = 60.0
 DESCRIPTION_MAX = 1000
 LIMITS_MAX = 64
@@ -167,14 +169,18 @@ def _is_true(value):
     return isinstance(value, str) and value.lower() in _TRUE
 
 
-def _tag(raw):
-    """The hex of an ETag as Incus sends it ("<sha256>"), None for anything else: a write
-    without one would go unchecked (util/http.go:83-85), so none is sent."""
-    text = raw.strip() if isinstance(raw, str) else ''
-    if text.startswith('W/'):
-        text = text[2:]
-    text = text.strip('"')
-    return text if _ETAG_RE.match(text) else None
+def etag_hex(raw):
+    """The sha256 hex of an ETag, quoted as Incus sends it ("<sha256>") or bare; None for
+    anything else: a write without one would go unchecked (util/http.go:83-85), so none is
+    sent. MK Dec 2026 - the one reading of an ETag of a project and of a profile."""
+    if not isinstance(raw, str):
+        return None
+    t = raw.strip()
+    if t.startswith('W/'):
+        t = t[2:]
+    t = t.strip().strip('"').strip().lower()
+    return t if _ETAG_RE.match(t) else None
+
 
 
 def _config(doc):
@@ -646,7 +652,7 @@ class IncusProjectsMixin:
         if not isinstance(doc, dict):
             raise IncusError(f'Incus answered project {project} with something else', code='INCUS_BAD_RESPONSE')
         _config(doc)
-        return doc, _tag(tag)
+        return doc, etag_hex(tag)
 
     def _pj_there(self, client, project, quick=False):
         """Whether Incus has the project (one GET); raises IncusError when that was not read."""
@@ -1345,7 +1351,7 @@ def _etag_of(etag):
     if etag is None or etag == '':
         return None, _fail('A change of a project goes with the etag of the project as it was shown', 428,
                            ETAG_REQUIRED, field='etag')
-    tag = _tag(etag)
+    tag = etag_hex(etag)
     if tag is None:
         return None, _fail('etag is the ETag of the project as it was shown', 400, pol.BAD_REQUEST, field='etag')
     return tag, None

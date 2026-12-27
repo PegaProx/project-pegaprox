@@ -19,6 +19,45 @@ from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.utils.audit import log_audit
 
+def task_of_row(row):
+    """One row of scheduled_tasks as the scheduler runs it (execute_scheduled_task). MK Dec
+    2026 - the one reading of a row: the backup coverage of an Incus cluster asks it too
+    (background/alert_events.incus_not_backed_up)."""
+    # the schedule fields go in as a JSON blob and used to come back as the raw
+    # string, so _calc_next_run fell through to its defaults ('daily' 02:00) for every
+    # task on every restart. Unpack both blobs here.
+    try:
+        _sched = json.loads(row['schedule'] or '{}')
+    except (TypeError, ValueError):
+        _sched = {}
+    try:
+        _blob = json.loads(row['config'] or '{}')
+    except (TypeError, ValueError):
+        _blob = {}
+    # rows written before this fix hold the bare config dict and carry the action in
+    # the task_type column: keep reading those correctly
+    _new_shape = isinstance(_blob, dict) and 'action' in _blob
+    return {
+        'id': row['id'],
+        'cluster_id': row['cluster_id'],
+        'name': row['name'],
+        'task_type': row['task_type'],
+        'schedule': row['schedule'],
+        'schedule_type': _sched.get('schedule_type', 'daily'),
+        'schedule_time': _sched.get('schedule_time', '02:00'),
+        'schedule_day': _sched.get('schedule_day', 0),
+        'action': (_blob.get('action') if _new_shape else '') or row['task_type'] or '',
+        'target_type': _blob.get('target_type', 'vm') if _new_shape else 'vm',
+        'target_id': _blob.get('target_id', '') if _new_shape else '',
+        'target_node': _blob.get('target_node', '') if _new_shape else '',
+        'backup_storage': (_blob.get('backup_storage') if _new_shape else None) or 'local',
+        'config': (_blob.get('config') or {}) if _new_shape else _blob,
+        'enabled': bool(row['enabled']),
+        'last_run': row['last_run'],
+        'next_run': row['next_run'],
+    }
+
+
 # NS: this was buried somewhere around line 40k in the monolith, nobody could find it
 def load_scheduled_tasks():
     """Load scheduled tasks from SQLite database
@@ -29,43 +68,7 @@ def load_scheduled_tasks():
         db = get_db()
         cursor = db.conn.cursor()
         cursor.execute('SELECT * FROM scheduled_tasks')
-        
-        tasks = []
-        for row in cursor.fetchall():
-            # the schedule fields go in as a JSON blob and used to come back as the raw
-            # string, so _calc_next_run fell through to its defaults ('daily' 02:00) for every
-            # task on every restart. Unpack both blobs here.
-            try:
-                _sched = json.loads(row['schedule'] or '{}')
-            except (TypeError, ValueError):
-                _sched = {}
-            try:
-                _blob = json.loads(row['config'] or '{}')
-            except (TypeError, ValueError):
-                _blob = {}
-            # rows written before this fix hold the bare config dict and carry the action in
-            # the task_type column — keep reading those correctly
-            _new_shape = isinstance(_blob, dict) and 'action' in _blob
-            tasks.append({
-                'id': row['id'],
-                'cluster_id': row['cluster_id'],
-                'name': row['name'],
-                'task_type': row['task_type'],
-                'schedule': row['schedule'],
-                'schedule_type': _sched.get('schedule_type', 'daily'),
-                'schedule_time': _sched.get('schedule_time', '02:00'),
-                'schedule_day': _sched.get('schedule_day', 0),
-                'action': (_blob.get('action') if _new_shape else '') or row['task_type'] or '',
-                'target_type': _blob.get('target_type', 'vm') if _new_shape else 'vm',
-                'target_id': _blob.get('target_id', '') if _new_shape else '',
-                'target_node': _blob.get('target_node', '') if _new_shape else '',
-                'backup_storage': (_blob.get('backup_storage') if _new_shape else None) or 'local',
-                'config': (_blob.get('config') or {}) if _new_shape else _blob,
-                'enabled': bool(row['enabled']),
-                'last_run': row['last_run'],
-                'next_run': row['next_run'],
-            })
-        
+        tasks = [task_of_row(row) for row in cursor.fetchall()]
         return {'tasks': tasks}
     except Exception as e:
         logging.error(f"Error loading scheduled tasks from database: {e}")

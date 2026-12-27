@@ -502,7 +502,7 @@ ENCRYPTED_COLUMNS = {
     'pbs_servers': ('pass_encrypted', 'api_token_secret_encrypted', 'ssh_key_encrypted'),
     'vmware_servers': ('pass_encrypted',),
     'auto_install_profiles': ('answer_encrypted',),
-    'incus_identities': ('client_key_encrypted',),
+    'incus_identities': ('client_key_encrypted', 'pending_key_encrypted'),
 }
 SECRET_SETTING_KEYS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret')
 

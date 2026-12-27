@@ -68,9 +68,10 @@ def _vm_net_bridges(vm_cfg):
 
 
 def _incus_topology(cluster_id, mgr, mine):
-    """The graph of an Incus cluster, in the shape of the Proxmox VE one. mine: the members
-    a confined caller's guests run on (caller_guest_nodes), None for a caller who sees the
-    whole cluster. A read that did not answer is its error, never a graph without it."""
+    """The graph of an Incus cluster, in the shape of the Proxmox VE one. mine: None for a
+    caller who sees the whole cluster; for a confined one the members are those its guests
+    run on in the guest rows of this graph (a guest that moved has its member and bridges
+    with it). A read that did not answer is its error, never a graph without it."""
     if not getattr(mgr, 'is_connected', False):
         return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
     status = mgr.get_node_status()
@@ -89,8 +90,13 @@ def _incus_topology(cluster_id, mgr, mine):
     label = getattr(getattr(mgr, 'config', None), 'name', cluster_id) or cluster_id
     nodes_out = [{'id': root, 'kind': 'cluster', 'label': label}]
     links_out = []
+    # scoped as the Proxmox VE graph is: a confined caller sees its own guests only
+    rows = [r for r in scope_vm_rows(cluster_id, resources) if r.get('type') in ('qemu', 'lxc')
+            and r.get('node') and r.get('vmid') is not None]
     members = sorted(n for n in status if isinstance(n, str))
     if mine is not None:
+        # MK Dec 2026 - from these rows, not a set read up to 30 s before them
+        mine = {r['node'] for r in rows}
         members = [n for n in members if n in mine]
     for name in members:
         st = status.get(name) or {}
@@ -130,10 +136,6 @@ def _incus_topology(cluster_id, mgr, mine):
             bridges += 1
             nets_shown.add(name)
     targets = {n['id'] for n in nodes_out if n['kind'] in ('bridge', 'sdn_vnet')} | set(held_vnets)
-
-    # scoped as the Proxmox VE graph is: a confined caller sees its own guests only
-    rows = [r for r in scope_vm_rows(cluster_id, resources) if r.get('type') in ('qemu', 'lxc')
-            and r.get('node') and r.get('vmid') is not None]
     for r in rows:
         vmid, node = r['vmid'], r['node']
         vm_id = f"{'vm' if r['type'] == 'qemu' else 'ct'}:{vmid}"

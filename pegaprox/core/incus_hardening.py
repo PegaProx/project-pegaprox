@@ -51,6 +51,14 @@ _SYSCTL = ('net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.all.accept_redirects=0 '
            'kernel.dmesg_restrict=1 kernel.kptr_restrict=2 fs.protected_hardlinks=1 fs.protected_symlinks=1')
 _FS_MODULES = 'cramfs freevxfs hfs hfsplus jffs2'
 _TIME_UNITS = 'chrony systemd-timesyncd ntpsec ntp openntpd'
+# MK Dec 2026 - sshd -T without -C prints the settings of no Match block: with one in the
+# config, what a connection gets is not what it says, so an OK is not decided (None)
+_SSHD_MATCH = (r"""if [ -r /etc/ssh/sshd_config ]; then m=$(grep -Eihs '^[[:space:]]*Match[[:space:]]' """
+               r"""/etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf); else m=unread; fi; """)
+_SSHD_MATCH_EVIDENCE = (r"""grep -EHis '^[[:space:]]*Match[[:space:]]' /etc/ssh/sshd_config """
+                        r"""/etc/ssh/sshd_config.d/*.conf""")
+_SSHD_UNDECIDED = ('sshd -T could not be read, or sshd_config has Match blocks (see the evidence), whose '
+                   'settings sshd -T without -C does not show: what a connection gets is not checked')
 
 # MK Dec 2026 - the checks of a Debian member of an Incus cluster, read only (D21). Each
 # prints OK or FAIL from what it read, and nothing when it could not read. 'evidence' runs
@@ -60,13 +68,18 @@ _TIME_UNITS = 'chrony systemd-timesyncd ntpsec ntp openntpd'
 _CIS_CHECKS = {
     'ssh_root_login': {
         'title': 'SSH refuses a root login with a password',
-        'check': r"""v=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}'); case "$v" in no|prohibit-password|without-password|forced-commands-only) echo OK;; '') ;; *) echo FAIL;; esac""",
-        'evidence': r"""sshd -T 2>/dev/null | grep -E '^permitrootlogin '""",
+        'check': r"""v=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}'); """ + _SSHD_MATCH
+                 + r"""case "$v" in no|prohibit-password|without-password|forced-commands-only) [ -z "$m" ] && echo OK;; '') ;; *) echo FAIL;; esac""",
+        'evidence': r"""sshd -T 2>/dev/null | grep -E '^permitrootlogin '; """ + _SSHD_MATCH_EVIDENCE,
+        'undecided': _SSHD_UNDECIDED,
     },
     'ssh_password_auth': {
         'title': 'SSH takes no password logins',
-        'check': r"""t=$(sshd -T 2>/dev/null); p=$(printf '%s\n' "$t" | awk '$1=="passwordauthentication"{print $2; exit}'); k=$(printf '%s\n' "$t" | awk '$1=="kbdinteractiveauthentication"{print $2; exit}'); if [ -z "$p" ]; then :; elif [ "$p" = no ] && [ "$k" != yes ]; then echo OK; else echo FAIL; fi""",
-        'evidence': r"""sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication|usepam) '""",
+        'check': r"""t=$(sshd -T 2>/dev/null); p=$(printf '%s\n' "$t" | awk '$1=="passwordauthentication"{print $2; exit}'); k=$(printf '%s\n' "$t" | awk '$1=="kbdinteractiveauthentication"{print $2; exit}'); """ + _SSHD_MATCH
+                 + r"""if [ -z "$p" ]; then :; elif [ "$p" = no ] && [ "$k" != yes ]; then [ -z "$m" ] && echo OK; else echo FAIL; fi""",
+        'evidence': r"""sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication|usepam) '; """
+                    + _SSHD_MATCH_EVIDENCE,
+        'undecided': _SSHD_UNDECIDED,
     },
     'core_dumps': {
         'title': 'Core dumps are restricted (fs.suid_dumpable 0, a hard core limit of 0)',
@@ -76,7 +89,9 @@ _CIS_CHECKS = {
     'fs_modules': {
         'title': 'Rare file system modules cannot be loaded (' + _FS_MODULES.replace(' ', ', ') + ')',
         'check': r"""c=$(modprobe --showconfig 2>/dev/null); if [ -n "$c" ]; then f=0; for m in """ + _FS_MODULES + r"""; do printf '%s\n' "$c" | grep -Eq "^install $m (/usr)?/bin/(false|true)( |\$)" || f=1; grep -q "^$m " /proc/modules 2>/dev/null && f=1; done; [ $f = 0 ] && echo OK || echo FAIL; fi""",
-        'evidence': r"""modprobe --showconfig 2>/dev/null | grep -E '^(install|blacklist) (cramfs|freevxfs|hfs|hfsplus|jffs2)( |$)'; grep -E '^(cramfs|freevxfs|hfs|hfsplus|jffs2) ' /proc/modules 2>/dev/null | sed 's/^/loaded: /'""",
+        'evidence': r"""modprobe --showconfig 2>/dev/null | grep -E '^(install|blacklist) (""" + _FS_MODULES.replace(' ', '|')
+                    + r""")( |$)'; grep -E '^(""" + _FS_MODULES.replace(' ', '|')
+                    + r""") ' /proc/modules 2>/dev/null | sed 's/^/loaded: /'""",
     },
     'sysctl_hardening': {
         'title': 'Kernel and network sysctl values are hardened',
@@ -110,8 +125,10 @@ _CIS_CHECKS = {
     },
     'incus_admin_group': {
         'title': 'No account is in the incus-admin group (full control of Incus over its local socket)',
-        'check': r"""g=$(getent group incus-admin 2>/dev/null); r=$?; if [ $r = 2 ]; then echo OK; elif [ $r = 0 ]; then [ -z "$(printf '%s' "$g" | cut -d: -f4)" ] && echo OK || echo FAIL; fi""",
-        'evidence': r"""getent group incus-admin incus 2>/dev/null""",
+        # MK Dec 2026 - a member by the group's list or by its primary GID in passwd, which
+        # the list does not name; a passwd that cannot be read decides nothing
+        'check': r"""g=$(getent group incus-admin 2>/dev/null); r=$?; if [ $r = 2 ]; then echo OK; elif [ $r = 0 ]; then n=$(printf '%s' "$g" | cut -d: -f3); if pw=$(getent passwd 2>/dev/null); then u=$(printf '%s\n' "$pw" | awk -F: -v g="$n" '$4==g{print $1}'); [ -z "$(printf '%s' "$g" | cut -d: -f4)" ] && [ -z "$u" ] && echo OK || echo FAIL; fi; fi""",
+        'evidence': r"""getent group incus-admin incus 2>/dev/null; n=$(getent group incus-admin 2>/dev/null | cut -d: -f3); [ -n "$n" ] && getent passwd 2>/dev/null | awk -F: -v g="$n" '$4==g{print "primary group of " $1}'""",
     },
     'incus_api_listen': {
         'title': 'The Incus API listens on a set address, not on every address of the member',
@@ -153,7 +170,10 @@ _SCAN_SCRIPT = '\n'.join((
     "echo '---DEBSECAN_RC---'",
     "echo \"$RC\"",
     "echo '---UPDATES---'",
-    f"P=$(LC_ALL=C apt-get -s -q dist-upgrade 2>/dev/null); A=$?; printf '%s\\n' \"$P\" | grep '^Inst ' | head -n {PACKAGES_MAX + 1}",
+    # no Packages file: apt-get update never went through, and the plan says "0 upgraded"
+    "if ls /var/lib/apt/lists 2>/dev/null | grep -q _Packages; then "
+    f"P=$(LC_ALL=C apt-get -s -q dist-upgrade 2>/dev/null); A=$?; printf '%s\\n' \"$P\" | grep '^Inst ' | head -n {PACKAGES_MAX + 1}; "
+    "else A=96; fi",
     "echo '---UPDATES_RC---'",
     "echo \"$A\"",
     "echo '---END---'",
@@ -270,7 +290,7 @@ class IncusHardeningMixin:
             row = {'status': status, 'evidence': evidence[:EVIDENCE_MAX], 'command': spec['check'],
                    'title': spec['title']}
             if status is None:
-                row['not_checked'] = missing if lines is None else \
+                row['not_checked'] = missing if lines is None else spec.get('undecided') or \
                     'The check printed neither OK nor FAIL: it could not read what it checks'
             results[cid] = row
         return results
@@ -283,7 +303,8 @@ class IncusHardeningMixin:
         cve_error where debsecan is installed and did not answer (debsecan_available is
         false then: not checked). {'node', 'error', 'code', 'http_status'} when the scan
         did not come back whole."""
-        from pegaprox.core.incus_ssh import APT_FAILED, NOT_APT, _first_errors, _no_apt
+        from pegaprox.core.incus_ssh import APT_FAILED, APT_NO_LISTS, NO_LISTS, NOT_APT, _first_errors, _no_apt, \
+            _no_lists
         limit = SCAN_TIMEOUT - SCRIPT_GRACE
         cmd = (f"command -v apt-get >/dev/null 2>&1 || exit {NO_APT_RC[0]}; "
                f"timeout -k 5 {limit} sh -c {shlex.quote(_SCAN_SCRIPT)}")
@@ -305,6 +326,8 @@ class IncusHardeningMixin:
         apt_rc = _hd_int(sections.get('UPDATES_RC', []))
         if apt_rc in NO_APT_RC:
             return failure(_no_apt(node_name), NOT_APT, 409)
+        if apt_rc == NO_LISTS:
+            return failure(_no_lists(node_name), APT_NO_LISTS, 409)
         if apt_rc != 0:
             # a plan that failed is no member without pending updates
             return failure(f'apt-get -s dist-upgrade on {node_name} ended with exit code '
@@ -330,8 +353,10 @@ class IncusHardeningMixin:
         return result
 
     def _hd_history(self, node, result):
-        """first_seen and fix_type of each CVE, as on Proxmox VE. A CVE is marked resolved
-        only after a whole read: not when debsecan did not answer or its list was cut."""
+        """first_seen and fix_type of each CVE, as on Proxmox VE, kept in one transaction. A
+        CVE is marked resolved only after a whole read of every finding: not when debsecan did
+        not answer or its list was cut, and not from the fixed-only list (cve_mode 'fixed'),
+        which leaves out what has no fix yet."""
         if not result['debsecan_available']:
             return
         upgradable = {p['name'] for p in result['packages']}
@@ -340,10 +365,10 @@ class IncusHardeningMixin:
         try:
             from pegaprox.core.db import get_db
             db = get_db()
+            first = db.record_cves(self.id, node, [(c['cve'], c['package'], c['urgency']) for c in result['cves']])
             for cve in result['cves']:
-                db.upsert_cve(self.id, node, cve['cve'], cve['package'], cve['urgency'])
-                cve['first_seen'] = db.get_cve_first_seen(self.id, node, cve['cve'])
-            if not result['cve_truncated']:
+                cve['first_seen'] = first.get(cve['cve'])
+            if not result['cve_truncated'] and result['cve_mode'] == 'all':
                 db.mark_cves_resolved(self.id, node, {c['cve'] for c in result['cves']})
         except Exception as e:
             self.logger.warning(f"[CVE] the CVE history of {node} was not kept: {e}")

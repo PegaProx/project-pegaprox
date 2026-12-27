@@ -2196,6 +2196,16 @@ class PegaProxDB:
                     updated_at TEXT
                 )
             ''')
+            # MK Dec 2026 - a rotation that is under way: the new pair, its key sealed like the
+            # current one, stored before Incus is asked to take it; and the old certificates a
+            # rotation left in the trust store of Incus without seeing them removed
+            cursor.execute('PRAGMA table_info(incus_identities)')
+            _icols = [c[1] for c in cursor.fetchall()]
+            for _cn, _cd in (('pending_cert_pem', "TEXT NOT NULL DEFAULT ''"),
+                             ('pending_key_encrypted', "TEXT NOT NULL DEFAULT ''"),
+                             ('revoke_json', "TEXT NOT NULL DEFAULT '[]'")):
+                if _cn not in _icols:
+                    cursor.execute(f'ALTER TABLE incus_identities ADD COLUMN {_cn} {_cd}')
         except Exception as e:
             logging.error(f"Error creating the Incus tables: {e}")
 
@@ -6238,9 +6248,10 @@ class PegaProxDB:
     # cluster (#542). The key is sealed like every credential here (rotate_encryption_key,
     # ha.ENCRYPTED_COLUMNS); the certificates and the fingerprint are public.
     def incus_save_identity(self, cluster_id, cert_pem, key_pem, server_cert_pem, server_fingerprint,
-                            cert_name='', restricted=False, projects=(), commit=True):
+                            cert_name='', restricted=False, projects=(), commit=True, revoke=None):
         """commit=False leaves the write in the open transaction, for the cluster row's commit
-        to take both (api/clusters.py _incus_settle)."""
+        to take both (api/clusters.py _incus_settle). A pending pair is dropped; revoke: the
+        fingerprint of an old certificate that leaves the trust store after this."""
         if not cluster_id or not cert_pem or not key_pem or not server_cert_pem:
             raise ValueError('An Incus identity needs both certificates and the key')
         fp = str(server_fingerprint or '').strip().lower()
@@ -6262,11 +6273,84 @@ class PegaProxDB:
                 client_cert_pem = excluded.client_cert_pem, client_key_encrypted = excluded.client_key_encrypted,
                 server_cert_pem = excluded.server_cert_pem, server_fingerprint = excluded.server_fingerprint,
                 restricted = excluded.restricted, projects_json = excluded.projects_json,
+                pending_cert_pem = '', pending_key_encrypted = '',
                 updated_at = excluded.updated_at
         ''', (cluster_id, str(cert_name or '')[:255], str(cert_pem).strip() + '\n', self._encrypt(key_pem),
               str(server_cert_pem).strip() + '\n', fp, 1 if restricted else 0, json.dumps(names), now, now))
+        if revoke:
+            self._incus_revoke_add(cur, cluster_id, revoke)
         if commit:
             self.conn.commit()
+
+    # MK Dec 2026 - a rotation of the client certificate across a stop of PegaProx: the new pair
+    # waits as pending until it is the one Incus takes (incus_save_identity clears it), and an
+    # old certificate that may still be trusted stays named in revoke_json until it is seen gone
+    INCUS_REVOKE_MAX = 16
+
+    def incus_stage_identity(self, cluster_id, cert_pem, key_pem):
+        """The new pair of a rotation, stored before Incus is asked to take it."""
+        cur = self.conn.cursor()
+        cur.execute('UPDATE incus_identities SET pending_cert_pem = ?, pending_key_encrypted = ?, updated_at = ? '
+                    'WHERE cluster_id = ?', (str(cert_pem).strip() + '\n', self._encrypt(key_pem),
+                                             datetime.now().isoformat(), cluster_id))
+        if cur.rowcount != 1:
+            raise ValueError('No Incus identity is stored for this cluster')
+        self.conn.commit()
+
+    def incus_drop_pending(self, cluster_id, revoke=None):
+        """Forget the pending pair; revoke: its fingerprint, when Incus may hold it."""
+        cur = self.conn.cursor()
+        cur.execute("UPDATE incus_identities SET pending_cert_pem = '', pending_key_encrypted = '' "
+                    "WHERE cluster_id = ?", (cluster_id,))
+        if revoke:
+            self._incus_revoke_add(cur, cluster_id, revoke)
+        self.conn.commit()
+
+    def incus_promote_pending(self, cluster_id, revoke=None):
+        """The pending pair becomes the identity (Incus took it); revoke: the old fingerprint."""
+        cur = self.conn.cursor()
+        cur.execute("UPDATE incus_identities SET client_cert_pem = pending_cert_pem, "
+                    "client_key_encrypted = pending_key_encrypted, pending_cert_pem = '', "
+                    "pending_key_encrypted = '', updated_at = ? WHERE cluster_id = ? AND pending_cert_pem != ''",
+                    (datetime.now().isoformat(), cluster_id))
+        done = cur.rowcount == 1
+        if done and revoke:
+            self._incus_revoke_add(cur, cluster_id, revoke)
+        self.conn.commit()
+        return done
+
+    def _incus_revoke_add(self, cur, cluster_id, fp):
+        row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
+        have = self._incus_revoke_list(row['revoke_json'] if row else '[]')
+        if fp not in have:
+            have = (have + [fp])[-self.INCUS_REVOKE_MAX:]
+        cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?', (json.dumps(have), cluster_id))
+
+    @staticmethod
+    def _incus_revoke_list(raw):
+        try:
+            got = json.loads(raw or '[]')
+        except (TypeError, ValueError):
+            return []
+        return [f for f in got if isinstance(f, str) and re.match(r'^[0-9a-f]{64}$', f)] if isinstance(got, list) else []
+
+    def incus_revocations(self, cluster_id):
+        """The fingerprints of old certificates a rotation may have left trusted."""
+        row = self.conn.cursor().execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?',
+                                         (cluster_id,)).fetchone()
+        return self._incus_revoke_list(row['revoke_json']) if row else []
+
+    def incus_settle_revocation(self, cluster_id, fp):
+        """Take fp off the list; True when it was on it."""
+        cur = self.conn.cursor()
+        row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
+        have = self._incus_revoke_list(row['revoke_json']) if row else []
+        if fp not in have:
+            return False
+        cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?',
+                    (json.dumps([f for f in have if f != fp]), cluster_id))
+        self.conn.commit()
+        return True
 
     def incus_get_identity(self, cluster_id):
         """The identity of an Incus cluster with its key opened, None when it has none.
@@ -6279,11 +6363,19 @@ class PegaProxDB:
             projects = [p for p in json.loads(row['projects_json'] or '[]') if isinstance(p, str)]
         except (TypeError, ValueError):
             projects = []
+        pending = {}
+        if row['pending_cert_pem'] and row['pending_key_encrypted']:
+            try:
+                pending = {'pending_cert_pem': row['pending_cert_pem'],
+                           'pending_key_pem': self._decrypt(row['pending_key_encrypted'])}
+            except Exception:
+                # the current pair still signs in; a pending one that does not open is none
+                logging.error(f'[INCUS] the pending certificate of {cluster_id} does not open')
         return {'cluster_id': row['cluster_id'], 'cert_name': row['cert_name'] or '',
                 'client_cert_pem': row['client_cert_pem'], 'client_key_pem': self._decrypt(row['client_key_encrypted']),
                 'server_cert_pem': row['server_cert_pem'], 'server_fingerprint': row['server_fingerprint'],
                 'restricted': bool(row['restricted']), 'projects': projects,
-                'created_at': row['created_at'], 'updated_at': row['updated_at']}
+                'created_at': row['created_at'], 'updated_at': row['updated_at'], **pending}
 
     def incus_delete_identity(self, cluster_id):
         cur = self.conn.cursor()
@@ -8417,15 +8509,17 @@ class PegaProxDB:
                 except Exception as e:
                     stats['errors'].append(f"{_tbl} secrets: {e}")
 
-            # MK Dec 2026 - the keys of the Incus client certificates, keyed by cluster (#542)
+            # MK Dec 2026 - the keys of the Incus client certificates, keyed by cluster (#542), and
+            # the pending one of a rotation under way
             try:
-                cursor.execute('SELECT cluster_id, client_key_encrypted FROM incus_identities')
+                cursor.execute('SELECT cluster_id, client_key_encrypted, pending_key_encrypted FROM incus_identities')
                 for _r in cursor.fetchall():
-                    _v = _r['client_key_encrypted']
-                    if _v and str(_v).startswith('aes256:'):
+                    for _c in ('client_key_encrypted', 'pending_key_encrypted'):
+                        _v = _r[_c]
+                        if not (_v and str(_v).startswith('aes256:')):
+                            continue
                         try:
-                            cursor.execute('UPDATE incus_identities SET client_key_encrypted = ? '
-                                           'WHERE cluster_id = ?',
+                            cursor.execute(f'UPDATE incus_identities SET {_c} = ? WHERE cluster_id = ?',
                                            (self._encrypt_with_key(self._decrypt_with_key(_v, old_aesgcm),
                                                                    new_aesgcm), _r['cluster_id']))
                         except Exception as e:
@@ -9151,13 +9245,29 @@ class PegaProxDB:
         return [self._row_to_efficient_snapshot(row) for row in rows]
 
     # MK Mar 2026 - CVE tracking for scanner improvements
-    def upsert_cve(self, cluster_id, node, cve_id, package, severity):
-        now = datetime.now().isoformat()
-        self.execute('''INSERT INTO cve_history (cluster_id, node, cve_id, package, severity, first_seen, last_seen)
+    # MK Dec 2026 - a CVE found again is not resolved any more (resolved_at back to NULL)
+    _CVE_UPSERT = '''INSERT INTO cve_history (cluster_id, node, cve_id, package, severity, first_seen, last_seen)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(cluster_id, node, cve_id) DO UPDATE SET
-            last_seen = ?, package = ?, severity = ?''',
-            (cluster_id, node, cve_id, package, severity, now, now, now, package, severity))
+            last_seen = excluded.last_seen, package = excluded.package, severity = excluded.severity,
+            resolved_at = NULL'''
+
+    def upsert_cve(self, cluster_id, node, cve_id, package, severity):
+        now = datetime.now().isoformat()
+        self.execute(self._CVE_UPSERT, (cluster_id, node, cve_id, package, severity, now, now))
+
+    def record_cves(self, cluster_id, node, rows):
+        """upsert_cve of every (cve_id, package, severity) in one transaction; {cve_id:
+        first_seen} of the node's history after it."""
+        now = datetime.now().isoformat()
+        cur = self.conn.cursor()
+        cur.executemany(self._CVE_UPSERT, [(cluster_id, node, c, p, s, now, now) for c, p, s in rows])
+        self.conn.commit()
+        if not rows:
+            return {}
+        got = cur.execute('SELECT cve_id, first_seen FROM cve_history WHERE cluster_id = ? AND node = ?',
+                          (cluster_id, node)).fetchall()
+        return {r[0]: r[1] for r in got}
 
     def get_cve_first_seen(self, cluster_id, node, cve_id):
         row = self.query_one('SELECT first_seen FROM cve_history WHERE cluster_id = ? AND node = ? AND cve_id = ?',

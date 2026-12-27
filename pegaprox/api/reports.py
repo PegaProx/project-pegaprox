@@ -756,9 +756,12 @@ def scan_all_nodes_cves(cluster_id):
     """Scan all nodes in a cluster for package vulnerabilities
 
     On an Incus cluster: one SSH read per member, eight at a time, 503 while the members
-    are not read. A member that did not answer is a row with error and code, never one of
-    0 CVEs; where debsecan is missing or did not answer, debsecan_available is false (not
-    checked) and summary.nodes_not_checked counts it."""
+    are not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster runs. A member that
+    did not answer is a row with error and code, never one of 0 CVEs; where debsecan is
+    missing or did not answer, debsecan_available is false (not checked) and
+    summary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security
+    update), nodes_with_findings, nodes_failed and nodes_not_checked add up to
+    nodes_scanned."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -864,6 +867,7 @@ def scan_single_node_cves(cluster_id, node):
 # did not answer has debsecan_available false (not checked) and cve_error
 SCAN_PARALLEL = 8
 SCAN_BUDGET = 900
+CVE_SCAN_CLAIM = 'cve_scan'
 
 
 def _incus_scan_row(mgr, node):
@@ -887,6 +891,19 @@ def _incus_scan_row(mgr, node):
 
 
 def _incus_cve_scan_all(cluster_id, mgr):
+    """The cluster scan of an Incus cluster, one at a time per cluster: a second one while it
+    runs is a 409 and dials nothing."""
+    from pegaprox.core import incus_storage
+    if not incus_storage.claim(cluster_id, CVE_SCAN_CLAIM):
+        return jsonify({'error': 'A CVE scan of this cluster runs already: wait for its answer',
+                        'code': 'INCUS_SCAN_RUNNING'}), 409
+    try:
+        return _incus_cve_scan_members(cluster_id, mgr)
+    finally:
+        incus_storage.release(cluster_id, CVE_SCAN_CLAIM)
+
+
+def _incus_cve_scan_members(cluster_id, mgr):
     from pegaprox.utils.concurrent import run_concurrent
     from pegaprox.core.incus_hardening import SCAN_TIMEOUT
     members = mgr.get_node_status()
@@ -917,6 +934,7 @@ def _incus_cve_scan_all(cluster_id, mgr):
     results = [rows[n] for n in names]
     read = [r for r in results if not r.get('error')]
     checked = [r for r in read if r.get('debsecan_available')]
+    clean = sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0)
     return jsonify({
         'cluster_id': cluster_id,
         'cluster_name': getattr(mgr.config, 'name', cluster_id),
@@ -924,8 +942,10 @@ def _incus_cve_scan_all(cluster_id, mgr):
         'nodes': results,
         'summary': {
             'nodes_scanned': len(results),
-            # ok only with its CVEs read: a member without debsecan is not checked
-            'nodes_ok': sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0),
+            # ok only with its CVEs read and nothing found, as on Proxmox VE: a member without
+            # debsecan is not checked; ok, with findings, failed and not checked add up
+            'nodes_ok': clean,
+            'nodes_with_findings': len(checked) - clean,
             'nodes_failed': len(results) - len(read),
             'nodes_not_checked': len(read) - len(checked),
             'total_cves': sum(r.get('cve_count', 0) for r in checked),

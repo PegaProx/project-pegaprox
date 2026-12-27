@@ -49,20 +49,19 @@ up after itself: a profile is never deleted to undo a create. The audit rows are
 routes' (api/incus_profiles_api.py).
 """
 
-import re
 import time
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core import incus_storage as _st
 from pegaprox.core.incus_client import LIST_CAP, IncusError, api_path, profile_path, valid_project
 from pegaprox.core.incus_guests import MASK, _failure, masked_config, masked_devices
+# the hold of a write whose outcome is not known and the reading of an ETag, as for a project
+from pegaprox.core.incus_projects import LOST_HOLD, SETTLE_READ, etag_hex
 from pegaprox.core.incus_storage import failure_of, instance_of, unread_of
 
 PROFILES_MAX = 2000
 USED_BY_NAMES_MAX = 200
 USED_BY_MAX = 50000             # the used_by of one profile looked at (as MAX_INSTANCES)
-LOST_HOLD = 300.0
-SETTLE_READ = 10.0              # what a read asked by a held claim may take (as incus_projects)
 WARNING_MAX = 2000
 CLAIM_KIND = 'profile'
 
@@ -85,20 +84,8 @@ OFFLINE = 'INCUS_OFFLINE'
 # and of a root pool a guest still takes from the profile
 STILL_SAVED = 'profile change still saved'
 ROOT_RELIED = "relies on this profile's root disk device"
-_ETAG_RE = re.compile(r'^[0-9a-f]{64}\Z')
 _TRUE = ('true', '1', 'yes', 'on')      # util.IsTrue
 _VERBS = {'created': 'create', 'updated': 'change', 'renamed': 'rename', 'deleted': 'delete'}
-
-
-def etag_hex(raw):
-    """The sha256 hex of an ETag, quoted as Incus sends it or bare; None for anything else."""
-    if not isinstance(raw, str):
-        return None
-    t = raw.strip()
-    if t.startswith('W/'):
-        t = t[2:]
-    t = t.strip().strip('"').strip().lower()
-    return t if _ETAG_RE.match(t) else None
 
 
 def _texts(d):
@@ -140,6 +127,11 @@ def _bad(text, field=None):
 
 def _plural(n, word):
     return f'{n} {word}' + ('' if n == 1 else 's')
+
+
+def _guests_use(n):
+    """'1 guest uses', '2 guests use'."""
+    return f'{_plural(n, "guest")} {"uses" if n == 1 else "use"}'
 
 
 def _config_problem(cfg, field='config'):
@@ -190,10 +182,10 @@ def confirm_refusal(name, asked, eff, used_by, verb, new_name=None):
     verb: make, change, rename or delete."""
     parts = []
     if used_by and verb == 'rename':
-        parts.append(f'{_plural(used_by, "guest")} use profile {name}; their profile lists name it {new_name} '
+        parts.append(f'{_guests_use(used_by)} profile {name}; their profile lists name it {new_name} '
                      f'once it is renamed')
     elif used_by:
-        parts.append(f'{_plural(used_by, "guest")} use profile {name}, and Incus applies a change to the running '
+        parts.append(f'{_guests_use(used_by)} profile {name}, and Incus applies a change to the running '
                      f'ones at once')
     if eff != asked:
         parts.append(f'project {asked} has no profiles of its own: this {verb}s profile {name} of project {eff}, '
@@ -477,9 +469,9 @@ class IncusProfilesMixin:
         return client, self._prf_restricted(project)
 
     def _prf_eff_for_change(self, client, project, verb):
-        """(eff, None) or (None, failure) of a change of a profile that is there: a restricted
-        certificate changes no profile of a project outside its own (Incus answers 403
-        'User does not have permission for project "default"')."""
+        """(eff, None) or (None, failure) of a write of a profile: a restricted certificate
+        makes or changes no profile of a project outside its own (Incus answers 403 'User
+        does not have permission for project "default"')."""
         eff, e = self._prf_project(client, project)
         if e is not None:
             return None, self._prf_project_failure(e, project)
@@ -550,7 +542,7 @@ class IncusProfilesMixin:
             prof, etag = read
         used = 0 if action == 'deleted' else (self._prf_users(prof)[0] if prof is not None else None)
         if used and used > before and action in ('updated', 'renamed'):
-            warnings.append(f'{_plural(used, "guest")} use profile {name} now: the {_VERBS[action]} reaches them')
+            warnings.append(f'{_guests_use(used)} profile {name} now: the {_VERBS[action]} reaches them')
         if (before or used) and action in ('updated', 'renamed'):
             # their expanded config and their profile lists are those of before
             self.refresh_now('instances')
@@ -597,9 +589,9 @@ class IncusProfilesMixin:
         refused = pol.check_profile(caller, {}, body)
         if refused:
             return refused.result()
-        eff, e = self._prf_project(client, project)
-        if e is not None:
-            return self._prf_project_failure(e, project)
+        eff, refused = self._prf_eff_for_change(client, project, 'make')
+        if refused:
+            return refused
         refused = confirm_refusal(name, project, eff, 0, 'make')
         if refused and confirm_used is not True:
             return refused
@@ -645,8 +637,9 @@ class IncusProfilesMixin:
         delete_devices removes them, description replaces it. etag: the one the editor
         showed (428 INCUS_ETAG_REQUIRED without, 409 INCUS_CHANGED when the profile is not
         that any more). The answer of a write with action 'updated', changed_keys and changed_devices
-        (names, never values). A profile with users, and one of another project than the
-        one asked, needs confirm_used."""
+        (names, never values) and description_changed. A profile with users, and one of another
+        project than the one asked, needs confirm_used. A change that changes nothing sends
+        nothing: applied_to_all is None then while guests use the profile (not read)."""
         client, err = self._prf_write_gate(caller, project, (('name', name),), 'change')
         if err:
             return err
@@ -712,13 +705,17 @@ class IncusProfilesMixin:
             devs = sorted(n for n in set(old_devs) | set(new_devs) if old_devs.get(n) != new_devs.get(n))
             users = used_count(prof)
             if not keys and not devs and new_desc == old_desc:
+                # MK Dec 2026 - the saved profile says nothing of its guests: one that did not take
+                # an earlier change is not read here, so with guests it is not known
                 return {'success': True, 'name': name, 'project': eff, 'asked': project, 'action': 'updated',
-                        'changed': False, 'etag': cur, 'used_by': self._prf_users(prof)[0], 'applied_to_all': True,
-                        'warnings': [], 'message': 'Nothing to change'}
+                        'changed': False, 'etag': cur, 'used_by': self._prf_users(prof)[0],
+                        'applied_to_all': None if users else True, 'warnings': [],
+                        'message': 'Nothing to change' + ('; whether every guest has the profile as it is saved '
+                                                          'is not known' if users else '')}
             refused = confirm_refusal(name, project, eff, users, 'change')
             if refused and confirm_used is not True:
                 return refused
-            changed = {'changed_keys': keys, 'changed_devices': devs}
+            changed = {'changed_keys': keys, 'changed_devices': devs, 'description_changed': new_desc != old_desc}
             try:
                 client.put(profile_path(name), body, project=eff, etag=f'"{want}"')
             except IncusError as e:
@@ -848,7 +845,7 @@ class IncusProfilesMixin:
                 return dict(_failure(f'No profile {name} in project {eff}', 404), code=NO_PROFILE)
             users = used_count(prof)
             if users:
-                return dict(_failure(f'{_plural(users, "guest")} use profile {name}: a profile in use is not '
+                return dict(_failure(f'{_guests_use(users)} profile {name}: a profile in use is not '
                                      f'deleted', 409), code=IN_USE, used_by=users)
             refused = confirm_refusal(name, project, eff, 0, 'delete')
             if refused and confirm_used is not True:

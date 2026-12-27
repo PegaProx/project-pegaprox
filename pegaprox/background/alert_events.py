@@ -1040,44 +1040,48 @@ def _read_coverage(cid, mgr, now):
         why = 'the API user needs Sys.Audit on /' if status == 403 else f'HTTP {status}'
         _note(cid, 'backup', False, f'not-backed-up list unreadable ({why})')
         return None
+    return _uncovered_since(cid, st, {r['vmid']: r for r in rows}, now, 'in no backup job')
+
+
+def _uncovered_since(cid, st, uncovered, now, said):
+    """The bookkeeping of a coverage read that answered: when the next is due, since when each
+    guest is uncovered (one covered again starts over), the note. Returns uncovered."""
     st['next_at'] = now + BACKUP_EVERY
-    uncovered = {r['vmid']: r for r in rows}
     since = st['since']
     for vmid in [v for v in since if v not in uncovered]:
         since.pop(vmid)
     for vmid in uncovered:
         since.setdefault(vmid, now)
-    _note(cid, 'backup', True, f'{len(uncovered)} guest(s) in no backup job')
+    _note(cid, 'backup', True, f'{len(uncovered)} guest(s) {said}')
     return uncovered
 
 
 def incus_not_backed_up(cid, guests):
     """MK Dec 2026 (#542) - ({vmid: row}, '') of the guests of an Incus cluster that no
     enabled scheduled backup task of PegaProx covers, or (None, why) when the guest list or
-    the tasks could not be read. A task's fields are read as the scheduler reads them
-    (background/scheduler.load_scheduled_tasks): one it would not run for a guest covers none."""
+    the tasks could not be read. A row is read by the scheduler's own reading
+    (background/scheduler.task_of_row), and a task covers a guest only where its backup runs:
+    its target type is the guest's, or none ('' or 'vm', which Incus' backup_vm takes for
+    either type)."""
+    from pegaprox.background.scheduler import task_of_row
     if not guests:
         return None, 'the guest list was not read'
     try:
-        rows = get_db().conn.execute('SELECT task_type, config, enabled FROM scheduled_tasks WHERE cluster_id = ?',
-                                     (cid,)).fetchall()
+        rows = get_db().conn.execute('SELECT * FROM scheduled_tasks WHERE cluster_id = ?', (cid,)).fetchall()
+        tasks = [task_of_row(r) for r in rows]
     except Exception as e:
         return None, f'scheduled tasks unreadable ({type(e).__name__})'
-    covered = set()
-    for task_type, blob, enabled in rows:
-        if not enabled:
-            continue
-        try:
-            cfg = json.loads(blob or '{}')
-        except (TypeError, ValueError):
-            cfg = {}
-        new_shape = isinstance(cfg, dict) and 'action' in cfg
-        action = (cfg.get('action') if new_shape else '') or task_type or ''
-        target = str(cfg.get('target_id', '') if new_shape else '')
-        if action == 'backup' and target.isdigit():
-            covered.add(int(target))
+    covered = {}
+    for t in tasks:
+        target = str(t['target_id'])
+        if t['enabled'] and t['action'] == 'backup' and target.isdigit():
+            covered.setdefault(int(target), set()).add(str(t['target_type'] or ''))
+
+    def runs_for(vmid, row):
+        types = covered.get(vmid, ())
+        return bool({'', 'vm', str(row.get('type') or '')} & set(types))
     return {v: {'vmid': v, 'type': str(r.get('type') or ''), 'name': str(r.get('name') or '')}
-            for v, r in guests.items() if v not in covered}, ''
+            for v, r in guests.items() if not runs_for(v, r)}, ''
 
 
 def _read_incus_coverage(cid, guests, now):
@@ -1091,14 +1095,7 @@ def _read_incus_coverage(cid, guests, now):
         st['next_at'] = now + 60
         _note(cid, 'backup', False, f'guests in no scheduled backup unknown: {why}')
         return None
-    st['next_at'] = now + BACKUP_EVERY
-    since = st['since']
-    for vmid in [v for v in since if v not in uncovered]:
-        since.pop(vmid)
-    for vmid in uncovered:
-        since.setdefault(vmid, now)
-    _note(cid, 'backup', True, f'{len(uncovered)} guest(s) in no scheduled backup task of PegaProx')
-    return uncovered
+    return _uncovered_since(cid, st, uncovered, now, 'in no scheduled backup task of PegaProx')
 
 
 def _plan_zfs(cid, mgr, now):
@@ -1460,6 +1457,19 @@ def _read_incus_warnings(cid, mgr):
     return rows
 
 
+def _incus_unread_vmids(cid, mgr):
+    """The vmids of the guests of the projects Incus refused the last instance pass (a
+    restricted certificate that lost a grant): unread, never gone. None when the map of
+    the vmids could not be read, and then no guest of the cluster is gone."""
+    refused = mgr.__dict__.get('_projects_refused') or frozenset()
+    if not refused:
+        return frozenset()
+    try:
+        return frozenset(r['vmid'] for r in get_db().incus_vmid_rows(cid) if r['project'] in refused)
+    except Exception:
+        return None
+
+
 def _read_incus(cid, mgr, kinds, now):
     """_read_cluster of an Incus cluster (module docstring): the rules of INCUS_METRICS."""
     seen = {}
@@ -1479,6 +1489,7 @@ def _read_incus(cid, mgr, kinds, now):
             seen['resources'] = []
         # an UnreadList is empty too: no guests then is no guest gone
         seen['guests'] = _guests(seen['resources'])
+        seen['unread_vmids'] = _incus_unread_vmids(cid, mgr)
     if 'snapshot_age' in kinds:
         seen['snapshot_plan'] = _plan_snapshot_reads(cid, seen.get('guests') or {}, seen.get('fresh') or [], now,
                                                      reread=SNAPSHOT_INCUS_REREAD)
@@ -1530,6 +1541,8 @@ class _Pass:
         self.known = None
         # an empty guest list may be a read that failed: then nothing counts as gone
         self.vmids = set(guests) if guests else None
+        # guests that were not read (a project Incus refused): None for every guest
+        self.unread = frozenset()
 
 
 def _guest_label(guests, vmid):
@@ -2464,6 +2477,8 @@ def _apply(rule, cid, p, mutes, now):
         # the job left the cluster's list, the guest left the cluster: nothing to clear
         # any more, so the incident closes without a word
         vmid = object_vmid(obj)
+        if vmid is not None and (p.unread is None or vmid in p.unread):
+            continue
         if (p.known is not None and obj not in p.known) or \
                 (p.vmids is not None and vmid is not None and vmid not in p.vmids):
             cur.execute("UPDATE active_alerts SET resolved_at=?, resolved_by='gone' WHERE id=?",
@@ -2636,6 +2651,8 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
         return
     if p is None:
         return                            # nothing read for it this tick: no change either way
+    if 'unread_vmids' in seen:
+        p.unread = seen['unread_vmids']
     notices, muted = _apply(rule, cid, p, mutes, now)
     sent = _send(rule, cid, notices, settings)
     A._record_eval(rule.get('id'), cluster_id=cid, metric=metric, firing=len(p.firing),
