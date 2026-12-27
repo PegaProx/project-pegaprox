@@ -6269,6 +6269,15 @@ class PegaProxDB:
         names = [p for p in (projects or ()) if isinstance(p, str)]
         now = datetime.now().isoformat()
         cur = self.conn.cursor()
+        was = cur.execute('SELECT server_fingerprint, revoke_json FROM incus_identities WHERE cluster_id = ?',
+                          (cluster_id,)).fetchone()
+        if was and was['server_fingerprint'] and was['server_fingerprint'] != fp:
+            # MK Dec 2026 - pinned to another server: what is listed so far is in the trust store
+            # of the one before, and the new one cannot say it is gone from there
+            have = [e if isinstance(e, dict) else {'fp': e, 'server': was['server_fingerprint']}
+                    for e in self._incus_revoke_entries(was['revoke_json'])]
+            cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?',
+                        (json.dumps(have), cluster_id))
         cur.execute('''
             INSERT INTO incus_identities (cluster_id, cert_name, client_cert_pem, client_key_encrypted,
                 server_cert_pem, server_fingerprint, restricted, projects_json, created_at, updated_at)
@@ -6292,7 +6301,9 @@ class PegaProxDB:
     INCUS_REVOKE_MAX = 16
 
     def incus_stage_identity(self, cluster_id, cert_pem, key_pem):
-        """The new pair of a rotation, stored before Incus is asked to take it."""
+        """The new pair of a rotation, stored before Incus is asked to take it, and on disk:
+        after a restricted swap it may be the only pair Incus takes. Raises OSError when
+        the sync fails, and Incus is not asked then."""
         cur = self.conn.cursor()
         cur.execute('UPDATE incus_identities SET pending_cert_pem = ?, pending_key_encrypted = ?, updated_at = ? '
                     'WHERE cluster_id = ?', (str(cert_pem).strip() + '\n', self._encrypt(key_pem),
@@ -6300,6 +6311,7 @@ class PegaProxDB:
         if cur.rowcount != 1:
             raise ValueError('No Incus identity is stored for this cluster')
         self.conn.commit()
+        dbcrypto.sync_wal(self.db_path)
 
     def incus_drop_pending(self, cluster_id, revoke=None):
         """Forget the pending pair; revoke: its fingerprint, when Incus may hold it."""
@@ -6325,35 +6337,66 @@ class PegaProxDB:
 
     def _incus_revoke_add(self, cur, cluster_id, fp):
         row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
-        have = self._incus_revoke_list(row['revoke_json'] if row else '[]')
-        if fp not in have:
+        have = self._incus_revoke_entries(row['revoke_json'] if row else '[]')
+        if fp not in self._incus_revoke_fps(have):
             # none leaves unseen: a rotation is refused while INCUS_REVOKE_MAX are listed
             have = have + [fp]
         cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?', (json.dumps(have), cluster_id))
 
     @staticmethod
-    def _incus_revoke_list(raw):
+    def _incus_revoke_entries(raw):
+        """The entries of revoke_json: a fingerprint, recorded under the server pinned now, or
+        {"fp", "server"} for one recorded under the server pinned before (incus_save_identity)."""
         try:
             got = json.loads(raw or '[]')
         except (TypeError, ValueError):
             return []
-        return [f for f in got if isinstance(f, str) and re.match(r'^[0-9a-f]{64}$', f)] if isinstance(got, list) else []
+
+        def hexfp(v):
+            return isinstance(v, str) and re.match(r'^[0-9a-f]{64}$', v)
+        out = []
+        for e in got if isinstance(got, list) else ():
+            if hexfp(e):
+                out.append(e)
+            elif isinstance(e, dict) and hexfp(e.get('fp')) and hexfp(e.get('server')):
+                out.append({'fp': e['fp'], 'server': e['server']})
+        return out
+
+    @staticmethod
+    def _incus_revoke_fps(entries):
+        return [e if isinstance(e, str) else e['fp'] for e in entries]
 
     def incus_revocations(self, cluster_id):
         """The fingerprints of old certificates a rotation may have left trusted."""
         row = self.conn.cursor().execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?',
                                          (cluster_id,)).fetchone()
-        return self._incus_revoke_list(row['revoke_json']) if row else []
+        return self._incus_revoke_fps(self._incus_revoke_entries(row['revoke_json'])) if row else []
+
+    def incus_revocations_elsewhere(self, cluster_id, server_fp=None):
+        """{fingerprint: server fingerprint} of the listed ones recorded under another server
+        than server_fp (None: the one stored): only an admin takes those off the list."""
+        row = self.conn.cursor().execute('SELECT server_fingerprint, revoke_json FROM incus_identities '
+                                         'WHERE cluster_id = ?', (cluster_id,)).fetchone()
+        if not row:
+            return {}
+        here = row['server_fingerprint'] if server_fp is None else server_fp
+        out = {}
+        for e in self._incus_revoke_entries(row['revoke_json']):
+            fp, under = (e, row['server_fingerprint']) if isinstance(e, str) else (e['fp'], e['server'])
+            if under != here:
+                out[fp] = under
+        return out
 
     def incus_settle_revocation(self, cluster_id, fp):
         """Take fp off the list; True when it was on it."""
         cur = self.conn.cursor()
         row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
-        have = self._incus_revoke_list(row['revoke_json']) if row else []
-        if fp not in have:
+        have = self._incus_revoke_entries(row['revoke_json']) if row else []
+        kept = [e for e, f in zip(have, self._incus_revoke_fps(have)) if f != fp]
+        if len(kept) == len(have):
             return False
         cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?',
-                    (json.dumps([f for f in have if f != fp]), cluster_id))
+                    (json.dumps(kept), cluster_id))
         self.conn.commit()
         return True
 

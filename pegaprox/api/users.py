@@ -2683,15 +2683,17 @@ def _incus_grant_claim(mgr, cluster_id, pool_id):
                                   f'write is not known yet: grant it once that is done',
                          'code': 'INCUS_PROJECT_BUSY'}), 409), False
     there = None
+    granted = False
     try:
-        there = mgr.project_exists(pool_id)
-        if there is True and not mgr.restricted:
-            # a rename started before a stop of PegaProx left no claim (a restricted
-            # certificate renames none)
-            moving = mgr.project_renaming()
-            there = True if moving is False else 'moving' if moving else None
+        # a rename started before a stop of PegaProx left no claim (a restricted certificate
+        # renames none). Asked before the project: one that ends after this read has moved
+        # it before the read below.
+        moving = False if mgr.restricted else mgr.project_renaming()
+        there = mgr.project_exists(pool_id) if moving is False else 'moving' if moving else None
+        granted = there is True
     finally:
-        if there is not True:
+        # any way out but a grant, an exception too, lets go
+        if not granted:
             incus_storage.release(cluster_id, PROJECT_CLAIM, pool_id)
     if there is True:
         return None, True

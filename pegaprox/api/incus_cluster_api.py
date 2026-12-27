@@ -270,8 +270,11 @@ def rotate_identity(cluster_id):
     cluster runs, or the outcome of a rotation is not known yet, 409 before anything is
     sent to Incus: INCUS_OLD_CERTIFICATES_FULL while 16 old certificates are listed,
     INCUS_ROTATION_NOT_STORED while PegaProx signs in with the pending certificate of a
-    rotation that did not finish and could not store it yet; 409 CLUSTER_CHANGED when the
-    cluster was re-configured with a token meanwhile (the new certificate is not stored),
+    rotation that did not finish and could not store it yet, or while a pending one an
+    earlier rotation left beside the stored one could not be settled (unrestricted it goes
+    on incus_old_certificates unless Incus shows it gone, restricted it is dropped while
+    the stored one signs in); 409 CLUSTER_CHANGED when the cluster was re-configured with
+    a token meanwhile (the new certificate is not stored),
     503 while the cluster is not connected or Incus does not answer, 502 with the code of
     a refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500
     INCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed
@@ -335,10 +338,12 @@ def clear_old_certificate(cluster_id, fingerprint):
     certificate of PegaProx that a rotation left in the trust store of Incus without
     seeing it removed. While the cluster is connected it is read first, and an
     unrestricted certificate removes it from the trust store; the mark goes in any case.
-    200 {success, fingerprint, state}: gone (Incus shows none), removed (PegaProx removed
-    it now) or cleared (Incus may still trust it; the audit row says so). 404
-    INCUS_NO_OLD_CERTIFICATE for one that is not on the list, 409 INCUS_ROTATE_BUSY while
-    a rotation runs.
+    One listed under the server pinned before a re-configure with a token pinned another
+    (incus_old_certificates_elsewhere names that server) is not read: the server pinned
+    now cannot say it is gone from the other trust store. 200 {success, fingerprint,
+    state}: gone (Incus shows none), removed (PegaProx removed it now) or cleared (Incus
+    may still trust it; the audit row says so). 404 INCUS_NO_OLD_CERTIFICATE for one that
+    is not on the list, 409 INCUS_ROTATE_BUSY while a rotation runs.
     """
     from pegaprox.core.incus_identity import forget, normalize_fingerprint
     mgr, _caller, username, refused = _identity_admin(
@@ -356,8 +361,9 @@ def clear_old_certificate(cluster_id, fingerprint):
     if not _claims.claim(cluster_id, ROTATE_CLAIM):
         return jsonify({'error': 'A rotation of this certificate is under way, or the outcome of the last one is '
                                  'not known yet', 'code': 'INCUS_ROTATE_BUSY'}), 409
+    elsewhere = mgr.old_certificates_elsewhere()
     try:
-        state = mgr.old_certificate_state(fp)
+        state = None if elsewhere is None or fp in elsewhere else mgr.old_certificate_state(fp)
         if state == 'there' and not mgr.restricted and forget(mgr._client, fp):
             state = 'removed'
         how = state if state in ('gone', 'removed') else 'cleared'

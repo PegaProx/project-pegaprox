@@ -631,14 +631,16 @@ def _load_baselines(cluster_id):
 
 
 def _set_baseline(cluster_id, kind, scope, snapshot, user):
-    _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
+    return _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
 
 
 def _set_baselines(cluster_id, rows, user):
     """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction
-    (the seeding of a scan writes thousands at 10k guests)."""
+    (the seeding of a scan writes thousands at 10k guests). True when it was written; False
+    when not, and the open transaction of the connection is rolled back, a write of the
+    caller in it too, so no later commit takes the deletes alone."""
     if not rows:
-        return
+        return True
     try:
         c = get_db().conn.cursor()
         now = datetime.now().isoformat()
@@ -651,8 +653,14 @@ def _set_baselines(cluster_id, rows, user):
         ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user)
               for kind, scope, snap in rows])
         get_db().conn.commit()
+        return True
     except Exception as e:
+        try:
+            get_db().conn.rollback()
+        except Exception:
+            pass
         logging.warning(f"[drift] set_baseline failed: {e}")
+        return False
 
 
 CATEGORY_DEVIATION = 'deviation'
@@ -1125,7 +1133,10 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
-    _set_baselines(cluster_id, seeds, by)
+    if not _set_baselines(cluster_id, seeds, by):
+        # nothing was seeded: those scopes still have no baseline to compare with
+        have_baseline.difference_update((kind, scope) for kind, scope, _snap in seeds)
+        seeds = []
     seeded = len(seeds)
 
     # detect deletions: baseline keys that are no longer in current state
@@ -1719,7 +1730,10 @@ def acknowledge_event(eid):
                 state = _fetch_state(mgr, cid)
                 for kind, scope, snap in state:
                     if kind == ev['kind'] and scope == ev['scope']:
-                        _set_baseline(cid, kind, scope, snap, user)
+                        # its rollback takes the acknowledgement above with it
+                        if not _set_baseline(cid, kind, scope, snap, user):
+                            return jsonify({'error': 'The new baseline could not be written, the event was '
+                                                     'not acknowledged'}), 500
                         break
         get_db().conn.commit()
         return jsonify({'ok': True})

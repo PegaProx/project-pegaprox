@@ -203,8 +203,10 @@ def get_clusters():
             })
             if getattr(mgr, 'cluster_type', None) == 'incus' and callable(getattr(mgr, 'old_certificates', None)):
                 # MK Dec 2026 - old client certificates a rotation did not see leave the trust
-                # store of Incus (None: the list could not be read)
+                # store of Incus (None: the list could not be read); _elsewhere: the server
+                # fingerprint of each one listed under the server pinned before
                 clusters[-1]['incus_old_certificates'] = mgr.old_certificates()
+                clusters[-1]['incus_old_certificates_elsewhere'] = mgr.old_certificates_elsewhere()
 
     _mark_added_twice(clusters)
 
@@ -1686,9 +1688,11 @@ def _reconfigure_incus_with(cluster_id, data, username):
 
     # the checks and the swap under the lock an add and a pause take; what is refused is
     # undone after it, a new certificate taken out of the trust store again
-    old_ident = old_mgr._identity
     keep_new = False
     with _adding:
+        # MK Dec 2026 - read under the lock a rotation stores its pair under (_installed):
+        # one read before it can be the pair a rotation retired meanwhile
+        old_ident = old_mgr._identity
         refused = None
         now = cluster_managers.get(cluster_id)
         if now is not old_mgr or cluster_paused(old_mgr):
@@ -1720,11 +1724,14 @@ def _reconfigure_incus_with(cluster_id, data, username):
                 logging.error(f"[INCUS] the new settings of {_sl(cluster_id)} could not be stored: "
                               f"{type(e).__name__}")
                 cluster_managers[cluster_id] = old_mgr
-                # the new identity went with the row's rollback; the old one is stored again in
-                # case it did not, and the new certificate stays trusted while it is the stored one
+                # the new identity went with the row's rollback; the old one is stored again only
+                # where it did not (the row is still the new one: a row the rollback left may hold
+                # a pending pair the write would clear), and the new certificate stays trusted
+                # while it is the stored one
                 _incus_settle(False)
                 if token:
-                    _incus_restore_identity(cluster_id, old_ident)
+                    if _incus_holds_identity(cluster_id, new_mgr.client_fingerprint):
+                        _incus_restore_identity(cluster_id, old_ident)
                     keep_new = _incus_holds_identity(cluster_id, new_mgr.client_fingerprint)
                 refused = (jsonify({'error': 'The re-configured Incus cluster could not be stored, nothing '
                                              'was re-configured - check the server logs'}), 500)
