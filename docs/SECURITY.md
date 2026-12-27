@@ -1131,8 +1131,11 @@ whole guest, its disks and its secrets, so it is an admin's only:
   the move made (the uuid of the import or the one PegaProx gave the copy on Incus, the name, the
   mark of the move in its description and the copied volume on Proxmox VE), and the source is still
   the guest that was copied, and stopped (its uuid on Incus; `smbios1`, `vmgenid`, meta and its
-  disks, or the config of a container, on Proxmox VE). The backups of an Incus source are read again
-  right before it goes: one the move did not let go keeps it. A lost answer is read back from both
+  disks, or the config of a container, on Proxmox VE). The backups of an Incus source that goes are
+  named by the start (`drop_backups`) and read by the start route before it answers, which refuses
+  one it does not name (`409`, with every name); they are read again right before the source goes:
+  one the move did not let go keeps it. Its NICs are mapped by device name, so a NIC added after the
+  plan gets no other NIC's network. A lost answer is read back from both
   sides, never sent again. Once the delete of the source may have gone out, nothing that is not
   known (an answer lost, a read-back that broke) lets a move take the copy back: it stays, and the
   move says the state of the source is not known.

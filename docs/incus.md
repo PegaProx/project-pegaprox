@@ -975,7 +975,10 @@ INCUS_MOVE_KEEPS_NO_COPY`).
   INCUS_HAS_BACKUPS`, `backups`) unless `drop_backups` lists each of them by name; the dialog reads
   them first, names them, asks for the tick that drops them and sends those names. A backup made
   between that read and the request is not among them: it refuses the move with every name, and the
-  dialog asks again. `drop_backups: true` names none and is refused (`400`). Names in `drop_backups`
+  dialog asks again with the list the refusal names (in place of the first one). The names are those
+  of the backup records, compared whole (Incus takes any name without a `/`, kept as a file of that
+  name: up to 255 bytes, which is what `drop_backups` takes). `drop_backups: true` names none and is
+  refused (`400`). Names in `drop_backups`
   delete backups, so they need what a backup delete needs: `backup.delete` of the role (or a grant
   carrying `vm.backup` on the guest) and `vm.backup` on it (`403` before anything is read). They are
   read again right before the move goes out, with and without restart, and so is the operation list:
@@ -1090,7 +1093,8 @@ dialog.
   the guest's name there (a host name). Its members, projects, pools and networks are read from
   that cluster as the create wizard reads them; a list that could not be read takes a typed name
   (one the server takes), and the dialog says so. While a list is read, and after, the move starts
-  only with what a list that was read holds.
+  only with what a list that was read holds; a project or pool list read empty takes nothing and
+  says so (the server refuses a project or pool the target does not hold).
 - **The network of each NIC.** Every NIC gets a network: an Incus network, or a bridge of the target
   node toward Proxmox VE. Two NICs on one bridge of the source are two entries. The move does not
   start before every NIC has one; another member or target node picked maps them again. Between two
@@ -1126,8 +1130,9 @@ The fields every direction takes (`source_cluster`, `source_vmid`, `target_clust
 
 `network_map` has an entry for every NIC, else the move is refused before anything is read or
 written. A NIC is named by the bridge or network it is on, or by its place among the NICs (`0`,
-`1`; for a Proxmox VE source the number of `netN`); between two Incus clusters also by its device
-name (`eth0`). A network the target does not have, a bridge the target node does not have, and two
+`1`; for a Proxmox VE source the number of `netN`); from an Incus source by its device name (`eth0`)
+first, which is what the dialog sends: a NIC added to the source after the plan is then unmapped and
+refused, it gets no other NIC's network. A network the target does not have, a bridge the target node does not have, and two
 NICs on one bridge network of Incus (Incus starts no such guest) are refused the same way.
 
 **One move of a guest at a time.** While a move with an Incus side of a guest runs, a second move
@@ -1254,8 +1259,10 @@ release.
 - **Backups.** Incus does not ask about backups here. They stay with a source that stays. A move with
   `remove_source` of a guest with backups is refused with their names (`409 INCUS_HAS_BACKUPS`,
   `backups`) unless `drop_backups` names each of them (the names the plan showed): they go with the
-  source. One made after the plan was read is not among them and refuses the move before anything is
-  sent. A temporary backup
+  source. The start reads them before it answers: one made after the plan was read is not among them
+  and the start is refused with `409 INCUS_HAS_BACKUPS` and every name, no move is made, and the dialog
+  shows that list and asks for the tick again. The move reads them once more before anything is sent.
+  A temporary backup
   of a move to another hypervisor (`xhm-...`) refuses the move always.
 - **Refused before anything is sent:** a paused guest; a disk besides the root disk (`400
   XHM_DISKS_REFUSED`); a device bound to the hardware of its member (gpu, usb, pci, unix devices:
