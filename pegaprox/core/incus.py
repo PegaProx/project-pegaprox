@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime
 
 from pegaprox.constants import LOG_DIR
@@ -332,14 +333,13 @@ class IncusCore:
             if not candidates:
                 self._offline('No Incus host of this cluster may be dialled', 'INCUS_BAD_HOST')
                 return False
-            problem, found = self._dial(ident, candidates)
-            if found is None and getattr(problem, 'code', None) == 'INCUS_UNTRUSTED' \
-                    and ident.get('pending_cert_pem'):
+            problem, found, refused = self._dial(ident, candidates)
+            if found is None and refused and ident.get('pending_cert_pem'):
                 # MK Dec 2026 - a rotation that stopped after Incus took the new pair and before
                 # PegaProx stored it as its own: the pair it staged signs in
                 newer = {k: v for k, v in ident.items() if not k.startswith('pending_')}
                 newer.update(client_cert_pem=ident['pending_cert_pem'], client_key_pem=ident['pending_key_pem'])
-                _problem, found = self._dial(newer, candidates)
+                _problem, found, _refused = self._dial(newer, candidates)
                 if found is not None:
                     self._take_pending(newer)
             elif found is not None and ident.get('pending_cert_pem'):
@@ -372,9 +372,11 @@ class IncusCore:
         return True
 
     def _dial(self, ident, candidates):
-        """(problem, None) or (None, (client, GET /1.0, host)) of the first candidate that
-        presents the pinned certificate, trusts `ident` and runs an Incus PegaProx manages."""
-        problem = None
+        """(problem, None, refused) or (None, (client, GET /1.0, host), refused) of the first
+        candidate that presents the pinned certificate, trusts `ident` and runs an Incus
+        PegaProx manages. refused: a host that presented the pin said it does not trust
+        `ident`, whichever error problem keeps for the message."""
+        problem, refused = None, False
         for host, port in candidates:
             client = None
             try:
@@ -390,10 +392,11 @@ class IncusCore:
             except Exception as e:
                 if client is not None:
                     client.close()
+                refused = refused or getattr(e, 'code', None) == 'INCUS_UNTRUSTED'
                 problem = _worse(problem, e)
                 continue
-            return None, (client, info, host)
-        return problem, None
+            return None, (client, info, host), refused
+        return problem, None, refused
 
     def connect_to_proxmox(self) -> bool:
         """The reconnect name the loops call on every manager (background/broadcast.py). A
@@ -746,21 +749,26 @@ class IncusCore:
             except IncusError:
                 return False
         try:
-            return incus_identity.forget(client)
+            # the certificate this manager signs in with: after a rotation stored its new one
+            # that is no longer the one the client was opened with
+            return incus_identity.forget(client, self.client_fingerprint or None)
         finally:
             if own:
                 client.close()
 
-    def rotate_identity(self):
+    def rotate_identity(self, fence=None, user='system'):
         """A new key and certificate for this cluster (incus_identity.rotate): staged before
         Incus is asked, stored before the old one leaves the trust store, connected with from
         then on. The old fingerprint stays on the list of incus_revocations until Incus
-        confirmed its removal. Returns the RotationResult; raises IncusError, and a
-        standby's guard refuses it."""
+        confirmed its removal. fence: a callable giving the context the store of the new pair
+        runs in (the route's: this manager is still the installed one). Returns the
+        RotationResult; raises RotationRefused before anything reached Incus, IncusError,
+        and a standby's guard refuses it."""
         from pegaprox.core.db import get_db
         client, ident = self._client, self._identity
         if client is None or not ident:
             raise IncusError('The Incus cluster is not connected', code='INCUS_UNREACHABLE')
+        self._rotation_refusal()
         ident = {k: v for k, v in ident.items() if not k.startswith('pending_')}
         old_fp, restricted = self.client_fingerprint, bool(ident.get('restricted'))
         staged = []
@@ -770,26 +778,51 @@ class IncusCore:
             staged.append(new)
 
         def persist(new):
-            get_db().incus_save_identity(self.id, new.cert_pem, new.key_pem, ident['server_cert_pem'],
-                                         ident['server_fingerprint'], cert_name=ident.get('cert_name'),
-                                         restricted=ident.get('restricted'), projects=ident.get('projects'),
-                                         revoke=None if restricted else old_fp)
+            with fence() if fence else nullcontext():
+                get_db().incus_save_identity(self.id, new.cert_pem, new.key_pem, ident['server_cert_pem'],
+                                             ident['server_fingerprint'], cert_name=ident.get('cert_name'),
+                                             restricted=ident.get('restricted'), projects=ident.get('projects'),
+                                             revoke=None if restricted else old_fp)
+                self._set_identity(dict(ident, client_cert_pem=new.cert_pem, client_key_pem=new.key_pem))
         try:
             result = incus_identity.rotate(client, persist=persist, stage=stage)
         except Exception:
             if staged:
-                self._after_failed_rotation(client, ident, staged[0], restricted)
+                self._after_failed_rotation(client, ident, staged[0], restricted, user)
             raise
-        self._set_identity(dict(ident, client_cert_pem=result.identity.cert_pem,
-                                client_key_pem=result.identity.key_pem))
         if result.old_removed and not restricted:
             self.drop_old_certificate(old_fp, audit=False)
         self.connect()
         return result
 
-    def _after_failed_rotation(self, client, ident, new, restricted):
+    def _rotation_refusal(self):
+        """Raise RotationRefused before a rotation stages anything: while the stored pair is
+        not the one this manager signs in with (a pending one that signed in is stored first,
+        a new pending one would take its place), or while the list of old certificates is
+        full (nothing leaves it unseen)."""
+        from pegaprox.core.db import get_db
+        db = get_db()
+        row = db.incus_get_identity(self.id) or {}
+
+        def fp(pem):
+            return cert_fingerprint(pem) if pem else ''
+        stored = fp(row.get('client_cert_pem'))
+        if stored != self.client_fingerprint and not (
+                fp(row.get('pending_cert_pem')) == self.client_fingerprint and ha.is_active()
+                and self._promote_pending(stored)):
+            raise incus_identity.RotationRefused(
+                'PegaProx signs in with the certificate of a rotation that did not finish and could not store it '
+                'yet, so nothing was rotated: try again once it is stored', 'INCUS_ROTATION_NOT_STORED')
+        if len(db.incus_revocations(self.id)) >= db.INCUS_REVOKE_MAX:
+            raise incus_identity.RotationRefused(
+                f'{db.INCUS_REVOKE_MAX} old certificates of earlier rotations were not seen leaving the trust '
+                'store of Incus, so nothing was rotated: remove them there and take them off the list first',
+                'INCUS_OLD_CERTIFICATES_FULL')
+
+    def _after_failed_rotation(self, client, ident, new, restricted, user='system'):
         """The staged pair stays only where Incus may hold it alone: a restricted swap after
-        which the old certificate does not sign in. connect() tries it then."""
+        which the old certificate does not sign in. connect() tries it then. An added one
+        Incus is not seen to have dropped again goes on the list of old certificates."""
         from pegaprox.core.db import get_db
         try:
             still = client.server().get('auth') == 'trusted'
@@ -798,29 +831,42 @@ class IncusCore:
         try:
             if restricted and still is not True:
                 self._identity = dict(ident, pending_cert_pem=new.cert_pem, pending_key_pem=new.key_pem)
-            else:
-                get_db().incus_drop_pending(self.id)
+                return
+            left = None if restricted else _left_trusted(client, new.fingerprint)
+            get_db().incus_drop_pending(self.id, revoke=left)
         except Exception as e:
             self.logger.error(f'The staged certificate of a failed rotation could not be dropped: {type(e).__name__}')
+            return
+        if left:
+            self._audit_identity('incus.identity.new_listed',
+                                 f'The new certificate {left[:12]}... of a rotation that failed may be in the trust '
+                                 f'store of {self._name()}: it is listed with the old certificates until it is seen '
+                                 f'gone, removed or cleared', user=user)
 
     def _take_pending(self, newer):
         """Incus refused the stored pair and took the staged one: that is the identity now."""
-        from pegaprox.core.db import get_db
         was = self.client_fingerprint
         self._set_identity(newer)
-        if not ha.is_active():
-            return
+        if ha.is_active():
+            self._promote_pending(was)
+
+    def _promote_pending(self, was):
+        """Store the pending pair this manager signs in with as its identity, with the audit
+        row. False when that did not work: a rotation waits for it (_rotation_refusal)."""
+        from pegaprox.core.db import get_db
         try:
-            get_db().incus_promote_pending(self.id)
+            if not get_db().incus_promote_pending(self.id):
+                return False
         except Exception as e:
             self.logger.error(f'The certificate of an unfinished rotation signs in but was not stored: '
                               f'{type(e).__name__}')
-            return
+            return False
         self.logger.warning(f'Signed in with the certificate of a rotation that did not finish: '
                             f'{was[:12]}... -> {self.client_fingerprint[:12]}...')
         self._audit_identity('incus.identity.rotation_completed',
                              f'PegaProx signs in to {self._name()} with the certificate of a rotation that did not '
                              f'finish: {was[:12]}... -> {self.client_fingerprint[:12]}...')
+        return True
 
     def _drop_pending(self, ident):
         """The stored pair signs in: a staged one is a rotation that did not get as far as a
@@ -898,6 +944,16 @@ class IncusCore:
             elif state != 'there':
                 self.drop_old_certificate(fp, state)
         return read
+
+
+def _left_trusted(client, fp):
+    """fp, unless Incus shows no certificate of that fingerprint (404)."""
+    try:
+        client.get(api_path('certificates', fp))
+    except IncusError as e:
+        if e.status == 404:
+            return None
+    return fp
 
 
 def _worse(problem, e):

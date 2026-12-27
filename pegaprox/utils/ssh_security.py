@@ -502,8 +502,10 @@ def remove_host_keys(hostnames, ports=(), strict=False):
 def remove_host_key_pairs(pairs):
     """Drop the known_hosts entries of exactly these (host, port) pairs: a plain entry
     names a host on port 22 bare and on another port as ``[host]:port``, a hashed one is
-    the hash of that same name. An entry of the host on another port stays. Returns the
-    number of lines removed; raises OSError when the file could not be read or replaced."""
+    the hash of that same name. An entry of the host on another port stays, and so does a
+    line that names other hosts beside the pair (``a,[a]:2222``): only the pair's name goes.
+    Returns the number of lines removed or cut; raises OSError when the file could not be
+    read or replaced (a missing file is 0)."""
     names = set()
     for host, port in (pairs or ()):
         h = str(host or '').strip().strip('[]')
@@ -515,18 +517,21 @@ def remove_host_key_pairs(pairs):
             names.add(h if p == 22 else '[%s]:%d' % (h, p))
     if not names:
         return 0
-    return _drop_known_hosts(lambda tok: tok.strip() in names, names, sorted(names))
+    return _drop_known_hosts(lambda tok: tok.strip() in names, names, sorted(names), tokens_only=True)
 
 
-def _drop_known_hosts(plain_match, hashed_names, label):
+def _drop_known_hosts(plain_match, hashed_names, label, tokens_only=False):
     """Rewrite known_hosts without the lines plain_match(token) or a hash of hashed_names
-    names; raises when the file could not be read or replaced."""
-    if not os.path.exists(_KNOWN_HOSTS):
-        return 0
+    names. tokens_only: a plain line keeps its other host names (and its key and comment),
+    it goes only when none is left. 0 for a file that is not there; raises when it could
+    not be read or replaced (a directory PegaProx may not enter is no missing file)."""
     removed = 0
     with _persist_lock:
-        with open(_KNOWN_HOSTS) as f:
-            lines = f.readlines()
+        try:
+            with open(_KNOWN_HOSTS) as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return 0
         kept = []
         for ln in lines:
             if not ln.strip():
@@ -539,10 +544,15 @@ def _drop_known_hosts(plain_match, hashed_names, label):
                 else:
                     kept.append(ln)
                 continue
-            if any(plain_match(h) for h in first.split(',')):
-                removed += 1
-            else:
+            names = first.split(',')
+            left = [h for h in names if not plain_match(h)]
+            if len(left) == len(names):
                 kept.append(ln)
+                continue
+            removed += 1
+            if tokens_only and left:
+                at = ln.index(first)
+                kept.append(ln[:at] + ','.join(left) + ln[at + len(first):])
         if removed:
             def _kept(path):
                 with open(path, 'w') as f:

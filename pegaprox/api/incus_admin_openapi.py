@@ -22,8 +22,10 @@ def parts():
         (PROFILES, 'post'): {'responses': {
             '201': 'Made: {success, name, project (where it was made), asked, action created, etag, used_by, '
                    'applied_to_all, warnings, message}',
-            '409': 'INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}), INCUS_PROFILE_EXISTS or '
-                   'INCUS_PROFILE_BUSY; nothing was made',
+            '409': 'INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}) or INCUS_PROFILE_BUSY: nothing was '
+                   'made. INCUS_PROFILE_EXISTS: the project has a profile of that name that is not as this create '
+                   'asked for it; after an answer of Incus that was lost it may be the one this create made and '
+                   'someone changed since, so read it before it is used',
             '504': 'INCUS_PROFILE_UNKNOWN: Incus did not answer and the profile could not be read back',
         }},
         (PROJECTS, 'post'): {'responses': {

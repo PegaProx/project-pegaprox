@@ -654,13 +654,22 @@ def _incus_apt_due(cid, mgr, members, now):
             value = None
         with _incus_apt_lock:
             _incus_apt.setdefault(cid, {})[m] = (time.time(), value)
+        return True
 
     def read():
         # MK Dec 2026 - the members side by side: one SSH read each, and one that does not
         # answer holds up none of the others (left unread, due again at the next scrape)
         from pegaprox.core.incus_ssh import APT_PLAN_TIMEOUT
         from pegaprox.utils.concurrent import run_concurrent
-        run_concurrent([lambda m=m: read_one(m) for m in picked], timeout=APT_PLAN_TIMEOUT + 30)
+        done = run_concurrent([lambda m=m: read_one(m) for m in picked], timeout=APT_PLAN_TIMEOUT + 30)
+        # one cut at the deadline is killed before it wrote anything: its old value is no
+        # current one (GreenletExit passes the except of read_one)
+        at = time.time()
+        with _incus_apt_lock:
+            held = _incus_apt.setdefault(cid, {})
+            for m, ok in zip(picked, done):
+                if ok is not True:
+                    held[m] = (at, None)
     _read_in_background('incus_apt', cid, read)
 
 

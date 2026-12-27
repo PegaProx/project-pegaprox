@@ -31,6 +31,7 @@ core/incus_routes.py refuses it on an Incus cluster until it is listed there.
 
 import logging
 import time
+from contextlib import contextmanager
 
 from flask import Blueprint, jsonify, request
 
@@ -39,6 +40,7 @@ from pegaprox.api.helpers import (check_cluster_access, get_connected_manager, i
 from pegaprox.core import ha
 from pegaprox.core import incus_storage as _claims
 from pegaprox.core.incus_client import IncusError
+from pegaprox.core.incus_identity import RotationRefused
 from pegaprox.core.incus_policy import caller_of, caller_refusal
 from pegaprox.globals import cluster_managers
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -145,9 +147,25 @@ def _while_old_unread(mgr, fp):
     return alive
 
 
+@contextmanager
+def _installed(mgr, cluster_id):
+    """The store of a rotation's new pair, under the lock a re-configure swaps the manager
+    under: one that installed another manager meanwhile (with a token) is not written over."""
+    from pegaprox.api.clusters import _adding
+    with _adding:
+        if cluster_managers.get(cluster_id) is not mgr:
+            raise IncusError('The cluster was re-configured while its certificate was rotated', code='CLUSTER_CHANGED')
+        yield
+
+
 def _rotation_refused(mgr, e, username, name, was, cluster_id):
     """(response, keep) of a rotation that raised. keep: what tells whether its claim stays
     (the old certificate may not sign in and that cannot be read yet), None to let it go."""
+    if isinstance(e, IncusError) and e.code == 'CLUSTER_CHANGED':
+        # the manager it ran on was replaced: its new pair was not stored, and was taken
+        # back or put on the list of the cluster (core/incus.py _after_failed_rotation)
+        return (jsonify({'error': f'The certificate was not rotated: {e.message}. The new certificate was not '
+                                  'stored', 'code': e.code, 'rotated': False}), 409), None
     if isinstance(e, IncusError):
         (status, code), why = _rotation_failure(e), e.message
     else:
@@ -249,13 +267,19 @@ def rotate_identity(cluster_id):
 
     400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409
     INCUS_ROTATE_BUSY while another rotation or a re-configure without a token of this
-    cluster runs, or the outcome of a rotation is not known yet, 503 while the cluster is
-    not connected or Incus does not answer, 502 with the code of a refusal
-    (INCUS_UNTRUSTED: Incus did not take the new certificate), 500 INCUS_ROTATE_FAILED
-    when PegaProx could not finish it itself. A rotation that failed leaves the old
-    certificate in use and says whether PegaProx still signs in with it (signs_in); where
-    that is not known the audit row incus.identity.rotate_unknown says so and the claim
-    stays until a read tells.
+    cluster runs, or the outcome of a rotation is not known yet, 409 before anything is
+    sent to Incus: INCUS_OLD_CERTIFICATES_FULL while 16 old certificates are listed,
+    INCUS_ROTATION_NOT_STORED while PegaProx signs in with the pending certificate of a
+    rotation that did not finish and could not store it yet; 409 CLUSTER_CHANGED when the
+    cluster was re-configured with a token meanwhile (the new certificate is not stored),
+    503 while the cluster is not connected or Incus does not answer, 502 with the code of
+    a refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500
+    INCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed
+    leaves the old certificate in use and says whether PegaProx still signs in with it
+    (signs_in); where that is not known the audit row incus.identity.rotate_unknown says
+    so and the claim stays until a read tells. A new certificate Incus took and is not
+    seen to have dropped again goes on incus_old_certificates (audit row
+    incus.identity.new_listed).
     """
     from pegaprox.core.federation import LeaseRefused
     mgr, _caller, username, refused = _identity_admin(
@@ -282,9 +306,11 @@ def rotate_identity(cluster_id):
     was = str(getattr(mgr, 'client_fingerprint', '') or '')
     try:
         try:
-            result = mgr.rotate_identity()
+            result = mgr.rotate_identity(fence=lambda: _installed(mgr, cluster_id), user=username)
         except (ha.NoLease, LeaseRefused):
             raise
+        except RotationRefused as e:
+            return jsonify({'error': e.message, 'code': e.code, 'rotated': False}), 409
         except Exception as e:
             # MK Dec 2026 - any failure, not only Incus' own (the store of the new identity too)
             answer, keep = _rotation_refused(mgr, e, username, name, was, cluster_id)

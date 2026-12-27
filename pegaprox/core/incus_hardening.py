@@ -52,13 +52,20 @@ _SYSCTL = ('net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.all.accept_redirects=0 '
 _FS_MODULES = 'cramfs freevxfs hfs hfsplus jffs2'
 _TIME_UNITS = 'chrony systemd-timesyncd ntpsec ntp openntpd'
 # MK Dec 2026 - sshd -T without -C prints the settings of no Match block: with one in the
-# config, what a connection gets is not what it says, so an OK is not decided (None)
+# config, what a connection gets is not what it says, so an OK is not decided (None). Only
+# sshd_config and sshd_config.d/*.conf are read for one: an Include of anything else may
+# hold a Match block too, and decides nothing either
 _SSHD_MATCH = (r"""if [ -r /etc/ssh/sshd_config ]; then m=$(grep -Eihs '^[[:space:]]*Match[[:space:]]' """
-               r"""/etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf); else m=unread; fi; """)
-_SSHD_MATCH_EVIDENCE = (r"""grep -EHis '^[[:space:]]*Match[[:space:]]' /etc/ssh/sshd_config """
+               r"""/etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf); i=$(grep -Eihs """
+               r"""'^[[:space:]]*Include([[:space:]]|=)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf """
+               r"""| grep -Eiv '^[[:space:]]*Include([[:space:]]+|[[:space:]]*=[[:space:]]*)"""
+               r"""(/etc/ssh/)?sshd_config\.d/\*\.conf[[:space:]]*$'); m="$m$i"; else m=unread; fi; """)
+_SSHD_MATCH_EVIDENCE = (r"""grep -EHis '^[[:space:]]*(Match[[:space:]]|Include([[:space:]]|=))' /etc/ssh/sshd_config """
                         r"""/etc/ssh/sshd_config.d/*.conf""")
-_SSHD_UNDECIDED = ('sshd -T could not be read, or sshd_config has Match blocks (see the evidence), whose '
-                   'settings sshd -T without -C does not show: what a connection gets is not checked')
+_SSHD_UNDECIDED = ('sshd -T could not be read, or sshd_config has Match blocks or includes a file outside '
+                   'sshd_config.d/*.conf (see the evidence): sshd -T without -C does not show the settings of '
+                   'a Match block, and an included file is not searched for one, so what a connection gets is '
+                   'not checked')
 
 # MK Dec 2026 - the checks of a Debian member of an Incus cluster, read only (D21). Each
 # prints OK or FAIL from what it read, and nothing when it could not read. 'evidence' runs
@@ -258,7 +265,8 @@ class IncusHardeningMixin:
             parts.append(f"{{ {spec['check']}; }}")
             if verbose and spec.get('evidence'):
                 parts.append(f"echo '---{cid}:EVIDENCE---'")
-                parts.append(f"{{ {spec['evidence']}; }} 2>&1 | head -c {EVIDENCE_MAX}")
+                # a capture cut inside a line would carry the next marker on it
+                parts.append(f"{{ {spec['evidence']}; }} 2>&1 | head -c {EVIDENCE_MAX}; echo")
         parts.append("echo '---END---'")
         limit = HARDENING_TIMEOUT - SCRIPT_GRACE
         cmd = f"{self._ssh_sudo()}timeout -k 5 {limit} sh -c {shlex.quote(chr(10).join(parts))}"
@@ -305,13 +313,18 @@ class IncusHardeningMixin:
         did not come back whole."""
         from pegaprox.core.incus_ssh import APT_FAILED, APT_NO_LISTS, NO_LISTS, NOT_APT, _first_errors, _no_apt, \
             _no_lists
+
+        def failure(error, code, status):
+            return {'node': node_name, 'error': str(error)[:400], 'code': code, 'http_status': status}
+        stale = self._ssh_state('_incus_apt_stale').get(node_name)
+        if stale:
+            # the lists of before are there: a plan from them is no current one (get_node_apt_updates)
+            return failure(f'The package lists of {node_name} could not be refreshed ({stale}): its pending updates '
+                           'and CVEs are not known until a refresh goes through', APT_FAILED, 502)
         limit = SCAN_TIMEOUT - SCRIPT_GRACE
         cmd = (f"command -v apt-get >/dev/null 2>&1 || exit {NO_APT_RC[0]}; "
                f"timeout -k 5 {limit} sh -c {shlex.quote(_SCAN_SCRIPT)}")
         rc, out, err, failed = self._hd_ssh(node_name, cmd, SCAN_TIMEOUT, 'package scan')
-
-        def failure(error, code, status):
-            return {'node': node_name, 'error': str(error)[:400], 'code': code, 'http_status': status}
         if failed:
             return failure(failed['error'], failed['code'], failed['http_status'])
         cut = len(out) > OUTPUT_MAX

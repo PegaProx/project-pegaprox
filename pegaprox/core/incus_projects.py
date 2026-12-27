@@ -678,6 +678,18 @@ class IncusProjectsMixin:
         except IncusError:
             return None
 
+    def project_renaming(self):
+        """True while Incus runs a rename of a project, False when none runs, None when that
+        was not read. For the grant route: a rename PegaProx started before a stop holds no
+        claim any more, and its operation names no project, so a grant waits for any."""
+        client = self._client
+        if client is None or not self.is_connected:
+            return None
+        try:
+            return self._pj_rename_runs(client, None, quick=True)
+        except IncusError:
+            return None
+
     @staticmethod
     def _pj_unread(e, project):
         if e.status == 404:

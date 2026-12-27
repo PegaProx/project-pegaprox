@@ -631,18 +631,25 @@ def _load_baselines(cluster_id):
 
 
 def _set_baseline(cluster_id, kind, scope, snapshot, user):
+    _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
+
+
+def _set_baselines(cluster_id, rows, user):
+    """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction
+    (the seeding of a scan writes thousands at 10k guests)."""
+    if not rows:
+        return
     try:
         c = get_db().conn.cursor()
+        now = datetime.now().isoformat()
         # one baseline per (cluster,kind,scope) — replace
-        c.execute(
-            "DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
-            (cluster_id, kind, scope)
-        )
-        c.execute('''
+        c.executemany("DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
+                      [(cluster_id, kind, scope) for kind, scope, _snap in rows])
+        c.executemany('''
             INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (uuid.uuid4().hex[:12], cluster_id, kind, scope,
-              json.dumps(snapshot), datetime.now().isoformat(), user))
+        ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user)
+              for kind, scope, snap in rows])
         get_db().conn.commit()
     except Exception as e:
         logging.warning(f"[drift] set_baseline failed: {e}")
@@ -1097,16 +1104,15 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
     plans = changes.approved_in_window(cluster_id)
 
     new_events = []
-    seeded = 0
+    seeds = []
     seen_keys = set()
     for kind, scope, snap in state:
         seen_keys.add((kind, scope))
         bk = baselines.get((kind, scope))
         if not bk:
             if autobaseline:
-                _set_baseline(cluster_id, kind, scope, snap, by)
+                seeds.append((kind, scope, snap))
                 have_baseline.add((kind, scope))
-                seeded += 1
             continue
         diffs = _flat_diff(bk['snapshot'], snap)
         if not diffs: continue
@@ -1119,6 +1125,8 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
+    _set_baselines(cluster_id, seeds, by)
+    seeded = len(seeds)
 
     # detect deletions: baseline keys that are no longer in current state
     missing = [(key, bk) for key, bk in baselines.items() if key not in seen_keys]

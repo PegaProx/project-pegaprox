@@ -58,6 +58,14 @@ class IncusEnrolError(IncusError):
         super().__init__(message, status=status, code=code)
 
 
+class RotationRefused(IncusEnrolError):
+    """A rotation refused before anything was sent to Incus (409): INCUS_ROTATION_NOT_STORED,
+    INCUS_OLD_CERTIFICATES_FULL."""
+
+    def __init__(self, message, code):
+        super().__init__(message, code, status=409)
+
+
 # ---------------------------------------------------------------------------
 # fingerprints
 # ---------------------------------------------------------------------------

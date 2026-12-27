@@ -2201,11 +2201,15 @@ class PegaProxDB:
             # rotation left in the trust store of Incus without seeing them removed
             cursor.execute('PRAGMA table_info(incus_identities)')
             _icols = [c[1] for c in cursor.fetchall()]
-            for _cn, _cd in (('pending_cert_pem', "TEXT NOT NULL DEFAULT ''"),
-                             ('pending_key_encrypted', "TEXT NOT NULL DEFAULT ''"),
-                             ('revoke_json', "TEXT NOT NULL DEFAULT '[]'")):
+            for _cn, _sql in (
+                    ('pending_cert_pem', "ALTER TABLE incus_identities ADD COLUMN pending_cert_pem TEXT NOT NULL "
+                                         "DEFAULT ''"),
+                    ('pending_key_encrypted', "ALTER TABLE incus_identities ADD COLUMN pending_key_encrypted TEXT "
+                                              "NOT NULL DEFAULT ''"),
+                    ('revoke_json', "ALTER TABLE incus_identities ADD COLUMN revoke_json TEXT NOT NULL "
+                                    "DEFAULT '[]'")):
                 if _cn not in _icols:
-                    cursor.execute(f'ALTER TABLE incus_identities ADD COLUMN {_cn} {_cd}')
+                    cursor.execute(_sql)
         except Exception as e:
             logging.error(f"Error creating the Incus tables: {e}")
 
@@ -6323,7 +6327,8 @@ class PegaProxDB:
         row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
         have = self._incus_revoke_list(row['revoke_json'] if row else '[]')
         if fp not in have:
-            have = (have + [fp])[-self.INCUS_REVOKE_MAX:]
+            # none leaves unseen: a rotation is refused while INCUS_REVOKE_MAX are listed
+            have = have + [fp]
         cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?', (json.dumps(have), cluster_id))
 
     @staticmethod
@@ -8514,14 +8519,17 @@ class PegaProxDB:
             try:
                 cursor.execute('SELECT cluster_id, client_key_encrypted, pending_key_encrypted FROM incus_identities')
                 for _r in cursor.fetchall():
-                    for _c in ('client_key_encrypted', 'pending_key_encrypted'):
+                    for _c, _sql in (
+                            ('client_key_encrypted',
+                             'UPDATE incus_identities SET client_key_encrypted = ? WHERE cluster_id = ?'),
+                            ('pending_key_encrypted',
+                             'UPDATE incus_identities SET pending_key_encrypted = ? WHERE cluster_id = ?')):
                         _v = _r[_c]
                         if not (_v and str(_v).startswith('aes256:')):
                             continue
                         try:
-                            cursor.execute(f'UPDATE incus_identities SET {_c} = ? WHERE cluster_id = ?',
-                                           (self._encrypt_with_key(self._decrypt_with_key(_v, old_aesgcm),
-                                                                   new_aesgcm), _r['cluster_id']))
+                            cursor.execute(_sql, (self._encrypt_with_key(self._decrypt_with_key(_v, old_aesgcm),
+                                                                         new_aesgcm), _r['cluster_id']))
                         except Exception as e:
                             stats['errors'].append(f"Incus identity {_r['cluster_id']}: {e}")
             except Exception as e:

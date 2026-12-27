@@ -111,7 +111,7 @@ def get_clusters():
         pass
 
     clusters = []
-    for cluster_id, mgr in cluster_managers.items():
+    for cluster_id, mgr in list(cluster_managers.items()):
         # filter by tenant
         if allowed is not None and cluster_id not in allowed:
             # fallback: allow if user has VM ACLs in this cluster

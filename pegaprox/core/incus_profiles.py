@@ -619,8 +619,9 @@ class IncusProfilesMixin:
                 if read[0] is None:
                     return _not_done(name, 'create') if e.status is None else _refused_5xx(e, name, eff)
                 if 'already exists' in e.message or state_of(read[0]) != state_of(body):
-                    return dict(_failure(f'Project {eff} has a profile {name} now, and not the one this create '
-                                         f'asked for: someone else made it', 409), code=EXISTS, field='name')
+                    return dict(_failure(f'Project {eff} has a profile {name} now, and not as this create asked '
+                                         f'for it: someone else made it, or changed the one this create made',
+                                         409), code=EXISTS, field='name')
                 return self._prf_done(client, eff, name, 'created', project, read=read, read_back=True,
                                       warnings=[e.message] if e.status else ())
             self.logger.info(f'Profile {eff}/{name} created')

@@ -2685,14 +2685,23 @@ def _incus_grant_claim(mgr, cluster_id, pool_id):
     there = None
     try:
         there = mgr.project_exists(pool_id)
+        if there is True and not mgr.restricted:
+            # a rename started before a stop of PegaProx left no claim (a restricted
+            # certificate renames none)
+            moving = mgr.project_renaming()
+            there = True if moving is False else 'moving' if moving else None
     finally:
         if there is not True:
             incus_storage.release(cluster_id, PROJECT_CLAIM, pool_id)
     if there is True:
         return None, True
+    if there == 'moving':
+        return (jsonify({'error': 'Incus is renaming a project of this cluster: grant it once that is done',
+                         'code': 'INCUS_PROJECT_BUSY'}), 409), False
     if there is None:
-        return (jsonify({'error': f'Whether project {pool_id} is there could not be read from Incus: nothing was '
-                                  f'granted', 'code': 'INCUS_UNREAD'}), 503), False
+        return (jsonify({'error': f'Whether project {pool_id} is there, and whether a project of this cluster is '
+                                  f'being renamed, could not be read from Incus: nothing was granted',
+                         'code': 'INCUS_UNREAD'}), 503), False
     return (jsonify({'error': f'This cluster has no project {pool_id}', 'code': 'INCUS_NO_PROJECT'}), 404), False
 
 
