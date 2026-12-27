@@ -3,7 +3,7 @@ warnings of Incus and the hardening checks of a member are bases of IncusManager
 IncusCore; the drift module holds functions, no base; the blueprint of the profiles is
 registered and no route it gets lives outside /api/clusters/<cluster_id>, where the route
 gate walks it; the refresh step of the warnings runs at the pace of the members and is
-skipped while no mixin has it; and its new server files are shipped. That
+skipped while no mixin has it; and the page of the administration is built and shipped. That
 no two bases define the same name is pinned for all of them by
 tests/test_incus_phase2_skeleton.py.
 
@@ -13,6 +13,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 
 import pytest
 
@@ -34,7 +35,7 @@ PHASE4B_MIXINS = (
 PHASE4B_MODULES = ('pegaprox.core.incus_drift',)
 PHASE4B_SHIPPED = ('pegaprox/core/incus_profiles.py', 'pegaprox/core/incus_warnings.py',
                    'pegaprox/core/incus_hardening.py', 'pegaprox/core/incus_drift.py',
-                   'pegaprox/api/incus_profiles_api.py')
+                   'pegaprox/api/incus_profiles_api.py', 'web/src/incus_admin.js')
 
 GATED = '/api/clusters/<cluster_id>/'
 
@@ -180,8 +181,37 @@ def test_a_pass_runs_the_warnings_step_a_mixin_has_and_skips_it_without_one(fake
         bare.stop()
 
 
-# -- shipped -------------------------------------------------------------------------------
+# -- the page of the administration ------------------------------------------------------
 
-def test_the_new_server_files_are_shipped():
-    shipped = set(json.loads(_read('version.json'))['update_files'])
-    assert sorted(set(PHASE4B_SHIPPED) - shipped) == []
+def _built():
+    build = _read('web', 'Dev', 'build.sh')
+    start = build.index('SRC_FILES=(')
+    return re.findall(r'^    ([a-z_0-9]+\.js)$', build[start:build.index(')', start)], re.M)
+
+
+def _page_problems(files, shipped):
+    """What keeps the page of the administration from being built in its place and shipped."""
+    bad = sorted(f'not shipped: {f}' for f in set(PHASE4B_SHIPPED) - set(shipped))
+    if 'incus_admin.js' not in files:
+        return bad + ['not built']
+    at = files.index('incus_admin.js')
+    # after what it draws with, before the layouts that mount it, outside the block of the
+    # corporate layout (tests/test_corp_redesigned_plumbing.py pins that block)
+    if not files.index('ui.js') < at or not files.index('settings_modal.js') < at:
+        bad.append('built before what it draws with')
+    if not at < files.index('cloud.js') < files.index('dashboard.js'):
+        bad.append('built after a layout that mounts it')
+    return bad
+
+
+def test_the_administration_page_is_built_before_the_layouts_that_mount_it_and_shipped():
+    files = _built()
+    shipped = json.loads(_read('version.json'))['update_files']
+    assert _page_problems(files, shipped) == []
+
+    # counterproof: left out of the build, built after the layouts, not shipped
+    assert _page_problems([f for f in files if f != 'incus_admin.js'], shipped) == ['not built']
+    late = [f for f in files if f != 'incus_admin.js'] + ['incus_admin.js']
+    assert _page_problems(late, shipped) == ['built after a layout that mounts it']
+    assert _page_problems(files, [f for f in shipped if f != 'web/src/incus_admin.js']) == \
+        ['not shipped: web/src/incus_admin.js']

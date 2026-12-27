@@ -24,6 +24,14 @@ import pytest
 
 from test_ha_ui import BASE, CLUSTER, NODE_METRICS, VM, _App, _FakeServer, _blocks, _classes, _read, browser  # noqa: F401
 
+
+def incus_flag(name):
+    """Whether web/src/constants.js lists the Incus feature (phase 4b: hardware, compliance)."""
+    src = _read('web', 'src', 'constants.js')
+    block = src[src.index('const INCUS_FEATURES = {'):src.index('const incusCan')]
+    return re.search(rf'^\s*{re.escape(name)}: \[', block, re.M) is not None
+
+
 GIB = 1024 ** 3
 NOW = int(time.time())
 INCUS = dict(CLUSTER, id='i1', name='Lab', display_name='Lab', host='10.0.0.61', cluster_type='incus')
@@ -443,7 +451,9 @@ def test_runtime_modern_an_incus_member_has_four_tabs_and_its_own_summary(open_a
     page = _node_modal(app)
     assert page.locator('[data-node-kind]').first.inner_text().strip() == 'Incus member'
     # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its shell over SSH
-    assert _modal_tabs(page) == ['Summary', 'Performance', 'Shell', 'Storage', 'Network', 'Tasks', 'Timeline']
+    # phase 4b: the hardware of a member comes with its flag (test_incus_parity_ui.py)
+    hw = ['Hardware'] if incus_flag('hardware') else []
+    assert _modal_tabs(page) == ['Summary', 'Performance', 'Shell', 'Storage', 'Network', *hw, 'Tasks', 'Timeline']
     summary = page.locator('[data-incus-member-summary]')
     summary.wait_for(timeout=5000)
     tiles = {t: summary.locator(f'[data-incus-tile="{t}"]').inner_text() for t in ('status', 'uptime', 'cpu', 'load')}
@@ -655,7 +665,8 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_node(app)
     # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its journal and shell over SSH
-    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', 'Syslog', 'VMs', 'Shell']
+    hw = ['Hardware'] if incus_flag('hardware') else []
+    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', *hw, 'Syslog', 'VMs', 'Shell']
     head = page.locator('[data-cr-objhead="node"]')
     assert head.locator('[data-cr-meta="incus"]').inner_text().endswith('7.0.2')
     assert head.locator('[data-cr-meta="kind"]').inner_text().endswith('Incus member')
@@ -829,11 +840,15 @@ def test_runtime_corporate_redesigned_pages_that_incus_has_none_of(open_app):
     page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Harden PVE Node\s*$')).first.click()
     hd = page.locator('[data-cr-harden]')
     hd.wait_for(timeout=8000)
-    hd.locator('[data-cr-hd-state="incus"]').wait_for(timeout=5000)
-    assert 'Incus members have no such check in this version.' in hd.inner_text()
+    # LW Dec 2026 - phase 4b: with the compliance flag a member has its read-only check, run on a click
+    # only (test_incus_parity_ui.py); without it the page says there is none
+    checks = incus_flag('compliance')
+    hd.locator(f'[data-cr-hd-state="{"incus-check" if checks else "incus"}"]').wait_for(timeout=5000)
+    if not checks:
+        assert 'Incus members have no such check in this version.' in hd.inner_text()
     if hd.locator('[data-cr-hd-node]').count():
         hd.locator('[data-cr-hd-node]').select_option('incus-1')
-    assert hd.locator('[data-cr-hd-check-btn]').is_disabled()
+    assert hd.locator('[data-cr-hd-check-btn]').is_disabled() != checks
 
     page.wait_for_timeout(500)
     # none of the two asks its routes (the tabs around them read the dashboard's own lists, dashboard.js)
