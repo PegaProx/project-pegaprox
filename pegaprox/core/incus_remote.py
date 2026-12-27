@@ -321,12 +321,13 @@ class IncusRemoteMixin:
     def _rmt_devices(devs, network_map, keep_source, pool):
         """(root device name, the devices of the copy, nic rows, refused disks, bound devices)
         of the expanded devices of a guest: the root on `pool`, each NIC on the network the
-        map gives it (by its device name, the network it is on, or its place among the NICs),
-        special disks, tpm, proxy and none devices as they are. A NIC keeps its own hwaddr
-        only when the source goes."""
+        map gives it (pol.nic_targets: by its device name, else the network it is on or its
+        place among the NICs), special disks, tpm, proxy and none devices as they are. A NIC
+        keeps its own hwaddr only when the source goes."""
         out, nics, refused, bound, root = {}, [], [], [], None
-        nmap = network_map if isinstance(network_map, dict) else {}
-        index = 0
+        targets = iter(pol.nic_targets(network_map, [
+            (n, _text(d.get('network') or d.get('parent'), 64)) for n, d in sorted(devs.items())
+            if isinstance(d, dict) and isinstance(n, str) and d.get('type') == 'nic']))
         for dname, d in sorted(devs.items()):
             if not isinstance(d, dict) or not isinstance(dname, str):
                 continue
@@ -344,11 +345,7 @@ class IncusRemoteMixin:
                     refused.append(f'{dname} ({"a custom volume" if d.get("pool") else "a path of the host"})')
             elif kind == 'nic':
                 net = _text(d.get('network') or d.get('parent'), 64)
-                to = None
-                for key in (dname, net, str(index)):
-                    if key and isinstance(nmap.get(key), str) and nmap[key]:
-                        to = nmap[key]
-                        break
+                to = next(targets)
                 nics.append({'id': _text(dname, 64), 'network': net, 'nictype': _text(d.get('nictype'), 32),
                              'name': _text(d.get('name'), 32), 'hwaddr': '', 'target': to})
                 new = {'type': 'nic', 'network': to or ''}
@@ -357,7 +354,6 @@ class IncusRemoteMixin:
                 if not keep_source and d.get('hwaddr'):
                     new['hwaddr'] = str(d['hwaddr'])
                 out[dname] = new
-                index += 1
             elif kind in _KEPT_TYPES:
                 out[dname] = {str(k): str(v) for k, v in d.items()}
             else:
@@ -473,7 +469,8 @@ class IncusRemoteMixin:
                     step=None, ip=None):
         """Move the guest of vmid to the Incus cluster of target_mgr (module docstring).
         project, pool, member: where the copy goes (member None: the target picks one);
-        network_map {NIC device name, the network it is on, or its index: target network};
+        network_map {NIC device name, the network it is on, or its index: target network}, by
+        device name only when it names a NIC so (pol.nic_targets);
         keep_source: the source stays (a copy), else it is deleted once the copy was read back
         (and runs, with start); name: of the copy, the source's by default; restart: a running
         guest is shut down for the move; drop_backups: the names of the backups of a source

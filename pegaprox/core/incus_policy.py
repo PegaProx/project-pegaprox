@@ -312,6 +312,24 @@ def drop_names(value):
     return list(dict.fromkeys(value))
 
 
+def nic_targets(network_map, nics):
+    """What network_map gives each NIC of an Incus source, nics as (device name, network) in
+    their order: a non-empty text or None. A map that names one of them by its device name
+    (the dialog's) is read by device name only, any other by the network, then the place
+    among the NICs ('0', '1').
+    MK Dec 2026 - device names and network names share the keys: by the network after the
+    device name, a NIC added after the plan on a network called eth0 took the target of the
+    device eth0, and a map by network with a network named like a device put two NICs on one."""
+    nmap = network_map if isinstance(network_map, dict) else {}
+    by_device = any(isinstance(dev, str) and dev and dev in nmap for dev, _net in nics)
+    out = []
+    for i, (dev, net) in enumerate(nics):
+        keys = (dev,) if by_device else (net, str(i))
+        out.append(next((nmap[k] for k in keys if isinstance(k, str) and k and isinstance(nmap.get(k), str)
+                         and nmap[k]), None))
+    return out
+
+
 def size_bytes(text):
     """Bytes of an Incus size ('20GiB', '512MB', '1073741824'), None for none or nonsense."""
     m = _SIZE_RE.match(text) if isinstance(text, str) else None
