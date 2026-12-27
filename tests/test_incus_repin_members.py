@@ -257,3 +257,65 @@ def test_a_proxmox_cluster_keeps_its_host_set_and_its_answer(api, seed, removed)
     assert r.get_json() == {'success': True, 'removed': 2, 'hosts': 2, 'kept': 0}
     assert removed == [({'198.51.100.10', '198.51.100.11'}, [22])]
     assert not pve.get_node_status.called and not pve.member_node_ip.called
+
+
+def test_a_line_naming_another_endpoint_beside_a_pair_keeps_that_name(tmp_path, monkeypatch):
+    """known_hosts may name several hosts on one line: the pair's name goes, the others keep
+    the line with its key and comment; a line left with no name goes."""
+    import paramiko
+    from pegaprox.utils import ssh_security as sec
+    path = tmp_path / 'known_hosts'
+    path.write_text(f'198.51.100.9,[198.51.100.9]:2222 {_HOST_KEY} pinned by hand\n'
+                    f'node-a,198.51.100.9,node-b {_HOST_KEY}\n'
+                    f'198.51.100.9 {_HOST_KEY}\n'
+                    f'[198.51.100.9]:2299,node-c {_HOST_KEY}\n')
+    monkeypatch.setattr(sec, '_KNOWN_HOSTS', str(path))
+    assert sec.remove_host_key_pairs([('198.51.100.9', 22), ('[198.51.100.9]', 2299)]) == 4
+    assert path.read_text() == (f'[198.51.100.9]:2222 {_HOST_KEY} pinned by hand\n'
+                                f'node-a,node-b {_HOST_KEY}\n'
+                                f'node-c {_HOST_KEY}\n')
+    keys = paramiko.hostkeys.HostKeys(str(path))
+    assert keys.lookup('[198.51.100.9]:2222') and keys.lookup('node-b') and not keys.lookup('198.51.100.9')
+    # the Proxmox VE callers drop every line that names the host, as before
+    path.write_text(f'198.51.100.9,[198.51.100.9]:2222 {_HOST_KEY}\nnode-d {_HOST_KEY}\n')
+    assert sec.remove_host_keys(['198.51.100.9']) == 1
+    assert path.read_text() == f'node-d {_HOST_KEY}\n'
+
+
+def test_a_repin_keeps_the_other_names_of_a_member_line(ssh_app, seed, tmp_path):
+    api, fake, ssh, mgr = ssh_app
+    assert mgr._ssh_exec('incus-1', 'hostname')[0] == 0
+    known = tmp_path / 'known_hosts'
+    line = ssh.known_hosts_line('incus-1')
+    name, rest = line.split(None, 1)
+    assert line in known.read_text()
+    known.write_text(known.read_text().replace(line, f'{name},[127.0.0.1]:2299 {rest}'))
+    r = admin(api, seed).post(URL, json={})
+    assert r.status_code == 200, r.get_json()
+    assert f'[127.0.0.1]:2299 {rest}' in known.read_text() and line not in known.read_text()
+
+
+def test_a_pin_directory_that_cannot_be_entered_is_no_missing_file(ssh_app, seed, db, tmp_path, monkeypatch):
+    """Without search permission on its directory the pin file reads as not there to
+    os.path.exists: the pairs of the Incus re-pin raise (a 500, no audit row), the Proxmox VE
+    callers count 0 as they did, and a file that really is not there is 0 for both."""
+    from pegaprox.utils import ssh_security as sec
+    api, fake, ssh, mgr = ssh_app
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    (locked / 'known_hosts').write_text(f'198.51.100.9 {_HOST_KEY}\n')
+    monkeypatch.setattr(sec, '_KNOWN_HOSTS', str(locked / 'known_hosts'))
+    locked.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            sec.remove_host_key_pairs([('198.51.100.9', 22)])
+        assert sec.remove_host_keys(['198.51.100.9']) == 0
+        r = admin(api, seed).post(URL, json={})
+        assert r.status_code == 500 and 'success' not in r.get_json(), r.get_json()
+        assert audit(db, 'cluster.ssh_host_keys_repinned') == []
+    finally:
+        locked.chmod(0o700)
+    assert (locked / 'known_hosts').read_text() == f'198.51.100.9 {_HOST_KEY}\n'
+    monkeypatch.setattr(sec, '_KNOWN_HOSTS', str(tmp_path / 'none' / 'known_hosts'))
+    assert sec.remove_host_key_pairs([('198.51.100.9', 22)]) == 0
+    assert sec.remove_host_keys(['198.51.100.9']) == 0

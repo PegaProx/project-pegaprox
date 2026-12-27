@@ -186,9 +186,12 @@ class StoreMixin:
             self.networks[name] = net
         return net
 
-    def _hw_holder(self, member):
-        """Where the hardware of `member` is kept: the member, or (None) the standalone server."""
-        return self.members[member] if member is not None else self.__dict__.setdefault('_standalone_hw', {})
+    def _hw_holder(self, member, create=True):
+        """Where the hardware of `member` is kept: the member (KeyError for a name that is
+        none), or (None) the standalone server; create=False: None while that holds nothing."""
+        if member is not None:
+            return self.members[member]
+        return self.__dict__.setdefault('_standalone_hw', {}) if create else self.__dict__.get('_standalone_hw')
 
     def add_disk(self, member, id='sdb', size=10 * GIB, model='QEMU HARDDISK', type='scsi', partitions=(),
                  read_only=False, removable=False):
@@ -966,8 +969,8 @@ class StoreMixin:
             # MK Dec 2026 - ResolveTarget: a member past the offline threshold is not dialled
             raise _Reply(503, f'Cluster member "{target}" is offline')
         with self.lock:
-            hw = copy.deepcopy(self.hardware(target))
-            held = (m if m is not None else self.__dict__.get('_standalone_hw') or {}).get('_disks')
+            hw = copy.deepcopy(self.hardware(target if m is not None else None))
+            held = ((m if m is not None else self._hw_holder(None, create=False)) or {}).get('_disks')
             disks = [dict(d, partitions=[dict(p) for p in d['partitions']]) for d in held or self._root_disks()]
         hw['storage'] = {'disks': disks, 'total': len(disks)}
         for part, key in (('gpu', 'cards'), ('network', 'cards'), ('usb', 'devices'), ('pci', 'devices'),
@@ -978,8 +981,8 @@ class StoreMixin:
     def hardware(self, member=None):
         """The /1.0/resources of `member` but its disks (add_disk), made once and kept: change
         it and the next answer shows it."""
-        m = self.members.get(member) if member else None
-        holder = m if m is not None else self._hw_holder(None)
+        holder = self._hw_holder(member or None)
+        m = holder if member else None
         if '_hw' not in holder:
             holder['_hw'] = _default_hardware(m['_cpus'] if m else 8, m['_memory'] if m else 32 * GIB,
                                               list(m['_load']) if m else [0.1, 0.2, 0.3], member or 'none')

@@ -379,3 +379,61 @@ def test_a_proxmox_cluster_scans_as_before(api, seed):
     # its scan of a node it does not know is its own business, as before: no member check
     r = admin.post('/api/clusters/pvecl/nodes/whatever/cve-scan', json={})
     assert r.status_code == 200 and calls[-1] == 'whatever'
+
+
+def test_a_member_scan_takes_the_claim_of_the_cluster_scan(env):
+    """A scan of one member runs neither beside the cluster scan nor beside another scan of a
+    member: an older one could mark resolved what a newer one found."""
+    from pegaprox.core import incus_storage
+    admin, fake, ssh, mgr, db = env
+    assert incus_storage.claim(CID, reports.CVE_SCAN_CLAIM)
+    try:
+        before = len(ssh.runs)
+        r = _one(admin, 'incus-1')
+        assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_SCAN_RUNNING', r.get_json()
+        assert len(ssh.runs) == before
+    finally:
+        incus_storage.release(CID, reports.CVE_SCAN_CLAIM)
+    assert _one(admin, 'incus-1').status_code == 200
+    # and it let go of it, a failed scan too
+    ssh.members['incus-2'].package_lists = False
+    assert _one(admin, 'incus-2').status_code == 409
+    assert incus_storage.claim(CID, reports.CVE_SCAN_CLAIM)
+    incus_storage.release(CID, reports.CVE_SCAN_CLAIM)
+
+
+def test_a_member_whose_lists_could_not_be_refreshed_is_not_known(env):
+    """apt-get update failed with the lists of before still there: as its package list, the
+    scan of that member is not known until a refresh goes through, and it is not dialled."""
+    admin, fake, ssh, mgr, db = env
+    ssh.members['incus-1'].internet = False
+    assert mgr.refresh_node_apt('incus-1')['success'] is False
+    before = len(_scans(ssh, 'incus-1'))
+    r = _one(admin, 'incus-1')
+    body = r.get_json()
+    assert r.status_code == 502 and body['code'] == 'INCUS_APT_FAILED', body
+    assert 'could not be refreshed' in body['error'] and 'total_count' not in body
+    res = _all(admin).get_json()
+    row = next(n for n in res['nodes'] if n['node'] == 'incus-1')
+    assert row['code'] == 'INCUS_APT_FAILED' and res['summary']['nodes_failed'] == 1
+    assert len(_scans(ssh, 'incus-1')) == before
+    ssh.members['incus-1'].internet = True
+    assert mgr.refresh_node_apt('incus-1')['success'] is True
+    assert _one(admin, 'incus-1').status_code == 200
+
+
+def test_both_scans_write_an_audit_row_with_the_user_and_the_address(env):
+    admin, fake, ssh, mgr, db = env
+    ssh.set_debsecan('incus-2', [('CVE-2026-40170', 'ngtcp2', True, 'medium')])
+    assert _one(admin, 'incus-2').status_code == 200
+    ssh.members['incus-3'].package_lists = False
+    assert _one(admin, 'incus-3').status_code == 409
+    assert _all(admin).status_code == 200
+    rows = db.conn.execute("SELECT user, action, details, ip_address FROM audit_log WHERE action LIKE '%cve_scanned' "
+                           "ORDER BY id").fetchall()
+    assert [(r['user'], r['action']) for r in rows] == [
+        ('root', 'node.cve_scanned'), ('root', 'node.cve_scanned'), ('root', 'cluster.cve_scanned')]
+    assert all(r['ip_address'] for r in rows)
+    assert 'member incus-2 of' in rows[0]['details'] and '1 CVE(s)' in rows[0]['details']
+    assert 'member incus-3 of' in rows[1]['details'] and 'failed (INCUS_APT_NO_LISTS)' in rows[1]['details']
+    assert '3 member(s)' in rows[2]['details'] and '1 failed' in rows[2]['details']

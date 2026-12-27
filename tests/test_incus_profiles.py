@@ -934,3 +934,28 @@ def test_the_gate_walk_with_its_empty_bodies_writes_nothing_and_ends_in_no_500(a
         'incus_profiles.create_profile': 400, 'incus_profiles.update_profile': 428,
         'incus_profiles.rename_profile': 400, 'incus_profiles.delete_profile': 404}
     assert _writes(lab) == []
+
+
+def test_a_lost_create_changed_before_its_read_back_does_not_say_nothing_was_made(app, monkeypatch):
+    """Incus made the profile, the answer was lost and someone changed it before the read
+    back: 409 INCUS_PROFILE_EXISTS, which neither the answer nor the API reference may call a
+    create that made nothing."""
+    from pegaprox.api import incus_admin_openapi
+    _api, m, lab, admin = app
+    lab.fail('/1.0/profiles', kind='lost', method='POST', exact=True)
+    real, reads = m._prf_read, []
+
+    def changed_meanwhile(client, eff, name):
+        reads.append(name)
+        if len(reads) == 2:
+            with lab.lock:
+                lab.profiles[(eff, name)]['config']['limits.cpu'] = '8'
+        return real(client, eff, name)
+    monkeypatch.setattr(m, '_prf_read', changed_meanwhile)
+    r = admin.post(BASE, json={'name': 'web', 'config': {'limits.cpu': '2'}})
+    assert r.status_code == 409 and r.get_json()['code'] == prf.EXISTS, r.get_json()
+    assert len(lab.calls_to('/1.0/profiles', 'POST')) == 1
+    assert 'or changed the one this create made' in r.get_json()['error']
+    said = incus_admin_openapi.parts()[(incus_admin_openapi.PROFILES, 'post')]['responses']['409']
+    made = said.split('nothing was made')[0]
+    assert 'INCUS_PROFILE_EXISTS' not in made and 'may be the one this create made' in said

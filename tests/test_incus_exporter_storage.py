@@ -287,3 +287,31 @@ def test_the_guest_inventory_takes_no_incus_cluster_as_before(app_lab, seed):
     api, mgr, fake = app_lab
     body = admin(api, seed).get('/api/inventory/guests').get_json()
     assert [c for c in body['clusters'] if c['cluster_id'] == CID] == []
+
+
+def test_a_member_whose_apt_read_was_cut_at_the_deadline_is_unknown(ssh_app, scrape, monkeypatch):
+    """The batch ends at its deadline and the read still running is killed: its old 0 is no
+    answer of now, it is unknown (a new time, no value); the members that answered keep theirs."""
+    import time
+
+    import gevent
+    from pegaprox.core import incus_ssh
+    api, fake, ssh, mgr = ssh_app
+    old = time.time() - mx._APT_UPDATE_CACHE_TTL - 60
+    with mx._incus_apt_lock:
+        mx._incus_apt[CID] = {m: (old, 0) for m in ('incus-1', 'incus-2', 'incus-3')}
+
+    def apt(node):
+        if node == 'incus-2':
+            gevent.sleep(5)
+        return [{'Package': 'openssl'}] if node == 'incus-1' else []
+    monkeypatch.setattr(mgr, 'get_node_apt_updates', apt)
+    monkeypatch.setattr(incus_ssh, 'APT_PLAN_TIMEOUT', -29.5)
+    started = time.time()
+    scrape(api)
+    assert _no_reads_running()
+    with mx._incus_apt_lock:
+        held = dict(mx._incus_apt[CID])
+    assert held['incus-1'][1] == 1 and held['incus-3'][1] == 0
+    assert held['incus-2'][1] is None and held['incus-2'][0] >= started, held
+    assert mx._incus_apt_available(CID, 'incus-2', time.time()) is None

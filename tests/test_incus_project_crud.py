@@ -743,3 +743,23 @@ def test_the_grant_route_of_proxmox_ve_takes_no_claim_and_asks_nothing(api, seed
     assert r.status_code == 200, r.get_json()
     assert not pve.project_exists.called
     assert seed.db.get_user_pool_permissions('pve0b3pa', 'tina', [])['gold'] == ['pool.view']
+
+
+def test_no_grant_is_stored_while_incus_still_renames_a_project(app_lab, seed):
+    """A rename PegaProx sent before it stopped holds no claim after the start, and Incus may
+    still run it: its operation names no project, so no grant goes on while one runs."""
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    seed.user('tina', role='user')
+    fake.plan_operation(hold=True)
+    mgr._client.post(api_path('projects', 'tenant-c'), {'name': 'tenant-d'})
+    assert not held('tenant-c') and 'tenant-c' in fake.projects
+    r = _grant(client, 'tenant-c')
+    assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_PROJECT_BUSY', r.get_json()
+    assert seed.db.get_pool_permissions(CID) == [] and not held('tenant-c')
+    [op] = [o for o in fake.operations.values() if o.description == pj.RENAME_OP]
+    fake.finish_operation(op.id)
+    assert _grant(client, 'tenant-c').status_code == 404
+    assert mgr.refresh_now('storage')
+    assert _grant(client, 'tenant-d').status_code == 200
+    assert [p['pool_id'] for p in seed.db.get_pool_permissions(CID)] == ['tenant-d']

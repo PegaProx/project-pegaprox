@@ -577,6 +577,17 @@ def test_a_standalone_server_grows_disks_as_a_member_does():
         fake.stop()
 
 
+def test_a_member_name_the_fake_does_not_have_holds_no_hardware():
+    """A named member that is not in the table is a mistake of the test, not the standalone
+    server: the hardware and the disks of one raise alike."""
+    fake = IncusFake()
+    with pytest.raises(KeyError):
+        fake.hardware('incus-9')
+    with pytest.raises(KeyError):
+        fake.add_disk('incus-9')
+    assert '_standalone_hw' not in fake.__dict__
+
+
 # ---------------------------------------------------------------------------
 # the SSH side: hardening checks, the CVE scan, host keys
 # ---------------------------------------------------------------------------

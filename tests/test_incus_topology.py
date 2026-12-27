@@ -6,8 +6,8 @@ _incus_topology, phase 4b), in the graph the view draws for Proxmox VE.
     from a profile included; counts has networks as well
   * three reads the manager holds (members, networks with their used_by, guests): no call
     per guest or per member
-  * a confined caller gets the members its guests run on, their networks, its guests only,
-    and a vnet only once one of its guests is on it
+  * a confined caller gets the members its guests run on, its guests only, and a network
+    (a bridge of a member or a vnet) only once one of its guests is on it
   * a read that did not answer is its error, never a graph without that part
   * a Proxmox VE cluster is built as before
 
@@ -93,12 +93,18 @@ def test_a_tenant_sees_its_members_its_networks_and_its_guests_only(graph, seed)
     assert r.status_code == 200, r.get_json()
     body = r.get_json()
     assert _ids(body, 'node') == ['node:incus-2']
-    assert _ids(body, 'bridge') == ['br:incus-2:incusbr0', 'br:incus-2:incusbr1']
+    # incusbr1 is on her member too, and none of her guests is on it: not hers to see
+    assert _ids(body, 'bridge') == ['br:incus-2:incusbr0']
+    assert 'incusbr1' not in str(body) and '10.62.' not in str(body)
+    assert _links(body, 'has-iface') == [('node:incus-2', 'br:incus-2:incusbr0')]
     assert _ids(body, 'ct') == [f'ct:{a_web1}'] and _ids(body, 'vm') == []
     # the vnet of another tenant's guest is not shown to her
     assert _ids(body, 'sdn_vnet') == []
     assert _links(body, 'attached') == [(f'ct:{a_web1}', 'br:incus-2:incusbr0')]
-    assert body['counts'] == {'nodes': 1, 'bridges': 2, 'vms': 0, 'cts': 1, 'networks': 2}
+    assert body['counts'] == {'nodes': 1, 'bridges': 1, 'vms': 0, 'cts': 1, 'networks': 1}
+    # an admin, not confined, sees the network on that member
+    full = admin(api, seed).get(URL).get_json()
+    assert 'br:incus-2:incusbr1' in _ids(full, 'bridge') and full['counts']['bridges'] == 6
     # once her guest is on it, it is
     (inst,) = [i for i in fake.instances.values() if i['name'] == 'web1' and i['project'] == 'tenant-a']
     inst['devices']['eth9'] = {'type': 'nic', 'network': 'ovn1', 'name': 'eth9'}
