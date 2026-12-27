@@ -564,3 +564,32 @@ def test_the_nics_go_by_their_device_name_wherever_they_sit_and_a_new_one_is_ref
     by_net = types.SimpleNamespace(network_map={'incusbr0': 'vmbr0', '1': 'vmbr1'}, target_node='pve1')
     assert [(n['id'], b) for n, b in xvm._map_to_pve(by_net, nics, {'vmbr0', 'vmbr1'})] == [('eth1', 'vmbr0'),
                                                                                            ('eth0', 'vmbr1')]
+
+
+# MK Dec 2026 - device names and network names share the keys of network_map (#542)
+_ETH1_ON_ETH0 = [{'id': 'eth0', 'network': 'incusbr0'}, {'id': 'eth1', 'network': 'eth0'}]
+
+
+def test_a_nic_on_a_network_named_like_a_mapped_device_does_not_take_its_bridge():
+    """The dialog mapped eth0 by its device name; eth1 came after the plan, on a network called eth0, and took the
+    bridge of eth0 through the network. A map that names one NIC by its device name names them all so."""
+    task = types.SimpleNamespace(network_map={'eth0': 'vmbr0'}, target_node='pve1')
+    why = xvm._map_to_pve(task, _ETH1_ON_ETH0, {'vmbr0', 'vmbr1'})
+    assert isinstance(why, str) and 'eth1 (eth0)' in why and 'map every NIC' in why, why
+
+
+def test_a_map_by_network_that_names_a_device_puts_no_two_nics_on_one_bridge():
+    """A caller maps by network, incusbr0 and a network called eth0. The key eth0 is the device eth0 as well, which
+    took vmbr1, and eth1 on the network eth0 too: read by device name, eth1 has no entry and is refused."""
+    task = types.SimpleNamespace(network_map={'incusbr0': 'vmbr0', 'eth0': 'vmbr1'}, target_node='pve1')
+    why = xvm._map_to_pve(task, _ETH1_ON_ETH0, {'vmbr0', 'vmbr1'})
+    assert isinstance(why, str) and 'eth1 (eth0)' in why and 'map every NIC' in why, why
+
+
+def test_a_map_by_network_or_by_place_still_maps_the_nics():
+    nics = [{'id': 'eth0', 'network': 'incusbr0'}, {'id': 'eth1', 'network': 'lan'}]
+    for nmap, want in (({'incusbr0': 'vmbr0', 'lan': 'vmbr1'}, ['vmbr0', 'vmbr1']),
+                       ({'0': 'vmbr1', '1': 'vmbr0'}, ['vmbr1', 'vmbr0']),
+                       ({'eth0': 'vmbr1', 'eth1': 'vmbr0', 'lan': 'vmbr1'}, ['vmbr1', 'vmbr0'])):
+        task = types.SimpleNamespace(network_map=nmap, target_node='pve1')
+        assert [b for _n, b in xvm._map_to_pve(task, nics, {'vmbr0', 'vmbr1'})] == want, nmap

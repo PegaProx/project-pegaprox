@@ -415,6 +415,36 @@ def test_the_nics_of_an_incus_ct_go_by_their_device_name_and_a_new_one_is_refuse
     assert nets is None and 'eth9 (incusbr0)' in why
 
 
+# MK Dec 2026 - device names and network names share the keys of network_map (#542)
+_ETH1_ON_ETH0 = [{'id': 'eth0', 'network': 'incusbr0', 'name': 'eth0', 'hwaddr': ''},
+                 {'id': 'eth1', 'network': 'eth0', 'name': 'eth1', 'hwaddr': ''}]
+
+
+def test_a_ct_nic_on_a_network_named_like_a_mapped_device_does_not_take_its_bridge():
+    """The dialog mapped eth0 by its device name; eth1 came after the plan, on a network called eth0, and took the
+    bridge of eth0 through the network. A map that names one NIC by its device name names them all so."""
+    nets, why = ct._pve_nets(_ETH1_ON_ETH0, {'eth0': 'vmbr0'}, False, {'vmbr0', 'vmbr1'})
+    assert nets is None and why and 'eth1 (eth0) has none' in why, (nets, why)
+
+
+def test_a_ct_map_by_network_that_names_a_device_puts_no_two_nics_on_one_bridge():
+    """A caller maps by network, incusbr0 and a network called eth0. The key eth0 is the device eth0 as well, which
+    took vmbr1, and eth1 on the network eth0 too: read by device name, eth1 has no entry and is refused."""
+    nets, why = ct._pve_nets(_ETH1_ON_ETH0, {'incusbr0': 'vmbr0', 'eth0': 'vmbr1'}, False, {'vmbr0', 'vmbr1'})
+    assert nets is None and why and 'eth1 (eth0) has none' in why, (nets, why)
+
+
+def test_a_ct_map_by_network_or_by_place_still_maps_the_nics():
+    nics = [{'id': 'eth0', 'network': 'incusbr0', 'name': 'eth0', 'hwaddr': ''},
+            {'id': 'eth1', 'network': '', 'parent': 'lan', 'name': 'eth1', 'hwaddr': ''}]
+    for nmap, want in (({'incusbr0': 'vmbr0', 'lan': 'vmbr1'}, ('vmbr0', 'vmbr1')),
+                       ({'0': 'vmbr1', '1': 'vmbr0'}, ('vmbr1', 'vmbr0')),
+                       ({'eth0': 'vmbr1', 'eth1': 'vmbr0', 'lan': 'vmbr1'}, ('vmbr1', 'vmbr0'))):
+        nets, why = ct._pve_nets(nics, nmap, False, {'vmbr0', 'vmbr1'})
+        assert why is None and nets == {'net0': f'name=eth0,bridge={want[0]},type=veth',
+                                        'net1': f'name=eth1,bridge={want[1]},type=veth'}, (nmap, nets, why)
+
+
 def test_the_nics_of_a_pve_ct_go_by_the_number_of_their_netn():
     """The dialog sends the number of netN for a Proxmox VE source (the plan row says net0, net2): the worker
     takes it, also with a gap in the numbers."""

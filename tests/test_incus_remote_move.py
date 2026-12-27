@@ -194,8 +194,8 @@ def test_a_vm_keeps_its_mac_only_when_the_source_goes(mgrs, two, keep):
     _stop(two.a, 'vm1')
     two.b.add_network('incusbr9', config={'ipv4.address': '10.65.0.1/24'})
     assert b.refresh_cache(force=True)
-    # the second NIC by its place among the NICs, the first by its device name
-    out = _move(a, b, 'vm1', 'qemu', keep_source=keep, network_map={'eth0': 'incusbr0', '1': 'incusbr9'})
+    # a map that names no device: the first NIC by its network, the second by its place among the NICs
+    out = _move(a, b, 'vm1', 'qemu', keep_source=keep, network_map={'incusbr0': 'incusbr0', '1': 'incusbr9'})
     assert out['success'], out
     got = two.b.instance('vm1')
     assert got['_content'].sha256() == want and got['devices']['eth1']['network'] == 'incusbr9'
@@ -671,6 +671,64 @@ def test_the_nics_go_by_their_device_name_and_one_added_after_the_plan_is_refuse
     assert out['success'], out
     copy = two.b.instance('web1')['devices']
     assert (copy['eth0']['network'], copy['eth1']['network']) == ('incusbr7', 'incusbr0')
+
+
+def test_a_nic_on_a_network_named_like_a_mapped_device_does_not_take_its_network(mgrs, two):
+    """The dialog mapped eth0 and eth1 by their device names. eth1 went after the plan and eth2 came, on a network
+    called eth1: through the network it took the network meant for eth1 and the move went on. A map that names
+    one NIC by its device name names them all so, and eth2 is refused before anything is sent."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    two.b.add_network('incusbr7')
+    assert b.refresh_cache(force=True)
+    two.a.instance('web1')['devices']['eth2'] = {'type': 'nic', 'network': 'eth1', 'name': 'eth2'}
+    two.a.clear_calls()
+    two.b.clear_calls()
+    out = _move(a, b, network_map={'eth0': 'incusbr0', 'eth1': 'incusbr7'})
+    assert not out['success'] and out['code'] == 'XHM_NETWORK_UNMAPPED' and 'eth2' in out['error'], out
+    assert _writes(two.a) == [] and _writes(two.b) == []
+
+
+def test_a_map_by_network_that_names_a_device_is_read_by_device_name(mgrs, two):
+    """A caller maps by network, incusbr0 and a network called eth0, where eth1 is. The key eth0 is the device eth0
+    as well: it took the network meant for the network eth0, so did eth1, and the move was refused for two NICs
+    on one network. Read by device name, eth1 has no entry and is refused as unmapped."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    two.b.add_network('incusbr7')
+    assert b.refresh_cache(force=True)
+    two.a.instance('web1')['devices']['eth1'] = {'type': 'nic', 'network': 'eth0', 'name': 'eth1'}
+    two.a.clear_calls()
+    two.b.clear_calls()
+    out = _move(a, b, network_map={'incusbr0': 'incusbr0', 'eth0': 'incusbr7'})
+    assert not out['success'] and out['code'] == 'XHM_NETWORK_UNMAPPED' and 'eth1' in out['error'], out
+    assert _writes(two.a) == [] and _writes(two.b) == []
+
+
+def test_a_map_by_network_and_the_map_the_plan_suggests_still_move_the_guest(mgrs, two):
+    """A map that names no device goes by the network; the map of the plan is keyed by device name, as the dialog
+    keys it, and moves the guest as it is."""
+    a, b = mgrs
+    _stop(two.a, 'web1')
+    for net in ('incusbr1', 'incusbr7'):
+        two.b.add_network(net)
+    assert b.refresh_cache(force=True)
+    two.a.instance('web1')['devices']['eth1'] = {'type': 'nic', 'network': 'incusbr1', 'name': 'eth1'}
+    vmid = _vmid(a, 'web1')
+
+    def copy_as(name, network_map):
+        return a.remote_move(vmid, 'lxc', b, project='default', pool='local', member=None, network_map=network_map,
+                             keep_source=True, caller=SRC, target_caller=DST, name=name)
+    out = copy_as('copy1', {'incusbr0': 'incusbr7', 'incusbr1': 'incusbr0'})
+    assert out['success'], out
+    copy = two.b.instance('copy1')['devices']
+    assert (copy['eth0']['network'], copy['eth1']['network']) == ('incusbr7', 'incusbr0')
+    plan = a.remote_move_check(vmid, 'lxc', b, caller=SRC, target_caller=DST)
+    assert plan['network_map'] == {'eth0': 'incusbr0', 'eth1': 'incusbr1'}, plan
+    out = copy_as('copy2', plan['network_map'])
+    assert out['success'], out
+    copy = two.b.instance('copy2')['devices']
+    assert (copy['eth0']['network'], copy['eth1']['network']) == ('incusbr0', 'incusbr1')
 
 
 def test_the_start_refuses_a_backup_it_does_not_name_with_every_name(mgrs, two, monkeypatch):
