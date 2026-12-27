@@ -2948,6 +2948,8 @@
         const XHM_INCUS_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
         const XHM_INCUS_MEMBER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
         const XHM_INCUS_NET_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/;
+        // LW Dec 2026 - valid_member takes no name of digits only and none with '..' either (a typed member)
+        const xhmMemberOk = (m) => XHM_INCUS_MEMBER_RE.test(m) && !m.includes('..') && !/^\d+$/.test(m);
 
         // the NICs of a plan: their key in network_map, their device name and what their row says. The number of
         // netN is a Proxmox VE source's; an Incus NIC goes by its place, whatever its device is called
@@ -3009,12 +3011,12 @@
                             <span className="text-xs text-gray-400 w-28 truncate" title={n.label}>{n.label}</span>
                             <span className="text-gray-600">→</span>
                             {choices ? (
-                                <select value={value[n.key] || ''} onChange={e => onChange(n.key, e.target.value)} className={cell}>
+                                <select value={value[n.key] || ''} onChange={e => onChange(n.key, e.target.value)} className={cell} aria-label={n.label}>
                                     <option value="">{t('xhmIncusPickNetwork')}</option>
                                     {choices.map(c => <option key={c} value={c}>{c}</option>)}
                                 </select>
                             ) : (
-                                <input value={value[n.key] || ''} onChange={e => onChange(n.key, e.target.value.trim())} className={cell} />
+                                <input value={value[n.key] || ''} onChange={e => onChange(n.key, e.target.value.trim())} className={cell} aria-label={n.label} />
                             )}
                         </div>
                     ))}
@@ -3029,8 +3031,9 @@
         // create wizard reads them: the members (nodes-status), the projects (incus/projects), and the pools and
         // networks of the picked member, else of the first online one. A list that was not read takes a typed name
         // and says so, it is never shown as empty. value: {project, member, name, nets}; pool is the form's
-        // target_storage
-        function XhmIncusTarget({ cluster, nics, value, onChange, pool, onPool }) {
+        // target_storage. onRead gets what Start may take from each list (xhmIncusReady); another member picked
+        // maps the NICs again, its networks are its own
+        function XhmIncusTarget({ cluster, nics, value, onChange, pool, onPool, onRead }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const cbase = `/clusters/${encodeURIComponent(cluster.id)}`;
@@ -3079,6 +3082,20 @@
             }, [lists.pools]);
             const pools = (lists.pools || []).map(p => ({ name: String(p.storage || p.name || ''), free: incusGib(p.avail) })).filter(p => p.name);
             const nets = (lists.nets || []).filter(n => n.managed !== false).map(n => String(n.iface || n.name || '')).filter(Boolean);
+            // LW Dec 2026 - the names a list that was read holds (the online members), undefined while one is out (the
+            // lists of a member just picked too), null for one not read, where a typed name goes; a list that came
+            // back empty takes a typed project or pool, as its field does
+            const here = lists.at === at;
+            const names = (l, f) => (Array.isArray(l) ? f(l) : l);
+            const read = {
+                members: names(members, l => l.filter(m => m.status === 'online').map(m => m.node)),
+                projects: names(projects, l => (l.length ? l.map(p => p.name) : null)),
+                pools: here ? names(lists.pools, () => (pools.length ? pools.map(p => p.name) : null)) : undefined,
+                nets: here ? names(lists.nets, () => nets) : undefined,
+            };
+            const readKey = JSON.stringify(read);
+            useEffect(() => { onRead(read); }, [readKey]);
+            useEffect(() => () => onRead(null), []);
             const field = 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm';
             const label = 'text-xs text-gray-500 mb-1 block';
             const unread = members === null || projects === null || lists.pools === null || lists.nets === null;
@@ -3099,7 +3116,7 @@
                         <div>
                             <label className={label}>{t('incusCwPlacement')}</label>
                             {Array.isArray(members) ? (
-                                <select value={value.member} onChange={e => onChange({ member: e.target.value })} className={field} data-xhm-incus-member="">
+                                <select value={value.member} onChange={e => onChange({ member: e.target.value, nets: {} })} className={field} data-xhm-incus-member="">
                                     <option value="">{t('incusCwPlacementAuto')}</option>
                                     {members.map(m => (
                                         <option key={m.node} value={m.node} disabled={m.status !== 'online'}>{m.node}{m.status !== 'online' ? ` (${m.status})` : ''}</option>
@@ -16873,6 +16890,13 @@
             // name on an Incus target, a network per NIC), kept apart so the other directions send what they sent
             const XHM_INCUS_START = { vm_type: 'qemu', project: 'default', member: '', name: '', nets: {}, lift: {}, template: '' };
             const [xhmIncus, setXhmIncus] = useState(XHM_INCUS_START);
+            // LW Dec 2026 - what the lists of an Incus target let Start take (XhmIncusTarget onRead), null while none is shown
+            const [xhmIncusRead, setXhmIncusRead] = useState(null);
+            // the plan asked last and the pick as it is now: an answer that comes back once another source, guest or
+            // target was picked is dropped (it put back the plan of the guest before, and its type)
+            const xhmPlanAsk = useRef(0);
+            const xhmFormNow = useRef(xhmForm);
+            xhmFormNow.current = xhmForm;
             const [xhmSourceVms, setXhmSourceVms] = useState([]);
             const xhmSelectedMigrationRef = useRef(null);
             const lastReconnectToast = useRef({});  // cluster_id -> timestamp, avoid toast spam
@@ -22458,8 +22482,12 @@
             // a stopped guest moves; between two Incus clusters a running one too, with restart (the plan asks for it)
             const xhmMayGo = (v) => v.status === 'stopped' || v.power_state === 'Halted'
                 || (xhmSrcKind === 'incus' && xhmTgtKind === 'incus' && v.status === 'running');
+            const xhmPickOf = (f) => [f.source_cluster, f.source_node, f.source_vmid, f.target_cluster].join('\n');
             const fetchXhmPlan = async () => {
                 if (!xhmForm.source_cluster || !xhmForm.source_vmid || !xhmForm.target_cluster) return;
+                const ask = ++xhmPlanAsk.current;
+                const pick = xhmPickOf(xhmForm);
+                const stale = () => ask !== xhmPlanAsk.current || xhmPickOf(xhmFormNow.current) !== pick;
                 setXhmLoading(true);
                 try {
                     const srcMgr = allClusters.find(c => c.id === xhmForm.source_cluster);
@@ -22472,8 +22500,10 @@
                     const vmType = guest && guest.type === 'lxc' ? 'lxc' : 'qemu';
                     if (xhmWithIncus) url += `&vm_type=${vmType}`;
                     const resp = await authFetch(url);
+                    if (stale()) return;
                     if (resp?.ok) {
                         const data = await resp.json();
+                        if (stale()) return;
                         if (xhmWithIncus) {
                             const view = xhmIncusPlanView(data);
                             const name = String((view && view.source && view.source.name) || '');
@@ -22488,22 +22518,27 @@
                         }
                     } else {
                         const err = await resp?.json().catch(() => ({}));
+                        if (stale()) return;
                         if (xhmWithIncus) setXhmPlan({ refused: { error: PegaProxApiErrors.said(err, 'Failed to get plan'), code: (err && err.code) || '',
                                                                     disks: Array.isArray(err && err.disks) ? err.disks : [] } });
                         addToast('Error', err.error || 'Failed to get plan', 'error');
                     }
-                } catch(e) { addToast('Error', e.message, 'error'); }
-                finally { setXhmLoading(false); }
+                } catch(e) { if (!stale()) addToast('Error', e.message, 'error'); }
+                finally { if (ask === xhmPlanAsk.current) setXhmLoading(false); }
             };
             // what the start of a move with an Incus side adds: the guest's type, a network for each NIC of the plan, on
-            // an Incus target its project, member and the guest's name there, the restart or drop_backups a need of the
-            // plan is lifted by (true or false), and the template storage of a container toward Proxmox VE if one was picked
+            // an Incus target its project, member and the guest's name there, the restart a need of the plan is lifted by
+            // (true or false) and the backups that may go by the names the plan showed (drop_backups was true, which
+            // let a backup made after that read go unnamed), and the template storage of a container toward Proxmox VE
+            // if one was picked
             const xhmIncusStart = (plan) => {
                 const nics = xhmPlanNics(plan);
                 const out = { vm_type: xhmIncus.vm_type, network_map: Object.fromEntries(nics.map(n => [n.key, xhmIncus.nets[n.key] || ''])) };
                 if (xhmToIncus(plan)) Object.assign(out, { target_project: xhmIncus.project, target_member: xhmIncus.member, vm_name: xhmIncus.name });
                 xhmNeeds(plan).forEach(n => {
-                    if (n.lifted_by === 'restart' || n.lifted_by === 'drop_backups') out[n.lifted_by] = xhmNeedApplies(n, xhmForm) && xhmIncus.lift[n.lifted_by] === true;
+                    const lifted = xhmNeedApplies(n, xhmForm) && xhmIncus.lift[n.lifted_by] === true;
+                    if (n.lifted_by === 'restart') out.restart = lifted;
+                    if (n.lifted_by === 'drop_backups') out.drop_backups = lifted && Array.isArray(n.backups) ? n.backups.map(String) : [];
                 });
                 if (xhmToPve(plan) && xhmIncus.template) out.template_storage = xhmIncus.template;
                 return out;
@@ -22514,8 +22549,14 @@
                 if (Array.isArray(plan.blocks) && plan.blocks.length) return false;
                 if (xhmNeeds(plan).some(n => xhmNeedApplies(n, xhmForm) && !(n.lifted_by && xhmIncus.lift[n.lifted_by] === true))) return false;
                 if (!xhmToIncus(plan)) return nics.every(n => !!xhmIncus.nets[n.key]);
-                return nics.every(n => XHM_INCUS_NET_RE.test(xhmIncus.nets[n.key] || '')) && XHM_INCUS_NAME_RE.test(xhmIncus.project || '')
-                    && (xhmIncus.member === '' || XHM_INCUS_MEMBER_RE.test(xhmIncus.member)) && XHM_INCUS_NAME_RE.test(xhmForm.target_storage || '')
+                // each list as XhmIncusTarget read it: one still out takes nothing, one that was read only its own names
+                // (a network of the member before is no pick), one not read a typed name the server takes
+                const r = xhmIncusRead;
+                const fits = (list, v, ok) => (list === undefined ? false : Array.isArray(list) ? list.includes(v) : ok(v));
+                return !!r && nics.every(n => fits(r.nets, xhmIncus.nets[n.key] || '', v => XHM_INCUS_NET_RE.test(v)))
+                    && fits(r.projects, xhmIncus.project || '', v => XHM_INCUS_NAME_RE.test(v))
+                    && (xhmIncus.member === '' ? r.members !== undefined : fits(r.members, xhmIncus.member, xhmMemberOk))
+                    && fits(r.pools, xhmForm.target_storage || '', v => XHM_INCUS_NAME_RE.test(v))
                     && incusNameOk(xhmIncus.name);
             };
             const startXhmMigration = async () => {
@@ -22541,8 +22582,9 @@
                 } catch(e) { addToast('Error', e.message, 'error'); }
                 finally { setXhmLoading(false); }
             };
-            // LW Dec 2026 - phase 4a: a running move with an Incus side is cancelled by the server, which takes away
-            // what the move made so far and ends it failed; the source stays. The other directions have no cancel
+            // LW Dec 2026 - phase 4a: a running move with an Incus side is asked to stop; it does at its next step and
+            // takes away what it made, but the ask can come too late (the source being removed): the words promise no
+            // rollback, its result says what happened. The other directions have no cancel
             const cancelXhmMigration = async (mid) => {
                 if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
                 if (!window.confirm(t('xhmIncusCancelAsk'))) return;
@@ -34814,7 +34856,7 @@
                                                     return (
                                                         <div className="bg-blue-500/5 border border-blue-500/20 rounded-lg p-3 mb-4 flex items-start gap-3" data-xhm-esxi-hint="">
                                                             <Icons.Info className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
-                                                            <div className="flex-1 min-w-0 text-xs text-blue-300/90">{t('crEsxiXhmHint')}</div>
+                                                            <div className="flex-1 min-w-0 text-xs text-blue-300">{t('crEsxiXhmHint')}</div>
                                                             <button type="button" onClick={() => openSidebarCluster(sc)} data-xhm-esxi-open=""
                                                                 className="flex-shrink-0 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 border border-blue-500/30">
                                                                 {t('crEsxiXhmOpen')}
@@ -34871,7 +34913,7 @@
 
                                                 {/* LW Dec 2026 - phase 4a: what a move with an Incus side is, and the plan it was refused with */}
                                                 {xhmWithIncus && (
-                                                    <div className="bg-blue-500/5 border border-blue-500/20 rounded-lg p-3 mb-4 text-xs text-blue-300/90" data-xhm-incus-note="">{t('xhmIncusNote')}</div>
+                                                    <div className="bg-blue-500/5 border border-blue-500/20 rounded-lg p-3 mb-4 text-xs text-blue-300" data-xhm-incus-note="">{t('xhmIncusNote')}</div>
                                                 )}
                                                 {xhmPlan && xhmPlan.refused && (
                                                     <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400 mb-4" data-xhm-refused={xhmPlan.refused.code || 'error'}>
@@ -34982,7 +35024,8 @@
                                                             return tc ? (
                                                                 <XhmIncusTarget cluster={tc} nics={xhmPlanNics(xhmPlan)} value={xhmIncus}
                                                                     onChange={patch => setXhmIncus(o => ({ ...o, ...patch }))}
-                                                                    pool={xhmForm.target_storage} onPool={p => setXhmForm(f => ({ ...f, target_storage: p }))} />
+                                                                    pool={xhmForm.target_storage} onPool={p => setXhmForm(f => ({ ...f, target_storage: p }))}
+                                                                    onRead={setXhmIncusRead} />
                                                             ) : null;
                                                         })()}
                                                         {xhmIncusMove(xhmPlan) && xhmToPve(xhmPlan) && (

@@ -1900,6 +1900,9 @@
         body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-blue-900\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-blue-900\/30 { background: rgba(59,130,246,0.06) !important; }
         body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-red-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-red-200 { color: #dc2626 !important; }
         body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-blue-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-blue-200 { color: #2563eb !important; }
+        /* LW Dec 2026 - the notes of the Hypervisor Migration view (an ESXi source, a move with Incus): the blue of the
+           light rules above loses to the Clarity blue of body[data-layout="corporate"], as pale on white */
+        body[data-corp-theme="light"] [data-xhm-incus-note].text-blue-300, body[data-corp-theme="light"] [data-xhm-esxi-hint] .text-blue-300 { color: #2563eb !important; }
         /* they hold the lines of a log or a probe */
         body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/30 { background: rgba(0,0,0,0.05) !important; }
         body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/40, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/40 { background: rgba(0,0,0,0.05) !important; }
