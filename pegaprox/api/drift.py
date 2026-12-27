@@ -634,16 +634,27 @@ def _set_baseline(cluster_id, kind, scope, snapshot, user):
     return _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
 
 
-def _set_baselines(cluster_id, rows, user):
+def _set_baselines(cluster_id, rows, user, only_missing=False):
     """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction
-    (the seeding of a scan writes thousands at 10k guests). True when it was written; False
-    when not, and the open transaction of the connection is rolled back, a write of the
-    caller in it too, so no later commit takes the deletes alone."""
+    (the seeding of a scan writes thousands at 10k guests). only_missing: only where the
+    scope has none, the seeding of a scan, so a reset or a promote that wrote one since it
+    read the baselines stays. True when it was written; False when not, and the open
+    transaction of the connection is rolled back, a write of the caller in it too, so no
+    later commit takes the deletes alone."""
     if not rows:
         return True
     try:
         c = get_db().conn.cursor()
         now = datetime.now().isoformat()
+        if only_missing:
+            c.executemany('''
+                INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
+                SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?)
+            ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user,
+                  cluster_id, kind, scope) for kind, scope, snap in rows])
+            get_db().conn.commit()
+            return True
         # one baseline per (cluster,kind,scope) — replace
         c.executemany("DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
                       [(cluster_id, kind, scope) for kind, scope, _snap in rows])
@@ -1139,7 +1150,7 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
-    seeding_failed = not _set_baselines(cluster_id, seeds, by)
+    seeding_failed = not _set_baselines(cluster_id, seeds, by, only_missing=True)
     if seeding_failed:
         # nothing was seeded: those scopes still have no baseline to compare with
         have_baseline.difference_update((kind, scope) for kind, scope, _snap in seeds)
@@ -1679,7 +1690,9 @@ def acknowledge_event(eid):
     baseline so the same change won't trigger again next scan.
 
     A promote whose new baseline cannot be written answers 500, and one whose object this
-    read could not see answers 502; both leave the baseline and the event as they were."""
+    read could not see, or whose cluster no manager here reads, answers 502; both leave the
+    baseline and the event as they were. Done, it writes the audit row drift.acknowledged,
+    or drift.baseline_promoted when the baseline became the current state."""
     body = request.get_json(silent=True) or {}
     promote = bool(body.get('promote', False))
     user = _current_user()
@@ -1733,6 +1746,12 @@ def acknowledge_event(eid):
                 unknown = False
             cid = ev['cluster_id']
             mgr = cluster_managers.get(cid)
+            if not mgr and not unknown:
+                # MK Dec 2026 - nothing reads it here: acknowledged alone, the next scan that
+                # does raises the same deviation again
+                _rollback()
+                return jsonify({'error': 'The cluster of this event is not loaded, so its current state '
+                                         'could not be read: the event was not acknowledged'}), 502
             if mgr and not unknown:
                 if ev['kind'] == 'firewall' and ev['scope'].startswith('guest/'):
                     # the baseline must be what the guest has now, not a read from earlier
@@ -1754,6 +1773,10 @@ def acknowledge_event(eid):
                         return jsonify({'error': 'The current state of this object could not be read, the '
                                                  'event was not acknowledged'}), 502
         get_db().conn.commit()
+        rebased = promote and not unknown
+        _audit_drift(user, 'drift.baseline_promoted' if rebased else 'drift.acknowledged', ev['cluster_id'],
+                     f"Drift event {eid} acknowledged ({ev['kind']} {ev['scope']})"
+                     + (', its baseline is the current state' if rebased else ''))
         return jsonify({'ok': True})
     except Exception as e:
         _rollback()
@@ -1807,9 +1830,10 @@ def _audit_drift(user, action, cluster_id, text):
 @require_auth(perms=['admin.audit'])
 def reset_baseline(cluster_id):
     """Reset all baselines for the cluster from current state. Drops outstanding
-    open events implicitly (they reference old baselines). The audit row
-    drift.baseline_reset names the request user. A reset that fails half way (500)
-    leaves the baselines and the events as they were."""
+    open events implicitly (they reference old baselines); an object this read could not
+    see keeps its baseline and its open events. The audit row drift.baseline_reset names
+    the request user. A reset that fails half way (500) leaves the baselines and the
+    events as they were."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1839,8 +1863,16 @@ def reset_baseline(cluster_id):
         else:
             c.execute('DELETE FROM drift_baselines WHERE cluster_id=?', (cluster_id,))
         # policy violations and incidents do not depend on a baseline
-        c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND status='open' "
-                  "AND category=?", (cluster_id, CATEGORY_DEVIATION))
+        if keep:
+            # MK Dec 2026 - and a deviation of an object this read did not see stays open: the
+            # reset did not look at it, and its baseline stays the one it was raised against
+            c.execute("SELECT id, kind, scope FROM drift_events WHERE cluster_id=? AND status='open' "
+                      "AND category=?", (cluster_id, CATEGORY_DEVIATION))
+            c.executemany("UPDATE drift_events SET status='superseded' WHERE id=?",
+                          [(r['id'],) for r in c.fetchall() if (r['kind'], r['scope']) not in keep])
+        else:
+            c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND status='open' "
+                      "AND category=?", (cluster_id, CATEGORY_DEVIATION))
         for kind, scope, snap in state:
             c.execute('''
                 INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
