@@ -482,9 +482,54 @@ def test_a_scan_whose_seeding_is_not_written_seeds_nothing(pve, db, monkeypatch)
     res = drift._scan_cluster(CL, autobaseline=True)
     db.conn.commit()
     assert res['seeded_baselines'] == 0 and _baselines() == {}
+    # and says so, not only through the counts
+    assert res['ok'] is True and res['seeding_failed'] is True
     # and no kind it read counts as compared
     assert res['coverage'] and all(c['baselined'] == 0 for c in res['coverage'].values()), res['coverage']
     assert res['kinds']['backup_jobs'] == res['kinds']['firewall'] == 'no_baseline', res['kinds']
+
+
+def test_a_seeding_that_is_not_written_is_named_in_the_answer_and_the_audit_row(operator, pve, db, monkeypatch):
+    _no_new_ids(monkeypatch)
+    j = operator.post(f'/api/clusters/{CL}/drift/scan', json={'seed': True}).get_json()
+    assert j['seeding_failed'] is True and j['seeded_baselines'] == 0, j
+    (row,) = [r for r in db.get_audit_log(limit=50) if r.get('action') == 'drift.scanned']
+    assert 'the seeding could not be written' in row['details']
+    import uuid
+    monkeypatch.setattr(drift, 'uuid', uuid)
+    j = operator.post(f'/api/clusters/{CL}/drift/scan', json={'seed': True}).get_json()
+    assert j['seeding_failed'] is False and j['seeded_baselines'] > 0, j
+
+
+def test_a_promote_of_an_object_this_read_did_not_see_acknowledges_nothing(operator, pve, db):
+    """Not read is not gone: the baseline stays and so does the event, also after a later
+    commit on the connection, or the next scan that reads it raises the same deviation."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    pve.routes['/cluster/backup'] = 500
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 502 and 'not acknowledged' in r.get_json()['error'], r.get_json()
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+    # a plain acknowledge needs no read
+    assert operator.post(f'/api/drift/events/{eid}/acknowledge', json={}).status_code == 200
+
+
+def test_a_baseline_reset_that_fails_half_way_leaves_the_baselines_and_the_events(operator, pve, db,
+                                                                                   monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    before = {k: v['snapshot'] for k, v in _baselines().items()}
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    _no_new_ids(monkeypatch)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 500, r.get_json()
+    # an unrelated commit on the same connection later
+    db.conn.commit()
+    assert {k: v['snapshot'] for k, v in _baselines().items()} == before
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
 
 
 def test_the_policy_is_read_and_set(admin, operator, auditor, db):

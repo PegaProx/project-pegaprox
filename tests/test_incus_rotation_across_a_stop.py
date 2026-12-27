@@ -546,6 +546,70 @@ def test_an_old_certificate_of_the_server_pinned_before_stays_listed_until_an_ad
             now.stop()
 
 
+def test_a_rotation_fenced_by_a_re_configure_to_another_server_lists_its_certificate_there(app_lab, seed, db,
+                                                                                             monkeypatch):
+    """A re-configure with a token pins another Incus server while a rotation has its new
+    certificate trusted by the first one: the rotation lists it under the server it spoke to,
+    so the 404 of the new server does not take it off the list."""
+    import pegaprox.globals as ppglobals
+    from _incus_env import lab_fake
+    from test_ha_api import _admin
+    api, mgr, fake = app_lab
+    client = _admin(api, seed)
+    old_fp, real, seen = mgr.client_fingerprint, idn._trusted, {}
+    with lab_fake() as other:
+        def trusted_then_re_configured(twin):
+            ok = real(twin)
+            if ok and twin.client_fingerprint != old_fp and not seen:
+                seen['rotated'] = twin.client_fingerprint
+                seen['answer'] = client.post(f'/api/clusters/{PCID}/reconfigure', json=_token_body(other))
+            return ok
+        monkeypatch.setattr(idn, '_trusted', trusted_then_re_configured)
+        try:
+            r = client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'})
+        finally:
+            mgr.stop()
+        monkeypatch.undo()
+        assert seen['answer'].status_code == 200, seen['answer'].get_json()
+        assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED', r.get_json()
+        now = ppglobals.cluster_managers[PCID]
+        try:
+            assert now.server_fingerprint == other.fingerprint and seen['rotated'] in fake.trusted
+            assert db.incus_revocations_elsewhere(PCID) == {seen['rotated']: fake.fingerprint}
+            # a settle after a start reads the new server, which shows none: it stays
+            assert now._settle_old_certificates()
+            assert db.incus_revocations(PCID) == [seen['rotated']]
+            (row,) = [c for c in client.get('/api/clusters').get_json() if c['id'] == PCID]
+            assert row['incus_old_certificates_elsewhere'] == {seen['rotated']: fake.fingerprint}
+            assert audit(db, 'incus.identity.old_gone') == []
+        finally:
+            now.stop()
+
+
+def test_a_late_drop_of_a_pending_pair_leaves_another_one_alone(fake, db):
+    """The manager before a re-configure drops only the pending pair it staged itself, lists
+    its fingerprint under the server it spoke to, and promotes only that pair."""
+    from _incus_env import lab_fake
+    store(db, CID, fake, trusted_identity(fake))
+    mine, theirs = idn.generate_identity('pegaprox'), idn.generate_identity('pegaprox')
+    db.incus_stage_identity(CID, mine.cert_pem, mine.key_pem)
+    with lab_fake() as other:
+        store(db, CID, other, trusted_identity(other))
+        db.incus_stage_identity(CID, theirs.cert_pem, theirs.key_pem)
+        db.incus_drop_pending(CID, revoke=mine.fingerprint, pending=mine.fingerprint, server=fake.fingerprint)
+        assert idn.fingerprint(db.incus_get_identity(CID)['pending_cert_pem']) == theirs.fingerprint
+        assert db.incus_revocations_elsewhere(CID) == {mine.fingerprint: fake.fingerprint}
+        assert db.incus_promote_pending(CID, pending=mine.fingerprint) is False
+        assert idn.fingerprint(db.incus_get_identity(CID)['pending_cert_pem']) == theirs.fingerprint
+        # its own server, or none named: a plain entry, as before
+        db.incus_drop_pending(CID, revoke='a' * 64, server=other.fingerprint)
+        assert 'a' * 64 not in db.incus_revocations_elsewhere(CID) and 'a' * 64 in db.incus_revocations(CID)
+        assert db.incus_promote_pending(CID, pending=theirs.fingerprint) is False   # dropped just now
+        db.incus_stage_identity(CID, theirs.cert_pem, theirs.key_pem)
+        assert db.incus_promote_pending(CID, pending=theirs.fingerprint) is True
+        assert idn.fingerprint(db.incus_get_identity(CID)['client_cert_pem']) == theirs.fingerprint
+
+
 def test_a_list_entry_follows_the_server_it_was_recorded_under(fake, db):
     """A plain entry is of the server stored with it; a store of another server marks the ones
     before with theirs, and a store of the first one again makes them its own once more."""
