@@ -14952,6 +14952,8 @@
             "description": "The move could not be started"
           }
         },
+        "summary": "Move a disk of a guest to another storage.",
+        "description": "Proxmox VE: {storage, delete} (delete, true by default: the source volume is freed once\ncopied). Incus, the root disk to another pool of its member, cold: {storage, restart,\ndrop_backups}. A running guest moves with restart (true or false) only. Incus deletes the\nguest's backups with the move, so drop_backups lists the names of those that may go, as\nthe dialog showed them: a guest with a backup the list does not name is refused (409\nINCUS_HAS_BACKUPS, with the names in backups), and true is refused (400). Incus keeps no\ncopy, so delete false is refused there.",
         "parameters": [
           {
             "name": "cluster_id",

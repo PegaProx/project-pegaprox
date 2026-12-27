@@ -958,7 +958,8 @@ pool with [Move Disk](#move-disk-of-an-incus-guest).
 
 The root disk of an Incus guest has Move Disk in the Devices tab of its configuration (Modern,
 Corporate Redesigned and Cloud): `POST /api/clusters/<id>/vms/<member>/<type>/<vmid>/disks/<disk>/move`
-with `storage` (the pool), `restart` and `drop_backups` (`true` or `false`). The disk moves to
+with `storage` (the pool), `restart` (`true` or `false`) and `drop_backups` (the names of the
+backups that may go, see below). The disk moves to
 another pool of the member the guest is on, with its snapshots; the guest keeps its uuid and its
 VM ID. Incus keeps no copy on the old pool, so `delete: false` is refused (`400
 INCUS_MOVE_KEEPS_NO_COPY`).
@@ -971,11 +972,14 @@ INCUS_MOVE_KEEPS_NO_COPY`).
   shutdown (`stop_task`).
 - **Backups.** Incus deletes the backups of a guest when its disk moves to another pool (seen on
   Incus 7.0.2; a rename keeps them). A guest with backups is refused with their names (`409
-  INCUS_HAS_BACKUPS`, `backups`) unless the request says `drop_backups: true`; the dialog reads them
-  first, names them and asks for the tick that drops them. `drop_backups` deletes them, so it needs
-  what a backup delete needs: `backup.delete` of the role (or a grant carrying `vm.backup` on the
-  guest) and `vm.backup` on it (`403` before anything is read). They are read again right before the
-  move goes out, with and without restart, and so is the operation list: a backup made meanwhile (a
+  INCUS_HAS_BACKUPS`, `backups`) unless `drop_backups` lists each of them by name; the dialog reads
+  them first, names them, asks for the tick that drops them and sends those names. A backup made
+  between that read and the request is not among them: it refuses the move with every name, and the
+  dialog asks again. `drop_backups: true` names none and is refused (`400`). Names in `drop_backups`
+  delete backups, so they need what a backup delete needs: `backup.delete` of the role (or a grant
+  carrying `vm.backup` on the guest) and `vm.backup` on it (`403` before anything is read). They are
+  read again right before the move goes out, with and without restart, and so is the operation list:
+  only the backups the first read found and the request named may be there; a backup made meanwhile (a
   schedule while the guest shut down) or one still being made (`409 INCUS_BACKUP_RUNNING`) stops the
   move, and a guest shut down for it starts again. Backups or an operation list that cannot be read
   refuse the move (`502 INCUS_UNREAD`). While the disk moves PegaProx makes no backup of the guest
@@ -990,7 +994,8 @@ INCUS_MOVE_KEEPS_NO_COPY`).
 - **Refused as well:** a disk that is no root disk (`400 INCUS_NOT_ROOT_DISK`; a data volume and
   the CD-ROM have no Move Disk), the pool the disk is on already (`400 INCUS_SAME_POOL`), a pool the
   member does not have (`409 INCUS_POOL_NOT_ON_MEMBER`) or the cluster does not have (`404
-  INCUS_NO_POOL`), a paused guest, and a guest whose disk moves already (`409 INCUS_DISK_MOVING`:
+  INCUS_NO_POOL`), a paused guest (the dialog says to resume or stop it first and offers no move),
+  and a guest whose disk moves already (`409 INCUS_DISK_MOVING`:
   one Move Disk of a guest at a time, also while the outcome of one is not known).
 - A lost answer is read back (where the disk is, the operation list), never sent again. A disk read
   on the target pool has moved, also when the operation list cannot be read (with restart the guest
@@ -1083,19 +1088,22 @@ dialog.
   said in the dialog, with the disks it names.
 - **An Incus target:** the project (`default` unless another is picked), the member, the pool and
   the guest's name there (a host name). Its members, projects, pools and networks are read from
-  that cluster as the create wizard reads them; a list that could not be read takes a typed name,
-  and the dialog says so.
+  that cluster as the create wizard reads them; a list that could not be read takes a typed name
+  (one the server takes), and the dialog says so. While a list is read, and after, the move starts
+  only with what a list that was read holds.
 - **The network of each NIC.** Every NIC gets a network: an Incus network, or a bridge of the target
   node toward Proxmox VE. Two NICs on one bridge of the source are two entries. The move does not
-  start before every NIC has one. Between two Incus clusters a network of the same name on the
-  target is picked already.
+  start before every NIC has one; another member or target node picked maps them again. Between two
+  Incus clusters a network of the same name on the target is picked already.
 - **A container toward Proxmox VE** goes there as a template first, on the first template storage
   of the node unless another one is picked.
 - **What the start must say:** a running guest between two Incus clusters moves with "Stop it,
   move it and start it again"; a guest whose source is removed takes its backups along with the
-  source, and the dialog names them and asks for the tick that drops them.
+  source, and the dialog names them, asks for the tick that drops them and sends those names.
 - **The list of moves** names each direction, marks a container, and shows the project, member and
-  pool of an Incus target. A running move with an Incus side has **Cancel**.
+  pool of an Incus target. A running move with an Incus side has **Cancel**, which asks it to stop:
+  a cancel can come too late (once the source is being removed), so the dialog promises no rollback
+  and the result of the move says what happened.
 
 ### The start
 
@@ -1111,8 +1119,8 @@ The fields every direction takes (`source_cluster`, `source_vmid`, `target_clust
 - toward Proxmox VE: `target_node`, as for every move to Proxmox VE (the OCFS2 fill limit holds as
   well), and for a container `template_storage` (a storage of that node with content `vztmpl`;
   without it the node's first one);
-- between two Incus clusters: `restart` and `drop_backups` (`true` or `false`), where the plan asks
-  for them (`needs`);
+- between two Incus clusters: `restart` (`true` or `false`) and `drop_backups` (the names of the
+  backups the plan listed, `true` is refused), where the plan asks for them (`needs`);
 - `remove_source` and `start_after` are `true` or `false` (a text is refused: `remove_source`
   destroys the source once the copy stands).
 
@@ -1245,7 +1253,9 @@ release.
   stands when the source stays, and started again when the move fails.
 - **Backups.** Incus does not ask about backups here. They stay with a source that stays. A move with
   `remove_source` of a guest with backups is refused with their names (`409 INCUS_HAS_BACKUPS`,
-  `backups`) unless the start says `drop_backups: true`: they go with the source. A temporary backup
+  `backups`) unless `drop_backups` names each of them (the names the plan showed): they go with the
+  source. One made after the plan was read is not among them and refuses the move before anything is
+  sent. A temporary backup
   of a move to another hypervisor (`xhm-...`) refuses the move always.
 - **Refused before anything is sent:** a paused guest; a disk besides the root disk (`400
   XHM_DISKS_REFUSED`); a device bound to the hardware of its member (gpu, usb, pci, unix devices:

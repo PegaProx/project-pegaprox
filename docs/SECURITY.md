@@ -1188,8 +1188,10 @@ whole guest, its disks and its secrets, so it is an admin's only:
 
 - **Move Disk** of an Incus guest: `vm.config`, not confined, and `vm.stop` with `restart` (route);
   the manager refuses a missing, portal or confined caller as well. Backups of the guest are never
-  deleted unasked: Incus deletes them with a pool move, so the move needs `drop_backups`, and they
-  are read again right before the move goes out, on both paths (one not let go stops it), with the
+  deleted unasked: Incus deletes them with a pool move, so the move needs `drop_backups` with the
+  name of each, as the dialog showed them (a backup made after that read is not among them and
+  refuses the move; `true` names none and is refused), and they are read again right before the
+  move goes out, on both paths (one not let go stops it), with the
   operation list (a backup of the guest that runs stops it, and so does a list that cannot be
   read). No backup is made through PegaProx while the disk moves (`409 INCUS_DISK_MOVING`); a
   backup through PegaProx and that last read hold the same lock of the guest from their check to
