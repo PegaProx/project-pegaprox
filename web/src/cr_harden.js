@@ -172,12 +172,18 @@
             const ssh = { SSH_NO_CREDENTIALS: ['sshNoCredentials', 'sshNoCredentialsHint'], NODE_BACKOFF: ['sshNodeBackoff', 'sshNodeBackoffHint'],
                           SSH_FAILED: ['sshFailed', 'sshFailedHint'] }[e.code];
             if (ssh) return { title: t(ssh[0]), text: crDash(e.error), hint: t(ssh[1]), kind: 'ssh' };
+            // LW Dec 2026 - the SSH of an Incus member (core/incus_ssh.py): the reason is the server's text
+            if (CR_HD_INCUS_SSH.includes(e.code)) return { title: t('crHdErrSsh'), text: crDash(e.error), hint: '', kind: 'ssh' };
             if (e.code === 'SHAPE') return { title: t('crHdErrShape'), text: '', hint: '', kind: 'error' };
             if (e.status === 403) return { title: t('crHdErr403'), text: crDash(e.error), hint: '', kind: 'denied' };
             if (e.status === 503) return { title: t('crHdErr503'), text: crDash(e.error), hint: crDash(e.hint), kind: 'offline' };
             if (e.status === 412 || e.status === 502) return { title: t('crHdErrSsh'), text: crDash(e.error), hint: crDash(e.hint), kind: 'ssh' };
             return { title: t('crHdErrOther'), text: crDash(e.error) || (e.status ? `HTTP ${e.status}` : t('crHdErrNoAnswer')), hint: crDash(e.hint), kind: 'error' };
         }
+
+        // LW Dec 2026 - why the SSH check of an Incus member did not run, as the server codes it (incus_ssh._KINDS)
+        const CR_HD_INCUS_SSH = ['SSH_DISABLED', 'INCUS_NO_SSH_KEY', 'INCUS_SSH_KEY_INVALID', 'INCUS_SSH_HOST_KEY', 'INCUS_SSH_LOGIN_REFUSED',
+                                 'INCUS_NO_SSH', 'INCUS_MEMBERS_UNREAD', 'INCUS_NOT_A_MEMBER', 'INCUS_MEMBER_OFFLINE'];
 
         const CR_HD_OUT = {
             applied: { tone: 'info', key: 'crHdOutApplied' },
@@ -401,8 +407,37 @@
 
         // --- the detail of one control ---------------------------------------------------------
 
-        function CrHdDetail({ row, node, at, flags, params, setParams, catalog, canEdit, hasKey, onDismiss, t }) {
+        function CrHdDetail({ row, node, at, flags, params, setParams, catalog, canEdit, hasKey, onDismiss, incus, t }) {
             const v = row.raw && typeof row.raw === 'object' ? row.raw : null;
+            // LW Dec 2026 - a control of an Incus member (#542, phase 4b): what the check read and how; nothing
+            // to apply, roll back or declare, so none of those rows
+            if (incus) {
+                return (
+                    <div className="cr-hd-detail" data-cr-hd-detail={row.id} data-cr-hd-detail-kind="incus">
+                        <dl className="cr-hd-dl">
+                            <dt>{t('crHdCheckResult')}</dt>
+                            <dd data-cr-hd-detail-check="">
+                                <CrHdCheckBadge st={row.st} pending={null} t={t} />
+                                <span className="cr-muted"> {at ? crFill(t('crHdCheckedAt'), { time: crFmtTime(at), node }) : t('crHdNotCheckedYet')}</span>
+                                {row.st == null && <span className="cr-hd-why" data-cr-hd-why="">{crDash((v && v.not_checked) || t('incusHardenNotRead'))}</span>}
+                            </dd>
+                            {row.desc && <><dt>{t('description')}</dt><dd>{row.desc}</dd></>}
+                            <dt>{t('crHdCurrent')}</dt>
+                            <dd>
+                                {v && v.evidence
+                                    ? <pre className="cr-hd-pre" data-cr-hd-evidence="">{v.evidence}</pre>
+                                    : <span className="cr-muted" data-cr-hd-no-evidence="">{t('crHdNoEvidence')}</span>}
+                            </dd>
+                            <dt>{t('checkCommand')}</dt>
+                            <dd>
+                                {v && v.command ? <pre className="cr-hd-pre cr-hd-cmd" data-cr-hd-command="">{v.command}</pre>
+                                    : <span className="cr-muted">{t('crHdNoCommand')}</span>}
+                            </dd>
+                        </dl>
+                        <p className="cr-sb-fine" data-cr-hd-incus-note="">{t('incusHardenReadOnly')}</p>
+                    </div>
+                );
+            }
             const c = catalog && catalog[row.id];
             const keys = c && Array.isArray(c.param_keys) ? c.param_keys : [];
             const vals = (params && params[row.id]) || {};
@@ -503,6 +538,10 @@
             const xcp = !!selectedCluster && (selectedCluster.cluster_type === 'xcpng' || selectedCluster.type === 'xcpng');
             // LW Dec 2026 - the checks run over SSH on a node; an Incus member has no way for them yet (#542)
             const incus = clusterKind(selectedCluster) === 'incus';
+            // LW Dec 2026 - phase 4b: where the gate serves it, the check of an Incus member: its own control set
+            // (incus-debian-cis), read only. No profile of the PVE set goes with it, nothing is applied or rolled back
+            const incusCheck = incus && incusCan(selectedCluster, 'compliance');
+            const prof = incus ? '' : profile;
             const live = !haReadOnly && !xcp && !incus;
             const nodeOk = node && (nodes || []).includes(node) ? node : '';
             const [modePick, setMode] = useState('apply');
@@ -517,7 +556,7 @@
             const reportRef = useRef(null);
 
             const rk = crHdKey(cid, nodeOk);
-            const read = (cid && nodeOk && store.reads[crHdKey(cid, nodeOk, profile)]) || {};
+            const read = (cid && nodeOk && store.reads[crHdKey(cid, nodeOk, prof)]) || {};
             const run = store.runs[rk] || null;
             const outcomes = store.outcomes[rk] || {};
             const last = store.last[rk] || null;
@@ -525,7 +564,7 @@
             const err = crHdReadError(t, read.error);
 
             // a new node, profile or cluster starts with nothing picked
-            useEffect(() => { setSel({ apply: {}, rollback: {}, profile: {} }); setOpenId(null); setDlg(null); }, [cid, nodeOk, profile]);
+            useEffect(() => { setSel({ apply: {}, rollback: {}, profile: {} }); setOpenId(null); setDlg(null); }, [cid, nodeOk, prof]);
 
             const info = useMemo(() => {
                 const all = hardeningControlInfo(t);
@@ -548,6 +587,11 @@
                 const controls = (data && data.controls) || {};
                 return Object.keys(controls).map(id => {
                     const x = info[id] || {};
+                    // an Incus control: its own name where the page has one, the ids come from the answer
+                    if (incus) {
+                        return { id, raw: controls[id], st: crHdStatus(controls[id]), src: '', order: 0, ref: id,
+                                 title: crDash(crTOr(t, `incusCis_${id}`, x.title || id)), desc: crDash(x.desc || ''), impact: '' };
+                    }
                     const source = x.src ? CR_HD_SRC[x.src] : '';
                     return {
                         id, raw: controls[id], st: crHdStatus(controls[id]), src: x.src || '', order: x.order != null ? x.order : 9999,
@@ -555,7 +599,7 @@
                         title: crDash(x.title || id), desc: crDash(x.desc || ''), impact: crDash(x.impact || ''),
                     };
                 }).sort((a, b) => a.order - b.order);
-            }, [data, info]);
+            }, [data, info, incus, t]);
             const pendingOf = (id) => (run && run.ids.includes(id) && !run.done.includes(id)
                 ? (run.current === id || run.mode === 'rollback' ? 'running' : 'queued') : null);
             // the run and the outcomes change in place in the store, which only bumps a render: what
@@ -608,8 +652,8 @@
                 if (outcomes[r.id]) showCounts.session++;
             });
 
-            const check = () => { if (cid && nodeOk && may && !incus && !read.loading) crHdCheck(authFetch, cid, nodeOk, profile); };
-            const ctx = { authFetch, cid, node: nodeOk, profile, params };
+            const check = () => { if (cid && nodeOk && may && (!incus || incusCheck) && !read.loading) crHdCheck(authFetch, cid, nodeOk, prof); };
+            const ctx = { authFetch, cid, node: nodeOk, profile: prof, params };
             // newest first for the two SSH controls, when this session saw both applied
             const orderFor = (ids) => {
                 const pair = CR_HD_SSH_PAIR.filter(id => ids.includes(id));
@@ -701,7 +745,7 @@
             };
 
             const columns = [
-                { key: 'pick', label: '', menuLabel: t({ apply: 'crHdColApply', rollback: 'crHdColRollback', profile: 'crHdColProfile' }[mode]), width: 34, resizable: false, sortable: false,
+                incus ? null : { key: 'pick', label: '', menuLabel: t({ apply: 'crHdColApply', rollback: 'crHdColRollback', profile: 'crHdColProfile' }[mode]), width: 34, resizable: false, sortable: false,
                   text: () => '',
                   render: r => {
                       const reason = why(mode, r);
@@ -727,12 +771,12 @@
                   text: r => (r.st === true ? t('passed') : r.st === false ? t('failed') : t('hardenNotCheckedBadge')),
                   render: r => <span data-cr-hd-check={r.id} data-cr-hd-state={r.pending || (r.st === true ? 'passed' : r.st === false ? 'failed' : 'unchecked')}>
                       <CrHdCheckBadge st={r.st} pending={r.pending} t={t} /></span> },
-                { key: 'session', label: t('crHdSessionCol'), width: 156, sortValue: r => (r.out ? r.out.kind : null),
+                incus ? null : { key: 'session', label: t('crHdSessionCol'), width: 156, sortValue: r => (r.out ? r.out.kind : null),
                   text: r => (r.out && CR_HD_OUT[r.out.kind] ? t(CR_HD_OUT[r.out.kind].key) : ''),
                   render: r => (r.out ? <span data-cr-hd-out={r.id} data-cr-hd-kind={r.out.kind}><CrHdOutBadge out={r.out} t={t} /></span> : '') },
-                { key: 'flags', label: t('crHdFlagsCol'), width: 196, sortable: false, text: () => '',
+                incus ? null : { key: 'flags', label: t('crHdFlagsCol'), width: 196, sortable: false, text: () => '',
                   render: r => <CrHdFlagChips f={flagsOf(r.id)} t={t} /> },
-            ];
+            ].filter(Boolean);
 
             const nApply = picked('apply').length;
             const nRoll = picked('rollback').length;
@@ -746,14 +790,14 @@
             const coverage = counts.total ? Math.round(counts.checked * 100 / counts.total) : null;
 
             const head = (
-                <CrPageHeader icon={<Icons.Shield />} title={t('hardenNode')}
+                <CrPageHeader icon={<Icons.Shield />} title={incus ? t('incusHardenTitle') : t('hardenNode')}
                     sub={selectedCluster ? [clusterLabel(selectedCluster), nodeOk].filter(Boolean).join(' · ') : null}
                     actions={(
                         <>
-                            {canManage && (
+                            {canManage && !incus && (
                                 <CrButton icon={<Icons.Settings />} onClick={onManage} data-hp-manage="">{t('hpManage')}</CrButton>
                             )}
-                            {canManage && (
+                            {canManage && !incus && (
                                 <CrButton icon={<Icons.Save />} onClick={saveSelection} disabled={!nProfile || !!run || !catalog}
                                     title={nProfile ? t('hpSaveSelectionHint') : t('crHdSaveNeedsPicks')} data-hp-save-selection="">{t('hpSaveSelection')}</CrButton>
                             )}
@@ -766,7 +810,7 @@
             return (
                 <div className="cr-dash cr-hd" data-cr-harden="">
                     {head}
-                    <p className="cr-cmp-hint">{t('hardenDesc')} {t('hardenCisRef')}</p>
+                    <p className="cr-cmp-hint">{incus ? t('incusHardenDesc') : `${t('hardenDesc')} ${t('hardenCisRef')}`}</p>
                     {exportMsg && <p className="cr-hd-dropped" role="status" data-cr-hd-export-msg="">{exportMsg}</p>}
                     <div className="cr-hd-bar" data-cr-hd-bar="">
                         <label className="cr-hd-field">
@@ -776,6 +820,12 @@
                                 {(nodes || []).map(nm => <option key={nm} value={nm}>{nm}</option>)}
                             </select>
                         </label>
+                        {incus ? (
+                            <span className="cr-hd-field" data-cr-hd-set="incus-debian-cis">
+                                <span className="cr-muted">{t('crCmpProfile')}</span>
+                                <span className="cr-strong" title={t('incusCisSetHint')}>{t('incusCisSet')}</span>
+                            </span>
+                        ) : (
                         <label className="cr-hd-field">
                             <span className="cr-muted">{t('crCmpProfile')}</span>
                             <select className="cr-select" value={profile} onChange={e => pickProfile(e.target.value)} title={t('hardenProfileHint')} data-cr-hd-profile="">
@@ -803,8 +853,9 @@
                                 )}
                             </select>
                         </label>
+                        )}
                         <CrButton variant="primary" icon={read.loading ? <span className="cr-spinner" /> : <Icons.Shield />} onClick={check}
-                            disabled={!nodeOk || !may || incus || !!read.loading || !!run} data-cr-hd-check-btn=""
+                            disabled={!nodeOk || !may || (incus && !incusCheck) || !!read.loading || !!run} data-cr-hd-check-btn=""
                             title={!may ? t('crHdNoPerm') : undefined}>
                             {read.loading ? t('checking') : t('checkStatus')}
                         </CrButton>
@@ -821,9 +872,14 @@
                             <Icons.Info className="w-4 h-4" /><div><p>{t('crHdXcp')}</p></div>
                         </div>
                     )}
-                    {incus && (
+                    {incus && !incusCheck && (
                         <div className="cr-callout cr-callout-info" role="status" data-cr-hd-state="incus">
                             <Icons.Info className="w-4 h-4" /><div><p>{t('incusHardenNa')}</p></div>
+                        </div>
+                    )}
+                    {incusCheck && (
+                        <div className="cr-callout cr-callout-info" role="status" data-cr-hd-state="incus-check">
+                            <Icons.Info className="w-4 h-4" /><div><p>{t('incusHardenReadOnly')}</p></div>
                         </div>
                     )}
                     {haReadOnly && !xcp && !incus && (
@@ -885,8 +941,10 @@
                                     sub={counts.checked ? crFill(t('crCmpOfChecked'), { n: counts.checked }) : t('crHdNothingChecked')} />
                                 <CrStat id="hd-unchecked" label={t('hardenNotCheckedBadge')} value={counts.unchecked} tone={counts.unchecked ? 'warning' : null}
                                     sub={t('crCmpNotCounted')} title={t('hardenNotCheckedHint')} />
-                                <CrStat id="hd-pending" label={t('crHdPending')} value={pending}
-                                    sub={run ? t(run.mode === 'apply' ? 'crHdPendingApply' : 'crHdPendingRollback') : t('crHdPendingNone')} />
+                                {!incus && (
+                                    <CrStat id="hd-pending" label={t('crHdPending')} value={pending}
+                                        sub={run ? t(run.mode === 'apply' ? 'crHdPendingApply' : 'crHdPendingRollback') : t('crHdPendingNone')} />
+                                )}
                                 <CrStat id="hd-coverage" label={t('coverage')} value={coverage == null ? '-' : `${coverage}%`}
                                     sub={crFill(t('crCmpCoverageSub'), { checked: counts.checked, total: counts.total })} />
                                 <CrStat id="hd-at" label={t('lastCheck')} value={read.at ? crFmtTime(read.at) : '-'} sub={t('crCmpThisSession')} />
@@ -921,7 +979,7 @@
                                 emptyText={t('crHdNoControls')} initialSort={{ key: 'ref', dir: 'asc' }}
                                 toolbar={(
                                     <>
-                                        <div className="cr-seg" role="group" aria-label={t('crHdMode')} data-cr-hd-modes="">
+                                        {!incus && <div className="cr-seg" role="group" aria-label={t('crHdMode')} data-cr-hd-modes="">
                                             {[['apply', t('crHdModeApply'), eligible.apply.length], ['rollback', t('crHdModeRollback'), eligible.rollback.length],
                                               ...(canManage ? [['profile', t('crHdModeProfile'), eligible.profile.length]] : [])].map(([id, label, k]) => (
                                                 <button key={id} type="button" className={mode === id ? 'active' : ''} aria-pressed={mode === id}
@@ -930,7 +988,7 @@
                                                     {label}<span className="cr-seg-n">{k}</span>
                                                 </button>
                                             ))}
-                                        </div>
+                                        </div>}
                                         <div className="cr-seg" role="group" aria-label={t('filter')}>
                                             {[['all', t('all')], ['failed', t('failed')], ['unchecked', t('hardenNotCheckedBadge')], ['passed', t('passed')],
                                               ...(anyOutcome ? [['session', t('crHdThisSession')]] : [])].map(([id, label]) => (
@@ -969,7 +1027,7 @@
                                         )}
                                     </>
                                 ) : null} />
-                            <p className="cr-sb-fine" data-cr-hd-foot="">{t('crHdFoot')}</p>
+                            <p className="cr-sb-fine" data-cr-hd-foot="">{incus ? t('incusHardenFoot') : t('crHdFoot')}</p>
                         </div>
                     )}
 
@@ -979,7 +1037,7 @@
                         {openRow && (
                             <CrHdDetail row={openRow} node={nodeOk} at={read.at} flags={flagsOf(openRow.id)} params={params} setParams={setParams}
                                 catalog={catalog} canEdit={live && may && !run} hasKey={selectedCluster ? selectedCluster.has_ssh_key : undefined}
-                                onDismiss={() => dismiss(openRow.id)} t={t} />
+                                onDismiss={() => dismiss(openRow.id)} incus={incus} t={t} />
                         )}
                     </CrSidePanel>
                     {dlg && (

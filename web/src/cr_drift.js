@@ -12,7 +12,12 @@
         const CR_DRIFT_SEV = ['critical', 'warning', 'info'];
         const CR_DRIFT_SEV_TONE = { critical: 'error', warning: 'warning', info: 'info' };
         const CR_DRIFT_ICON = { vm_config: 'Monitor', storage: 'HardDrive', network: 'Network', cluster_options: 'Settings',
-                                firewall: 'Shield', ha_rules: 'Activity', backup_jobs: 'Archive', access: 'Users' };
+                                firewall: 'Shield', ha_rules: 'Activity', backup_jobs: 'Archive', access: 'Users',
+                                incus_instance: 'Monitor', incus_profile: 'Layers', incus_project: 'Folder', incus_network: 'Network',
+                                incus_storage_pool: 'HardDrive' };
+        // LW Dec 2026 - the kinds the scan of an Incus cluster keeps (core/incus_drift.py, #542 phase 4b); a status that
+        // names others is drawn with those
+        const CR_DRIFT_INCUS_KINDS = ['incus_instance', 'incus_profile', 'incus_project', 'incus_network', 'incus_storage_pool'];
         // stored as a digest by the server (drift.py _SECRET_KEYS); a row from before that may still hold the value
         const CR_DRIFT_SECRET = new Set(['cipassword', 'password', 'smbpassword', 'keyring', 'encryption-key']);
         const crDriftRedacted = (v) => typeof v === 'string' && /^<redacted:[0-9a-f]+>$/.test(v);
@@ -81,6 +86,17 @@
                 return { what: 'node', label: label || name, go: known ? (nav) => nav.openNode(cid, name) : null,
                          note: known ? '' : t(read.nodes ? 'crDriftNotInInventory' : 'crInvNotLoaded') };
             };
+            // LW Dec 2026 - an Incus instance is <project>/<name>: the guest of that project with that name (two
+            // projects can each have a web1); a profile, project, network or pool has no page of its own here
+            if (ev.kind === 'incus_instance') {
+                const at = scope.indexOf('/');
+                const project = at > 0 ? scope.slice(0, at) : '';
+                const name = scope.slice(at + 1);
+                const g = Array.isArray(inv.guests) ? inv.guests.find(x => x && x.name === name && (x.project || 'default') === project) : null;
+                if (g) return { what: 'guest', label: `${name} (${project})`, go: (nav) => nav.openGuest(cid, g) };
+                return { what: 'guest', label: `${name} (${project || '-'})`, note: t(read.guests ? 'crDriftNotInInventory' : 'crInvNotLoaded') };
+            }
+            if (String(ev.kind || '').startsWith('incus_')) return { what: 'cluster', label: scope || '-', cluster: true, note: t('incusDriftObjectNote') };
             if (scope.startsWith('policy:')) {
                 const id = scope.slice(7);
                 return { what: 'policy', label: crTOr(t, 'driftCheck_' + id, id), cluster: true, ...crDriftDc(ev.kind, cid, t) };
@@ -489,7 +505,7 @@
             );
         }
 
-        function CrDriftPolicy({ read, status, can, busy, open, setOpen, drafts, setDraft, msgs, changed, onSave, kindLabel, t }) {
+        function CrDriftPolicy({ read, status, can, busy, open, setOpen, drafts, setDraft, msgs, changed, onSave, kindLabel, incus, t }) {
             const body = read.body || {};
             const checks = Array.isArray(body.checks) ? body.checks : [];
             const at = crDriftTime(body.last_scan_at);
@@ -505,7 +521,7 @@
                     {read.state !== 'loading' && read.state !== 'ok' && (
                         <CrDriftState kind={read.state === 'forbidden' ? 'forbidden' : read.state === 'away' ? 'away' : 'error'} read={read} t={t} />
                     )}
-                    {read.state === 'ok' && !checks.length && <p className="cr-drift-note">{t('crDriftNoChecks')}</p>}
+                    {read.state === 'ok' && !checks.length && <p className="cr-drift-note" data-cr-drift-nochecks={incus ? 'incus' : ''}>{t(incus ? 'incusDriftNoPolicy' : 'crDriftNoChecks')}</p>}
                     {read.state === 'ok' && checks.length > 0 && (
                         <table className="cr-drift-ptable" data-cr-drift-ptable="">
                             <thead>
@@ -632,8 +648,12 @@
             return parts.join(' ');
         }
 
-        function CrDrift({ clusterId, clusterName, authFetch, addToast, t, savePolicy, kindLabel, catLabel, nav, focus, onFocusDone }) {
+        function CrDrift({ clusterId, clusterName, authFetch, addToast, t, savePolicy, kindLabel: pveKindLabel, catLabel, nav, focus, onFocusDone }) {
             const { user, haReadOnly } = useAuth();
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): the kinds its scan keeps, and their names
+            const cluster = nav && Array.isArray(nav.clusters) ? nav.clusters.find(c => c && c.id === clusterId) : null;
+            const incus = clusterKind(cluster) === 'incus';
+            const kindLabel = useCallback((k) => (String(k || '').startsWith('incus_') ? crTOr(t, `incusDriftKind_${k}`, k) : pveKindLabel(k)), [t, pveKindLabel]);
             // what the server asks per route: reads admin.audit, baseline and policy also
             // cluster.config, incidents the admin role; a standby that does not forward acts on nothing
             const can = useMemo(() => {
@@ -916,6 +936,9 @@
                     </div>
                 );
             }
+            // the kinds of this cluster: Proxmox VE's, or what the Incus scan keeps
+            const kinds = !incus ? DRIFT_KINDS
+                : (s && s.kinds && Object.keys(s.kinds).length ? Object.keys(s.kinds) : CR_DRIFT_INCUS_KINDS);
 
             const all3 = [reads.status, reads.events, reads.policy];
             const whole = all3.some(r => r.state === 'away') ? 'away'
@@ -972,8 +995,8 @@
             const loadedText = er.state !== 'ok' ? '' : openOf != null
                 ? crFill(t('crDriftLoadedOf'), { n: events.length, m: openOf })
                 : crFill(t('crDriftLoaded'), { n: events.length });
-            const allChecked = !!(s && s.last_scan_at && DRIFT_KINDS.every(k => (s.kinds || {})[k] === 'checked'));
-            const notRead = s && s.last_scan_at ? DRIFT_KINDS.filter(k => (s.kinds || {})[k] !== 'checked').map(kindLabel) : [];
+            const allChecked = !!(s && s.last_scan_at && kinds.every(k => (s.kinds || {})[k] === 'checked'));
+            const notRead = s && s.last_scan_at ? kinds.filter(k => (s.kinds || {})[k] !== 'checked').map(kindLabel) : [];
             const emptyText = lf.status === 'open' && !lf.kind && !lf.category
                 ? (!s ? t('crDriftNoOpenUnknown') : !s.last_scan_at ? t('crDriftNoOpenNoScan')
                     : allChecked ? t('crDriftNoOpenAll') : crFill(t('crDriftNoOpenSome'), { kinds: notRead.join(', ') }))
@@ -1037,7 +1060,7 @@
                                     </button>
                                 ) : null}>
                                 <div className="cr-drift-kinds">
-                                    {DRIFT_KINDS.map(k => (
+                                    {kinds.map(k => (
                                         <CrDriftKindCard key={k} kind={k} s={crDriftKind(s, k)} active={filters.kind === k} label={kindLabel(k)}
                                             onPick={() => pick(k)} t={t} />
                                     ))}
@@ -1077,7 +1100,7 @@
                                     <select className="cr-select" value={filters.kind} aria-label={t('crDriftColKind')} data-cr-drift-filter="kind"
                                         onChange={e => setFilters(f => ({ ...f, kind: e.target.value }))}>
                                         <option value="">{t('driftAllKinds')}</option>
-                                        {DRIFT_KINDS.map(k => <option key={k} value={k}>{kindLabel(k)}</option>)}
+                                        {kinds.map(k => <option key={k} value={k}>{kindLabel(k)}</option>)}
                                     </select>
                                     <select className="cr-select" value={filters.category} aria-label={t('crDriftColType')} data-cr-drift-filter="category"
                                         onChange={e => setFilters(f => ({ ...f, category: e.target.value }))}>
@@ -1095,7 +1118,7 @@
 
                     <CrDriftPolicy read={reads.policy} status={s} can={can} busy={busy} open={polOpen} setOpen={setPolOpen} drafts={drafts}
                         setDraft={(id, v) => setDrafts(d => ({ ...d, [id]: v }))} msgs={polMsg} changed={polChanged} onSave={savePol}
-                        kindLabel={kindLabel} t={t} />
+                        kindLabel={kindLabel} incus={incus} t={t} />
 
                     <CrSidePanel open={!!openRow} id="drift" focusKey={openRow ? openRow.id : null} onClose={() => setOpenId(null)}
                         returnFocus={() => {

@@ -344,6 +344,18 @@
                                 auditCounts, progress, markOf, comps, overallWithComp, compSend, compHistory, onCompRetry, addToast }) {
             const [show, setShow] = useState('all');
             const [fwPick, setFwPick] = useState('');
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members are checked against their own control set
+            // (incus-debian-cis) whatever profile is picked; the profiles, the compensating controls and the framework
+            // catalogue are Proxmox VE's
+            const incus = clusterKind(selectedCluster) === 'incus';
+            const named = useMemo(() => {
+                if (!incus) return titles;
+                const out = { ...titles };
+                Object.values(perNode || {}).forEach(i => Object.keys((i && i.controls) || {}).forEach(id => {
+                    out[id] = crTOr(t, `incusCis_${id}`, titles[id] || id);
+                }));
+                return out;
+            }, [incus, perNode, t]);  // eslint-disable-line react-hooks/exhaustive-deps
             // LW Dec 2026 - the control whose compensation dialog is open (#728), of the cluster it was
             // opened on: another cluster picked meanwhile closes it, its form belongs to the first one
             const [dlg, setDlg] = useState(null);
@@ -359,10 +371,10 @@
             // a cluster of another site of the federation: the relay carries the reads of its marks but
             // not the writes, so they are made at that site, whatever its account may do there
             const canManage = compOk && comps.canManage === true && !(selectedCluster && selectedCluster.fed);
-            const data = useMemo(() => crComplianceRows(perNode, markOf, titles, frameworks),
+            const data = useMemo(() => crComplianceRows(perNode, markOf, named, frameworks),
                 // the framework list is a fixed table rebuilt on every render; the titles change
                 // only with the language, and t changes with it; the marks with what came back
-                [perNode, profile, t, comps]);
+                [perNode, profile, t, comps, incus ? named : null]);
             const clusterErr = perNode && perNode._cluster;
             const fwById = useMemo(() => {
                 const m = {};
@@ -481,7 +493,7 @@
                       : <span title={crDash(sshReason(x.info)[1])}><CrBadge tone="warning">{t('unavailable')}</CrBadge> <span className="cr-muted">{crDash(sshReason(x.info)[0]) || `HTTP ${x.info.error}`}</span></span>) },
             ].filter(Boolean), [t, anyComp]);  // eslint-disable-line react-hooks/exhaustive-deps
 
-            const profileLabel = customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD (BSI Grundschutz)' : profile.toUpperCase();
+            const profileLabel = incus ? t('incusCisSet') : customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD (BSI Grundschutz)' : profile.toUpperCase();
             const chips = [['all', t('all')], ['failed', t('failed')], counts.compensated ? ['compensated', t('crCmpCompensated')] : null,
                            ['unchecked', t('crCmpNotChecked')], ['passed', t('passed')]].filter(Boolean);
             return (
@@ -490,6 +502,12 @@
                         sub={selectedCluster ? `${clusterLabel(selectedCluster)} · ${profileLabel}` : null}
                         actions={(
                             <>
+                                {incus ? (
+                                    <span className="cr-cmp-profile" data-cr-cmp-set="incus-debian-cis">
+                                        <span className="cr-muted">{t('crCmpProfile')}</span>
+                                        <span className="cr-strong" title={t('incusCisSetHint')}>{t('incusCisSet')}</span>
+                                    </span>
+                                ) : (
                                 <label className="cr-cmp-profile">
                                     <span className="cr-muted">{t('crCmpProfile')}</span>
                                     <select className="cr-select" value={profile} onChange={e => setProfile(e.target.value)} data-cr-cmp-profile="">
@@ -504,6 +522,7 @@
                                         )}
                                     </select>
                                 </label>
+                                )}
                                 <button type="button" className="cr-btn" onClick={onRefresh} data-cr-cmp-refresh="">
                                     <span className="cr-ico" aria-hidden="true"><Icons.RefreshCw /></span>{t('refresh')}
                                 </button>
@@ -536,7 +555,13 @@
                                     </div>
                                 </div>
                             )}
-                            {comps && comps.status === 'error' && (
+                            {incus && (
+                                <div className="cr-callout cr-callout-info" role="status" data-cr-cmp-incus="check">
+                                    <Icons.Info className="w-4 h-4" />
+                                    <div><p>{t('incusCmpNote')}</p><p className="cr-muted">{t('incusCmpNoComp')}</p></div>
+                                </div>
+                            )}
+                            {!incus && comps && comps.status === 'error' && (
                                 <div className="cr-callout cr-callout-warning" role="status" data-cr-cmp-comp-unread={comps.code || ''}>
                                     <Icons.AlertTriangle className="w-4 h-4" />
                                     <div>

@@ -65,6 +65,7 @@ SRC_FILES=(
     node_modals.js
     create_modals.js
     settings_modal.js
+    incus_admin.js
     worldmap.js
     esxi_migrate.js
     cloud.js

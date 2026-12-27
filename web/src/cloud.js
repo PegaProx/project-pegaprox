@@ -417,8 +417,11 @@
         const CLOUD_TOOL_PAGES = ['apps', 'datastores', 'storage', 'pools', 'ceph', 'networks', 'sdn', 'firewall', 'backups',
             'replication', 'siterecovery', 'snapshotpolicies', 'templates', 'mappings', 'ha', 'updates', 'whatif',
             'monitoring', 'scripts'];
+        // LW Dec 2026 - the pages an Incus cluster has while the gate serves their routes (#542, phase 4b): [page, view of
+        // incusViewShown]
+        const CLOUD_INCUS_VIEWS = [['topology', 'topology'], ['costs', 'costs'], ['cve', 'cve'], ['compliance', 'compliance'], ['drift', 'drift']];
 
-        function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle, hidden }) {
+        function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle, hidden, incusPages }) {
             const { t } = useTranslation();
             const groups = [
                 { label: t('cloudNavDashboard'), items: [{ id: 'overview', label: t('overview'), icon: 'Grid' }] },
@@ -462,6 +465,9 @@
                     { id: 'mappings', label: t('rmTitle'), icon: 'Link' },
                     { id: 'ha', label: t('cloudNavHa'), icon: 'Shield' },
                     { id: 'updates', label: t('updateManager'), icon: 'Download' },
+                    // LW Dec 2026 - the profiles and projects of an Incus cluster (incus_admin.js, #542 phase 4b)
+                    ...((incusPages || []).includes('profiles') ? [{ id: 'incusprofiles', label: t('incusPrfTitle'), icon: 'Layers' }] : []),
+                    ...((incusPages || []).includes('projects') ? [{ id: 'incusprojects', label: t('incusPjaTitle'), icon: 'Folder' }] : []),
                 ] },
                 { label: t('cloudNavMonitoring'), items: [{ id: 'monitoring', label: t('cloudNavMonitoring'), icon: 'Activity' }] },
                 { label: t('reports'), items: [
@@ -2559,7 +2565,7 @@
             );
         }
 
-        function CloudCVE({ clusterId, t }) {
+        function CloudCVE({ clusterId, incus, t }) {
             const { haReadOnly } = useAuth();
             const [res, setRes] = React.useState(null);
             const [busy, setBusy] = React.useState(false);
@@ -2611,7 +2617,10 @@
                                                 <td className="cloud-table-mono">{p.cve || p.id || '—'}</td>
                                                 <td>{level ? <span className={'cloud-chip ' + (sev.indexOf('high') >= 0 || sev.indexOf('crit') >= 0 ? 'cloud-chip-err' : 'cloud-chip-soft')}>{level}</span> : <span className="cloud-cell-muted">—</span>}</td>
                                             </tr>); })}</tbody>
-                                        </table></div> : <div className="cloud-empty" style={{ padding: 14 }}>{t('cloud.cveClean') || 'No known vulnerabilities.'}</div>)}
+                                        </table></div> : (incus && !n.debsecan_available
+                                            // LW Dec 2026 - PegaProx installs nothing on an Incus member: without debsecan its CVEs were not checked
+                                            ? <div className="cloud-empty" style={{ padding: 14 }} data-incus-cve-unchecked={n.node || ''}>{t('incusCveUnchecked') || 'CVEs not checked: debsecan is not installed on this member'}</div>
+                                            : <div className="cloud-empty" style={{ padding: 14 }}>{t('cloud.cveClean') || 'No known vulnerabilities.'}</div>))}
                                     </div>
                                 );
                             })}
@@ -2755,6 +2764,8 @@
                 scripts: T('customScripts') || 'Scripts',
                 schedules: T('scheduledActions') || 'Schedules',
                 cve: T('cveScanner') || 'CVE Scanner',
+                incusprofiles: t('incusPrfTitle'),
+                incusprojects: t('incusPjaTitle'),
                 tasks: T('cloud.tasks') || 'Tasks',
                 timeline: T('tlTab') || 'Timeline',
                 changes: T('chgTab') || 'Changes',
@@ -2826,7 +2837,13 @@
                                             ...(incusCan(selectedCluster, 'updates') ? ['updates'] : []),
                                             // phase 3b: the healing Incus does itself
                                             ...(incusCan(selectedCluster, 'healing') ? ['ha'] : [])] : [];
-            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)) : null;
+            // LW Dec 2026 - phase 4b: the pages on a route of its gate while the gate serves it (incusViewShown), and its own
+            // profiles and projects; a Proxmox VE cluster has none of those two and all of the others
+            const incusAdmin = incusAdminPages(selectedCluster, isAdmin);
+            const incusGated = incusHere ? CLOUD_INCUS_VIEWS.filter(([, view]) => !incusViewShown(selectedCluster, view)).map(([page]) => page) : [];
+            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster)
+                ? [...CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)), ...incusGated, ...['incusprofiles', 'incusprojects'].filter(p => !incusAdmin.includes(p.slice(5)))]
+                : ['incusprofiles', 'incusprojects'];
             let body;
             if (hiddenPages && hiddenPages.includes(section)) {
                 // picked on another cluster, then this one was selected
@@ -2964,7 +2981,7 @@
                             : <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
                         break;
                     case 'drift':
-                        body = <div className="cloud-mounted"><DriftTab clusterId={cid} clusterName={selectedCluster && selectedCluster.name} authFetch={authFetch} addToast={addToast} t={T} isAdmin={isAdmin} /></div>;
+                        body = <div className="cloud-mounted"><DriftTab clusterId={cid} clusterName={selectedCluster && selectedCluster.name} authFetch={authFetch} addToast={addToast} t={T} isAdmin={isAdmin} incus={clusterKind(selectedCluster) === 'incus'} /></div>;
                         break;
                     case 'siem':
                         body = <div className="cloud-mounted"><SIEMTab addToast={addToast} t={T} getAuthHeaders={() => ({})} /></div>;
@@ -2992,7 +3009,13 @@
                         body = <CloudSchedules clusterId={cid} t={T} />;
                         break;
                     case 'cve':
-                        body = <CloudCVE clusterId={cid} t={T} />;
+                        body = <CloudCVE clusterId={cid} incus={incusHere} t={T} />;
+                        break;
+                    case 'incusprofiles':
+                        body = <div className="cloud-mounted"><IncusProfilesPage key={cid} cluster={selectedCluster} addToast={addToast} /></div>;
+                        break;
+                    case 'incusprojects':
+                        body = <div className="cloud-mounted"><IncusProjectsPage key={cid} cluster={selectedCluster} addToast={addToast} /></div>;
                         break;
                     case 'tasks':
                         body = <CloudTasks tasks={tasks} t={T} />;
@@ -3010,7 +3033,7 @@
 
             return (
                 <div className="cloud-shell">
-                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} hidden={hiddenPages} />
+                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} hidden={hiddenPages} incusPages={incusAdmin} />
                     <div className="cloud-content">
                         <CloudTopbar
                             crumbs={crumbs}
