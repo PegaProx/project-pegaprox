@@ -1101,9 +1101,12 @@ dialog.
   Incus clusters a network of the same name on the target is picked already.
 - **A container toward Proxmox VE** goes there as a template first, on the first template storage
   of the node unless another one is picked.
-- **What the start must say:** a running guest between two Incus clusters moves with "Stop it,
-  move it and start it again"; a guest whose source is removed takes its backups along with the
-  source, and the dialog names them, asks for the tick that drops them and sends those names.
+- **What the start must say:** between two Incus clusters, a running guest moves with "Stop it, move
+  it and start it again", and a guest whose source is removed takes its backups along with the
+  source: the dialog names them, asks for the tick that drops them and sends those names. Toward
+  Proxmox VE there is no such tick: a guest with backups moves with its source kept, or once they
+  are deleted (the plan warns of them, and a move that removes the source fails before anything is
+  made).
 - **The list of moves** names each direction, marks a container, and shows the project, member and
   pool of an Incus target. A running move with an Incus side has **Cancel**, which asks it to stop:
   a cancel can come too late (once the source is being removed), so the dialog promises no rollback
@@ -1129,11 +1132,14 @@ The fields every direction takes (`source_cluster`, `source_vmid`, `target_clust
   destroys the source once the copy stands).
 
 `network_map` has an entry for every NIC, else the move is refused before anything is read or
-written. A NIC is named by the bridge or network it is on, or by its place among the NICs (`0`,
-`1`; for a Proxmox VE source the number of `netN`); from an Incus source by its device name (`eth0`)
-first, which is what the dialog sends: a NIC added to the source after the plan is then unmapped and
-refused, it gets no other NIC's network. A network the target does not have, a bridge the target node does not have, and two
-NICs on one bridge network of Incus (Incus starts no such guest) are refused the same way.
+written. A NIC is named by the bridge or network it is on, or by its place among the NICs (`0`, `1`;
+for a Proxmox VE source the number of `netN`); from an Incus source by its device name (`eth0`),
+which is what the dialog sends. A map that names one NIC of an Incus source by its device name must
+name each one so: a NIC it does not name (one added to the source after the plan) is unmapped and
+refused, and gets no other NIC's network, whatever its network is called. Only a map that names no
+device goes by the network, then the place. A network the target does not have, a bridge the target
+node does not have, and two NICs on one bridge network of Incus (Incus starts no such guest) are
+refused the same way.
 
 **One move of a guest at a time.** While a move with an Incus side of a guest runs, a second move
 of that guest (any direction) is refused with `409 XHM_SOURCE_BUSY` and the id of the running one,
@@ -1282,8 +1288,9 @@ gave it, on Proxmox VE by its name, the mark of the move in its description and 
 The source must still be the guest that was copied, and stopped: on Proxmox VE its `smbios1`,
 `vmgenid`, meta and disks (a disk attached during the copy keeps it; a container: its config), on
 Incus its uuid, and an Incus VM or container toward Proxmox VE must have no backups besides the
-move's own (a move with `remove_source` of one that has backups fails before anything is made, and
-names them; the plan warns of them, and they are read again before the delete). Between two Incus
+move's own (a move with `remove_source` of one that has backups fails before anything is made,
+whatever `drop_backups` names, and names them: delete them first, or keep the source; the plan warns
+of them, and they are read again before the delete). Between two Incus
 clusters the backups are read again before the delete as well: one that `drop_backups` did not let
 go (a schedule made it during the pull) keeps the source, and the move's warnings name it. A target that does not run, or a source that changed, stays where it is, and the move's log
 says why; when the copy cannot be read back between two Incus clusters, nothing is deleted (`504
