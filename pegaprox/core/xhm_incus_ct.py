@@ -327,13 +327,15 @@ def _incus_nics(nics, network_map, keep_mac, managed):
 
 def _pve_nets(nics, network_map, keep_mac, bridges):
     """({'net0': ...}, None) of the NICs of an Incus CT, each on the bridge the map gives
-    for its network (or parent, or index), or (None, why not)."""
+    for its device name (MK Dec 2026, as the dialog keys them), its network (or parent), or
+    its index, or (None, why not)."""
     out, missing = {}, []
     if len(nics) > 32:
         return None, 'Proxmox VE takes 32 NICs in a CT at most'
     for i, n in enumerate(nics):
         key = n.get('network') or n.get('parent') or ''
-        bridge = (network_map.get(key) if key else None) or network_map.get(str(i))
+        bridge = (network_map.get(n['id']) if n.get('id') else None) \
+            or (network_map.get(key) if key else None) or network_map.get(str(i))
         if not bridge:
             missing.append(f"{n.get('id') or i} ({key or 'no network'})")
             continue

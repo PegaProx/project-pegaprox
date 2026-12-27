@@ -288,6 +288,30 @@ def is_root(dev):
     return isinstance(dev, dict) and dev.get('type') == 'disk' and dev.get('path') == '/'
 
 
+# MK Dec 2026 - phase 4a: drop_backups of a Move Disk or of a move between two Incus clusters
+# names the backups that may go, as the dialog showed them. A bare true let a backup made
+# between that read and the request go unnamed
+DROP_MAX = 1000
+# Incus 7.0.2 takes any backup name without a '/' and keeps the backup as a file of that name
+# (backups/instances/<instance>/<name>): one path segment, 255 bytes at most
+DROP_NAME_BYTES = 255
+DROP_RULE = 'drop_backups lists the names of the backups that may go, as you were shown them (a bare true is not accepted)'
+
+
+def drop_names(value):
+    """The names of drop_backups as a list, [] for none (not given, false or []), None for
+    anything else, true among it. They are only compared, whole, with the names read from
+    Incus, never sent anywhere."""
+    if value is None or value is False:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > DROP_MAX:
+        return None
+    if not all(isinstance(n, str) and n and len(n.encode('utf-8', 'surrogatepass')) <= DROP_NAME_BYTES
+               for n in value):
+        return None
+    return list(dict.fromkeys(value))
+
+
 def size_bytes(text):
     """Bytes of an Incus size ('20GiB', '512MB', '1073741824'), None for none or nonsense."""
     m = _SIZE_RE.match(text) if isinstance(text, str) else None

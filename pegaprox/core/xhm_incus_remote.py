@@ -18,8 +18,9 @@ MK Dec 2026 - Incus support, phase 4a (#542). Functions, no state of their own:
                  the task around remote_move of the source's manager: the stop with
                  restart, the pull, the read-back on the target, the start (start_after),
                  the source removed last when remove_source asks for it. The fields of the
-                 start it reads besides those of every direction: restart and drop_backups
-                 (true or false, anything else is false)
+                 start it reads besides those of every direction: restart (true or false,
+                 anything else is false) and drop_backups (the names of the backups that may
+                 go with a source that goes, anything else names none)
 
 The target members must reach the source on the address PegaProx uses for it, on its API
 port: when they cannot, the move fails with the error Incus gives and the source stays as
@@ -30,6 +31,7 @@ import logging
 import re
 
 from pegaprox.core.incus_client import scrub
+from pegaprox.core.incus_policy import drop_names
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +100,7 @@ def _run(task):
                              pool=task.target_storage, member=task.target_member or None,
                              network_map=task.network_map, keep_source=keep, caller=task.caller,
                              target_caller=task.target_caller, name=task.vm_name or None,
-                             restart=cfg.get('restart') is True, drop_backups=cfg.get('drop_backups') is True,
+                             restart=cfg.get('restart') is True, drop_backups=drop_names(cfg.get('drop_backups')) or [],
                              start=task.start_after is True, cancel=task.cancel_event, log=task.log,
                              step=task.set_phase, ip=task.ip or None)
     if not isinstance(result, dict) or not result.get('success'):

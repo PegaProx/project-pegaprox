@@ -33,8 +33,8 @@ v7.0.2 (cmd/incusd/instance_post.go, the CanMigrate of internal/server/device):
                       restart only (shut down, moved, started again where it is, also when the
                       move failed), else 409 INCUS_RUNNING. The move DELETES the backups of
                       the guest (lab, Incus 7.0.2): one with backups is refused with
-                      INCUS_HAS_BACKUPS and their names unless drop_backups, read again right
-                      before the move goes out; the temporary backup of a move across
+                      INCUS_HAS_BACKUPS and their names unless drop_backups names each of
+                      them, read again right before the move goes out; the temporary backup of a move across
                       hypervisors (xhm-...) refuses it always, and so does a backup of it that
                       runs then. The snapshots and the uuid stay. One Move Disk of a guest at a
                       time. A lost answer is read back (where the disk is, the operation list),
@@ -49,6 +49,7 @@ cache) and the custom volumes of its local disks. Every move is refused without 
 import threading
 import time
 from contextlib import contextmanager
+from urllib.parse import unquote
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core.incus_client import (
@@ -225,14 +226,19 @@ class IncusMigrateMixin:
         return (got if isinstance(got, dict) else {}), None
 
     def _mig_backups(self, client, ref):
-        """The names of the backups Incus keeps of the guest; raises IncusError."""
-        rows = client.get(instance_path(ref['name'], 'backups'), project=ref['project'])
+        """The names of the backups Incus keeps of the guest, whole; raises IncusError.
+
+        MK Dec 2026 - read as records (recursion=1), the names the backup list of the dialog shows:
+        the tails of the URL list were compared as they came, cut to 64, while Incus 7.0.2 puts a
+        name into its URL unescaped (a '?' cut it short) and others escape it. A URL that comes all
+        the same is decoded."""
+        rows = client.get(instance_path(ref['name'], 'backups'), project=ref['project'], recursion=1)
         out = []
         for row in rows if isinstance(rows, list) else ():
             name = row.get('name') if isinstance(row, dict) else \
-                str(row).split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1]
+                unquote(str(row).split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1])
             if isinstance(name, str) and name:
-                out.append(_text(name, 64))
+                out.append(_text(name.rsplit('/', 1)[-1], 255))
         return out
 
     def _mig_networks(self):
@@ -861,13 +867,15 @@ class IncusMigrateMixin:
 
     # -- Move Disk: the root disk to another pool ----------------------------------------
 
-    def move_root_pool(self, vmid, vm_type, pool, *, restart=False, drop_backups=False, disk=None, caller=None,
+    def move_root_pool(self, vmid, vm_type, pool, *, restart=False, drop_backups=(), disk=None, caller=None,
                        busy=None):
         """Move the root disk of the guest of vmid to the pool `pool` of its member (module
         docstring). disk: the device the caller named (root or rootfs, or the device's name),
         None for the root disk; a disk that is no root disk is refused, a custom volume moves
         on its own (move_volume). restart: a running guest is shut down, moved and started
-        again. drop_backups: its backups may go (Incus deletes them with the move). busy():
+        again. drop_backups: the names of its backups that may go (Incus deletes them with
+        the move), as the caller was shown them; a backup it does not name refuses the move,
+        at the first read and at the last one before the POST. busy():
         the id of a running migration of the guest to another cluster, None for none (asked
         once pool_move_running() names this move, see there).
         {'success': True, 'task', 'data', 'message', 'warnings'[, 'backups_dropped',
@@ -879,8 +887,9 @@ class IncusMigrateMixin:
         if caller.confined:
             return pol.Refusal('A caller confined to part of the cluster moves no disk: the move stops and starts '
                                'the guest and rewrites where its disk lives', 'INCUS_CONFINED').result()
-        if not isinstance(restart, bool) or not isinstance(drop_backups, bool):
-            return dict(_failure('restart and drop_backups are true or false', 400), code=pol.BAD_REQUEST)
+        drop = pol.drop_names(drop_backups)
+        if not isinstance(restart, bool) or drop is None:
+            return dict(_failure(f'restart is true or false, and {pol.DROP_RULE}', 400), code=pol.BAD_REQUEST)
         if vm_type not in ('qemu', 'lxc'):
             return _failure(f'Unknown guest type: {_text(vm_type, 40)}', 400)
         if not valid_name(pool):
@@ -897,7 +906,8 @@ class IncusMigrateMixin:
         if look.get('success') is False:
             return look
         kind = 'VM' if ref['itype'] == 'virtual-machine' else 'CT'
-        refused = self._pool_backups_refusal(ref, look['backups'], [] if not drop_backups else look['backups'])
+        # MK Dec 2026 - the names the caller sent, not every backup read now: one made after its read went unnamed
+        refused = self._pool_backups_refusal(ref, look['backups'], drop)
         if refused:
             return refused
         status = inst.get('status')
@@ -1066,8 +1076,8 @@ class IncusMigrateMixin:
                                  f'its own within 6 hours)', 409), code='INCUS_XHM_BACKUP', backups=list(backups))
         left = [b for b in backups if b not in dropped]
         if left:
-            return dict(_failure(f'{kind} {vmid} has backups ({named(left)}), and a pool move deletes them: move it '
-                                 f'with drop_backups to let them go, or export them first', 409),
+            return dict(_failure(f'{kind} {vmid} has backups ({named(left)}), and a pool move deletes them: name them '
+                                 f'in drop_backups to let them go, or export them first', 409),
                         code='INCUS_HAS_BACKUPS', backups=list(backups))
         return None
 
@@ -1179,8 +1189,8 @@ class IncusMigrateMixin:
     def _pool_last_look(self, client, ref, extra):
         """(refusal or None, the ids of the operations listed) of the read right before the
         POST of a pool move: a backup that is not among those the caller let go
-        (extra['backups']), a backup of the guest that runs, or backups or an operation list
-        that cannot be read refuse it.
+        (extra['backups']: the first read's, each named in drop_backups), a backup of the
+        guest that runs, or backups or an operation list that cannot be read refuse it.
 
         MK Dec 2026 - Incus deletes the backups with the move: one made after the first read (a
         schedule, another admin) was deleted unasked, and one whose operation still ran when the

@@ -92,6 +92,9 @@
                        'clusters.add_excluded_vm', 'clusters.remove_excluded_vm'],
             // the graphical console of a VM: SPICE, one socket a channel through the relay of the server
             spice: ['incus_spice.open_session', '__flask_sock.incus_spice_channel'],
+            // LW Dec 2026 - phase 4a: the root disk of a guest to another pool, cold (a running guest with restart);
+            // Incus deletes the guest's backups with it, so the dialog names them first
+            moveDisk: ['vms.move_disk_api'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served

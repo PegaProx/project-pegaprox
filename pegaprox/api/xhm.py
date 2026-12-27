@@ -27,7 +27,7 @@ from pegaprox.core.xhm import (
 from pegaprox.core import xhm_incus_vm, xhm_incus_ct, xhm_incus_remote
 from pegaprox.core.incus_client import (valid_project, valid_member, valid_name, valid_network_name,
                                         valid_instance_name, scrub)
-from pegaprox.core.incus_policy import ADMIN_ONLY, NO_CALLER
+from pegaprox.core.incus_policy import ADMIN_ONLY, DROP_RULE, NO_CALLER, drop_names
 
 bp = Blueprint('xhm', __name__)
 
@@ -226,6 +226,9 @@ def _incus_start_fields(leg, data):
     for key in ('remove_source', 'start_after'):
         if key in data and not isinstance(data[key], bool):
             return bad(f'{key} is true or false', key)
+    # MK Dec 2026 - the backups that may go are named, as the plan showed them: true named none
+    if drop_names(data.get('drop_backups')) is None:
+        return bad(DROP_RULE, 'drop_backups')
     if leg.direction == 'pve_to_incus' and not data.get('source_node'):
         return None, (jsonify({'error': 'source_node is required for a Proxmox VE source'}), 400)
     if leg.target_caller is None:
@@ -476,6 +479,17 @@ def xhm_start():
         _incus, refused = _incus_start_fields(leg, data)
         if refused:
             return refused
+    # MK Dec 2026 - a source that goes takes its backups along: one the start does not name (made
+    # after the plan was read) is refused here with every name, so the dialog asks again. The move
+    # reads them once more before it sends anything
+    if leg and leg.direction == 'incus_to_incus' and data.get('remove_source') is True:
+        check = getattr(src_mgr, 'remote_backups_refusal', None)
+        got = check(vmid_int, leg.vm_type, data.get('drop_backups'), caller=leg.caller) if callable(check) else None
+        if isinstance(got, dict) and got.get('success') is False:
+            status = got.get('http_status')
+            if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+                status = 409
+            return jsonify({k: v for k, v in got.items() if k != 'http_status'}), status
 
     # MK Oct 2026 - the copy is a new guest on the target, the size of its source. It counts
     # for the tenant quota unless it only moves between two clusters the tenant has.

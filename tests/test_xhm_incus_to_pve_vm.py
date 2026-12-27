@@ -547,3 +547,20 @@ def test_a_backup_made_during_the_move_keeps_the_source(inc, lab, pve, monkeypat
     assert len(_new(pve)) == 1
     assert ('default', 'vm1') in lab.instances and list(lab.instance('vm1')['_backups']) == ['late']
     assert any('has backups now (late)' in line for line in task.log_lines), task.log_lines
+
+
+# -- MK Dec 2026: the NICs by their device name (#542, review of phase 4a) --------------------------------
+
+def test_the_nics_go_by_their_device_name_wherever_they_sit_and_a_new_one_is_refused():
+    """The dialog keys an Incus NIC by its device name: eth0 and eth1 keep their bridge after their places
+    changed, and a NIC added after the plan (eth9) is unmapped and refused, not given another one's."""
+    task = types.SimpleNamespace(network_map={'eth0': 'vmbr0', 'eth1': 'vmbr1'}, target_node='pve1')
+    nics = [{'id': 'eth1', 'network': 'incusbr0'}, {'id': 'eth0', 'network': 'incusbr1'}]
+    got = xvm._map_to_pve(task, nics, {'vmbr0', 'vmbr1'})
+    assert [(nic['id'], bridge) for nic, bridge in got] == [('eth1', 'vmbr1'), ('eth0', 'vmbr0')]
+    why = xvm._map_to_pve(task, nics + [{'id': 'eth9', 'network': 'incusbr0'}], {'vmbr0', 'vmbr1'})
+    assert isinstance(why, str) and 'eth9 (incusbr0)' in why and 'map every NIC' in why
+    # a caller of the API keeps the network name and the place
+    by_net = types.SimpleNamespace(network_map={'incusbr0': 'vmbr0', '1': 'vmbr1'}, target_node='pve1')
+    assert [(n['id'], b) for n, b in xvm._map_to_pve(by_net, nics, {'vmbr0', 'vmbr1'})] == [('eth1', 'vmbr0'),
+                                                                                           ('eth0', 'vmbr1')]

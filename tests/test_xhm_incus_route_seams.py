@@ -246,6 +246,10 @@ def test_an_incus_target_takes_the_default_project_and_lets_incus_pick_the_membe
     ('pve_to_incus', {'remove_source': 'false'}, 'remove_source'),
     ('incus_to_pve', {'start_after': 1}, 'start_after'),
     ('incus_to_incus', {'remove_source': 'yes'}, 'remove_source'),
+    # MK Dec 2026 - the backups that may go are named as the plan showed them: true names none
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': True}, 'drop_backups'),
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': 'backup0'}, 'drop_backups'),
+    ('incus_to_incus', {'remove_source': True, 'drop_backups': [None]}, 'drop_backups'),
 ])
 def test_a_field_an_incus_leg_cannot_take_is_400_and_nothing_starts(env, direction, over, field):
     src, tgt = PAIRS[direction]
@@ -253,6 +257,14 @@ def test_a_field_an_incus_leg_cannot_take_is_400_and_nothing_starts(env, directi
     body = r.get_json()
     assert r.status_code == 400 and body.get('field') == field, body
     assert env.calls == [] and env.reg == {}
+
+
+@pytest.mark.parametrize('drop', [['backup0', 'nightly'], [], False])
+def test_the_names_of_the_backups_that_may_go_reach_the_run(env, drop):
+    r = _start(env.admin, INC, INC2, remove_source=True, drop_backups=drop)
+    assert r.status_code == 202, r.get_data(as_text=True)
+    (_name, task), = env.calls
+    assert task.config['drop_backups'] == drop
 
 
 @pytest.mark.parametrize('direction, drop, word', [('pve_to_incus', 'source_node', 'source_node'),
@@ -496,3 +508,28 @@ def test_the_raw_refusal_names_the_target_it_was_asked_for():
     inc = xhm_core._pve_raw_refusal(disks, 'Incus')
     assert inc == xcp.replace('the copy to XCP-ng', 'the copy to Incus')
     assert xhm_core._pve_raw_refusal([{'key': 'scsi0', 'volume': 'lvm:vm-100-disk-0'}], 'Incus') is None
+
+
+def test_a_backup_the_start_does_not_name_is_refused_before_the_task_with_every_name(env):
+    """MK Dec 2026 - the start answered 202 and the move failed later with a text: the source's manager reads
+    the backups first (remote_backups_refusal), and a backup the start does not name answers 409 with the list."""
+    refusal = {'success': False, 'http_status': 409, 'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup0', 'backup1'],
+               'error': 'CT 105 has backups (backup1), and they go with the source once it is removed'}
+    env.m[INC].remote_backups_refusal.return_value = refusal
+    r = _start(env.admin, INC, INC2, vm_type='lxc', remove_source=True, drop_backups=['backup0'])
+    assert r.status_code == 409, r.get_data(as_text=True)
+    assert {k: r.get_json()[k] for k in ('code', 'backups', 'error')} == {
+        'code': 'INCUS_HAS_BACKUPS', 'backups': ['backup0', 'backup1'], 'error': refusal['error']}
+    assert env.calls == [] and env.reg == {}
+    (args, kw), = [(c.args, c.kwargs) for c in env.m[INC].remote_backups_refusal.call_args_list]
+    assert args == (105, 'lxc', ['backup0']) and kw['caller'].kind == ADMIN and kw['caller'].cluster_id == INC
+    # the names it read: the start goes
+    env.m[INC].remote_backups_refusal.return_value = None
+    assert _start(env.admin, INC, INC2, vm_type='lxc', remove_source=True,
+                  drop_backups=['backup0', 'backup1']).status_code == 202
+    env.reg.clear()     # one move of a guest at a time
+    # a source that stays keeps its backups: nothing to ask
+    env.m[INC].remote_backups_refusal.reset_mock()
+    env.m[INC].remote_backups_refusal.return_value = refusal
+    assert _start(env.admin, INC, INC2, vm_type='lxc', remove_source=False).status_code == 202
+    assert not env.m[INC].remote_backups_refusal.called

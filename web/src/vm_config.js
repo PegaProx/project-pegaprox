@@ -9062,6 +9062,8 @@
             const known = new Set([...disks.map(d => d.id), ...nets.map(n => n.id)]);
             const others = Object.entries(inc.expanded_devices || {}).filter(([n, d]) => !known.has(n) && d && typeof d === 'object');
             const cdrom = disks.find(d => d.media === 'cdrom');
+            // LW Dec 2026 - phase 4a: the root disk moves to another pool where the gate serves it
+            const moves = incusCan({ cluster_type: 'incus' }, 'moveDisk');
             const btn = isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50';
             const where = (local) => (local
                 ? <span className="px-1.5 py-0.5 rounded text-xs bg-green-500/10 text-green-400" data-incus-dev-from="local">{t('incusDevOwn')}</span>
@@ -9118,6 +9120,7 @@
                                 const grows = media !== 'cdrom' && !d.host_path && (d.root || (d.storage && d.volume));
                                 return row(d.id, media === 'cdrom' ? t('incusDevCdrom') : media === 'root' ? t('incusDevRoot') : t('disk'), what, d.local, (<>
                                     {grows && <button onClick={() => setDialog({ kind: 'resize', row: d })} className={btn} data-incus-dev-resize={d.id}>{t('resizeDisk')}</button>}
+                                    {media === 'root' && moves && <button onClick={() => setDialog({ kind: 'move', row: d })} className={`${btn} ml-1`} data-incus-dev-move={d.id}>{t('moveDisk')}</button>}
                                     {media === 'cdrom' && <button onClick={() => eject(d)} className={`${btn} ml-1`} data-incus-dev-eject={d.id}>{t('eject')}</button>}
                                     {media === 'disk' && <button onClick={() => detach(d)} className={`${btn} ml-1`} data-incus-dev-detach={d.id}>{t('remove')}</button>}
                                 </>));
@@ -9132,6 +9135,7 @@
                     {!cdrom && isQemu && <p className="text-xs text-gray-500">{t('incusDevNoCdrom')}</p>}
                     {vm.status === 'running' && <p className="text-xs text-yellow-400" data-incus-dev-live="">{isQemu ? t('incusDevLiveVm') : t('incusDevLiveCt')}</p>}
                     {dialog && dialog.kind === 'resize' && <IncusResizeDialog disk={dialog.row} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
+                    {dialog && dialog.kind === 'move' && <IncusMoveDiskDialog disk={dialog.row} vm={vm} clusterId={clusterId} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
                     {dialog && dialog.kind === 'disk' && <IncusDiskDialog vm={vm} clusterId={clusterId} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
                     {dialog && dialog.kind === 'nic' && <IncusNicDialog nic={dialog.row || null} vm={vm} clusterId={clusterId} base={base} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
                     {dialog && dialog.kind === 'iso' && <IncusIsoDialog vm={vm} clusterId={clusterId} isCorporate={isCorporate} landed={landed} onClose={() => setDialog(null)} />}
@@ -9144,12 +9148,13 @@
             const { t } = useTranslation();
             return (
                 <div className={isCorporate ? 'corp-vm-modal-overlay' : 'fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80'} data-incus-dev-dialog={testId}>
-                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'}
+                    {/* LW Dec 2026 - no taller than the window, the body scrolls (a long list of backups put Move below it) */}
+                    <div className={isCorporate ? 'corp-vm-modal' : 'w-full max-w-md max-h-[90vh] bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden flex flex-col'}
                         style={isCorporate ? { maxWidth: '520px', width: '100%' } : undefined}>
                         <div className={isCorporate ? 'corp-vm-modal-header' : 'px-5 py-4 border-b border-proxmox-border font-semibold text-white'}>
                             <div className={isCorporate ? 'corp-vm-modal-title' : undefined}>{title}</div>
                         </div>
-                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4'}>{children}</div>
+                        <div className={isCorporate ? 'corp-vm-modal-body space-y-3' : 'p-5 space-y-4 overflow-y-auto'}>{children}</div>
                         <div className={isCorporate ? 'corp-vm-modal-footer' : 'flex justify-end gap-3 px-5 py-4 border-t border-proxmox-border bg-proxmox-dark'}>
                             <button onClick={onClose} className={isCorporate ? 'corp-vm-btn corp-vm-btn-ghost' : 'px-4 py-2 text-gray-300 hover:text-white'}>{t('cancel')}</button>
                             <button onClick={onGo} disabled={disabled || busy} data-incus-dev-go={testId}
@@ -9197,6 +9202,100 @@
                     <input className={isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white'} value={size}
                         onChange={e => setSize(e.target.value)} data-incus-resize-size="" />
                     <p className="text-xs text-gray-500">{t('incusDevResizeHint')}</p>
+                </IncusDevFrame>
+            );
+        }
+
+        // LW Dec 2026 - phase 4a (#542): the root disk of a guest to another pool, POST .../disks/<disk>/move with
+        // {storage, restart, drop_backups}. Incus moves it cold and keeps no copy (no delete: false is sent); a
+        // guest that runs moves only with restart (stopped, moved, started again), a paused one not at all (resume or
+        // stop it first). A pool move deletes the guest's backups, Incus does that: they are read first and named,
+        // and the move needs the tick that drops them; drop_backups is their names, so one made after the read is
+        // refused by the server and named. A refusal that names backups the read did not see asks the same; a list
+        // not read is said, not taken as none
+        function IncusMoveDiskDialog({ disk, vm, clusterId, base, isCorporate, landed, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const pools = useIncusPick(clusterId, vm.node, 'storage');
+            const [pool, setPool] = useState('');
+            const [restart, setRestart] = useState(false);
+            const [drop, setDrop] = useState(false);
+            const [backups, setBackups] = useState(undefined);   // their names; null when not read
+            const [held, setHeld] = useState(null);              // {error, names} of a refusal that named backups
+            const [busy, setBusy] = useState(false);
+            // Incus refuses a paused guest (Frozen) even with restart, and one in no known state
+            const running = vm.status === 'running';
+            const still = running || vm.status === 'stopped';
+            useEffect(() => {
+                let stale = false;
+                setBackups(undefined);
+                fetch(`${base}/backups`, { credentials: 'include', headers: getAuthHeaders() })
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(body => {
+                        if (stale) return;
+                        setBackups(Array.isArray(body) ? body.filter(b => b && typeof b === 'object').map(b => String(b.name || b.volid || '')).filter(Boolean) : null);
+                    })
+                    .catch(() => { if (!stale) setBackups(null); });
+                return () => { stale = true; };
+            }, [base]);
+            const names = (pools || []).map(p => String(p.storage || p.name || '')).filter(n => n && n !== disk.storage);
+            useEffect(() => { if (!pool && names.length) setPool(names[0]); }, [pools]);
+            // LW Dec 2026 - a refusal's list is the one Incus holds now: it takes the place of the first read (one that
+            // expired meanwhile stays out, and so the list stays within what the server takes)
+            const dropping = held ? held.names : (backups || []);
+            const ok = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(pool) && pool !== disk.storage && still && (!running || restart)
+                && (!dropping.length || drop) && backups !== undefined;
+            const go = async () => {
+                setBusy(true);
+                const got = await incusCfgSend(getAuthHeaders, `${base}/disks/${encodeURIComponent(disk.id)}/move`, 'POST',
+                                               { storage: pool, restart: running && restart, drop_backups: dropping.length > 0 && drop ? dropping : [] });
+                setBusy(false);
+                const named = !got.ok && Array.isArray(got.body.backups) ? got.body.backups.map(b => String((b && typeof b === 'object' ? b.name : b) || '')).filter(Boolean) : [];
+                if (named.length) {
+                    // the backups Incus would delete: named, and the move waits for the tick again
+                    setHeld({ error: got.body.error || '', names: named });
+                    setDrop(false);
+                    return;
+                }
+                if (landed(got, t('incusMoveDiskStarted'))) onClose();
+            };
+            const field = isCorporate ? '' : 'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white';
+            return (
+                <IncusDevFrame title={`${t('moveDisk')}: ${disk.id}`} isCorporate={isCorporate} onClose={onClose} onGo={go} goLabel={t('moveDisk')}
+                    busy={busy} disabled={!ok} testId="move">
+                    <p className="text-sm text-gray-400" data-incus-move-from={disk.storage || ''}>{t('incusMoveDiskFrom').replace('{pool}', disk.storage || '-')}</p>
+                    <div>
+                        <label className="block text-xs text-gray-400 mb-1">{t('incusPoolLabel')}</label>
+                        {pools === undefined ? <div className="text-xs text-gray-500">{t('loading')}</div> : names.length ? (
+                            <select className={field} value={pool} onChange={e => setPool(e.target.value)} data-incus-move-pool="">
+                                {names.map(n => <option key={n} value={n}>{n}</option>)}
+                            </select>
+                        ) : (<>
+                            <input className={field} value={pool} onChange={e => setPool(e.target.value.trim())} data-incus-move-pool="" />
+                            <p className="text-xs text-yellow-400 mt-1">{pools === null ? t('incusPickUnread') : t('incusMoveDiskNoPool')}</p>
+                        </>)}
+                    </div>
+                    {!still && <p className="text-xs text-yellow-400" data-incus-move-paused="">{t('incusMoveDiskPaused')}</p>}
+                    {running && (
+                        <label className="flex items-start gap-2 text-sm text-gray-300">
+                            <input type="checkbox" checked={restart} onChange={e => setRestart(e.target.checked)} className="mt-1" data-incus-move-restart="" />
+                            <span>{t('incusMigRestart')}<span className="block text-xs text-gray-500">{t('incusMoveDiskRunning')}</span></span>
+                        </label>
+                    )}
+                    {backups === null && !held && <p className="text-xs text-yellow-400" data-incus-move-backups-unread="">{t('incusMoveDiskBackupsUnread')}</p>}
+                    {held && held.error && <p className="text-sm text-red-400" data-incus-move-refused="">{held.error}</p>}
+                    {dropping.length > 0 && (
+                        <div className="p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30 space-y-2" data-incus-move-backups={dropping.length}>
+                            <p className="text-xs text-yellow-400">{t('incusMoveDiskBackupsGo')}</p>
+                            <ul className="text-xs font-mono text-gray-300">
+                                {dropping.map(n => <li key={n} data-incus-move-backup={n}>{n}</li>)}
+                            </ul>
+                            <label className="flex items-center gap-2 text-sm text-gray-300">
+                                <input type="checkbox" checked={drop} onChange={e => setDrop(e.target.checked)} data-incus-move-drop="" /> {t('incusMoveDiskDropBackups')}
+                            </label>
+                        </div>
+                    )}
+                    <p className="text-xs text-gray-500">{t('incusMoveDiskNote')}</p>
                 </IncusDevFrame>
             );
         }
