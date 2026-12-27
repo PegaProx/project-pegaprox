@@ -52566,6 +52566,7 @@
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see answers 502; both leave the baseline and the event as they were.",
         "parameters": [
           {
             "name": "eid",
@@ -52621,7 +52622,7 @@
           }
         },
         "summary": "Trigger immediate scan. Body: {seed: bool} — if true and no baseline exists, write current state as baseline silently (initial setup).",
-        "description": "On an Incus cluster the scan reads one list per kind; a kind, project or object that\ndid not answer keeps its baseline and is named in unread (unread_why says why), also\non a first scan that has no baseline of it yet. A scan that ran writes the audit row\ndrift.scanned with the request user, who is also the one a seeded baseline names.",
+        "description": "On an Incus cluster the scan reads one list per kind; a kind, project or object that\ndid not answer keeps its baseline and is named in unread (unread_why says why), also\non a first scan that has no baseline of it yet. A scan that ran writes the audit row\ndrift.scanned with the request user, who is also the one a seeded baseline names.\nseeding_failed is true when the baselines it read could not be written; none is\nseeded then and a later scan with seed seeds them.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -52676,7 +52677,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines). The audit row drift.baseline_reset names the request user.",
+        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines). The audit row drift.baseline_reset names the request user. A reset that fails half way (500) leaves the baselines and the events as they were.",
         "parameters": [
           {
             "name": "cluster_id",

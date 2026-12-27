@@ -1256,7 +1256,7 @@ old and new values.
 **The client certificate.** The rotation needs the cluster's name as its confirm and runs once per
 cluster at a time; a re-configure without a token takes the same claim, so it never installs a
 manager with a certificate a rotation is retiring. The new pair is stored as pending, sealed and
-synced to disk, before Incus is asked (a sync that fails ends the rotation there); it becomes the identity only once it signed in, at once or, after a stop of
+synced to disk, before anything is written to Incus (a sync that fails ends the rotation there); it becomes the identity only once it signed in, at once or, after a stop of
 PegaProx in between, at the next connect, which tries it only when a host that presented the pinned
 certificate refused the stored one (each host's pin is checked on each try); while it signs in and
 is not stored yet, no rotation stages another (`409 INCUS_ROTATION_NOT_STORED`), nor while a
@@ -1270,10 +1270,12 @@ PegaProx removes it, or an admin limited to no tenant or clusters takes it off; 
 row (`incus.identity.old_gone`, `old_removed`, `old_cleared`). One listed under the server pinned
 before a re-configure with a token pinned another is never settled by what the new server shows:
 only an admin takes it off, and the cluster list names its server
-(`incus_old_certificates_elsewhere`). A new certificate Incus took in a rotation
+(`incus_old_certificates_elsewhere`); one a rotation of the manager before lists after that
+re-configure is listed under the server that rotation spoke to, and it drops only the pending pair
+it staged itself. A new certificate Incus took in a rotation
 that failed and is not seen to have dropped again goes on that list too (`incus.identity.new_listed`).
-None leaves the list unseen: with 16 on it a rotation is refused before Incus is asked
-(`409 INCUS_OLD_CERTIFICATES_FULL`). A rotation stores its pair only while its manager is still the
+None leaves the list unseen: with 16 on it a rotation is refused before anything is written to
+Incus (`409 INCUS_OLD_CERTIFICATES_FULL`). A rotation stores its pair only while its manager is still the
 installed one, under the lock a re-configure swaps managers under, so it never writes over a
 re-enrolment with a token (`409 CLUSTER_CHANGED`); that re-enrolment stays free of the rotation's
 claim, it is the way back. Its failure path reads the identity to restore under that lock and

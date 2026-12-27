@@ -2119,9 +2119,12 @@ five kinds of objects:
   a kind with a baseline in such a project shows as partial, not checked.
 - "Scan now" writes the audit row `drift.scanned` and a baseline reset `drift.baseline_reset`, each
   with the account that asked; the baselines a seeded scan makes name that account too. A seeding
-  whose write fails is rolled back whole and counts no baseline (`seeded_baselines` 0), and an
-  event promoted to the baseline (Promote) whose write fails is not acknowledged either (`500`), as on
-  Proxmox VE.
+  whose write fails is rolled back whole, counts no baseline (`seeded_baselines` 0) and says so
+  (`seeding_failed: true`, and in the audit row). An event promoted to the baseline (Promote) whose
+  write fails is not acknowledged either (`500`), nor one whose object this read could not see, a
+  profile list that did not answer for example (`502`): its baseline stays as it was. A baseline
+  reset that fails half way leaves the baselines and the events as they were. All of that holds on
+  Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
 
@@ -2229,9 +2232,10 @@ instance who is limited to no tenant and to no clusters
 (`POST /api/clusters/<id>/incus/identity/rotate`, body `confirm`). You type the cluster's name as it
 was added, which can differ from the name shown after a rename. PegaProx then:
 
-1. makes a new key and certificate, and stores them as pending (the key sealed like the current
-   one), synced to disk, before Incus is asked anything; a sync that fails ends the rotation there
-   (`500 INCUS_ROTATE_FAILED`, the old certificate in use);
+1. reads its own entry in the trust store, makes a new key and certificate, and stores them as
+   pending (the key sealed like the current one), synced to disk, before anything is written to
+   Incus; a sync that fails ends the rotation there (`500 INCUS_ROTATE_FAILED`, the old certificate
+   in use);
 2. adds the certificate to the trust store of Incus under the name of the old one;
 3. checks that it signs in with it, and stores it as the certificate it signs in with;
 4. only then removes the old one.
@@ -2271,7 +2275,10 @@ re-configure with a trust token that pins another server certificate (another In
 after its certificate changed) leaves the certificates listed until then to the server they were
 listed under: the new server cannot say they are gone from the other trust store, so none is read or
 removed there and each stays until an admin clears it (`state: cleared`). The cluster list names
-that server for each under `incus_old_certificates_elsewhere`. A
+that server for each under `incus_old_certificates_elsewhere`. So does a certificate a rotation of
+the manager before lists after that re-configure (its store was fenced, or it failed): it is listed
+under the server that rotation spoke to, and a pending certificate the new manager staged meanwhile
+is not touched by it. A
 re-configure without a trust token waits for a rotation and a rotation for it
 (`409 INCUS_ROTATE_BUSY`): it takes the certificate in use into the new manager. A rotation that failed
 while PegaProx could not tell whether the old certificate still signs in writes
@@ -2279,7 +2286,7 @@ while PegaProx could not tell whether the old certificate still signs in writes
 A failure of PegaProx itself (the new identity could not be stored) answers `500 INCUS_ROTATE_FAILED`:
 the new certificate is taken out of Incus again and the old one stays in use. Where Incus is not
 seen to drop the new one, it goes on the same list (`incus.identity.new_listed`). Nothing leaves the
-list unseen: with 16 certificates on it a rotation is refused before Incus is asked anything
+list unseen: with 16 certificates on it a rotation is refused before anything is written to Incus
 (`409 INCUS_OLD_CERTIFICATES_FULL`) until you remove some in Incus and take them off the list.
 
 A re-configure with a trust token does not wait for a rotation, it is the way back when one went
@@ -2372,7 +2379,11 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 ## With PegaProx HA
 
 The identity and the guest IDs are synced to a standby, which builds its own manager of
-the cluster and reads from it; actions go through the active instance. A standby hands out
+the cluster and reads from it; actions go through the active instance. A rotation does not wait
+for the standby: one that takes over right after a restricted certificate swapped itself in Incus,
+before it received the new pair, has only the old certificate, which Incus refuses. Start the old
+active instance again (it signs in with the pending one), or re-configure the cluster on the new
+active one with a new trust token. A standby hands out
 no new guest IDs. A standby that serves no users refuses the console, the shell, the
 graphical console, the member shell and the download of a backup before it calls Incus. One
 that serves users opens them itself: the session of a graphical console is made there and its
