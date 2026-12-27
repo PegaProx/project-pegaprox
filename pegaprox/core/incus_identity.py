@@ -461,7 +461,7 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
     own entry, the new one is checked and persisted, and anything that fails from the swap
     on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
     error should Incus refuse that too). persist() only ever gets an identity Incus accepted.
-    stage() gets the new pair before Incus is asked anything: a stop of PegaProx between
+    stage() gets the new pair before anything is written to Incus: a stop of PegaProx between
     the swap and persist() leaves it stored (IncusCore.connect takes it then)."""
     old_fp = client.client_fingerprint
     entry = own_entry(client)

@@ -655,12 +655,18 @@ def _set_baselines(cluster_id, rows, user):
         get_db().conn.commit()
         return True
     except Exception as e:
-        try:
-            get_db().conn.rollback()
-        except Exception:
-            pass
+        _rollback()
         logging.warning(f"[drift] set_baseline failed: {e}")
         return False
+
+
+def _rollback():
+    """Roll back the open transaction of the connection, so no later commit takes a write
+    of a request that failed half way."""
+    try:
+        get_db().conn.rollback()
+    except Exception:
+        pass
 
 
 CATEGORY_DEVIATION = 'deviation'
@@ -1133,7 +1139,8 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
-    if not _set_baselines(cluster_id, seeds, by):
+    seeding_failed = not _set_baselines(cluster_id, seeds, by)
+    if seeding_failed:
         # nothing was seeded: those scopes still have no baseline to compare with
         have_baseline.difference_update((kind, scope) for kind, scope, _snap in seeds)
         seeds = []
@@ -1275,6 +1282,7 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         'cluster_id': cluster_id,
         'events_count': len(new_events),
         'seeded_baselines': seeded,
+        'seeding_failed': seeding_failed,
         'removed': removed,
         'suppressed_offline': len(masked),
         'suppressed_unread': len(not_read),
@@ -1668,7 +1676,10 @@ def list_events(cluster_id):
 @require_auth(perms=['admin.audit'])
 def acknowledge_event(eid):
     """Mark event acknowledged. If body has promote=true, also rebase the
-    baseline so the same change won't trigger again next scan."""
+    baseline so the same change won't trigger again next scan.
+
+    A promote whose new baseline cannot be written answers 500, and one whose object this
+    read could not see answers 502; both leave the baseline and the event as they were."""
     body = request.get_json(silent=True) or {}
     promote = bool(body.get('promote', False))
     user = _current_user()
@@ -1735,9 +1746,17 @@ def acknowledge_event(eid):
                             return jsonify({'error': 'The new baseline could not be written, the event was '
                                                      'not acknowledged'}), 500
                         break
+                else:
+                    # MK Dec 2026 - not read this time is not "gone": the baseline stays, and so
+                    # does the event, or the next scan that reads it raises the same deviation
+                    if _not_read(state, ev['kind'], ev['scope']):
+                        _rollback()
+                        return jsonify({'error': 'The current state of this object could not be read, the '
+                                                 'event was not acknowledged'}), 502
         get_db().conn.commit()
         return jsonify({'ok': True})
     except Exception as e:
+        _rollback()
         logging.exception('handler error in drift.py'); return jsonify({'error': 'internal error'}), 500
 
 
@@ -1750,7 +1769,9 @@ def manual_scan(cluster_id):
     On an Incus cluster the scan reads one list per kind; a kind, project or object that
     did not answer keeps its baseline and is named in unread (unread_why says why), also
     on a first scan that has no baseline of it yet. A scan that ran writes the audit row
-    drift.scanned with the request user, who is also the one a seeded baseline names."""
+    drift.scanned with the request user, who is also the one a seeded baseline names.
+    seeding_failed is true when the baselines it read could not be written; none is
+    seeded then and a later scan with seed seeds them."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1770,7 +1791,8 @@ def manual_scan(cluster_id):
     if res.get('ok'):
         _audit_drift(user, 'drift.scanned', cluster_id,
                      f"Drift scan: {res.get('events_count', 0)} event(s), {res.get('seeded_baselines', 0)} "
-                     f"baseline(s) seeded" + (f", not read: {', '.join(res['unread'])}" if res.get('unread') else ''))
+                     f"baseline(s) seeded" + (', the seeding could not be written' if res.get('seeding_failed') else '')
+                     + (f", not read: {', '.join(res['unread'])}" if res.get('unread') else ''))
     return jsonify(res)
 
 
@@ -1786,7 +1808,8 @@ def _audit_drift(user, action, cluster_id, text):
 def reset_baseline(cluster_id):
     """Reset all baselines for the cluster from current state. Drops outstanding
     open events implicitly (they reference old baselines). The audit row
-    drift.baseline_reset names the request user."""
+    drift.baseline_reset names the request user. A reset that fails half way (500)
+    leaves the baselines and the events as they were."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1832,6 +1855,8 @@ def reset_baseline(cluster_id):
         return jsonify({'ok': True, 'baselines': len(state), 'kept_unread': len(keep),
                         'unread': sorted({kind for kind, _ in keep})})
     except Exception as e:
+        # the deletes and the superseded events go with the failed insert
+        _rollback()
         logging.exception('handler error in drift.py'); return jsonify({'error': 'internal error'}), 500
 
 

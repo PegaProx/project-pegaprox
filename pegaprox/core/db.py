@@ -6313,34 +6313,61 @@ class PegaProxDB:
         self.conn.commit()
         dbcrypto.sync_wal(self.db_path)
 
-    def incus_drop_pending(self, cluster_id, revoke=None):
-        """Forget the pending pair; revoke: its fingerprint, when Incus may hold it."""
+    def _incus_pending_pem(self, cur, cluster_id, pending):
+        """The stored pending certificate while it is the one of fingerprint `pending` (None:
+        any), else ''. A re-configure may have stored another identity since the caller read it."""
+        row = cur.execute('SELECT pending_cert_pem FROM incus_identities WHERE cluster_id = ?',
+                          (cluster_id,)).fetchone()
+        pem = (row['pending_cert_pem'] if row else '') or ''
+        if not pem or pending is None:
+            return pem
+        import ssl as _ssl
+        try:
+            seen = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(pem.strip())).hexdigest()
+        except ValueError:
+            return ''
+        return pem if hmac.compare_digest(seen, str(pending).lower()) else ''
+
+    def incus_drop_pending(self, cluster_id, revoke=None, pending=None, server=None):
+        """Forget the pending pair, only while it is the one of fingerprint `pending` (None: any);
+        revoke: its fingerprint, when Incus may hold it, listed under `server`, the server
+        fingerprint the caller speaks to (None: the one stored)."""
         cur = self.conn.cursor()
-        cur.execute("UPDATE incus_identities SET pending_cert_pem = '', pending_key_encrypted = '' "
-                    "WHERE cluster_id = ?", (cluster_id,))
+        pem = self._incus_pending_pem(cur, cluster_id, pending)
+        if pem:
+            cur.execute("UPDATE incus_identities SET pending_cert_pem = '', pending_key_encrypted = '' "
+                        "WHERE cluster_id = ? AND pending_cert_pem = ?", (cluster_id, pem))
         if revoke:
-            self._incus_revoke_add(cur, cluster_id, revoke)
+            self._incus_revoke_add(cur, cluster_id, revoke, server)
         self.conn.commit()
 
-    def incus_promote_pending(self, cluster_id, revoke=None):
-        """The pending pair becomes the identity (Incus took it); revoke: the old fingerprint."""
+    def incus_promote_pending(self, cluster_id, revoke=None, pending=None):
+        """The pending pair becomes the identity (Incus took it), only while it is the one of
+        fingerprint `pending` (None: any); revoke: the old fingerprint."""
         cur = self.conn.cursor()
+        pem = self._incus_pending_pem(cur, cluster_id, pending)
         cur.execute("UPDATE incus_identities SET client_cert_pem = pending_cert_pem, "
                     "client_key_encrypted = pending_key_encrypted, pending_cert_pem = '', "
-                    "pending_key_encrypted = '', updated_at = ? WHERE cluster_id = ? AND pending_cert_pem != ''",
-                    (datetime.now().isoformat(), cluster_id))
+                    "pending_key_encrypted = '', updated_at = ? WHERE cluster_id = ? AND pending_cert_pem != '' "
+                    "AND pending_cert_pem = ?", (datetime.now().isoformat(), cluster_id, pem))
         done = cur.rowcount == 1
         if done and revoke:
             self._incus_revoke_add(cur, cluster_id, revoke)
         self.conn.commit()
         return done
 
-    def _incus_revoke_add(self, cur, cluster_id, fp):
-        row = cur.execute('SELECT revoke_json FROM incus_identities WHERE cluster_id = ?', (cluster_id,)).fetchone()
+    def _incus_revoke_add(self, cur, cluster_id, fp, server=None):
+        """List fp; server: the server fingerprint it is in the trust store of, when that is not
+        the one stored (a re-configure with a token pinned another meanwhile)."""
+        row = cur.execute('SELECT server_fingerprint, revoke_json FROM incus_identities WHERE cluster_id = ?',
+                          (cluster_id,)).fetchone()
         have = self._incus_revoke_entries(row['revoke_json'] if row else '[]')
         if fp not in self._incus_revoke_fps(have):
+            here = (row['server_fingerprint'] if row else '') or ''
+            server = str(server or '').lower()
             # none leaves unseen: a rotation is refused while INCUS_REVOKE_MAX are listed
-            have = have + [fp]
+            have = have + [{'fp': fp, 'server': server} if re.match(r'^[0-9a-f]{64}$', server) and server != here
+                           else fp]
         cur.execute('UPDATE incus_identities SET revoke_json = ? WHERE cluster_id = ?', (json.dumps(have), cluster_id))
 
     @staticmethod

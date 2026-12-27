@@ -828,7 +828,6 @@ class IncusCore:
         beside ours, so it is listed unless Incus shows it gone; restricted, it goes once the
         stored pair is seen to sign in (no swap happened). Raises RotationRefused when that
         could not be done."""
-        from pegaprox.core.db import get_db
         client, left, done = self._client, None, False
         try:
             if self.restricted:
@@ -836,7 +835,7 @@ class IncusCore:
             else:
                 left, done = _left_trusted(client, fp), True
             if done:
-                get_db().incus_drop_pending(self.id, revoke=left)
+                self._drop_staged(fp, left, 'did not finish', user)
         except Exception as e:
             self.logger.error(f'The staged certificate of an earlier rotation could not be settled: '
                               f'{type(e).__name__}')
@@ -846,17 +845,24 @@ class IncusCore:
                 'The certificate an earlier rotation staged could not be settled, so nothing was rotated: try '
                 'again once Incus answers and the database can be written', 'INCUS_ROTATION_NOT_STORED')
         self._identity = {k: v for k, v in (self._identity or {}).items() if not k.startswith('pending_')}
+
+    def _drop_staged(self, fp, left, how, user='system'):
+        """Drop the staged pair fp, and only that one: a re-configure may have stored its own
+        since. left: fp, when Incus may hold it; listed under the server this manager speaks
+        to, which a re-configure may no longer pin, with the audit row. how: what became of
+        the rotation, for that row. Raises when the database write fails."""
+        from pegaprox.core.db import get_db
+        get_db().incus_drop_pending(self.id, revoke=left, pending=fp, server=self.server_fingerprint or None)
         if left:
             self._audit_identity('incus.identity.new_listed',
-                                 f'The new certificate {left[:12]}... of a rotation that did not finish may be in '
-                                 f'the trust store of {self._name()}: it is listed with the old certificates until '
-                                 f'it is seen gone, removed or cleared', user=user)
+                                 f'The new certificate {left[:12]}... of a rotation that {how} may be in the trust '
+                                 f'store of {self._name()}: it is listed with the old certificates until it is seen '
+                                 f'gone, removed or cleared', user=user)
 
     def _after_failed_rotation(self, client, ident, new, restricted, user='system'):
         """The staged pair stays only where Incus may hold it alone: a restricted swap after
         which the old certificate does not sign in. connect() tries it then. An added one
         Incus is not seen to have dropped again goes on the list of old certificates."""
-        from pegaprox.core.db import get_db
         try:
             still = client.server().get('auth') == 'trusted'
         except IncusError:
@@ -866,15 +872,9 @@ class IncusCore:
                 self._identity = dict(ident, pending_cert_pem=new.cert_pem, pending_key_pem=new.key_pem)
                 return
             left = None if restricted else _left_trusted(client, new.fingerprint)
-            get_db().incus_drop_pending(self.id, revoke=left)
+            self._drop_staged(new.fingerprint, left, 'failed', user)
         except Exception as e:
             self.logger.error(f'The staged certificate of a failed rotation could not be dropped: {type(e).__name__}')
-            return
-        if left:
-            self._audit_identity('incus.identity.new_listed',
-                                 f'The new certificate {left[:12]}... of a rotation that failed may be in the trust '
-                                 f'store of {self._name()}: it is listed with the old certificates until it is seen '
-                                 f'gone, removed or cleared', user=user)
 
     def _take_pending(self, newer):
         """Incus refused the stored pair and took the staged one: that is the identity now."""
@@ -888,7 +888,7 @@ class IncusCore:
         row. False when that did not work: a rotation waits for it (_rotation_refusal)."""
         from pegaprox.core.db import get_db
         try:
-            if not get_db().incus_promote_pending(self.id):
+            if not get_db().incus_promote_pending(self.id, pending=self.client_fingerprint):
                 return False
         except Exception as e:
             self.logger.error(f'The certificate of an unfinished rotation signs in but was not stored: '
@@ -910,7 +910,8 @@ class IncusCore:
             return
         try:
             fp = cert_fingerprint(ident['pending_cert_pem'])
-            get_db().incus_drop_pending(self.id, revoke=None if self.restricted else fp)
+            get_db().incus_drop_pending(self.id, revoke=None if self.restricted else fp, pending=fp,
+                                        server=self.server_fingerprint or None)
         except Exception as e:
             self.logger.error(f'The staged certificate of a rotation could not be dropped: {type(e).__name__}')
 
