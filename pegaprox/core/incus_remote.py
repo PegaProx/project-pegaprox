@@ -34,8 +34,8 @@ does not write (raw.*), a NIC without a network on the target, a project, pool o
 the target lacks, a name taken there, a target member that is evacuated, offline or of
 another architecture (Incus itself takes ?target= of an evacuated member: the create is
 forwarded as a request between members), and with keep_source off a guest with backups
-(the pull does not ask, and they would go with the source; drop_backups lets them go) or
-one protected from deletion.
+(the pull does not ask, and they would go with the source; drop_backups lets those it names
+go) or one protected from deletion.
 
 The source goes last: only once the target guest was read back by its name and its uuid,
 and started and seen running when asked. On a failure what the move made goes again (the
@@ -135,7 +135,7 @@ class IncusRemoteMixin:
 
     def remote_move_check(self, vmid, vm_type, target_mgr, *, caller, target_caller, project=None, pool=None,
                           member=None, network_map=None, keep_source=None, name=None, restart=False,
-                          drop_backups=False):
+                          drop_backups=()):
         """What remote_move meets, read now on both clusters, nothing sent: {'guest', 'blocks'
         (what refuses the move whatever is chosen), 'needs' (what the start must say: each
         with lifted_by, the field that lifts it, and applies_with, the field it applies
@@ -163,23 +163,26 @@ class IncusRemoteMixin:
                           'text': f'{look["what"]} is protected from deletion (security.protection.delete): it '
                                   f'cannot be removed after the move'})
         blocks = [{k: v for k, v in b.items() if k != 'http'} for b in look['blocks']]
-        if keep_source is not None or restart or drop_backups:
+        drop = pol.drop_names(drop_backups) or []
+        if keep_source is not None or restart or drop:
             blocks += [{k: v for k, v in b.items() if k != 'http'}
-                       for b in self._rmt_conditions(look, keep_source is not False, restart, drop_backups)]
+                       for b in self._rmt_conditions(look, keep_source is not False, restart, drop)]
         return {'guest': look['guest'], 'blocks': blocks, 'needs': needs, 'warnings': list(look['warnings']),
                 'target': look['offer'], 'network_map': look['suggested']}
 
-    def _rmt_conditions(self, look, keep_source, restart, drop_backups):
-        """The blocks of what the start said about a running guest, its backups and its
-        protection."""
+    def _rmt_conditions(self, look, keep_source, restart, drop):
+        """The blocks of what the start said about a running guest, its backups (drop: the
+        names of those that may go) and its protection."""
         out, what = [], look['what']
         if look['running'] and not restart:
             out.append(_block(SOURCE_RUNNING, f'{what} is running: it moves stopped, move it with restart (shut '
                                               f'down for the move, started again where it ends)'))
-        if not keep_source and look['backups'] and not drop_backups:
-            out.append(_block('INCUS_HAS_BACKUPS', f'{what} has backups ({named(look["backups"])}), and they go with '
-                                                   f'the source once it is removed: move it with drop_backups to let '
-                                                   f'them go, keep the source, or export them first',
+        # MK Dec 2026 - by name: a backup made after the plan was read is not among those the start names
+        left = [b for b in look['backups'] if b not in drop]
+        if not keep_source and left:
+            out.append(_block('INCUS_HAS_BACKUPS', f'{what} has backups ({named(left)}), and they go with the source '
+                                                   f'once it is removed: name them in drop_backups to let them go, '
+                                                   f'keep the source, or export them first',
                               backups=list(look['backups'])))
         if not keep_source and look['protected']:
             out.append(_block('INCUS_PROTECTED', f'{what} is protected from deletion (security.protection.delete): '
@@ -433,15 +436,16 @@ class IncusRemoteMixin:
     # -- the move --------------------------------------------------------------------------
 
     def remote_move(self, vmid, vm_type, target_mgr, *, project, pool, member, network_map, keep_source, caller,
-                    target_caller, name=None, restart=False, drop_backups=False, start=False, cancel=None, log=None,
+                    target_caller, name=None, restart=False, drop_backups=(), start=False, cancel=None, log=None,
                     step=None, ip=None):
         """Move the guest of vmid to the Incus cluster of target_mgr (module docstring).
         project, pool, member: where the copy goes (member None: the target picks one);
         network_map {NIC device name, the network it is on, or its index: target network};
         keep_source: the source stays (a copy), else it is deleted once the copy was read back
         (and runs, with start); name: of the copy, the source's by default; restart: a running
-        guest is shut down for the move; drop_backups: the backups of a source that goes may
-        go with it; start: the copy is started and seen running before the source goes.
+        guest is shut down for the move; drop_backups: the names of the backups of a source
+        that goes which may go with it; start: the copy is started and seen running before
+        the source goes.
         cancel: an Event the move looks at between its steps (during the pull it cancels the
         source operation); log(text) and step(phase) say what it does ('transfer',
         'creating'). {'success': True, 'vmid', 'uuid', 'name', 'project', 'node', 'pool',
@@ -457,10 +461,12 @@ class IncusRemoteMixin:
                     log(text)
                 except Exception:
                     pass
-        for flag, field in ((keep_source, 'keep_source'), (restart, 'restart'), (drop_backups, 'drop_backups'),
-                            (start, 'start')):
+        for flag, field in ((keep_source, 'keep_source'), (restart, 'restart'), (start, 'start')):
             if not isinstance(flag, bool):
                 return dict(_failure(f'{field} is true or false', 400), code=pol.BAD_REQUEST, field=field)
+        drop = pol.drop_names(drop_backups)
+        if drop is None:
+            return dict(_failure(pol.DROP_RULE, 400), code=pol.BAD_REQUEST, field='drop_backups')
         if not valid_name(pool):
             return dict(_failure('The pool is the name of a storage pool of the target', 400), code=pol.BAD_REQUEST,
                         field='target_storage')
@@ -470,7 +476,7 @@ class IncusRemoteMixin:
                               name=name)
         if look.get('success') is False:
             return look
-        blocks = look['blocks'] + self._rmt_conditions(look, keep_source, restart, drop_backups)
+        blocks = look['blocks'] + self._rmt_conditions(look, keep_source, restart, drop)
         if blocks:
             return _refusal(blocks[0], blocks=[{'code': b['code'], 'text': b['text']} for b in blocks])
         tgt = target_mgr
@@ -482,8 +488,7 @@ class IncusRemoteMixin:
                                    deleting=False)
         out = None
         try:
-            out = self._rmt_run(look, tgt, st, hide, say, cancel, step, keep_source, start, drop_backups, caller,
-                                ip)
+            out = self._rmt_run(look, tgt, st, hide, say, cancel, step, keep_source, start, drop, caller, ip)
         except Exception as e:
             from pegaprox.core.federation import LeaseRefused
             from pegaprox.core.ha import NoLease
@@ -516,7 +521,7 @@ class IncusRemoteMixin:
                 out[k] = [hide(x) if isinstance(x, str) else x for x in out[k]]
         return out
 
-    def _rmt_run(self, look, tgt, st, hide, say, cancel, step, keep_source, start, drop_backups, caller, ip):
+    def _rmt_run(self, look, tgt, st, hide, say, cancel, step, keep_source, start, drop, caller, ip):
         """The steps of a move, in order. st says what they made, for _rmt_undo."""
         ref, what = look['ref'], look['what']
         src, dst = self._client, tgt._client
@@ -625,7 +630,7 @@ class IncusRemoteMixin:
             # MK Dec 2026 - from here on the copy stays whatever happens: once the delete of the
             # source may have gone out, nothing uncertain takes back the other half (_rmt_undo)
             st.deleting = True
-            why = self._rmt_backups_now(ref, look['backups'] if drop_backups else ())
+            why = self._rmt_backups_now(ref, [b for b in look['backups'] if b in drop])
             try:
                 gone, why = (False, why) if why else self._rmt_delete_source(ref, look['itype'], caller)
             except Exception as e:

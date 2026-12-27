@@ -9308,6 +9308,15 @@ def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>/move', methods=['POST'])
 @require_auth()
 def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
+    """Move a disk of a guest to another storage.
+
+    Proxmox VE: {storage, delete} (delete, true by default: the source volume is freed once
+    copied). Incus, the root disk to another pool of its member, cold: {storage, restart,
+    drop_backups}. A running guest moves with restart (true or false) only. Incus deletes the
+    guest's backups with the move, so drop_backups lists the names of those that may go, as
+    the dialog showed them: a guest with a backup the list does not name is refused (409
+    INCUS_HAS_BACKUPS, with the names in backups), and true is refused (400). Incus keeps no
+    copy, so delete false is refused there."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -9366,12 +9375,12 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 # MK Dec 2026 - Incus support, phase 4a (#542). Move Disk of an Incus guest moves its root
 # disk to another pool, cold (core/incus_migrate.move_root_pool): a running guest only with
 # restart (stopped, moved, started). Incus keeps no copy, and the move deletes the guest's
-# backups, so a guest with backups moves only once the caller said drop_backups (the dialog
-# names them). A custom volume moves on its own (the volume move of the storage view).
+# backups, so a guest with backups moves only once drop_backups names each of them (the names
+# the dialog showed). A custom volume moves on its own (the volume move of the storage view).
 def _incus_move_disk(cluster_id, manager, vmid, vm_type, disk_id, data):
     """POST .../disks/<disk>/move of an Incus guest, after vm.config on it."""
     from pegaprox.core.incus_client import valid_name
-    from pegaprox.core.incus_policy import valid_device_name
+    from pegaprox.core.incus_policy import DROP_RULE, drop_names, valid_device_name
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected an object'}), 400
     pool = data.get('storage')
@@ -9382,9 +9391,13 @@ def _incus_move_disk(cluster_id, manager, vmid, vm_type, disk_id, data):
                         'field': 'storage'}), 400
     if not valid_device_name(disk_id):
         return jsonify({'error': 'The disk is the name of a disk device of the guest'}), 400
-    restart, drop = data.get('restart', False), data.get('drop_backups', False)
-    if not isinstance(restart, bool) or not isinstance(drop, bool):
-        return jsonify({'error': 'restart and drop_backups are true or false'}), 400
+    restart = data.get('restart', False)
+    if not isinstance(restart, bool):
+        return jsonify({'error': 'restart is true or false'}), 400
+    # MK Dec 2026 - the names the caller was shown, not a flag: one made after that read is not among them
+    drop = drop_names(data.get('drop_backups'))
+    if drop is None:
+        return jsonify({'error': DROP_RULE, 'code': 'INVALID_FIELD', 'field': 'drop_backups'}), 400
     if data.get('delete', True) is not True:
         return jsonify({'error': 'An Incus pool move keeps no copy of the disk: delete is always on',
                         'code': 'INCUS_MOVE_KEEPS_NO_COPY'}), 400
