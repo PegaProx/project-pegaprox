@@ -9240,7 +9240,9 @@
             }, [base]);
             const names = (pools || []).map(p => String(p.storage || p.name || '')).filter(n => n && n !== disk.storage);
             useEffect(() => { if (!pool && names.length) setPool(names[0]); }, [pools]);
-            const dropping = [...new Set([...(backups || []), ...((held && held.names) || [])])];
+            // LW Dec 2026 - a refusal's list is the one Incus holds now: it takes the place of the first read (one that
+            // expired meanwhile stays out, and so the list stays within what the server takes)
+            const dropping = held ? held.names : (backups || []);
             const ok = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(pool) && pool !== disk.storage && still && (!running || restart)
                 && (!dropping.length || drop) && backups !== undefined;
             const go = async () => {

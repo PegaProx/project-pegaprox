@@ -2952,16 +2952,19 @@
         const xhmMemberOk = (m) => XHM_INCUS_MEMBER_RE.test(m) && !m.includes('..') && !/^\d+$/.test(m);
 
         // the NICs of a plan: their key in network_map, their device name and what their row says. The number of
-        // netN is a Proxmox VE source's; an Incus NIC goes by its place, whatever its device is called
+        // netN is a Proxmox VE source's; LW Dec 2026 - an Incus NIC goes by its device name, which every worker
+        // takes first: by its place, a NIC added or taken away after Analyze gave its network to another one
         function xhmPlanNics(plan) {
             const src = (plan && plan.source) || {};
             const rows = Array.isArray(src.networks) ? src.networks : Array.isArray(src.nics) ? src.nics : [];
-            const pve = String((plan && plan.direction) || '').startsWith('pve_');
+            const dir = String((plan && plan.direction) || '');
+            const pve = dir.startsWith('pve_');
             const out = [];
             rows.forEach((n, i) => {
                 if (!n || typeof n !== 'object') return;
                 const num = pve ? /^net(\d+)$/.exec(String(n.id || '')) : null;
-                const key = typeof n.key === 'string' && n.key ? n.key : num ? num[1] : String(i);
+                const dev = dir.startsWith('incus_') && typeof n.id === 'string' && n.id ? n.id : '';
+                const key = typeof n.key === 'string' && n.key ? n.key : num ? num[1] : dev || String(i);
                 const on = n.bridge || n.network || n.parent || '';
                 if (!out.some(o => o.key === key)) out.push({ key, id: String(n.id || ''), label: `${n.id || n.name || `nic${i}`}${on ? ` (${on})` : ''}` });
             });
@@ -3067,12 +3070,13 @@
                 incusApi(getAuthHeaders, 'GET', `${node}/networks`).then(r => { if (!stale) setLists(l => ({ ...l, nets: rows(r) })); });
                 return () => { stale = true; };
             }, [cluster.id, at, members === undefined]);
-            // the project Incus calls default, else the only one; a list not read keeps what is typed
+            // the project Incus calls default, else the only one; a list not read keeps what is typed. Again once a
+            // new plan put the project back to default (LW Dec 2026: a target with tenant-a only kept Start off)
             useEffect(() => {
                 if (!Array.isArray(projects) || !projects.length) return;
                 const names = projects.map(p => p.name);
                 if (!names.includes(value.project)) onChange({ project: names.includes('default') ? 'default' : names[0] });
-            }, [projects]);
+            }, [projects, value.project]);
             // LW Dec 2026 - a pool picked on another member that this one does not list is no pick any more (the select
             // would show its placeholder while the start sent the old name)
             useEffect(() => {
@@ -3083,14 +3087,14 @@
             const pools = (lists.pools || []).map(p => ({ name: String(p.storage || p.name || ''), free: incusGib(p.avail) })).filter(p => p.name);
             const nets = (lists.nets || []).filter(n => n.managed !== false).map(n => String(n.iface || n.name || '')).filter(Boolean);
             // LW Dec 2026 - the names a list that was read holds (the online members), undefined while one is out (the
-            // lists of a member just picked too), null for one not read, where a typed name goes; a list that came
-            // back empty takes a typed project or pool, as its field does
+            // lists of a member just picked too), null for one not read, where a typed name goes. A list that came back
+            // empty takes nothing (the server refuses a project or pool it does not hold), its field says so
             const here = lists.at === at;
             const names = (l, f) => (Array.isArray(l) ? f(l) : l);
             const read = {
                 members: names(members, l => l.filter(m => m.status === 'online').map(m => m.node)),
-                projects: names(projects, l => (l.length ? l.map(p => p.name) : null)),
-                pools: here ? names(lists.pools, () => (pools.length ? pools.map(p => p.name) : null)) : undefined,
+                projects: names(projects, l => l.map(p => p.name)),
+                pools: here ? names(lists.pools, () => pools.map(p => p.name)) : undefined,
                 nets: here ? names(lists.nets, () => nets) : undefined,
             };
             const readKey = JSON.stringify(read);
@@ -3110,8 +3114,9 @@
                                 </select>
                             ) : (
                                 <input value={value.project} onChange={e => onChange({ project: e.target.value.trim() })} className={field}
-                                    disabled={projects === undefined} data-xhm-incus-project="" />
+                                    disabled={projects === undefined || Array.isArray(projects)} data-xhm-incus-project="" />
                             )}
+                            {Array.isArray(projects) && !projects.length && <p className="text-xs text-yellow-400 mt-1" data-xhm-incus-none="project">{t('incusCwNoProject')}</p>}
                         </div>
                         <div>
                             <label className={label}>{t('incusCwPlacement')}</label>
@@ -3140,8 +3145,9 @@
                                 </select>
                             ) : (
                                 <input value={pool} onChange={e => onPool(e.target.value.trim())} className={field}
-                                    disabled={lists.pools === undefined && members !== null} data-xhm-incus-pool="" />
+                                    disabled={(lists.pools === undefined && members !== null) || Array.isArray(lists.pools)} data-xhm-incus-pool="" />
                             )}
+                            {here && Array.isArray(lists.pools) && !pools.length && <p className="text-xs text-yellow-400 mt-1" data-xhm-incus-none="pool">{t('incusMemberNoPools')}</p>}
                         </div>
                         <div>
                             <label className={label}>{t('xhmIncusName')}</label>
@@ -22577,6 +22583,21 @@
                         fetchXhmMigrations();
                     } else {
                         const err = await resp?.json().catch(() => ({}));
+                        // LW Dec 2026 - backups the start did not name (made after the plan was read): the need takes the
+                        // list the server read, in place of the plan's, and asks for the tick again
+                        const named = xhmIncusMove(xhmPlan) && err && err.code === 'INCUS_HAS_BACKUPS' && Array.isArray(err.backups)
+                            ? err.backups.map(b => String(b || '')).filter(Boolean) : [];
+                        if (named.length) {
+                            setXhmPlan(p => {
+                                const needs = xhmNeeds(p);
+                                const need = { code: 'INCUS_HAS_BACKUPS', lifted_by: 'drop_backups', applies_with: 'remove_source',
+                                               backups: named, text: String(err.error || '') };
+                                return { ...p, needs: needs.some(n => n.lifted_by === 'drop_backups')
+                                    ? needs.map(n => (n.lifted_by === 'drop_backups' ? { ...n, backups: named, text: need.text || n.text } : n))
+                                    : [...needs, need] };
+                            });
+                            setXhmIncus(o => ({ ...o, lift: { ...o.lift, drop_backups: false } }));
+                        }
                         addToast('Error', err.error || 'Migration failed to start', 'error');
                     }
                 } catch(e) { addToast('Error', e.message, 'error'); }
