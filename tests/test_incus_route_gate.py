@@ -27,6 +27,13 @@ and the move of a custom volume. With the walk's empty bodies both are refused b
 arm before anything is read; the moves to other clusters are global routes the gate does not
 cover.
 
+Phase 4b lists the administration of profiles, projects and their limits, the rotation of
+PegaProx's client certificate, a member's hardware, and the parity routes: costs, a guest's
+migration history, topology, the SSH re-pin, drift and the read-only compliance check and CVE
+scan. The empty bodies and the names x1 of the walk are refused before anything is written;
+the re-pin drops the pins of the walk's member from a known_hosts file of the test, and the
+compliance check and the CVE scan of the member find no SSH key and dial nothing.
+
 MK Dec 2026 (#542)
 """
 import contextlib
@@ -45,6 +52,7 @@ from _incus_env import stop_incus_managers, store, trusted_identity, manager_fro
 from _incus_fake import IncusFake
 from pegaprox.core import incus_catalog, incus_routes, rolling_runs
 from pegaprox.core.config import save_config
+from pegaprox.utils import ssh_security
 from test_ha_api import _admin
 
 CID = 'inc0gate'
@@ -204,8 +212,14 @@ def test_the_walk_sees_a_route_let_through_by_mistake(gate, monkeypatch):
     assert not refused and failures, (through, failures)
 
 
-def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake, monkeypatch, no_dial):
+def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate, fake, monkeypatch, no_dial, tmp_path):
     api, admin, mgr = gate
+    # MK Dec 2026 - phase 4b: the re-pin runs with the walk's empty body and drops the pin of the
+    # member's address, from this file only; the pin of a host of no cluster stays
+    known_hosts = tmp_path / 'known_hosts'
+    pinned, other = f'{mgr.member_node_ip("incus1")} {_HOST_KEY}\n', f'203.0.113.9 {_HOST_KEY}\n'
+    known_hosts.write_text(pinned + other)
+    monkeypatch.setattr(ssh_security, '_KNOWN_HOSTS', str(known_hosts))
     fetched = []
     monkeypatch.setattr(incus_catalog, 'fetch_catalogue', lambda remote: fetched.append(remote['url']) or [_IMAGE])
     routes = _routes(api.app)
@@ -248,6 +262,12 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     assert statuses['users.get_pool_details'] == 404 and statuses['incus_projects.get_project_limits'] == 404
     # MK Dec 2026 - phase 4a: both moves want a target pool, which the empty body does not name
     assert statuses['vms.move_disk_api'] == 400 and statuses['incus_infra.move_volume'] == 400
+    # MK Dec 2026 - phase 4b: the profile and project writes refuse the empty bodies (a change
+    # without an ETag is 428) and the names x1 before anything is sent; the parity reads answer
+    # from Incus and our own tables, and the member's SSH side finds no key
+    walked = {e: statuses[e] for e in sorted(PHASE4B - _ENTRY_WRITES)}
+    assert walked == PHASE4B_WALKED, walked
+    assert known_hosts.read_text() == other
 
     # the rolling run starts with the walk's empty body: its worker pauses at the member it
     # cannot evacuate (the last one) and is cancelled, and nothing but reads went to Incus
@@ -267,6 +287,8 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     refused, through, failures = _walk(admin, entry)
     assert not failures and not refused, (failures, refused)
     assert ppglobals.cluster_managers.get(CID) is None
+    # MK Dec 2026 - phase 4b: the rotation wants the cluster's name typed, which the empty body is not
+    assert {e: s for _m, _r, e, s in through}['incus_cluster.rotate_identity'] == 400
 
 
 # MK Dec 2026 - what phase 2 lists (#542): the gate is the only thing between these routes and
@@ -392,6 +414,80 @@ def test_the_moves_of_phase_4a_are_listed_and_reach_their_incus_arm(gate, fake):
     assert [c for c in fake.calls if c.method != 'GET'] == []
 
 
+# MK Dec 2026 - phase 4b: the administration of profiles, projects and limits, the certificate
+# rotation and a member's hardware, and the parity routes with their Incus arms
+PHASE4B = frozenset((
+    'incus_profiles.list_profiles', 'incus_profiles.get_profile', 'incus_profiles.create_profile',
+    'incus_profiles.update_profile', 'incus_profiles.rename_profile', 'incus_profiles.delete_profile',
+    'incus_projects.get_project', 'incus_projects.create_project', 'incus_projects.update_project',
+    'incus_projects.rename_project', 'incus_projects.delete_project', 'incus_projects.set_project_limits',
+    'incus_cluster.rotate_identity', 'incus_cluster.member_hardware',
+    'costs.cluster_summary', 'costs.per_vm', 'history.get_vm_migration_history', 'topology.topology',
+    'clusters.repin_cluster_host_keys',
+    'drift.drift_status', 'drift.list_events', 'drift.manual_scan', 'drift.reset_baseline', 'drift.get_policy',
+    'drift.set_policy',
+    'reports.check_hardening', 'reports.scan_single_node_cves', 'reports.scan_all_nodes_cves',
+    'reports.get_cluster_report_summary',
+))
+# what the walk's empty bodies and names get from each (the rotation is walked with the entry)
+PHASE4B_WALKED = {
+    'clusters.repin_cluster_host_keys': 200,
+    'costs.cluster_summary': 200, 'costs.per_vm': 200,
+    'drift.drift_status': 200, 'drift.get_policy': 200, 'drift.list_events': 200, 'drift.manual_scan': 200,
+    'drift.reset_baseline': 200, 'drift.set_policy': 400,
+    'history.get_vm_migration_history': 200,
+    'incus_cluster.member_hardware': 404,
+    'incus_profiles.create_profile': 400, 'incus_profiles.delete_profile': 404, 'incus_profiles.get_profile': 404,
+    'incus_profiles.list_profiles': 200, 'incus_profiles.rename_profile': 400, 'incus_profiles.update_profile': 428,
+    'incus_projects.create_project': 400, 'incus_projects.delete_project': 404, 'incus_projects.get_project': 404,
+    'incus_projects.rename_project': 400, 'incus_projects.set_project_limits': 428,
+    'incus_projects.update_project': 428,
+    'reports.check_hardening': 409, 'reports.get_cluster_report_summary': 200,
+    'reports.scan_all_nodes_cves': 200, 'reports.scan_single_node_cves': 409,
+    'topology.topology': 200,
+}
+# a host key line of known_hosts, whose key nobody holds
+_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+# what 4b leaves out: applying and rolling back the hardening of Proxmox VE, installing debsecan
+# on a member and the compensations of a control (D21); a member's DNS, hosts and time (4c)
+NOT_IN_4B = frozenset((
+    'reports.apply_hardening', 'reports.rollback_hardening', 'reports.install_debsecan',
+    'reports.list_compensations', 'reports.compensation_history', 'reports.mark_compensation',
+    'reports.withdraw_compensation',
+    'nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api', 'nodes.update_node_hosts_api',
+    'nodes.get_node_time_api', 'nodes.update_node_time_api',
+))
+
+
+def test_the_routes_of_phase_4b_are_listed_and_what_it_leaves_out_is_not(gate, fake, monkeypatch, tmp_path):
+    """Each 4b route reaches its Incus arm: the profiles of default are read from Incus, the
+    drift policy of an Incus cluster is refused with its own code, the check of a member asks
+    its SSH side, which has no key here, and the re-pin names the members it does not dial.
+    Applying the hardening, a rollback, the debsecan install and a compensation stay refused by
+    the gate, before they run."""
+    api, admin, _mgr = gate
+    monkeypatch.setattr(ssh_security, '_KNOWN_HOSTS', str(tmp_path / 'known_hosts'))
+    assert not PHASE4B - incus_routes.INCUS_ENDPOINTS, sorted(PHASE4B - incus_routes.INCUS_ENDPOINTS)
+    assert set(PHASE4B_WALKED) == PHASE4B - _ENTRY_WRITES
+    endpoints = {r[2] for r in _routes(api.app)}
+    assert PHASE4B <= endpoints and NOT_IN_4B <= endpoints, sorted((PHASE4B | NOT_IN_4B) - endpoints)
+    assert not NOT_IN_4B & incus_routes.INCUS_ENDPOINTS, sorted(NOT_IN_4B & incus_routes.INCUS_ENDPOINTS)
+    fake.clear_calls()
+    r = admin.get(f'/api/clusters/{CID}/incus/profiles?project=default')
+    assert r.status_code == 200 and 'default' in {p['name'] for p in r.get_json()['profiles']}, r.get_json()
+    r = admin.put(f'/api/clusters/{CID}/drift/policy', json={'checks': []})
+    assert (r.status_code, r.get_json().get('code')) == (400, 'INCUS_NO_POLICY'), r.get_json()
+    r = admin.get(f'/api/clusters/{CID}/nodes/incus1/hardening')
+    assert r.status_code == 409 and r.get_json().get('code') != 'NOT_ON_INCUS', r.get_json()
+    r = admin.post(f'/api/clusters/{CID}/ssh/repin-host-keys', json={})
+    assert r.status_code == 200 and r.get_json().get('skipped') == [], r.get_json()
+    for method, path in (('post', 'nodes/incus1/hardening'), ('post', 'nodes/incus1/hardening/rollback'),
+                         ('post', 'reports/install-debsecan'), ('get', 'compliance/compensations')):
+        r = getattr(admin, method)(f'/api/clusters/{CID}/{path}', **({} if method == 'get' else {'json': {}}))
+        assert (r.status_code, r.get_json().get('code')) == (400, 'NOT_ON_INCUS'), (path, r.get_json())
+    assert [c for c in fake.calls if c.method != 'GET'] == []
+
+
 def _until(cond, timeout=20.0):
     end = time.monotonic() + timeout
     while not cond():
@@ -402,10 +498,12 @@ def _until(cond, timeout=20.0):
 # what starts a run with the walk's empty body, walked on its own after the other listed ones
 _RUNS = {'settings.start_rolling_update'}
 # what changes the entry of the cluster, walked after the rest. MK Dec 2026 - phase 3b: the
-# members the balancer leaves out are a column of that row (clusters.excluded_nodes)
+# members the balancer leaves out are a column of that row (clusters.excluded_nodes). Phase 4b:
+# the rotation stores the client certificate of the entry
 _ENTRY_WRITES = {'clusters.update_cluster_config', 'clusters.update_cluster_config_live', 'clusters.reconfigure_cluster',
                  'clusters.pause_cluster', 'clusters.resume_cluster', 'clusters.delete_cluster',
-                 'clusters.set_excluded_nodes', 'clusters.add_excluded_node', 'clusters.remove_excluded_node'}
+                 'clusters.set_excluded_nodes', 'clusters.add_excluded_node', 'clusters.remove_excluded_node',
+                 'incus_cluster.rotate_identity'}
 # one image of the remote's catalogue, as incus_catalog.parse_products keeps it
 _IMAGE = {'alias': 'debian/13', 'aliases': ['debian/13'], 'os': 'Debian', 'release': '13', 'variant': 'default',
           'arch': 'amd64', 'architecture': 'x86_64', 'version': '20261220_05:24', 'type': 'container', 'size': 1}

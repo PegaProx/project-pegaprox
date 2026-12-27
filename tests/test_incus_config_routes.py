@@ -103,3 +103,32 @@ def test_the_audit_line_of_a_config_change_holds_no_secret(env, seed, db):
     for shown in ('cloud-init.user-data=***', 'user.vendor-data=***', 'environment.DB_PASS=***',
                   'boot.autostart=true'):
         assert shown in text, (shown, text)
+
+
+def test_the_audit_line_masks_a_systemd_credential_and_every_user_value(env, seed, db):
+    """MK Dec 2026 - the audit line masks what a config read masks: a systemd credential Incus
+    hands the guest and any user.* value, not only the cloud-init ones."""
+    api, _mgr, vmid = env
+    admin = _admin(api, seed)
+    r = admin.put(f'/api/clusters/{CID}/vms/incus1/lxc/{vmid}/config',
+                  json={'systemd.credential.dbpass': 'CredS3cret', 'user.api-key': 'ApiS3cret',
+                        'boot.autostart': 'false'})
+    assert r.status_code == 200, r.data
+    rows = [dict(x) for x in db.conn.execute("SELECT * FROM audit_log WHERE action = 'vm.config_changed'")]
+    text = ' '.join(str(v) for v in rows[-1].values())
+    assert 'CredS3cret' not in text and 'ApiS3cret' not in text, text
+    for shown in ('systemd.credential.dbpass=***', 'user.api-key=***', 'boot.autostart=false'):
+        assert shown in text, (shown, text)
+
+
+def test_one_rule_says_which_values_are_masked():
+    """The read of a config, the preview of a create and the audit line ask the same rule."""
+    from pegaprox.core.incus_guests import masked_key
+    from pegaprox.core.incus_lifecycle import _masked
+    for key in ('systemd.credential.x', 'systemd.credential-binary.y', 'smbios11.io.systemd.credential:z',
+                'user.anything', 'cloud-init.user-data', 'environment.DB_PASS', 'raw.my_token'):
+        assert masked_key(key), key
+    for key in ('boot.autostart', 'limits.cpu', 'snapshots.schedule', 'security.nesting'):
+        assert not masked_key(key), key
+    got = _masked({'name': 'v1', 'config': {'systemd.credential.x': 's', 'smbios11.a': 'b', 'limits.cpu': '2'}})
+    assert got['config'] == {'systemd.credential.x': '***', 'smbios11.a': '***', 'limits.cpu': '2'}, got

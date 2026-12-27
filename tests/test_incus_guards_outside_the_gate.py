@@ -10,7 +10,7 @@ row, and the gate never saw them:
   G2  cross-cluster replication: preflight, create, run, and the scheduler's stored jobs
   G3  the cross-cluster balancer scored an Incus cluster and picked it as source or target
   G4  site recovery plans: create, update, readiness, the failovers, and the heartbeat
-  G5  drift: the scan read mgr.api_port, which an Incus cluster has none of
+  G5  drift: the scan read mgr.api_port, which an Incus cluster has none of (phase 4b: its own reads)
   G6  the affinity rules of /api/affinity-rules with an Incus cluster_id in the body
 
 Each answers 400 NOT_ON_INCUS after its access checks, or leaves the cluster out and says
@@ -320,11 +320,13 @@ def test_g4_the_heartbeat_never_fails_a_plan_with_an_incus_side_over(db, monkeyp
 
 # -- G5 drift ----------------------------------------------------------------------------------
 
-def test_g5_drift_leaves_an_incus_cluster_out_with_a_reason(db, monkeypatch, caplog):
+def test_g5_drift_scans_an_incus_cluster_with_its_own_reads_and_leaves_xcpng_out(db, monkeypatch, caplog):
+    # MK Dec 2026 - phase 4b: an Incus cluster has a fetch of its own now (core/incus_drift.py,
+    # tests/test_incus_drift.py), so it is scanned and never through the Proxmox VE reads
     import pegaprox.api.drift as drift
     from pegaprox.core.incus import IncusManager
     from test_ha_loop_gates import _drive
-    assert not hasattr(IncusManager, 'api_port')      # what _fetch_state reads first
+    assert not hasattr(IncusManager, 'api_port')      # what the Proxmox VE fetch reads first
     inc = types.SimpleNamespace(cluster_type='incus', is_connected=True, host='192.0.2.5')
     xcp = types.SimpleNamespace(cluster_type='xcpng', is_connected=True, host='192.0.2.6')
     pve = types.SimpleNamespace(is_connected=True, host='192.0.2.7', api_port=8006)
@@ -334,23 +336,26 @@ def test_g5_drift_leaves_an_incus_cluster_out_with_a_reason(db, monkeypatch, cap
 
     def fetch(m, cid):
         fetched.append(cid)
+        if getattr(m, 'cluster_type', None) == 'incus':
+            return real(m, cid)
         return real(types.SimpleNamespace(host=m.host, api_port=m.api_port, _api_get=lambda *a, **kw: None), cid)
     monkeypatch.setattr(drift, '_fetch_state', fetch)
-    assert drift._scan_cluster(INC) == {'error': 'drift detection is not available on an Incus cluster',
-                                        'status': 'skipped'}
+    res = drift._scan_cluster(INC)
+    assert res['ok'] is True and res['not_checked'] == sorted(res['kinds']) and 'incus_instance' in res['kinds']
     assert drift._scan_cluster(XCP)['error'] == 'drift detection is not available on an XCP-ng pool'
-    assert fetched == []
-    # the scheduled pass: the Proxmox VE cluster is scanned, the others are said and left out
+    assert fetched == [INC]
+    # the scheduled pass: the Proxmox VE and the Incus cluster are scanned, the XCP-ng pool is said and left out
     monkeypatch.setattr(drift, '_scanner_running', True)
     monkeypatch.setattr(drift, '_collapse_repeats', lambda: None)
     monkeypatch.setattr(drift, '_prune_events', lambda: 0)
     caplog.set_level(logging.DEBUG)
     _drive(monkeypatch, drift, drift._scanner_loop)
-    assert fetched == [PVE]
+    assert fetched == [INC, INC, PVE]
     said = [r.getMessage() for r in caplog.records if r.getMessage().startswith('[drift] scheduled scan of')]
-    assert said == [f'[drift] scheduled scan of {INC} skipped: drift detection is not available on an Incus cluster',
-                    f'[drift] scheduled scan of {XCP} skipped: drift detection is not available on an XCP-ng pool']
+    assert said == [f'[drift] scheduled scan of {XCP} skipped: drift detection is not available on an XCP-ng pool']
     assert not [r for r in caplog.records if 'AttributeError' in r.getMessage() or 'api_port' in r.getMessage()]
+    drift._last_scan.pop(INC, None)
+    drift._last_scan.pop(PVE, None)
 
 
 def test_g5_a_baseline_reset_of_an_incus_cluster_is_refused(clusters, monkeypatch):

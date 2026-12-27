@@ -1419,6 +1419,9 @@ READ_SITES = [
     ('pegaprox/core/incus_ssh.py', 'IncusSshMixin.get_node_apt_updates', {'_ssh_exec': 1}),
     ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_boot_look', {'_ssh_exec': 1}),
     ('pegaprox/core/incus_ssh.py', 'IncusSshMixin._ssh_member_serves', {'get': 1}),
+    # phase 4b: the hardening checks and the package scan of an Incus member, one script of
+    # constants each that reads (sshd -T, sysctl, stat, apt-get -s, debsecan) and writes nothing
+    ('pegaprox/core/incus_hardening.py', 'IncusHardeningMixin._hd_ssh', {'_ssh_exec': 1}),
 ]
 
 
