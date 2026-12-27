@@ -563,6 +563,20 @@ def test_a_member_with_many_devices_answers_a_large_document(lab):
     assert len(json.dumps(res)) > 512 << 10
 
 
+def test_a_standalone_server_grows_disks_as_a_member_does():
+    fake = IncusFake(clustered=False).start()
+    try:
+        fake.grow_hardware(disks=2, gpus=1)
+        ident = generate_identity('pegaprox')
+        fake.trust(ident.cert_pem)
+        with _client(fake, ident) as c:
+            res = c.get(api_path('resources'))
+        assert [d['id'] for d in res['storage']['disks']] == ['sda', 'nvme0n1', 'nvme1n1']
+        assert res['storage']['total'] == 3 and res['gpu']['total'] == 2
+    finally:
+        fake.stop()
+
+
 # ---------------------------------------------------------------------------
 # the SSH side: hardening checks, the CVE scan, host keys
 # ---------------------------------------------------------------------------
@@ -632,6 +646,23 @@ def test_a_hardening_script_without_root_reads_nothing_root_alone_may_read(ssh, 
     rc, out, err = _run(ssh, key, 'incus-1', "echo '---apparmor---' && { aa-enabled; } ; "
                                              "echo '---ssh_root_login---' && sudo -n sshd -T | grep -c root")
     assert _sections(out) == {'apparmor': ['OK'], 'ssh_root_login': []} and 'not in the sudoers' in err
+
+
+def test_the_word_sudo_in_a_string_or_an_argument_elevates_nothing(ssh, key):
+    """Only a sudo in command position runs as root: one in a pattern, a string or an
+    argument of a section is a word, so a control that needs root prints no verdict."""
+    script = ("echo '---ssh_root_login---' && { sshd -T | grep -c 'sudo -n'; echo \"see sudo\"; } ; "
+              "echo '---apparmor---' && { aa-enabled; } ; echo '---END---'")
+    rc, out, err = _run(ssh, key, 'incus-1', script)
+    assert rc == 0 and _sections(out)['ssh_root_login'] == [], out
+    run = ssh.runs_on('incus-1')[-1]
+    assert run.sudo is False
+    # in command position it does, after && and at the start alike
+    rc, out, _ = _run(ssh, key, 'incus-1', "echo '---apparmor---' && { aa-enabled; } ; "
+                                           "echo '---ssh_root_login---' && sudo -n sshd -T")
+    assert _sections(out)['ssh_root_login'] == [DEFAULT_CIS['ssh_root_login']]
+    assert _sections(_run(ssh, key, 'incus-1', 'sudo -n sh -c ' + json.dumps(script))[1])['ssh_root_login'] == \
+        [DEFAULT_CIS['ssh_root_login']]
 
 
 def test_a_hardening_script_past_its_timeout_ends_124_with_the_sections_done(ssh, key):

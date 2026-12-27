@@ -97,6 +97,8 @@ def test_a_member_whose_state_did_not_come_has_no_pool_sample(app_lab, scrape):
     body = scrape(api)
     assert by(body, 'pegaprox_storage_active', 'node', cluster_id=CID) == {'incus-1': 1}
     assert by(body, 'pegaprox_storage_used_bytes', 'node', cluster_id=CID) == {'incus-1': 3 * GIB}
+    # the samples that are known go out, and the source says it was not read in full
+    assert by(body, 'pegaprox_cluster_source_up', 'source', cluster_id=CID)['storage'] == 0
     rows = {r['node']: r for r in mgr.get_storage_rows()}
     assert rows['incus-2']['active'] is None and rows['incus-2']['used'] is None
     assert rows['incus-3']['active'] is None and rows['incus-1']['active'] is True
@@ -174,6 +176,39 @@ def test_the_apt_gauge_comes_from_reads_beside_the_scrape_and_unread_is_no_sampl
     # read once: the next scrapes ask none of them again within their time
     scrape(api)
     assert _no_reads_running() and len(asked) == 3
+
+
+def test_a_member_without_package_lists_has_no_apt_sample(ssh_app, scrape):
+    """apt-get update never went through there: the plan says "0 upgraded" and knows
+    nothing, so the gauge has no sample for it, not a 0."""
+    api, fake, ssh, mgr = ssh_app
+    ssh.members['incus-3'].package_lists = False
+    got = mgr.get_node_apt_updates('incus-3')
+    assert getattr(got, 'unavailable', False), f'{got!r} reads as a member with nothing to install'
+    assert got.code == 'INCUS_APT_NO_LISTS' and 'no package lists' in got.text, got
+    scrape(api)
+    assert _no_reads_running()
+    got = by(scrape(api), 'pegaprox_node_apt_updates_available', 'node', cluster_id=CID)
+    assert got == {'incus-1': 0, 'incus-2': 0}, got
+    assert mx._incus_apt[CID]['incus-3'][1] is None
+
+
+def test_the_apt_reads_of_the_members_run_side_by_side(ssh_app, scrape, monkeypatch):
+    import gevent
+    api, fake, ssh, mgr = ssh_app
+    now, most = [0], [0]
+
+    def slow(node):
+        now[0] += 1
+        most[0] = max(most[0], now[0])
+        gevent.sleep(0.3)
+        now[0] -= 1
+        return []
+    monkeypatch.setattr(mgr, 'get_node_apt_updates', slow)
+    scrape(api)
+    assert _no_reads_running()
+    assert most[0] == 3, most
+    assert set(mx._incus_apt[CID]) == {'incus-1', 'incus-2', 'incus-3'}
 
 
 def test_an_offline_member_has_no_apt_sample(ssh_app, scrape):

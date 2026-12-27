@@ -27,7 +27,8 @@ CID = 'inc0b5pr'
 # the endpoints of the parity routes
 PARITY_ENDPOINTS = frozenset((
     'costs.cluster_summary', 'costs.per_vm', 'history.get_vm_migration_history', 'topology.topology',
-    'clusters.repin_cluster_host_keys', 'incus_cluster.rotate_identity', 'incus_cluster.member_hardware',
+    'clusters.repin_cluster_host_keys', 'incus_cluster.rotate_identity', 'incus_cluster.clear_old_certificate',
+    'incus_cluster.member_hardware',
 ))
 
 

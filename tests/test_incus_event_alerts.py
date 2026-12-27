@@ -24,7 +24,7 @@ import types
 
 import pytest
 
-from _incus_env import lab_fake, manager_from_db, store, trusted_identity
+from _incus_env import lab_fake, manager_from_db, store, trusted_identity, wait_for
 from _incus_parity_env import admin, tenant
 from pegaprox.background import alert_events as E
 from pegaprox.background import alerts as A
@@ -158,10 +158,11 @@ def test_a_backup_pegaprox_started_is_seen_after_incus_dropped_it(mgr, lab, sent
     res = mgr.backup_vm('incus-2', vm1, 'qemu', caller=Caller(ADMIN, 'root', CID))
     assert res.get('success'), res
     assert lab.settle()
-    deadline = time.monotonic() + 10
-    while not any(t['upid'] == res['task'] and t['status'] == 'failed' for t in mgr.get_tasks()):
-        assert time.monotonic() < deadline, mgr.get_tasks()
+
+    def failed():
         mgr.refresh_now('operations')
+        return any(t['upid'] == res['task'] and t['status'] == 'failed' for t in mgr.get_tasks())
+    assert wait_for(failed), mgr.get_tasks()
     # Incus lists an ended operation a few seconds only
     lab.op_linger = 0
     lab._tick()
@@ -230,12 +231,12 @@ def test_old_snapshots_are_read_once_and_read_again_later_for_what_left_no_task(
 
 # --- backup coverage ---------------------------------------------------------------------
 
-def _scheduled(db, tid, vmid, action='backup', enabled=True, cid=CID):
+def _scheduled(db, tid, vmid, action='backup', enabled=True, cid=CID, target_type='vm'):
     db.conn.execute(
         "INSERT INTO scheduled_tasks (id, cluster_id, name, task_type, schedule, config, enabled) "
         "VALUES (?,?,?,?,?,?,?)",
         (tid, cid, f'task {tid}', action, json.dumps({'schedule_type': 'daily', 'schedule_time': '02:00'}),
-         json.dumps({'config': {}, 'action': action, 'target_type': 'qemu', 'target_id': str(vmid),
+         json.dumps({'config': {}, 'action': action, 'target_type': target_type, 'target_id': str(vmid),
                      'target_node': '', 'backup_storage': 'local'}), 1 if enabled else 0))
     db.conn.commit()
 
@@ -244,10 +245,12 @@ def test_a_guest_in_no_scheduled_backup_task_of_pegaprox(mgr, lab, sent, monkeyp
     _rules(monkeypatch, _rule('backup_coverage', rid='cov', threshold=0))
     web1, a_web1, vm1, alp1 = (_vmid(mgr, 'web1'), _vmid(mgr, 'web1', 'tenant-a'), _vmid(mgr, 'vm1'),
                                _vmid(mgr, 'alp1'))
-    _scheduled(db, 't1', web1)
+    _scheduled(db, 't1', web1, target_type='lxc')
     _scheduled(db, 't2', vm1, enabled=False)
     _scheduled(db, 't3', alp1, action='snapshot')
     _scheduled(db, 't4', alp1, cid='another')
+    # a container named as a VM: Incus' backup_vm refuses it, so the task covers nothing
+    _scheduled(db, 't6', alp1, target_type='qemu')
     now = time.time()
     lab.clear_calls()
     E.check_event_alerts(now)
@@ -273,6 +276,61 @@ def test_a_guest_in_no_scheduled_backup_task_of_pegaprox(mgr, lab, sent, monkeyp
     E.check_event_alerts(now + E.BACKUP_EVERY + 120)
     assert sent.names()[-1] == f'Resolved: vm1 ({vm1}) has a scheduled backup'
     assert {r['target_id'] for r in _open(db, 'cov')} == {str(a_web1), str(alp1)}
+
+
+def test_a_task_covers_a_guest_as_the_scheduler_reads_and_runs_it(mgr, db):
+    """One reading of a row for both (background/scheduler.task_of_row): an old row with
+    the action in task_type and a bare config, a type of none, the guest's type, and one
+    of the other type, which the backup of Incus would refuse."""
+    from pegaprox.background import scheduler
+    web1, vm1, alp1 = _vmid(mgr, 'web1'), _vmid(mgr, 'vm1'), _vmid(mgr, 'alp1')
+    db.conn.execute(
+        "INSERT INTO scheduled_tasks (id, cluster_id, name, task_type, schedule, config, enabled) "
+        "VALUES (?,?,?,?,?,?,?)", ('old', CID, 'old row', 'backup', '{}', json.dumps({'target_id': str(web1)}), 1))
+    db.conn.commit()
+    _scheduled(db, 'a', vm1, target_type='')
+    _scheduled(db, 'b', alp1, target_type='qemu')
+    guests = {g['vmid']: g for g in mgr.get_vm_resources()}
+    uncovered, why = E.incus_not_backed_up(CID, guests)
+    assert why == ''
+    assert vm1 not in uncovered and alp1 in uncovered and web1 in uncovered
+    by_id = {t['id']: t for t in scheduler.load_scheduled_tasks()['tasks']}
+    assert by_id['old']['target_id'] == '' and by_id['b']['target_type'] == 'qemu'
+    _scheduled(db, 'c', alp1, target_type='lxc')
+    assert alp1 not in E.incus_not_backed_up(CID, guests)[0]
+
+
+def test_the_guests_of_a_project_incus_refuses_are_unread_not_gone(db, lab, sent, monkeypatch):
+    """A restricted certificate that loses its grant on a project gets a 403 for its guests
+    there: they are not read, so their open incidents stay as they are."""
+    import pegaprox.globals as ppglobals
+    for name in STATE:
+        monkeypatch.setattr(E, name, {})
+    monkeypatch.setattr(E, '_last_prune', [0.0])
+    monkeypatch.setattr(A, '_last_eval', {})
+    store(db, CID, lab, trusted_identity(lab, restricted=True, projects=['default', 'tenant-a']))
+    m = manager_from_db(db, CID)
+    assert m.connect(), m.connection_error
+    assert m.refresh_cache(force=True)
+    ppglobals.cluster_managers[CID] = m
+    try:
+        _rules(monkeypatch, _rule('backup_coverage', rid='cov', threshold=0))
+        a_web1, vm1 = _vmid(m, 'web1', 'tenant-a'), _vmid(m, 'vm1')
+        now = time.time()
+        E.check_event_alerts(now)
+        assert str(a_web1) in {r['target_id'] for r in _open(db, 'cov')}
+        lab.deny_project('tenant-a', m.client_fingerprint)
+        assert m.refresh_now('instances')
+        assert 'tenant-a' in m._projects_refused and a_web1 not in {g['vmid'] for g in m.get_vm_resources()}
+        _scheduled(db, 't1', vm1)
+        E.check_event_alerts(now + E.BACKUP_EVERY + 1)
+        still = {r['target_id']: r for r in _open(db, 'cov')}
+        assert str(a_web1) in still and str(vm1) not in still, still
+        gone = db.conn.execute("SELECT COUNT(*) FROM active_alerts WHERE resolved_by = 'gone'").fetchone()[0]
+        assert gone == 0
+    finally:
+        ppglobals.cluster_managers.pop(CID, None)
+        m.stop()
 
 
 # --- what Incus warns about --------------------------------------------------------------

@@ -22,6 +22,8 @@ from _incus_parity_env import CID, admin, audit, listed, tenant  # noqa: F401
 from _incus_ssh_lab import ssh_lab
 
 URL = f'/api/clusters/{CID}/ssh/repin-host-keys'
+# a host key line of known_hosts, whose key nobody holds
+_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 
 
 @pytest.fixture
@@ -35,18 +37,25 @@ def ssh_app(api, seed, db, tmp_path, monkeypatch, listed):
 
 @pytest.fixture
 def removed(monkeypatch):
-    """What the route hands remove_host_keys, instead of dropping it."""
+    """What the route hands remove_host_key_pairs (an Incus cluster: the (host, port) pairs)
+    or remove_host_keys (Proxmox VE: hosts and ports), instead of dropping it."""
     seen = []
 
-    def remove(hosts, ports=()):
+    def remove_pairs(pairs):
+        seen.append(set(pairs))
+        return len(seen[-1])
+
+    def remove(hosts, ports=(), strict=False):
         seen.append((set(hosts), sorted(ports)))
         return len(seen[-1][0])
+    monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_key_pairs', remove_pairs)
     monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_keys', remove)
     return seen
 
 
-def _ports(ssh, *members):
-    return sorted({22} | {ssh.members[m].port for m in members})
+def _pairs(ssh, *members):
+    """The members on their SSH ports, and the cluster's host on 22 (all of the lab on 127.0.0.1)."""
+    return {('127.0.0.1', 22)} | {('127.0.0.1', ssh.members[m].port) for m in members}
 
 
 def test_a_member_with_a_new_host_key_is_reached_again_after_the_repin(ssh_app, seed, db, tmp_path):
@@ -77,7 +86,85 @@ def test_the_hosts_are_where_pegaprox_dials_the_members_and_their_ports(ssh_app,
     r = admin(api, seed).post(URL, json={'hosts': ['203.0.113.7']})
     assert r.status_code == 200, r.get_json()
     assert r.get_json()['skipped'] == ['incus-2']
-    assert removed == [({'127.0.0.1'}, _ports(ssh, 'incus-1', 'incus-3'))]
+    assert removed == [_pairs(ssh, 'incus-1', 'incus-3')]
+
+
+def test_a_pin_of_a_member_host_on_another_port_stays(ssh_app, seed, tmp_path):
+    """Only the (host, port) a member is dialled at loses its pin: an entry of the same host
+    on a port no member uses, plain or hashed, belongs to whoever pinned it there."""
+    import base64
+    import hashlib
+    import hmac
+    import os
+    api, fake, ssh, mgr = ssh_app
+    for m in ('incus-1', 'incus-2', 'incus-3'):
+        assert mgr._ssh_exec(m, 'hostname')[0] == 0
+    known = tmp_path / 'known_hosts'
+    salt = os.urandom(20)
+    hashed = hmac.new(salt, b'[127.0.0.1]:2299', hashlib.sha1).digest()
+    other = (f'[127.0.0.1]:2299 {_HOST_KEY}\n'
+             f'|1|{base64.b64encode(salt).decode()}|{base64.b64encode(hashed).decode()} {_HOST_KEY}\n')
+    known.write_text(known.read_text() + other)
+    r = admin(api, seed).post(URL, json={})
+    assert r.status_code == 200 and r.get_json()['removed'] == 3, r.get_json()
+    left = known.read_text()
+    assert other in left
+    assert not any(ssh.known_hosts_line(m) in left for m in ('incus-1', 'incus-2', 'incus-3'))
+
+
+def test_a_shared_ipv6_host_is_one_host_with_or_without_brackets(ssh_app, seed, removed, monkeypatch):
+    """A Proxmox VE manager names an IPv6 host in brackets, Incus names a member's address
+    bare: the same host, so its pin stays while the caller does not reach that cluster."""
+    api, fake, ssh, mgr = ssh_app
+    real = mgr.member_node_ip
+    monkeypatch.setattr(mgr, 'member_node_ip', lambda name: '2001:db8::7' if name == 'incus-2' else real(name))
+    pve = types.SimpleNamespace(cluster_type='proxmox', host='[2001:db8::7]',
+                                config=types.SimpleNamespace(host='2001:db8::7', node_endpoints={}))
+    ppglobals.cluster_managers['pve0v6'] = pve
+    try:
+        monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: [CID])
+        r = admin(api, seed).post(URL, json={})
+        assert r.status_code == 200 and r.get_json()['kept'] == 1, r.get_json()
+        assert removed and not any(h == '2001:db8::7' for h, _p in removed[-1]), removed
+    finally:
+        ppglobals.cluster_managers.pop('pve0v6', None)
+
+
+def test_a_pin_file_that_cannot_be_rewritten_is_no_removal(ssh_app, seed, db, tmp_path, monkeypatch):
+    from pegaprox.utils import ssh_security
+    api, fake, ssh, mgr = ssh_app
+    assert mgr._ssh_exec('incus-1', 'hostname')[0] == 0
+    before = (tmp_path / 'known_hosts').read_text()
+
+    def full(write):
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(ssh_security, '_write_known_hosts', full)
+    r = admin(api, seed).post(URL, json={})
+    assert r.status_code == 500 and 'success' not in r.get_json(), r.get_json()
+    assert (tmp_path / 'known_hosts').read_text() == before
+    assert audit(db, 'cluster.ssh_host_keys_repinned') == []
+
+
+def test_a_removal_that_could_not_be_written_counts_nothing_removed(tmp_path, monkeypatch):
+    """remove_host_keys (the Proxmox VE callers) logs it and counts 0; the pairs of the Incus
+    re-pin raise. With room on the disk a pair takes its own line only."""
+    from pegaprox.utils import ssh_security as sec
+    path = tmp_path / 'known_hosts'
+    text = f'198.51.100.9 {_HOST_KEY}\n[198.51.100.9]:2222 {_HOST_KEY}\n'
+    path.write_text(text)
+    monkeypatch.setattr(sec, '_KNOWN_HOSTS', str(path))
+    real = sec._write_known_hosts
+
+    def full(write):
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(sec, '_write_known_hosts', full)
+    assert sec.remove_host_keys(['198.51.100.9']) == 0
+    with pytest.raises(OSError):
+        sec.remove_host_key_pairs([('198.51.100.9', 22)])
+    assert path.read_text() == text
+    monkeypatch.setattr(sec, '_write_known_hosts', real)
+    assert sec.remove_host_key_pairs([('198.51.100.9', 22)]) == 1
+    assert path.read_text() == f'[198.51.100.9]:2222 {_HOST_KEY}\n'
 
 
 def test_members_that_were_not_read_drop_no_pin(ssh_app, seed, removed):
@@ -101,10 +188,10 @@ def test_a_host_another_cluster_dials_keeps_its_pin_unless_the_caller_reaches_th
     monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: [CID])
     r = admin(api, seed).post(URL, json={})
     assert r.status_code == 200, r.get_json()
-    assert r.get_json()['kept'] == 1 and removed == [(set(), _ports(ssh, 'incus-1', 'incus-2', 'incus-3'))]
+    assert r.get_json()['kept'] == 1 and removed == [set()]
     monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: [CID, 'inc0other'])
     r = admin(api, seed).post(URL, json={})
-    assert r.get_json()['kept'] == 0 and removed[-1][0] == {'127.0.0.1'}
+    assert r.get_json()['kept'] == 0 and removed[-1] == _pairs(ssh, 'incus-1', 'incus-2', 'incus-3')
 
 
 def _other_incus(members, at, connected=True):
@@ -127,12 +214,12 @@ def test_another_incus_cluster_whose_members_were_not_read_keeps_every_shared_pi
     monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: [CID])
     r = admin(api, seed).post(URL, json={})
     assert r.status_code == 200, r.get_json()
-    assert r.get_json()['kept'] == 1 and removed == [(set(), _ports(ssh, 'incus-1', 'incus-2', 'incus-3'))]
+    assert r.get_json()['kept'] == 1 and removed == [set()]
     # one it reads and that dials elsewhere shares nothing
     other.get_node_status, other.is_connected = (lambda: {'x1': {}}), True
     other.member_node_ip = lambda name: '192.0.2.99'
     r = admin(api, seed).post(URL, json={})
-    assert r.get_json()['kept'] == 0 and removed[-1][0] == {'127.0.0.1'}
+    assert r.get_json()['kept'] == 0 and removed[-1] == _pairs(ssh, 'incus-1', 'incus-2', 'incus-3')
 
 
 def test_cluster_config_and_the_whole_cluster_are_asked_first(ssh_app, seed, removed):

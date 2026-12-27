@@ -64,6 +64,7 @@ Checked against lxc/incus main and probed on the lab (Incus 7.0.2, 23.12.2026), 
     'Fake CPU'). A restricted certificate may read it (can_view_resources is server level);
     an offline member 503 'Cluster member "m" is offline' (ResolveTarget)
 """
+import copy
 import hashlib
 import json
 import re
@@ -185,11 +186,16 @@ class StoreMixin:
             self.networks[name] = net
         return net
 
+    def _hw_holder(self, member):
+        """Where the hardware of `member` is kept: the member, or (None) the standalone server."""
+        return self.members[member] if member is not None else self.__dict__.setdefault('_standalone_hw', {})
+
     def add_disk(self, member, id='sdb', size=10 * GIB, model='QEMU HARDDISK', type='scsi', partitions=(),
                  read_only=False, removable=False):
-        if '_disks' not in self.members[member]:
-            self.members[member]['_disks'] = self._root_disks()
-        n = len(self.members[member]['_disks'])
+        holder = self._hw_holder(member)
+        if '_disks' not in holder:
+            holder['_disks'] = self._root_disks()
+        n = len(holder['_disks'])
         disk = {'id': id, 'device': f'8:{16 * n}', 'model': model, 'type': type, 'read_only': read_only,
                 'size': int(size), 'removable': removable, 'numa_node': 0,
                 'device_path': f'pci-0000:00:05.0-scsi-0:0:{n}:0', 'block_size': 512,
@@ -197,7 +203,7 @@ class StoreMixin:
                 'device_id': f'scsi-0QEMU_QEMU_HARDDISK_drive-scsi{n}',
                 'partitions': [dict(p) for p in partitions]}
         with self.lock:
-            self.members[member]['_disks'].append(disk)
+            holder['_disks'].append(disk)
         return disk
 
     def cut_upload_after(self, n):
@@ -960,9 +966,9 @@ class StoreMixin:
             # MK Dec 2026 - ResolveTarget: a member past the offline threshold is not dialled
             raise _Reply(503, f'Cluster member "{target}" is offline')
         with self.lock:
-            hw = json.loads(json.dumps(self.hardware(target)))
-            disks = [dict(d, partitions=[dict(p) for p in d['partitions']])
-                     for d in (m.get('_disks') if m else None) or self._root_disks()]
+            hw = copy.deepcopy(self.hardware(target))
+            held = (m if m is not None else self.__dict__.get('_standalone_hw') or {}).get('_disks')
+            disks = [dict(d, partitions=[dict(p) for p in d['partitions']]) for d in held or self._root_disks()]
         hw['storage'] = {'disks': disks, 'total': len(disks)}
         for part, key in (('gpu', 'cards'), ('network', 'cards'), ('usb', 'devices'), ('pci', 'devices'),
                           ('serial', 'devices')):
@@ -973,7 +979,7 @@ class StoreMixin:
         """The /1.0/resources of `member` but its disks (add_disk), made once and kept: change
         it and the next answer shows it."""
         m = self.members.get(member) if member else None
-        holder = m if m is not None else self.__dict__.setdefault('_standalone_hw', {})
+        holder = m if m is not None else self._hw_holder(None)
         if '_hw' not in holder:
             holder['_hw'] = _default_hardware(m['_cpus'] if m else 8, m['_memory'] if m else 32 * GIB,
                                               list(m['_load']) if m else [0.1, 0.2, 0.3], member or 'none')

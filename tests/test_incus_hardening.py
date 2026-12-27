@@ -189,7 +189,8 @@ def test_the_compliance_views_know_the_ids():
 
 def test_every_check_is_one_posix_shell_test_that_prints_only_ok_or_fail():
     for cid, spec in incus_hardening._CIS_CHECKS.items():
-        assert set(spec) == {'title', 'check', 'evidence'} and 'apply' not in spec, cid
+        assert {'title', 'check', 'evidence'} <= set(spec) <= {'title', 'check', 'evidence', 'undecided'}, cid
+        assert 'apply' not in spec, cid
         for text in (spec['check'], spec['evidence']):
             run = subprocess.run(['sh', '-n', '-c', text], capture_output=True, text=True, timeout=10)
             assert run.returncode == 0, (cid, run.stderr)
@@ -199,6 +200,72 @@ def test_every_check_is_one_posix_shell_test_that_prints_only_ok_or_fail():
     assert subprocess.run(['sh', '-n', '-c', script], capture_output=True, timeout=10).returncode == 0
     assert subprocess.run(['sh', '-n', '-c', incus_hardening._SCAN_SCRIPT], capture_output=True,
                           timeout=10).returncode == 0
+
+
+def _sh(check, tmp_path, tools, files=None):
+    """What a check prints on a POSIX shell where `tools` ({name: its output}) stand in for the
+    member's commands and /etc/ssh is tmp_path's (files: {path below it: text})."""
+    import shlex
+    etc = tmp_path / 'ssh'
+    (etc / 'sshd_config.d').mkdir(parents=True, exist_ok=True)
+    for name, text in (files or {'sshd_config': 'PermitRootLogin no\n'}).items():
+        (etc / name).write_text(text)
+    stubs = ''.join(f"{name}() {{ printf '%s' {shlex.quote(out)}; }}; " for name, out in tools.items())
+    text = stubs + check.replace('/etc/ssh', str(etc))
+    run = subprocess.run(['sh', '-c', text], capture_output=True, text=True, timeout=10)
+    return run.stdout.strip()
+
+
+@pytest.mark.parametrize('cid', ['ssh_root_login', 'ssh_password_auth'])
+def test_an_ssh_control_with_a_match_block_is_not_decided_from_the_global_settings(cid, tmp_path):
+    """sshd -T without -C shows no Match block: a global "no" with a Match that may allow it
+    is no OK (not checked, with why); a global "yes" is a FAIL whatever follows."""
+    spec = incus_hardening._CIS_CHECKS[cid]
+    safe = {'sshd': 'permitrootlogin no\npasswordauthentication no\nkbdinteractiveauthentication no\n'}
+    unsafe = {'sshd': 'permitrootlogin yes\npasswordauthentication yes\n'}
+    plain = {'sshd_config': 'PermitRootLogin no\nPasswordAuthentication no\n'}
+    match = {'sshd_config': 'PermitRootLogin no\n', 'sshd_config.d/50-root.conf':
+             'Match User root\n    PermitRootLogin yes\n    PasswordAuthentication yes\n'}
+    assert _sh(spec['check'], tmp_path / 'a', safe, plain) == 'OK'
+    assert _sh(spec['check'], tmp_path / 'b', safe, match) == ''
+    assert _sh(spec['check'], tmp_path / 'c', unsafe, match) == 'FAIL'
+    assert 'Match' in spec['undecided'] and 'not checked' in spec['undecided']
+    assert 'Match User root' in _sh(spec['evidence'], tmp_path / 'd', safe, match)
+
+
+def test_an_account_whose_primary_group_is_incus_admin_is_in_it(tmp_path):
+    spec = incus_hardening._CIS_CHECKS['incus_admin_group']
+    group = 'incus-admin:x:996:\n'
+    plain = 'root:x:0:0:root:/root:/bin/bash\ndebian:x:1000:1000::/home/debian:/bin/bash\n'
+    primary = plain + 'ops:x:1001:996::/home/ops:/bin/sh\n'
+
+    def getent(passwd, rc=0):
+        return ("getent() { case \"$1\" in group) printf '%s' " + repr(group).replace('\\n', '\n')
+                + ";; passwd) printf '%s' " + repr(passwd).replace('\\n', '\n')
+                + f"; return {rc};; esac; }}; ")
+
+    def run(stub, text):
+        return subprocess.run(['sh', '-c', stub + text], capture_output=True, text=True, timeout=10).stdout.strip()
+    assert run(getent(plain), spec['check']) == 'OK'
+    assert run(getent(primary), spec['check']) == 'FAIL'
+    assert 'primary group of ops' in run(getent(primary), spec['evidence'])
+    # passwd that cannot be read decides nothing
+    assert run(getent('', rc=2), spec['check']) == ''
+
+
+def test_an_undecided_ssh_control_says_why_it_was_not_checked(env):
+    admin, fake, ssh, mgr = env
+    ssh.set_cis('incus-1', ssh_root_login=None)
+    ssh.set_cis_evidence('incus-1', ssh_root_login='permitrootlogin no\n/etc/ssh/sshd_config.d/50.conf:Match User root')
+    row = _check(admin, 'incus-1', '?verbose=1').get_json()['controls']['ssh_root_login']
+    assert row['status'] is None and 'Match blocks' in row['not_checked'], row
+
+
+def test_the_evidence_of_the_file_system_modules_names_the_modules_it_checks():
+    spec = incus_hardening._CIS_CHECKS['fs_modules']
+    names = incus_hardening._FS_MODULES.split()
+    assert all(n in spec['evidence'] for n in names)
+    assert '(' + '|'.join(names) + ')' in spec['evidence']
 
 
 def test_a_proxmox_node_answers_as_before(api, seed, monkeypatch):

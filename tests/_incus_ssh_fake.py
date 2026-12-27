@@ -27,7 +27,8 @@ Seeding and knobs: set_updates(member, pkgs, refreshed=False), rotate_host_key(m
 changed host key), reboot(member) (from outside), sshd_off/sshd_on(member) (connections are
 reset), authorize(public, user, member), passwords={user: pw} (password logins, the node
 shell's), hold(pattern, seconds, member) (a command that takes long), down_for and
-reboot_delay (seconds), apt_error_mode ('persistent' as apt 3.0 default, 'any').
+reboot_delay (seconds), apt_error_mode ('persistent' as apt 3.0 default, 'any'), package_lists
+(False: no Packages file under /var/lib/apt/lists, as on a member apt-get update never reached).
 Records: runs (Run per command line, also each line typed into a shell), connections (one
 per TCP connection: member, auth attempts, user, authenticated, refused), journal per
 member.
@@ -38,6 +39,8 @@ and `bash -c '...'` / `sh -c '...'` are unwrapped (a script may chain with ; && 
 into head, tail, grep, wc; redirections 2>&1, >/dev/null, 2>/dev/null, &>/dev/null):
   id [-u|-un], whoami, hostname, uname [-r|-n|-m|-a], uptime [-s|-p], nproc, true, false, :,
   echo, printf (%s), exit N, sleep N, test/[ -f|-e FILE ], export
+  ls /var/lib/apt/lists             lock, partial and the Packages files where package_lists
+                                    (none until an apt-get update went through)
   cat /proc/sys/kernel/random/boot_id, /proc/uptime, /etc/os-release, /etc/hostname,
       /run/reboot-required[.pkgs] (and /var/run/...)
   command -v X, which X, type X     (apt-get, apt, dpkg only on an apt member)
@@ -82,7 +85,8 @@ does not run the shell of a section (its tools and files are not here):
     DEBSECAN_RC (the exit code of that debsecan: 0, 1 when it failed, 127 when it is not
     there), END; another upper case name prints nothing
   * root: a sudo before the first marker wraps the whole script (refused as sudo refuses it:
-    rc 1, its text, no output), a sudo in a section is that section's; `timeout N` before the
+    rc 1, its text, no output), a sudo in a section is that section's (a sudo in command
+    position: the word in a string or an argument is none); `timeout N` before the
     first marker against member.script_takes (seconds the script runs): past it rc 124 and
     only the sections done by then
 Without the security tracker (no internet, or set_debsecan(fails=True)) debsecan prints
@@ -133,7 +137,10 @@ APT_ONLY = ('apt-get', 'apt', 'dpkg', 'dpkg-query')
 _NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 # MK Dec 2026 - phase 4b: the sections of a script (hardening checks, the CVE scan)
 _MARKER_RE = re.compile(r'---([A-Za-z][A-Za-z0-9_.:-]*?)---')
-_SUDO_RE = re.compile(r'(?<![A-Za-z0-9_.-])sudo(?![A-Za-z0-9_.-])((?:\s+-[A-Za-z-]+)*)')
+# a sudo in command position only (the start, after ; & | ( { ! a newline, $( or a keyword of the
+# shell): the word in a string, a pattern or an argument elevates nothing
+_SUDO_RE = re.compile(r'(?:^|[;&|(){}!\n]|\$\(|\b(?:then|do|else|elif|if|while|until)[ \t])[ \t]*'
+                      r'(?P<cmd>sudo)(?![A-Za-z0-9_.-])(?P<flags>(?:\s+-[A-Za-z-]+)*)')
 _TIMEOUT_RE = re.compile(r'(?<![A-Za-z0-9_-])timeout\s+(?:-k\s+\S+\s+|--?[a-z-]+\s+)*(\d+(?:\.\d+)?)s?\b')
 # a genericcloud member before any hardening (fake: unprobed, set_cis changes it per member)
 DEFAULT_CIS = {'ssh_root_login': 'FAIL', 'ssh_password_auth': 'OK', 'core_dumps': 'FAIL', 'fs_modules': 'FAIL',
@@ -236,6 +243,8 @@ class SshMember:
         self.debsecan = None        # None: not installed; else [{cve, package, fixed, urgency, remote, obsolete}]
         self.debsecan_fails = None  # None: it fails where the member has no internet
         self.script_takes = 0.0     # seconds a script with sections runs
+        # the Packages files under /var/lib/apt/lists: none until an apt-get update went through
+        self.package_lists = True
 
 
 class _Ctx:
@@ -824,12 +833,13 @@ class IncusSshFake:
         prefix = command[:marks[0].start()]
         sudos = list(_SUDO_RE.finditer(command))
         run = Run(m.name, user, command, 0, '', '', sudo=bool(sudos),
-                  sudo_n=all('-n' in s.group(1).split() or '--non-interactive' in s.group(1) for s in sudos),
+                  sudo_n=all('-n' in s.group('flags').split() or '--non-interactive' in s.group('flags')
+                             for s in sudos),
                   shell=shell, at=self.clock(), sections=[mk.group(1) for mk in marks])
         out, err = [], ''
-        wrap = next((s for s in sudos if s.start() < marks[0].start()), None)
+        wrap = next((s for s in sudos if s.start('cmd') < marks[0].start()), None)
         if wrap is not None and not root:
-            refused = self._sudo_refusal(m, user, wrap.group(1))
+            refused = self._sudo_refusal(m, user, wrap.group('flags'))
             if refused:
                 run.rc, run.err = 1, refused
                 with self.lock:
@@ -849,9 +859,9 @@ class IncusSshFake:
             end = marks[i + 1].start() if i + 1 < len(marks) else len(command)
             text = command[mk.end():end]
             as_root = root
-            own = next((s for s in sudos if mk.end() <= s.start() < end), None)
+            own = next((s for s in sudos if mk.end() <= s.start('cmd') < end), None)
             if own is not None and not root:
-                refused = self._sudo_refusal(m, user, own.group(1))
+                refused = self._sudo_refusal(m, user, own.group('flags'))
                 if refused:
                     out.append(f'---{mk.group(1)}---')
                     err += refused
@@ -886,7 +896,7 @@ class IncusSshFake:
         if name == 'REBOOT':
             return ['yes' if m.reboot_required else 'no']
         if name == 'UPDATES':
-            if not m.apt:
+            if not m.apt or not m.package_lists:
                 return []
             return [f'Inst {r[0]} [{r[1]}] ({r[2]} Debian:13/{r[3]} [amd64])' for r in m.upgradable]
         if name == 'DEBSECAN':
@@ -896,6 +906,8 @@ class IncusSshFake:
         # MK Dec 2026 - phase 4b: the exit code of the apt-get -s of an UPDATES section, as the
         # Incus CVE scan prints it (a failed plan prints no Inst line); m.plan_rc sets it
         if name == 'UPDATES_RC':
+            if m.apt and not m.package_lists:
+                return ['96']
             return [str(getattr(m, 'plan_rc', 0 if m.apt else 127))]
         return []
 
@@ -1217,6 +1229,15 @@ class IncusSshFake:
                 out += text
         return rc, out, err
 
+    def _cmd_ls(self, ctx, args, stdin):
+        # MK Dec 2026 - only the package lists of apt, as get_node_apt_updates asks for them
+        if [a.rstrip('/') for a in args] != ['/var/lib/apt/lists']:
+            return 2, '', f"ls: cannot access '{' '.join(args)}': No such file or directory (fake)\n"
+        names = ['lock', 'partial']
+        if ctx.m.package_lists:
+            names += [f'deb.debian.org_debian_dists_trixie_{c}_binary-amd64_Packages' for c in ('main', 'contrib')]
+        return 0, ''.join(n + '\n' for n in sorted(names)), ''
+
     def _cmd_test(self, ctx, args, stdin):
         args = [a for a in args if a != ']']
         neg = args[:1] == ['!']
@@ -1395,6 +1416,7 @@ class IncusSshFake:
                 for p in m.available:
                     m.upgradable = [u for u in m.upgradable if u[0] != p[0]] + [p]
                 m.available = []
+                m.package_lists = True
             return 0, ('Hit:1 http://deb.debian.org/debian trixie InRelease\n'
                        'Hit:2 http://deb.debian.org/debian trixie-updates InRelease\n'
                        'Hit:3 http://deb.debian.org/debian-security trixie-security InRelease\n'

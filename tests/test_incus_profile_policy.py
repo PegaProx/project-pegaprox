@@ -122,7 +122,7 @@ def test_a_write_landing_in_default_asks_and_names_default():
     assert 'Project tenant-a has no profiles of its own: this makes profile web of project default' in out['error']
     both = prf.confirm_refusal('web', 'tenant-a', 'default', 1, 'rename', 'www')
     assert both['confirm'] == {'used_by': 1, 'lands_in': 'default'}
-    assert '1 guest use profile web; their profile lists name it www' in both['error']
+    assert '1 guest uses profile web; their profile lists name it www' in both['error']
     assert 'this renames profile web of project default' in both['error']
 
 

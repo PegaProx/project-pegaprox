@@ -61,8 +61,8 @@ def test_the_members_networks_and_guests_of_the_cluster(graph, seed):
     assert br['meta'] == {'address': '10.61.0.1/24', 'type': 'bridge', 'managed': True, 'nat': True}
     assert body['counts'] == {'nodes': 3, 'bridges': 6, 'vms': 1, 'cts': 3, 'networks': 2}
     # one list of the networks and one of the pools, nothing per guest or per member
-    assert sorted({(c.method, c.path) for c in fake.calls}) == [('GET', '/1.0/networks'),
-                                                                 ('GET', '/1.0/storage-pools')]
+    assert sorted((c.method, c.path) for c in fake.calls) == [('GET', '/1.0/networks'),
+                                                               ('GET', '/1.0/storage-pools')]
     fake.clear_calls()
     assert admin(api, seed).get(URL).status_code == 200
     assert fake.calls == []
@@ -105,6 +105,21 @@ def test_a_tenant_sees_its_members_its_networks_and_its_guests_only(graph, seed)
     mgr.__dict__.pop('_net_overview', None)
     body = tina.get(URL).get_json()
     assert _ids(body, 'sdn_vnet') == ['sdn:ovn1'] and (f'ct:{a_web1}', 'sdn:ovn1') in _links(body, 'attached')
+
+
+def test_a_tenant_whose_guest_moved_sees_the_member_it_is_on_now(graph, seed, monkeypatch):
+    """The members of a confined caller come from the guest rows of the graph itself, not
+    from a set of its guests' members read up to 30 s before (caller_guest_nodes)."""
+    from pegaprox.api import topology
+    api, mgr, fake = graph
+    a_web1 = vmid(mgr, 'web1', 'tenant-a')
+    tina = tenant(api, seed, 'tina', {'tenant-a': ['vm.view']})
+    monkeypatch.setattr(topology, 'caller_guest_nodes', lambda cid: {'incus-3'})
+    body = tina.get(URL).get_json()
+    assert _ids(body, 'node') == ['node:incus-2'], _ids(body, 'node')
+    parents = {n['id']: n.get('parent_id') for n in body['nodes']}
+    assert parents[f'ct:{a_web1}'] == 'node:incus-2'
+    assert _links(body, 'attached') == [(f'ct:{a_web1}', 'br:incus-2:incusbr0')]
 
 
 @pytest.mark.parametrize('part', ['members', 'networks', 'guests'])

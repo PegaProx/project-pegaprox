@@ -108,11 +108,65 @@ def test_a_cut_cve_list_is_marked_and_resolves_nothing(env, monkeypatch):
     assert got['cve_truncated'] is True and got['cve_count'] == 5 and got['cve_total'] == 8
     row = db.query_one('SELECT resolved_at FROM cve_history WHERE cve_id=?', ('CVE-2020-0001',))
     assert row['resolved_at'] is None
-    # a whole read resolves what is gone
-    ssh.set_debsecan('incus-1', [('CVE-2026-0001', 'pkg1', True, 'medium')])
-    assert _one(admin, 'incus-1').get_json()['cve_truncated'] is False
+    # a whole read of every finding resolves what is gone (no fixed one: debsecan lists them all)
+    ssh.set_debsecan('incus-1', [('CVE-2026-0001', 'pkg1', False, 'medium')])
+    got = _one(admin, 'incus-1').get_json()
+    assert got['cve_truncated'] is False and got['cve_mode'] == 'all'
     row = db.query_one('SELECT resolved_at FROM cve_history WHERE cve_id=?', ('CVE-2020-0001',))
     assert row['resolved_at'] is not None
+
+
+def test_the_fixed_only_list_resolves_no_cve_it_leaves_out(env):
+    """With a fixed CVE the scan reads debsecan --only-fixed, which leaves out what has no fix:
+    a CVE of an earlier read of every finding that is not in it is not gone."""
+    admin, fake, ssh, mgr, db = env
+    ssh.set_debsecan('incus-1', [('CVE-2026-0100', 'zlib', False, 'low')])
+    assert _one(admin, 'incus-1').get_json()['cve_mode'] == 'all'
+    ssh.set_debsecan('incus-1', [('CVE-2026-0100', 'zlib', False, 'low'), ('CVE-2026-0200', 'curl', True, 'high')])
+    got = _one(admin, 'incus-1').get_json()
+    assert got['cve_mode'] == 'fixed' and [c['cve'] for c in got['cves']] == ['CVE-2026-0200']
+    row = db.query_one('SELECT resolved_at FROM cve_history WHERE cluster_id=? AND cve_id=?', (CID, 'CVE-2026-0100'))
+    assert row['resolved_at'] is None
+
+
+def test_a_cve_found_again_is_not_resolved_any_more(env):
+    admin, fake, ssh, mgr, db = env
+    ssh.set_debsecan('incus-1', [('CVE-2026-0300', 'zlib', False, 'low')])
+    first = _one(admin, 'incus-1').get_json()['cves'][0]['first_seen']
+    ssh.set_debsecan('incus-1', [])
+    assert _one(admin, 'incus-1').get_json()['cve_mode'] == 'all'
+    q = 'SELECT first_seen, resolved_at FROM cve_history WHERE cluster_id=? AND cve_id=?'
+    assert db.query_one(q, (CID, 'CVE-2026-0300'))['resolved_at'] is not None
+    ssh.set_debsecan('incus-1', [('CVE-2026-0300', 'zlib', False, 'low')])
+    got = _one(admin, 'incus-1').get_json()
+    row = db.query_one(q, (CID, 'CVE-2026-0300'))
+    assert row['resolved_at'] is None and row['first_seen'] == first == got['cves'][0]['first_seen']
+
+
+def test_the_shared_upsert_clears_the_resolution_of_a_cve_seen_again(db):
+    """db.upsert_cve is the Proxmox VE scan's too: a CVE that shows up again is open again."""
+    db.upsert_cve('c9', 'pve1', 'CVE-2026-0400', 'zlib', 'low')
+    db.mark_cves_resolved('c9', 'pve1', set())
+    q = 'SELECT resolved_at FROM cve_history WHERE cluster_id=? AND cve_id=?'
+    assert db.query_one(q, ('c9', 'CVE-2026-0400'))['resolved_at'] is not None
+    db.upsert_cve('c9', 'pve1', 'CVE-2026-0400', 'zlib', 'low')
+    assert db.query_one(q, ('c9', 'CVE-2026-0400'))['resolved_at'] is None
+
+
+def test_the_history_of_a_scan_is_kept_in_one_go(env, monkeypatch):
+    """One transaction for all CVEs of a member and one read of their first_seen, not two
+    statements and a commit per CVE."""
+    admin, fake, ssh, mgr, db = env
+
+    def one_by_one(*a, **k):
+        raise AssertionError('a CVE was kept on its own')
+    monkeypatch.setattr(db, 'upsert_cve', one_by_one)
+    monkeypatch.setattr(db, 'get_cve_first_seen', one_by_one)
+    ssh.set_debsecan('incus-1', [(f'CVE-2026-{i:04d}', f'pkg{i}', False, 'low') for i in range(30)])
+    got = _one(admin, 'incus-1').get_json()
+    assert got['cve_count'] == 30 and all(c['first_seen'] for c in got['cves'])
+    n = db.query_one('SELECT COUNT(*) AS n FROM cve_history WHERE cluster_id=? AND node=?', (CID, 'incus-1'))['n']
+    assert n == 30
 
 
 def test_the_member_side_cap_of_debsecan_is_kept(env):
@@ -139,6 +193,53 @@ def test_a_plan_of_apt_get_that_failed_is_no_member_without_updates(env):
     assert 'total_count' not in body and 'packages' not in body
     row = next(n for n in _all(admin).get_json()['nodes'] if n['node'] == 'incus-2')
     assert row['code'] == 'INCUS_APT_FAILED' and 'cve_count' not in row
+
+
+def test_a_member_without_package_lists_is_no_member_without_updates(env):
+    """apt-get update never went through there (no internet): the plan says "0 upgraded" and
+    knows nothing. Not read, never "up to date"; a refresh that goes through makes it read."""
+    admin, fake, ssh, mgr, db = env
+    ssh.members['incus-1'].package_lists = False
+    r = _one(admin, 'incus-1')
+    body = r.get_json()
+    assert r.status_code == 409 and body['code'] == 'INCUS_APT_NO_LISTS' and 'no package lists' in body['error']
+    assert 'total_count' not in body and 'packages' not in body
+    res = _all(admin).get_json()
+    row = next(n for n in res['nodes'] if n['node'] == 'incus-1')
+    assert row['code'] == 'INCUS_APT_NO_LISTS' and 'total_count' not in row
+    assert res['summary']['nodes_failed'] == 1
+    assert mgr.refresh_node_apt('incus-1')['success'] is True
+    assert _one(admin, 'incus-1').status_code == 200
+
+
+def test_the_buckets_of_the_summary_add_up(env):
+    """A member whose CVEs were read and found is counted, beside the clean ones, the failed
+    and the not checked ones (the lab, 27.12.: 3 scanned, 0 of each bucket but not checked)."""
+    admin, fake, ssh, mgr, db = env
+    ssh.set_debsecan('incus-2', [('CVE-2026-40170', 'ngtcp2', True, 'medium')])
+    s = _all(admin).get_json()['summary']
+    assert s['nodes_scanned'] == 3 and s['nodes_ok'] == 0 and s['nodes_with_findings'] == 1, s
+    assert s['nodes_not_checked'] == 2 and s['nodes_failed'] == 0 and s['total_cves'] == 1
+    assert s['nodes_ok'] + s['nodes_with_findings'] + s['nodes_failed'] + s['nodes_not_checked'] == 3
+
+
+def test_one_scan_of_the_cluster_at_a_time(env):
+    from pegaprox.core import incus_storage
+    admin, fake, ssh, mgr, db = env
+    claim = 'cve_scan'                 # reports.CVE_SCAN_CLAIM
+    assert incus_storage.claim(CID, claim)
+    try:
+        before = len(ssh.runs)
+        r = _all(admin)
+        assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_SCAN_RUNNING', r.get_json()
+        assert len(ssh.runs) == before
+    finally:
+        incus_storage.release(CID, claim)
+    assert _all(admin).status_code == 200
+    # and it let go of its claim
+    assert incus_storage.claim(CID, claim)
+    incus_storage.release(CID, claim)
+    assert reports.CVE_SCAN_CLAIM == claim
 
 
 def test_a_member_without_apt_is_refused(env):
