@@ -76,6 +76,8 @@ def register_blueprints(app):
     from pegaprox.api.incus_projects_api import bp as incus_projects_bp
     from pegaprox.api.incus_cluster_api import bp as incus_cluster_bp
     from pegaprox.api.incus_spice_api import bp as incus_spice_bp
+    # phase 4b: the profiles of a project (the writes of a project go on incus_projects)
+    from pegaprox.api.incus_profiles_api import bp as incus_profiles_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -135,6 +137,7 @@ def register_blueprints(app):
     app.register_blueprint(incus_projects_bp)
     app.register_blueprint(incus_cluster_bp)
     app.register_blueprint(incus_spice_bp)
+    app.register_blueprint(incus_profiles_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

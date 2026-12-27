@@ -34,7 +34,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.sanitization import sanitize_csv_field
 from pegaprox.api.helpers import (check_cluster_access, load_metrics_window, scope_vm_rows, run_off_hub,
-                                  history_report, history_version)
+                                  history_report, history_version, is_incus, unread_failure)
 from pegaprox.background.metrics_store import need, guest_columns, FT, HERE, RUN, CPU_SET, MEM_SET
 from pegaprox.core.db import get_db
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -103,15 +103,17 @@ def _load_history(cluster_id, days=30):
     return []
 
 
-def _compute_per_vm(snapshots, mgr, rates, hours_window, stats=None):
+def _compute_per_vm(snapshots, mgr, rates, hours_window, stats=None, guests=None):
     """Aggregate per-VM utilization across snapshots → cost rows. NS Oct 2026 - the history
     part (_cost_stats) runs off the hub, or comes in kept as `stats`; the names, hosts and
-    disk sizes are read live here, on the hub, and the rates applied, for every request."""
+    disk sizes are read live here, on the hub, and the rates applied, for every request.
+    MK Dec 2026 - guests: the guest list the route read itself (an Incus cluster, whose
+    route answers an unread list with a 503), else it is read here."""
     if stats is None:
         stats = run_off_hub(_cost_stats, snapshots)
     live = []
     try:
-        for r in (mgr.get_vm_resources() or []):
+        for r in (guests if guests is not None else (mgr.get_vm_resources() or [])):
             live.append({'vmid': r.get('vmid', ''), 'name': r.get('name', ''), 'node': r.get('node', ''),
                          'maxdisk': r.get('maxdisk', 0)})
     except Exception as e:
@@ -245,14 +247,29 @@ def _cost_rows(stats, live, rates, hours_window):
     return rows
 
 
-def _cached_cost_rows(cluster_id, days, snapshots, rates):
+def _cached_cost_rows(cluster_id, days, snapshots, rates, guests=None):
     """(rows, stamp): the cluster's cost rows. The history part is worked out once for the
     summary, the per-VM table and the chargeback together, and kept (helpers.history_report);
     names, hosts, disk sizes and the rates are applied per request, so a change to any of
-    them shows at once."""
+    them shows at once. guests: see _compute_per_vm."""
     stats, stamp = history_report(('costs', cluster_id, days), history_version(snapshots),
                                   lambda: run_off_hub(_cost_stats, snapshots), rows=len)
-    return _compute_per_vm(snapshots, cluster_managers[cluster_id], rates, days * 24, stats=stats), stamp
+    return _compute_per_vm(snapshots, cluster_managers[cluster_id], rates, days * 24, stats=stats,
+                           guests=guests), stamp
+
+
+def _incus_guests(cluster_id):
+    """(guests, None) of an Incus cluster for its cost rows, read once, or (None, response)
+    when the list did not answer: a guest without its name, host and disk is no row of 0
+    storage cost. (None, None) for any other cluster, whose rows read it as before."""
+    mgr = cluster_managers.get(cluster_id)
+    if not is_incus(mgr):
+        return None, None
+    guests = mgr.get_vm_resources()
+    bad = unread_failure(guests, 'the guests of this cluster')
+    if bad:
+        return None, bad
+    return list(guests or ()), None
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -352,7 +369,8 @@ def delete_rate(cluster_id):
 @require_auth(perms=['cluster.view'])
 def cluster_summary(cluster_id):
     """Summary tiles + per-VM cost breakdown for a cluster.
-    Query: ?days=30 (default 30, max 30 because that's our retention)."""
+    Query: ?days=30 (default 30, max 30 because that's our retention).
+    On an Incus cluster a guest list that did not answer is a 503, not rows without disks."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     if cluster_id not in cluster_managers:
@@ -374,7 +392,11 @@ def cluster_summary(cluster_id):
             'days': days,
         })
 
-    rows, stamp = _cached_cost_rows(cluster_id, days, snapshots, rates)
+    # MK Dec 2026 - phase 4b: an Incus cluster names and sizes its rows from one read of its guests
+    guests, bad = _incus_guests(cluster_id)
+    if bad:
+        return bad
+    rows, stamp = _cached_cost_rows(cluster_id, days, snapshots, rates, guests=guests)
     # #773 audit — confine per-VM cost rows (top_spenders/by_node/vm_count all derive from these)
     # to VMs the caller may see, so a pool-scoped user doesn't get the whole cluster's spend.
     rows = scope_vm_rows(cluster_id, rows)
@@ -419,7 +441,8 @@ def cluster_summary(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/costs/per-vm', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def per_vm(cluster_id):
-    """Full per-VM cost table — paginate-friendly enough for now (sorted by total desc)."""
+    """Full per-VM cost table - paginate-friendly enough for now (sorted by total desc).
+    On an Incus cluster a guest list that did not answer is a 503, not rows without disks."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     if cluster_id not in cluster_managers:
@@ -433,7 +456,10 @@ def per_vm(cluster_id):
     snapshots = _load_history(cluster_id, days=days)
     if not snapshots:
         return jsonify({'enough_data': False, 'rates': rates, 'rows': []})
-    rows, stamp = _cached_cost_rows(cluster_id, days, snapshots, rates)
+    guests, bad = _incus_guests(cluster_id)
+    if bad:
+        return bad
+    rows, stamp = _cached_cost_rows(cluster_id, days, snapshots, rates, guests=guests)
     rows = scope_vm_rows(cluster_id, rows)  # #773 audit — per-VM rows scoped to the caller
     factor = 30.0 / days if days < 30 else 1.0
     for r in rows:
@@ -452,10 +478,12 @@ def per_vm(cluster_id):
 @bp.route('/api/tenants/<tenant_id>/chargeback', methods=['GET'])
 @require_auth(perms=['admin.tenants'])
 def tenant_chargeback(tenant_id):
-    """#502 — per-tenant cost rollup (chargeback/showback). Aggregates per-VM
+    """#502 - per-tenant cost rollup (chargeback/showback). Aggregates per-VM
     costs across the tenant's clusters into a statement: per-cluster subtotals +
     a per-VM breakdown + a monthly extrapolation. On-demand (no persistence).
-    Query: ?days=1..30 (default 30), ?format=csv for a CSV download."""
+    Query: ?days=1..30 (default 30), ?format=csv for a CSV download.
+    An Incus cluster whose guest list did not answer is a by_cluster line with unread true
+    and error, none of its guests in the rows, and the statement says complete false."""
     try:
         import pegaprox.utils.rbac as _rbac
         try:
@@ -488,6 +516,7 @@ def tenant_chargeback(tenant_id):
         grand_total = 0.0
         currency = 'EUR'
         computed_at = None  # the oldest of the clusters' figures
+        unread = 0          # Incus clusters whose guests were not read: the total leaves them out
         for cid, mgr in list(cluster_managers.items()):
             if allowed is not None and cid not in allowed:
                 continue
@@ -500,7 +529,16 @@ def tenant_chargeback(tenant_id):
                     by_cluster.append({'cluster_id': cid, 'cluster_name': cname, 'subtotal': 0.0,
                                        'monthly_subtotal': 0.0, 'vm_count': 0, 'enough_data': False})
                     continue
-                rows, stamp = _cached_cost_rows(cid, days, snaps, rates)
+                # MK Dec 2026 - phase 4b: an Incus cluster whose guest list did not answer is a
+                # statement line that says so, never rows without names, hosts or disks
+                guests, bad = _incus_guests(cid)
+                if bad:
+                    unread += 1
+                    by_cluster.append({'cluster_id': cid, 'cluster_name': cname, 'subtotal': 0.0,
+                                       'monthly_subtotal': 0.0, 'vm_count': 0, 'enough_data': False,
+                                       'unread': True, 'error': 'the guests of this cluster could not be read'})
+                    continue
+                rows, stamp = _cached_cost_rows(cid, days, snaps, rates, guests=guests)
                 if not computed_at or stamp['computed_at'] < computed_at:
                     computed_at = stamp['computed_at']
                 if not _global:
@@ -551,6 +589,8 @@ def tenant_chargeback(tenant_id):
             'by_cluster': by_cluster,
             'rows': all_rows,
             'computed_at': computed_at,
+            # only when a cluster could not be read: the statement of before has no such key
+            **({'complete': False} if unread else {}),
         })
     except Exception:
         logging.exception('handler error in costs.py (chargeback)')

@@ -2670,6 +2670,32 @@ def _incus_project_refusal(mgr, pool_id):
     return None
 
 
+def _incus_grant_claim(mgr, cluster_id, pool_id):
+    """MK Dec 2026 - phase 4b: a grant on a project holds the project's claim while it is
+    stored, the one a create, rename or delete of the project holds from its check of the
+    grants to its outcome (core/incus_projects.py), and goes only on a project Incus has
+    now (the list of the last pass may still have one a delete took). (None, True) with the
+    claim held, or (the response, False)."""
+    from pegaprox.core import incus_storage
+    from pegaprox.core.incus_projects import PROJECT_CLAIM
+    if not incus_storage.claim(cluster_id, PROJECT_CLAIM, pool_id):
+        return (jsonify({'error': f'Project {pool_id} is being made, renamed or deleted, or the outcome of such a '
+                                  f'write is not known yet: grant it once that is done',
+                         'code': 'INCUS_PROJECT_BUSY'}), 409), False
+    there = None
+    try:
+        there = mgr.project_exists(pool_id)
+    finally:
+        if there is not True:
+            incus_storage.release(cluster_id, PROJECT_CLAIM, pool_id)
+    if there is True:
+        return None, True
+    if there is None:
+        return (jsonify({'error': f'Whether project {pool_id} is there could not be read from Incus: nothing was '
+                                  f'granted', 'code': 'INCUS_UNREAD'}), 503), False
+    return (jsonify({'error': f'This cluster has no project {pool_id}', 'code': 'INCUS_NO_PROJECT'}), 404), False
+
+
 def _incus_pool_details(mgr, pool_id):
     """The Incus arm of get_pool_details: the guests of a project, 503 while they cannot
     be told (no answer is no empty pool), 404 for no project of that name."""
@@ -2861,14 +2887,24 @@ def add_pool_permission_api(cluster_id, pool_id):
         return jsonify({'error': 'Access denied to this pool'}), 403
     # MK Dec 2026 - Incus phase 3b: a grant on a project the cluster has (D10)
     from pegaprox.api.helpers import is_incus
+    _claimed = False
     if is_incus(cluster_managers.get(cluster_id)):
         _bad = _incus_project_refusal(cluster_managers[cluster_id], pool_id)
         if _bad:
             return _bad
+        _bad, _claimed = _incus_grant_claim(cluster_managers[cluster_id], cluster_id, pool_id)
+        if _bad:
+            return _bad
 
     db = get_db()
-    success = db.save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
-    
+    try:
+        success = db.save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
+    finally:
+        if _claimed:
+            from pegaprox.core import incus_storage
+            from pegaprox.core.incus_projects import PROJECT_CLAIM
+            incus_storage.release(cluster_id, PROJECT_CLAIM, pool_id)
+
     if success:
         cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
         log_audit(request.session['user'], 'pool.permission_updated', 

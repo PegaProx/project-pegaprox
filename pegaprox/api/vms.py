@@ -6933,12 +6933,11 @@ def _incus_new_guest_alive(manager, task, tok):
 
 # what of an Incus config may hold a secret: cloud-init data (a chpasswd, a key), its older
 # user.* spelling and the environment of a container's processes
-_INCUS_SECRET_PREFIXES = ('cloud-init.', 'environment.', 'user.user-data', 'user.vendor-data',
-                          'user.network-config', 'user.meta-data')
-
-
 def _incus_secret_key(key):
-    return str(key).lower().startswith(_INCUS_SECRET_PREFIXES)
+    # MK Dec 2026 - the rule of a config read (incus_guests.masked_key): every user.* value,
+    # the systemd credentials and the SMBIOS strings of a VM too, not a list of its own
+    from pegaprox.core.incus_guests import masked_key
+    return masked_key(key)
 
 
 def _config_changes_text(updates, shown=5, secret=None):

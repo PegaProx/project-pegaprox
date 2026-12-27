@@ -2078,11 +2078,17 @@ def repin_cluster_host_keys(cluster_id):
     re-learns them via TOFU.
 
     #717: after CIS hardening or a reinstall a node regenerates its SSH host key; the
-    pinned key then trips reject-on-change and every SSH feature fails — and it reads
+    pinned key then trips reject-on-change and every SSH feature fails - and it reads
     like an auth error, not a host-key one. Deleting + re-adding the cluster already
     clears the pins on the way out; this exposes that same cleanup on its own so an
     operator doesn't have to tear the cluster down to recover. The next SSH connect
     pins the new key.
+
+    On an Incus cluster the hosts are the addresses PegaProx dials its members at over
+    SSH, each on its own SSH port, read from one list of the members (an error while that
+    was not read, and nothing is dropped: never a part of them), and the cluster's host;
+    `skipped` names the members PegaProx does not dial. Another Incus cluster whose members
+    were not read counts as one that dials every one of these hosts.
     """
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2095,6 +2101,9 @@ def repin_cluster_host_keys(cluster_id):
         return _cerr
 
     mgr = cluster_managers[cluster_id]
+    # MK Dec 2026 - phase 4b: Incus members are dialled at member_node_ip, not at a node IP
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        return _repin_incus(cluster_id, mgr)
     try:
         from pegaprox.utils.ssh_security import remove_host_keys
         from pegaprox.utils.ssh import _node_ip_cache
@@ -2146,6 +2155,88 @@ def repin_cluster_host_keys(cluster_id):
                   + (f", {len(kept)} shared host(s) kept" if kept else ''),
                   cluster=mgr.config.name)
         return jsonify({'success': True, 'removed': removed, 'hosts': len(hosts), 'kept': len(kept)})
+    except Exception as e:
+        logging.exception(f"host-key re-pin failed for {cluster_id}")
+        return jsonify({'error': safe_error(e, 'Re-pin failed')}), 500
+
+
+def _incus_ssh_hosts(mgr, names=None):
+    """(hosts, SSH ports, the members PegaProx does not dial) of an Incus cluster: the
+    addresses and ports incus_ssh._ssh_open dials the members `names` at (member_node_ip,
+    node_ssh_port; every member the manager holds without `names`), and the cluster's own
+    host on the cluster's port."""
+    from pegaprox.core.incus_client import parse_address
+    from pegaprox.utils.ssh import node_ssh_port
+    if names is None:
+        names = [m.get('name') for m in (getattr(mgr, '_cache', None) or {}).get('members') or ()]
+    hosts, ports, skipped = set(), set(), []
+    for name in sorted(n for n in names if isinstance(n, str)):
+        host = mgr.member_node_ip(name)
+        if not host:
+            skipped.append(name)
+            continue
+        hosts.add(host)
+        ports.add(node_ssh_port(mgr.config, name, host))
+    own = parse_address(getattr(mgr.config, 'host', '') or '')
+    if own is not None:
+        hosts.add(own[0])
+        ports.add(node_ssh_port(mgr.config))
+    return hosts, ports, skipped
+
+
+def _repin_incus(cluster_id, mgr):
+    """repin_cluster_host_keys for an Incus cluster. The members are those of one read of
+    get_node_status(): unread is its error and nothing is dropped, an offline cluster a 503.
+    A host another cluster dials too keeps its pin under the rule of the Proxmox VE arm; an
+    Incus cluster whose members are not read (or that is not connected) may dial any of
+    them, so each counts as shared with it."""
+    from pegaprox.api.helpers import acting_user
+    from pegaprox.utils.rbac import get_user_clusters
+    from pegaprox.utils.ssh import _node_ip_cache
+    from pegaprox.utils.ssh_security import remove_host_keys
+    if not getattr(mgr, 'is_connected', False):
+        return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
+    members = mgr.get_node_status()
+    bad = unread_failure(members, 'the members of this cluster')
+    if bad:
+        return bad
+    try:
+        hosts, ports, skipped = _incus_ssh_hosts(mgr, list(members))
+        mine = get_user_clusters(acting_user(), include_pools=False)
+        shared = {}
+        for _cid, other in list(cluster_managers.items()):
+            if _cid == cluster_id:
+                continue
+            if getattr(other, 'cluster_type', None) == 'incus':
+                # MK Dec 2026 - one read of its members: unread is no "it dials none of ours"
+                try:
+                    read = other.get_node_status() if getattr(other, 'is_connected', False) else None
+                except Exception:
+                    read = None
+                if not read or getattr(read, 'unavailable', False):
+                    theirs = set(hosts) | _incus_ssh_hosts(other, [])[0]
+                else:
+                    theirs = _incus_ssh_hosts(other, list(read))[0]
+            else:
+                v = getattr(other, 'host', None) or getattr(getattr(other, 'config', None), 'host', None)
+                theirs = ({v} if isinstance(v, str) and v else set()) | _endpoint_pins(other)[0]
+            for h in theirs:
+                shared.setdefault(h, set()).add(_cid)
+        for (_cid, _node), val in list(_node_ip_cache.items()):
+            if _cid != cluster_id and val and val[0]:
+                shared.setdefault(val[0], set()).add(_cid)
+        kept = {h for h in hosts if mine is not None and not shared.get(h, set()) <= set(mine)}
+        hosts -= kept
+        removed = remove_host_keys(hosts, ports=sorted(ports))
+        logging.info(f"[SSH] host-key re-pin for Incus cluster {cluster_id}: dropped {removed} pin(s) "
+                     f"across {len(hosts)} host(s) - next connect re-learns")
+        log_audit(request.session['user'], 'cluster.ssh_host_keys_repinned',
+                  f"Re-pinned SSH host keys of {mgr.config.name}: {removed} pin(s) dropped"
+                  + (f", {len(kept)} shared host(s) kept" if kept else '')
+                  + (f", {len(skipped)} member(s) PegaProx does not dial" if skipped else ''),
+                  cluster=mgr.config.name)
+        return jsonify({'success': True, 'removed': removed, 'hosts': len(hosts), 'kept': len(kept),
+                        'skipped': skipped})
     except Exception as e:
         logging.exception(f"host-key re-pin failed for {cluster_id}")
         return jsonify({'error': safe_error(e, 'Re-pin failed')}), 500
@@ -5508,14 +5599,15 @@ def _overview_name(cid, mgr):
     return name if isinstance(name, str) and name else cid
 
 
-def _overview_reach(only=None):
+def _overview_reach(only=None, types=('proxmox', 'xcpng')):
     """(cluster_id, manager, entry) of every Proxmox and XCP-ng cluster the caller reaches, by
-    name, and the entries to answer with (state 'ok' until a read says otherwise)."""
+    name, and the entries to answer with (state 'ok' until a read says otherwise). types:
+    the cluster types to take (the storage overview takes Incus as well)."""
     out = []
     for cid, mgr in sorted(list(cluster_managers.items()), key=lambda kv: _overview_name(*kv).lower()):
         if only is not None and cid != only:
             continue
-        if getattr(mgr, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng'):
+        if getattr(mgr, 'cluster_type', 'proxmox') not in types:
             continue
         ok, _err = check_cluster_access(cid)
         if ok:
@@ -5590,9 +5682,23 @@ def _xcpng_storage_rows(cid, mgr):
     return rows
 
 
+def _incus_storage_rows(cid, mgr):
+    """The pools of an Incus cluster as overview rows (IncusNodesMixin.get_storage_rows),
+    from the manager's cache; None when they were not read. A row whose figures of its
+    member were not read has active None: not known, not inactive. MK Dec 2026 - phase 4b"""
+    fn = getattr(mgr, 'get_storage_rows', None)
+    if not callable(fn):
+        return None
+    rows = fn()
+    if getattr(rows, 'unavailable', False):
+        return None
+    return [dict(r) for r in rows]
+
+
 # MK Oct 2026 - every storage of every cluster the caller reaches, in one table: Proxmox in
 # one read per cluster from pvestatd's cache (the read the health check makes, shared with
-# it), XCP-ng from its SR list. No node is asked on its own.
+# it), XCP-ng from its SR list. No node is asked on its own. MK Dec 2026 - Incus from the
+# pools its manager holds (phase 4b)
 @bp.route('/api/storage-overview', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_storage_overview():
@@ -5600,7 +5706,7 @@ def get_storage_overview():
     from pegaprox.utils.concurrent import run_concurrent
     user = build_authz_user(request.session.get('user', ''), request.session)
     reach, out_clusters = [], []
-    for cid, mgr, entry in _overview_reach():
+    for cid, mgr, entry in _overview_reach(types=('proxmox', 'xcpng', 'incus')):
         out_clusters.append(entry)
         # a pool or a guest grant is a claim on guests, not on the storage of the cluster
         if caller_is_scoped(user, cid):
@@ -5613,6 +5719,8 @@ def get_storage_overview():
     def _read(cid, mgr):
         if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng':
             return _xcpng_storage_rows(cid, mgr)
+        if getattr(mgr, 'cluster_type', None) == 'incus':
+            return _incus_storage_rows(cid, mgr)
         rows = cluster_storage_resources(cid, mgr)
         return None if rows is None else _storage_overview_rows(rows)
 

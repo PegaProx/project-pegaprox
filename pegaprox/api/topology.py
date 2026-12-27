@@ -24,13 +24,18 @@ Returns:
     }
 
 `kind`: cluster | node | bridge | bond | sdn_vnet | vm | ct
+
+MK Dec 2026 - an Incus cluster (#542, phase 4b): its members, the networks Incus lists with
+the members each is on and the guests its used_by names (a bridge or another network per
+member, an OVN network as a vnet), and the guests. Three reads the manager holds, none per
+guest or per member; `counts` has `networks` as well.
 """
 import logging
 from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
-from pegaprox.api.helpers import check_cluster_access, scope_vm_rows, caller_guest_nodes
+from pegaprox.api.helpers import check_cluster_access, scope_vm_rows, caller_guest_nodes, is_incus, unread_failure
 
 bp = Blueprint('topology', __name__)
 
@@ -62,9 +67,110 @@ def _vm_net_bridges(vm_cfg):
     return bridges
 
 
+def _incus_topology(cluster_id, mgr, mine):
+    """The graph of an Incus cluster, in the shape of the Proxmox VE one. mine: the members
+    a confined caller's guests run on (caller_guest_nodes), None for a caller who sees the
+    whole cluster. A read that did not answer is its error, never a graph without it."""
+    if not getattr(mgr, 'is_connected', False):
+        return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
+    status = mgr.get_node_status()
+    bad = unread_failure(status, 'the members of this cluster')
+    if bad:
+        return bad
+    nets = mgr.get_cluster_networks()
+    bad = unread_failure(nets, 'the networks of this cluster')
+    if bad:
+        return bad
+    resources = mgr.get_vm_resources(max_age=6)
+    bad = unread_failure(resources, 'the guests of this cluster')
+    if bad:
+        return bad
+    root = f'cluster:{cluster_id}'
+    label = getattr(getattr(mgr, 'config', None), 'name', cluster_id) or cluster_id
+    nodes_out = [{'id': root, 'kind': 'cluster', 'label': label}]
+    links_out = []
+    members = sorted(n for n in status if isinstance(n, str))
+    if mine is not None:
+        members = [n for n in members if n in mine]
+    for name in members:
+        st = status.get(name) or {}
+        node_id = f'node:{name}'
+        nodes_out.append({'id': node_id, 'kind': 'node', 'label': name, 'parent_id': root, 'meta': {
+            'cpu_pct': round(st.get('cpu_percent') or 0, 1), 'maxcpu': (st.get('cpuinfo') or {}).get('cpus') or 0,
+            'mem_pct': round(st.get('mem_percent') or 0, 1), 'status': st.get('status', 'unknown')}})
+        links_out.append({'source': root, 'target': node_id, 'kind': 'tree'})
+
+    shown = set(members)
+    bridges, held_vnets, on_net, nets_shown = 0, {}, {}, set()
+    for n in nets.get('networks') or ():
+        name = n.get('name')
+        if not isinstance(name, str) or not name:
+            continue
+        for g in n.get('vms') or ():
+            on_net.setdefault(g.get('vmid'), []).append(name)
+        meta = {'address': n.get('cidr') or n.get('address') or '', 'type': n.get('type') or '',
+                'managed': bool(n.get('managed')), 'nat': bool(n.get('nat'))}
+        if n.get('type') == 'ovn':
+            entry = {'id': f'sdn:{name}', 'kind': 'sdn_vnet', 'label': name, 'parent_id': root,
+                     'meta': dict(meta, zone='', tag=None, alias=n.get('comments') or None)}
+            if mine is not None:
+                held_vnets[entry['id']] = entry
+                continue
+            nodes_out.append(entry)
+            links_out.append({'source': root, 'target': entry['id'], 'kind': 'sdn'})
+            nets_shown.add(name)
+            continue
+        for member in n.get('nodes') or ():
+            if member not in shown:
+                continue
+            br_id = f'br:{member}:{name}'
+            nodes_out.append({'id': br_id, 'kind': 'bridge', 'label': name, 'parent_id': f'node:{member}',
+                              'meta': meta})
+            links_out.append({'source': f'node:{member}', 'target': br_id, 'kind': 'has-iface'})
+            bridges += 1
+            nets_shown.add(name)
+    targets = {n['id'] for n in nodes_out if n['kind'] in ('bridge', 'sdn_vnet')} | set(held_vnets)
+
+    # scoped as the Proxmox VE graph is: a confined caller sees its own guests only
+    rows = [r for r in scope_vm_rows(cluster_id, resources) if r.get('type') in ('qemu', 'lxc')
+            and r.get('node') and r.get('vmid') is not None]
+    for r in rows:
+        vmid, node = r['vmid'], r['node']
+        vm_id = f"{'vm' if r['type'] == 'qemu' else 'ct'}:{vmid}"
+        nodes_out.append({'id': vm_id, 'kind': 'vm' if r['type'] == 'qemu' else 'ct',
+                          'label': r.get('name') or str(vmid), 'parent_id': f'node:{node}',
+                          'meta': {'vmid': vmid, 'status': r.get('status'), 'tags': r.get('tags') or ''}})
+        for net in on_net.get(vmid, ()):
+            target = f'br:{node}:{net}' if f'br:{node}:{net}' in targets else f'sdn:{net}'
+            if target not in targets:
+                continue
+            if target in held_vnets:
+                nodes_out.append(held_vnets.pop(target))
+                links_out.append({'source': root, 'target': target, 'kind': 'sdn'})
+                nets_shown.add(net)
+            links_out.append({'source': vm_id, 'target': target, 'kind': 'attached'})
+    return jsonify({
+        'cluster': {'id': cluster_id, 'name': label},
+        'nodes': nodes_out,
+        'links': links_out,
+        'counts': {'nodes': len(members), 'bridges': bridges,
+                   'vms': sum(1 for r in rows if r['type'] == 'qemu'),
+                   'cts': sum(1 for r in rows if r['type'] == 'lxc'), 'networks': len(nets_shown)},
+    })
+
+
 @bp.route('/api/clusters/<cluster_id>/topology', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def topology(cluster_id):
+    """The network topology of a cluster as one graph
+
+    Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for
+    the view that draws them. A confined caller gets the nodes its own guests run on and
+    those guests only. On an Incus cluster: the members, each network on each member it is
+    on (an OVN network as a vnet) and the guests Incus lists as using it; counts.networks
+    is how many networks the graph shows, and a read that did not answer (the members, the
+    networks, the guests) is its 503 or 504.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     if cluster_id not in cluster_managers:
@@ -78,6 +184,8 @@ def topology(cluster_id):
     except Exception as e:
         logging.error(f"[topology] cannot read the caller's guests on {cluster_id}: {e}")
         return jsonify({'error': 'Cannot read your guests on this cluster - check the server logs'}), 503
+    if is_incus(mgr):
+        return _incus_topology(cluster_id, mgr, mine)
 
     # NS Jul 2026 (pentest DoS) — building the topology fires one PVE /config roundtrip
     # per guest (O(N) at 1000+ VMs) and is reachable by any cluster.view holder. The

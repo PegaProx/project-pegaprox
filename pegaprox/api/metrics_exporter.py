@@ -12,6 +12,9 @@ and backup age come from reads other views make too (see _ESTATE_FAMILIES).
 Auth: Bearer token via existing API tokens (admin-view role is enough), or the
 endpoint can be made public by setting `metrics_public: true` in server settings —
 some setups put PegaProx behind a mutual-TLS reverse proxy and want to skip auth.
+
+MK Dec 2026 - Incus (#542, phase 4b): the storage rows from the pools its manager holds, and
+the APT gauge of a member from reads over SSH that run beside the scrape, never in it.
 """
 import time
 import logging
@@ -38,6 +41,17 @@ bp = Blueprint('metrics_exporter', __name__)
 _APT_UPDATE_CACHE_TTL = 15 * 60
 _apt_update_cache = {}
 _apt_update_cache_lock = threading.Lock()
+
+# MK Dec 2026 - the APT gauge of an Incus member is one `apt-get -s dist-upgrade` over SSH. A
+# scrape never waits for one: it answers what the last reads found and starts at most
+# _INCUS_APT_READS new ones beside it, the members never read and read longest ago first. A
+# member whose read failed is no sample (unknown is not "no updates") and is asked again
+# after _INCUS_APT_RETRY; a value older than _INCUS_APT_SERVE_MAX is no sample either.
+_INCUS_APT_READS = 8
+_INCUS_APT_RETRY = 5 * 60
+_INCUS_APT_SERVE_MAX = 2 * _APT_UPDATE_CACHE_TTL
+_incus_apt = {}                 # cluster id -> {member: (time.time() of the read, 1, 0 or None)}
+_incus_apt_lock = threading.Lock()
 
 
 def _escape_label(s):
@@ -371,12 +385,17 @@ def _storage_rows(cid, mgr, ctype):
     from pegaprox.api import clusters as clusters_api
     if ctype == 'xcpng':
         return clusters_api._xcpng_storage_rows(cid, mgr)
+    if ctype == 'incus':
+        return clusters_api._incus_storage_rows(cid, mgr)
     rows = clusters_api.cluster_storage_resources(cid, mgr)
     return None if rows is None else clusters_api._storage_overview_rows(rows)
 
 
 def _put_storage(fam, base, rows):
     for row in rows:
+        # an Incus pool whose figures of its member were not read: not known, so no sample
+        if row.get('active') is None:
+            continue
         labels = {**base, 'node': row.get('node') or '', 'storage': row.get('storage') or '',
                   'type': row.get('type') or '', 'shared': '1' if row.get('shared') else '0'}
         if row.get('uuid'):
@@ -599,6 +618,54 @@ def _guest_tags(cid, vms):
         if kept:
             out[vmid] = kept
     return out
+
+
+def _incus_apt_due(cid, mgr, members, now):
+    """Start the background read of the APT state of the members of an Incus cluster that
+    are due, at most _INCUS_APT_READS of them, unless one for this cluster runs already.
+    Not on a standby: the active reads the same members."""
+    names = set(members)
+    with _incus_apt_lock:
+        for gone in [c for c in _incus_apt if c not in cluster_managers]:
+            del _incus_apt[gone]
+        held = _incus_apt.setdefault(cid, {})
+        for m in [m for m in held if m not in names]:
+            del held[m]
+        seen = dict(held)
+    if not ha.is_active():
+        return
+
+    def due(m):
+        at, value = seen.get(m, (None, None))
+        if at is None:
+            return True
+        return now - at >= (_INCUS_APT_RETRY if value is None else _APT_UPDATE_CACHE_TTL)
+    picked = sorted((m for m in names if due(m)), key=lambda m: (m in seen, seen.get(m, (0, 0))[0], m))
+    picked = picked[:_INCUS_APT_READS]
+    if not picked:
+        return
+
+    def read():
+        for m in picked:
+            try:
+                got = mgr.get_node_apt_updates(m)
+                value = None if getattr(got, 'unavailable', False) else (1 if got else 0)
+            except Exception as e:
+                logging.debug(f"[metrics] {cid}/{m} apt update check failed: {e}")
+                value = None
+            with _incus_apt_lock:
+                _incus_apt.setdefault(cid, {})[m] = (time.time(), value)
+    _read_in_background('incus_apt', cid, read)
+
+
+def _incus_apt_available(cid, member, now):
+    """1 or 0 of the last read of an Incus member's APT state, None when there is none,
+    it failed or it is too old."""
+    with _incus_apt_lock:
+        at, value = (_incus_apt.get(cid) or {}).get(member, (None, None))
+    if at is None or value is None or now - at >= _INCUS_APT_SERVE_MAX:
+        return None
+    return value
 
 
 def _node_apt_updates_available(cid, mgr, node):
@@ -864,10 +931,17 @@ def prometheus_metrics():
         # Node counts + per-node stats
         node_names = []
         try:
-            node_status = mgr.get_node_status() or {}
+            node_status = mgr.get_node_status()
+            if ctype == 'incus' and getattr(node_status, 'unavailable', False):
+                # the members were not read: no node series this scrape rather than "0 online"
+                raise LookupError(f"the members were not read: {getattr(node_status, 'text', '')}")
+            node_status = node_status or {}
             node_names = sorted(node_status)
             nodes_total = len(node_status)
             nodes_online = 0
+            if ctype == 'incus':
+                _incus_apt_due(cid, mgr, [n for n, i in node_status.items() if i.get('status') == 'online'],
+                               now)
             for name, info in node_status.items():
                 is_online = (info.get('status') == 'online') or (not info.get('offline', False))
                 if is_online:
@@ -881,7 +955,11 @@ def prometheus_metrics():
                                    _round_num(info.get('mem_percent', 0)), nlabels))
                 out.extend(_sample('pegaprox_node_uptime_seconds',
                                    _num(info.get('uptime', 0)), nlabels))
-                apt_available = _node_apt_updates_available(cid, mgr, name) if is_online else 0
+                if ctype == 'incus':
+                    # an offline member is not known to be up to date: no sample
+                    apt_available = _incus_apt_available(cid, name, now) if is_online else None
+                else:
+                    apt_available = _node_apt_updates_available(cid, mgr, name) if is_online else 0
                 if apt_available is not None:
                     out.extend(_sample('pegaprox_node_apt_updates_available', apt_available, nlabels))
             out.extend(_sample('pegaprox_cluster_nodes_total', nodes_total, base))
@@ -921,7 +999,7 @@ def prometheus_metrics():
                 if osd:
                     _put_osds(fam, base, osd)
 
-        if ctype in ('proxmox', 'xcpng'):
+        if ctype in ('proxmox', 'xcpng', 'incus'):
             try:
                 srows = _storage_rows(cid, mgr, ctype)
             except Exception as e:

@@ -13,7 +13,8 @@ read methods from the cache. Until they do, those answer empty. Phase 2 adds the
 images, snapshots, storage, networks, the console and the events the same way, phase 3a
 the moves, maintenance, the SSH side of a member and backups, phase 3b the projects, the
 healing of Incus, the balancer and the SPICE console, phase 4a a guest out of and into
-Incus for a move across hypervisors and the move to another Incus cluster.
+Incus for a move across hypervisors and the move to another Incus cluster, phase 4b the
+profiles, the warnings of Incus and the hardening checks of a member.
 
 Nothing that acts is defined here before it works. The scheduler and others ask hasattr()
 whether a manager can start or back up a guest, and a stub would turn their honest refusal
@@ -39,6 +40,7 @@ from pegaprox.core.incus_console import IncusConsoleMixin
 from pegaprox.core.incus_events import IncusEventsMixin
 from pegaprox.core.incus_guests import IncusGuestsMixin
 from pegaprox.core.incus_ha import IncusHaMixin
+from pegaprox.core.incus_hardening import IncusHardeningMixin
 from pegaprox.core.incus_images import IncusImagesMixin
 from pegaprox.core.incus_lifecycle import IncusLifecycleMixin
 from pegaprox.core.incus_maintenance import IncusMaintenanceMixin
@@ -46,6 +48,7 @@ from pegaprox.core.incus_metrics import IncusMetricsMixin
 from pegaprox.core.incus_migrate import IncusMigrateMixin
 from pegaprox.core.incus_network import IncusNetworkMixin
 from pegaprox.core.incus_nodes import IncusNodesMixin
+from pegaprox.core.incus_profiles import IncusProfilesMixin
 from pegaprox.core.incus_projects import IncusProjectsMixin
 from pegaprox.core.incus_remote import IncusRemoteMixin
 from pegaprox.core.incus_schedule import IncusScheduleMixin
@@ -55,6 +58,7 @@ from pegaprox.core.incus_ssh import IncusSshMixin
 from pegaprox.core.incus_storage import IncusStorageMixin
 from pegaprox.core.incus_tasks import IncusTasksMixin
 from pegaprox.core.incus_transfer import IncusTransferMixin
+from pegaprox.core.incus_warnings import IncusWarningsMixin
 from pegaprox.core.incus_client import (
     DEFAULT_PORT, IncusCertChanged, IncusClient, IncusError, cert_fingerprint, parse_address, scrub,
     target_refusal, url_host,
@@ -130,10 +134,11 @@ class IncusCore:
     # (step, seconds between two runs), in this order: _refresh_<step>(client) of a mixin,
     # members before instances, the metrics after them (plan 1.5), the operations after the
     # instances they name. MK Dec 2026 - phase 2: the local images (incus_images); phase 3a:
-    # the maintenance of each member brought in line with the members read (incus_maintenance)
+    # the maintenance of each member brought in line with the members read (incus_maintenance);
+    # phase 4b: the warnings of Incus at the pace of the members (incus_warnings)
     REFRESH_STEPS = (('members', 8), ('instances', 8), ('metrics', 15), ('member_state', 30),
-                     ('resources', 60), ('storage', 60), ('images', 60), ('maintenance', 8),
-                     ('operations', 8))
+                     ('warnings', 8), ('resources', 60), ('storage', 60), ('images', 60),
+                     ('maintenance', 8), ('operations', 8))
     # the steps whose answer grows with the cluster and is parsed in one piece on the hub
     PACED_STEPS = ('instances',)
     # the steps that ask Incus nothing themselves: one that ran says nothing about the
@@ -240,6 +245,7 @@ class IncusCore:
             'pools': [],
             'networks': [],
             'images': [],           # the local images, see incus_images
+            'warnings': [],         # GET /1.0/warnings, new and acknowledged, see incus_warnings
             'metrics': {},          # (project, name) -> incus_metrics.Sample
             'metrics_at': {},       # (project, name) -> time.monotonic() of that sample
         }
@@ -755,8 +761,9 @@ class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetr
                    IncusEventsMixin, IncusScheduleMixin, IncusMigrateMixin, IncusMaintenanceMixin,
                    IncusSshMixin, IncusBackupsMixin, IncusProjectsMixin, IncusHaMixin,
                    IncusBalancerMixin, IncusSpiceMixin, IncusTransferMixin, IncusRemoteMixin,
+                   IncusProfilesMixin, IncusWarningsMixin, IncusHardeningMixin,
                    IncusCore):
     """The manager of an Incus cluster. The mixins of the read path and the operations go
-    in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2, 3a, 3b and
-    4a came in empty and got their methods as they worked; no two of them define the same
-    name, so none hides another (tests/test_incus_phase2_skeleton.py)."""
+    in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2, 3a, 3b, 4a
+    and 4b came in empty and got their methods as they worked; no two of them define the
+    same name, so none hides another (tests/test_incus_phase2_skeleton.py)."""

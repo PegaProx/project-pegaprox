@@ -130,13 +130,34 @@ def _not_read(state, kind, scope):
         return True
     if any(kind == k and scope.startswith(p) for k, p in getattr(state, 'unread_prefixes', ())):
         return True
+    # MK Dec 2026 - a state that knows more of what it did not see says so itself (an Incus one:
+    # a project its restricted certificate does not list)
+    hook = getattr(state, 'not_read', None)
+    if callable(hook) and hook(kind, scope):
+        return True
     return kind == 'network' and scope.split('/', 1)[0] in getattr(state, 'unread_nodes', ())
+
+
+def _is_incus(mgr):
+    return getattr(mgr, 'cluster_type', None) == 'incus'
+
+
+def _kinds_of(mgr):
+    """The drift kinds of this cluster: Proxmox VE's, or those of an Incus cluster."""
+    if _is_incus(mgr):
+        from pegaprox.core.incus_drift import INCUS_KINDS
+        return INCUS_KINDS
+    return KINDS
 
 
 def _fetch_state(mgr, cluster_id):
     """Return list of (kind, scope, snapshot_dict). Robust to per-call fails;
     a single dead node shouldn't poison the whole snapshot. The list also
     records what did not answer (see _State)."""
+    # MK Dec 2026 - an Incus cluster has no Proxmox VE API: its lists, its kinds (#542)
+    if _is_incus(mgr):
+        from pegaprox.core import incus_drift
+        return incus_drift.fetch_state(mgr)
     out = _State()
     host, port = mgr.host, mgr.api_port
 
@@ -540,12 +561,35 @@ def _severity_for(kind, diffs, scope=''):
         return 'warning'
     if kind == 'backup_jobs':
         return 'warning' if paths & {'enabled', 'schedule', 'storage', 'vmid', 'all', 'pool'} else 'info'
+    if kind.startswith('incus_'):
+        return _incus_severity(kind, paths)
     if kind == 'vm_config' and (paths & sensitive_vm):
         return 'warning'
     if kind == 'storage' and (paths & sensitive_storage):
         return 'warning'
     if kind == 'network' and (paths & sensitive_network):
         return 'critical'
+    return 'info'
+
+
+# MK Dec 2026 - Incus (#542): who may do what in a project, how a guest is confined and what
+# reaches the host are the loud ones; a profile change applies to every guest using it
+_INCUS_LOUD = ('security.', 'raw.', 'device:', 'limits.')
+_INCUS_NET_LOUD = {'type', 'ipv4.address', 'ipv6.address', 'ipv4.nat', 'ipv6.nat', 'ipv4.firewall',
+                   'ipv6.firewall', 'security.acls', 'parent', 'network', 'bridge.external_interfaces'}
+
+
+def _incus_severity(kind, paths):
+    if kind == 'incus_project':
+        return 'critical' if any(p.startswith(('restricted', 'features.')) for p in paths) else 'warning'
+    if kind == 'incus_network':
+        return 'critical' if paths & _INCUS_NET_LOUD else 'warning'
+    if paths <= {'description'}:
+        return 'info'
+    if kind == 'incus_storage_pool':
+        return 'warning'
+    if paths & {'type', 'architecture', 'profiles'} or any(p.startswith(_INCUS_LOUD) for p in paths):
+        return 'warning'
     return 'info'
 
 
@@ -829,7 +873,8 @@ def _kinds_state(state, baselines=None):
              {k for k, _ in getattr(state, 'unread_prefixes', set())}
     cover = _baseline_coverage(state, baselines) if baselines is not None else {}
     out = {}
-    for kind in KINDS:
+    # an Incus state names its own kinds (core/incus_drift.py)
+    for kind in getattr(state, 'kinds', KINDS):
         if kind in bad_kinds or kind not in read:
             out[kind] = 'not_checked'
         elif kind in cover and cover[kind]['baselined'] == 0:
@@ -1000,10 +1045,10 @@ _scans_running = set()
 _scans_running_lock = threading.Lock()
 
 
-# MK Dec 2026 - _fetch_state reads the Proxmox VE API at mgr.api_port, which an Incus cluster, an
-# XCP-ng pool and an ESXi host have none of: each scan of one ended in an AttributeError, the
-# scheduled one logged at debug (#542)
-_NOT_SCANNED = {'incus': 'an Incus cluster', 'xcpng': 'an XCP-ng pool', 'esxi': 'an ESXi host'}
+# MK Dec 2026 - _fetch_state reads the Proxmox VE API at mgr.api_port, which an XCP-ng pool and an
+# ESXi host have none of: each scan of one ended in an AttributeError, the scheduled one logged
+# at debug (#542). An Incus cluster has a fetch of its own since phase 4b (core/incus_drift.py)
+_NOT_SCANNED = {'xcpng': 'an XCP-ng pool', 'esxi': 'an ESXi host'}
 
 
 def _not_scanned(mgr):
@@ -1127,7 +1172,8 @@ def _scan_cluster_once(cluster_id, autobaseline):
             already_open += 1
             continue
         summary = f"{kind} {scope}: object removed"
-        sev = 'warning' if kind in ('vm_config', 'storage', 'firewall', 'access', 'backup_jobs') else 'info'
+        sev = 'warning' if kind in ('vm_config', 'storage', 'firewall', 'access', 'backup_jobs') \
+            or kind.startswith('incus_') else 'info'
         planned = changes.link_for(plans, kind, scope)
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
@@ -1137,9 +1183,11 @@ def _scan_cluster_once(cluster_id, autobaseline):
     # says per kind what was read: a kind that was not is "not checked", not "no drift"
     kinds = _kinds_state(state, have_baseline)
     coverage = _baseline_coverage(state, have_baseline)
-    results = _evaluate_policy(state, _policy_settings(cluster_id))
+    # MK Dec 2026 - no policy check judges an Incus cluster yet (D22): none runs, none closes
+    results = [] if _is_incus(mgr) else _evaluate_policy(state, _policy_settings(cluster_id))
     try:
-        new_events.extend(_apply_policy(cluster_id, results))
+        if results:
+            new_events.extend(_apply_policy(cluster_id, results))
     except Exception as e:
         logging.warning(f"[drift] policy events failed: {e}")
     _last_scan[cluster_id] = {'at': datetime.now().isoformat(), 'kinds': kinds,
@@ -1195,7 +1243,7 @@ def _scan_cluster_once(cluster_id, autobaseline):
         except Exception:
             pass
 
-    return {
+    out = {
         'ok': True,
         'cluster_id': cluster_id,
         'events_count': len(new_events),
@@ -1211,6 +1259,12 @@ def _scan_cluster_once(cluster_id, autobaseline):
         'policy_failed': [r['id'] for r in results if r['status'] == 'fail'],
         'events': new_events,
     }
+    # MK Dec 2026 - an Incus fetch says why a kind was not read (a list that failed, a
+    # restricted certificate); the other states have no such record
+    why = getattr(state, 'why', None)
+    if why:
+        out['unread_why'] = dict(why)
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1449,7 +1503,9 @@ def _no_such_cluster(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/drift/status', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def drift_status(cluster_id):
-    """Counts of open events grouped by kind + severity."""
+    """Counts of open events grouped by kind + severity. kinds says per kind what the last
+    scan could read; an Incus cluster has the kinds incus_instance, incus_profile,
+    incus_project, incus_network and incus_storage_pool."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # MK Sep 2026 - the four siblings in this file (events, scan, baseline, acknowledge)
@@ -1544,8 +1600,9 @@ def list_events(cluster_id):
     # empty list that reads as "nothing drifted"
     kind = request.args.get('kind', '')
     category = request.args.get('category', '')
-    if kind and kind not in KINDS:
-        return jsonify({'error': 'unknown kind', 'kinds': list(KINDS)}), 400
+    kinds = _kinds_of(cluster_managers.get(cluster_id))
+    if kind and kind not in kinds:
+        return jsonify({'error': 'unknown kind', 'kinds': list(kinds)}), 400
     if category and category not in CATEGORIES:
         return jsonify({'error': 'unknown category', 'categories': list(CATEGORIES)}), 400
     try:
@@ -1658,7 +1715,10 @@ def acknowledge_event(eid):
 @require_auth(perms=['admin.audit'])
 def manual_scan(cluster_id):
     """Trigger immediate scan. Body: {seed: bool} — if true and no baseline
-    exists, write current state as baseline silently (initial setup)."""
+    exists, write current state as baseline silently (initial setup).
+
+    On an Incus cluster the scan reads one list per kind; a kind, project or object that
+    did not answer keeps its baseline and is named in unread (unread_why says why)."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1796,12 +1856,19 @@ def _policy_view(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/drift/policy', methods=['GET'])
 @require_auth(perms=['admin.audit'])
 def get_policy(cluster_id):
+    """The policy checks with the admin's choices and the result of the last scan. An
+    Incus cluster has none yet: checks is empty and kinds names its drift kinds."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
     if _cerr: return _cerr
     _gone = _no_such_cluster(cluster_id)
     if _gone: return _gone
+    mgr = cluster_managers.get(cluster_id)
+    if _is_incus(mgr):
+        # MK Dec 2026 - none of the checks reads an Incus kind, so none is offered (D22)
+        return jsonify({'checks': [], 'last_scan_at': (_last_scan.get(cluster_id) or {}).get('at'),
+                        'kinds': list(_kinds_of(mgr))})
     checks, at = _policy_view(cluster_id)
     return jsonify({'checks': checks, 'last_scan_at': at})
 
@@ -1811,7 +1878,8 @@ def get_policy(cluster_id):
 def set_policy(cluster_id):
     """Body {checks: {<id>: {enabled: bool, allow: [str]}}}. Switching a check on or
     changing what it allows is a change to the cluster's rules, so it needs cluster.config
-    like rewriting a baseline."""
+    like rewriting a baseline. An Incus cluster has no policy checks yet: 400
+    INCUS_NO_POLICY, nothing is written."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1820,6 +1888,8 @@ def set_policy(cluster_id):
     if _werr: return _werr
     _gone = _no_such_cluster(cluster_id)
     if _gone: return _gone
+    if _is_incus(cluster_managers.get(cluster_id)):
+        return jsonify({'error': 'An Incus cluster has no drift policy checks yet', 'code': 'INCUS_NO_POLICY'}), 400
     body = request.get_json(silent=True)
     checks = body.get('checks') if isinstance(body, dict) else None
     if not isinstance(checks, dict) or not checks:

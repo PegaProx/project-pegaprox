@@ -47,7 +47,7 @@ from pegaprox.core.incus_client import (
     valid_name, valid_network_name, valid_operation_id, valid_project, volume_path,
 )
 from pegaprox.core.incus_config import CDROM_DEVICE, FOOTPRINT_CORES, FOOTPRINT_MEM, GIB, policy_lookups
-from pegaprox.core.incus_guests import _failure, _requester, _text
+from pegaprox.core.incus_guests import _failure, _requester, _text, masked_key
 from pegaprox.core.incus_images import cloud_image
 
 CREATE_ACTION, CLONE_ACTION, RENAME_ACTION, DELETE_ACTION = 'create', 'clone', 'rename', 'delete'
@@ -223,10 +223,10 @@ def _fail(e, **more):
 
 
 def _masked(post):
-    """A create body as a preview may show it: what holds code for the guest masked."""
+    """A create body as a preview may show it: what holds code or a secret for the guest
+    masked, as a config read masks it (MK Dec 2026: the systemd credentials as well)."""
     out = dict(post)
-    out['config'] = {k: ('***' if k.startswith(('cloud-init.', 'user.', 'environment.')) else v)
-                     for k, v in (post.get('config') or {}).items()}
+    out['config'] = {k: ('***' if masked_key(k) else v) for k, v in (post.get('config') or {}).items()}
     return out
 
 

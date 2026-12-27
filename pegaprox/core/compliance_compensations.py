@@ -88,6 +88,10 @@ def known_controls(cluster_type):
     if cluster_type == 'xcpng':
         from pegaprox.core.xcpng import XcpngManager
         return list(XcpngManager._CIS_CHECKS)
+    if cluster_type == 'incus':
+        # MK Dec 2026 - the read-only set incus-debian-cis of an Incus member (#542)
+        from pegaprox.core.incus_hardening import IncusHardeningMixin
+        return list(IncusHardeningMixin._CIS_CHECKS)
     return []
 
 

@@ -60,6 +60,12 @@ guest is made: an admin and a user in any project the certificate allows, a conf
 caller only in one it holds a grant on that carries pool.admin or vm.create
 (Caller.projects, read once by caller_of). Which project that is the manager decides
 before anything is asked of Incus (IncusProjectsMixin.project_for).
+
+MK Dec 2026 - phase 4b: a profile of the cluster (check_profile) is an admin's to write,
+whatever it holds. Every guest that uses it takes a change at once, in every project that
+takes the profiles of its project, so no other kind writes one. Its keys and devices go by
+the diff through check_config and check_devices as a guest's do: volatile.* and raw.* for
+no one, a key that is there already and stays as it is is not asked about.
 """
 
 import re
@@ -627,3 +633,40 @@ def check_create(caller, post, *, project='default', granted=None, volume=None, 
     return check_config(caller, {}, post.get('config') or {}, itype=itype, create=True) \
         or check_devices(caller, {}, post.get('devices') or {}, itype=itype, base={}, guest=None,
                          volume=volume, network=network)
+
+
+# -- the profiles of the cluster (phase 4b) --------------------------------------------------
+
+PROFILE_KEYS_MAX = 1024
+PROFILE_DEVICES_MAX = 256
+
+
+def valid_profile_name(name):
+    """A profile name PegaProx sends: what incus_client.valid_name takes."""
+    return isinstance(name, str) and bool(_NAME_RE.match(name))
+
+
+def check_profile(caller, old, new):
+    """Refusal or None for writing the profile `old` as `new`, each {'config', 'devices',
+    'description'} as Incus has them (old {} for a create). Only an admin writes a profile
+    of the cluster; its config and devices are checked by the diff as a guest's are, with
+    a profile's devices as their own base (a profile has nothing under it)."""
+    why = caller_refusal(caller)
+    if why:
+        return why
+    if not caller.is_admin:
+        return Refusal('Only an admin changes the profiles of an Incus cluster', ADMIN_ONLY)
+    old = old if isinstance(old, dict) else {}
+    new = new if isinstance(new, dict) else {}
+    desc = new.get('description', '')
+    if not isinstance(desc, str) or len(desc) > FIELD_MAX:
+        return _bad(f'A description is text of at most {FIELD_MAX} characters')
+    for key, cap in (('config', PROFILE_KEYS_MAX), ('devices', PROFILE_DEVICES_MAX)):
+        if not isinstance(new.get(key, {}), dict):
+            return _bad(f'Invalid {key}')
+        if len(new.get(key) or {}) > cap:
+            return _bad(f'A profile takes at most {cap} {"keys" if key == "config" else "devices"}')
+    old_devs = old.get('devices') if isinstance(old.get('devices'), dict) else {}
+    return check_config(caller, old.get('config') if isinstance(old.get('config'), dict) else {},
+                        new.get('config') or {}) \
+        or check_devices(caller, old_devs, new.get('devices') or {}, base=old_devs)

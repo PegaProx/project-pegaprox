@@ -22,6 +22,12 @@ from pegaprox.utils.concurrent import run_per_node  # #601: SSH-aware bounded fa
 from pegaprox.background import metrics_store, metrics_gaps
 
 
+def _no_sensor_read(mgr):
+    """True for an Incus manager without a sensor read: no temperature there is "not
+    available", not a probe that failed. MK Dec 2026 - phase 4b (#542)"""
+    return getattr(mgr, 'cluster_type', None) == 'incus' and not callable(getattr(mgr, 'get_node_sensors', None))
+
+
 def _node_hottest_temp(mgr, node):
     """#601 - SSH lm-sensors (or the kernel's hwmon) → hottest temperature (°C) for one node, or None.
 
@@ -31,6 +37,8 @@ def _node_hottest_temp(mgr, node):
     up on the next successful probe.
     """
     import time as _t
+    if _no_sensor_read(mgr):
+        return None
     # MK Oct 2026 - SSH off for this cluster (switched off, or only an API token): nothing
     # to read, so no address lookup for it either. No backoff, so switching SSH back on
     # shows temperatures from the next cycle.
@@ -656,7 +664,8 @@ def collect_metrics_snapshot():
             # above and below are what a standby's live view shows.
             try:
                 online_node_names = list(cluster_data['nodes'].keys())
-                if online_node_names and ha.is_active():
+                # MK Dec 2026 - an Incus member has no sensor read: not available, nothing parked
+                if online_node_names and ha.is_active() and not _no_sensor_read(mgr):
                     node_calls = {name: (lambda nm: _node_hottest_temp(mgr, nm))
                                   for name in online_node_names}
                     temp_by_node = run_per_node(node_calls, max_concurrent=8, timeout=90)
