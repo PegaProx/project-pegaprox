@@ -816,8 +816,8 @@ grants (`vm.create` or `pool.admin`) and the certificate before any request goes
 never taken from the request as it came; a confined caller's pull into a project without
 images of its own is refused, since it would land in the image store the whole cluster
 shares. A pull into a project the create could not use is refused before the download. The
-limits of a project are read only; a write Incus refuses for one is a `403
-INCUS_PROJECT_LIMIT`.
+limits of a project are set by an admin only (below); a guest write Incus refuses for one is a
+`403 INCUS_PROJECT_LIMIT`.
 
 **Who a write is made for.** Every route that writes to an Incus cluster hands the manager
 the caller it authorized (`incus_policy.caller_of`: admin, user or confined; an API token at
@@ -865,8 +865,11 @@ The tables are in [incus.md](incus.md#what-needs-an-admin).
   never retried. The VM ID of a deleted guest is retired, so no grant, scheduled action or
   favorite of it can reach another guest; its ACL row is dropped as well, and a part of that
   cleanup that fails is audited as `vm.acl_cleanup_failed`.
-- Values of `user.*`, cloud-init and `environment.*` are masked when a config is read and in
-  the dry run of a create. The log names the keys of a change, never their values.
+- Values of `user.*`, cloud-init, `environment.*`, `systemd.credential.*`,
+  `systemd.credential-binary.*`, `smbios11.*` and of a key that names a password, secret, token,
+  credential, passphrase or private key are masked when a config is read, in the dry run of a
+  create and in the audit line of a change (one rule for all three). The log names the keys of a
+  change, never these values.
 - A rollback of an account that is no admin is checked by the policy against the guest as it
   is now (the config, devices and profiles the snapshot puts back), so an old snapshot is no
   way around the foreign-volume and admin-only checks.
@@ -1218,6 +1221,64 @@ whole guest, its disks and its secrets, so it is an admin's only:
   only to a caller who passed those checks. While the move runs PegaProx attaches the volume to no
   guest (`409 INCUS_VOLUME_MOVING`). Audit `incus.volume_moved`.
   Another site of the federation does not relay it (`FED_RELAY_RULE`, `move`).
+
+**The admin bar of the 4b writes.** A profile, a project and its limits change what every tenant
+on the cluster sees, and the client certificate is the cluster's credential. Their writes, and the
+editor's read of a project, check in this order before anything of Incus or of the cluster config
+is read: the admin role (`acts_as_admin` on the active instance), `refuse_confined` (a tenant admin
+or a custom role limited to a tenant or to clusters gets `403`), the cluster access, the body, then
+the Caller; the manager refuses again without an admin's Caller (`INCUS_NO_CALLER`,
+`INCUS_ADMIN_ONLY`). A refusal asks nothing of Incus and writes no audit row, and another site of
+the federation relays none of these routes.
+
+**Profiles, projects and limits.** `raw.*` and `volatile.*` keys are refused for every caller; a
+profile's config and devices go through the policy of a guest's (`incus_policy.check_profile`, by
+the diff). Every change is bound to what the admin saw: a diff against a fresh read, sent as a `PUT`
+with `If-Match` of the ETag the editor loaded (Incus checks no write without one, so none goes out
+without it, and a project write is a `PUT` of the whole project because 7.0.2's `PATCH` drops what
+it is not sent). The project a profile write lands in is read first and named in the call, and a
+write into another project than asked, or to a profile guests use, needs a confirm. A certificate
+restricted to some projects writes no profile of another project (refused before anything is sent).
+A lost answer is read back, never sent again; an unknown outcome keeps the claim on that profile or
+project for up to 300 s and is audited as `<object>.<verb>_unknown`, never as a change. A grant is
+keyed by the project's name: a create, a rename (both names) and a delete are refused while a grant
+names the project, and the grant route takes the same claim and checks with Incus, under it, that
+the project exists. A delete never carries `?force`. Reads are masked for every caller, and a
+confined caller reads only the projects it holds a grant on and sees no guest of another tenant
+among a profile's users. Audit rows name keys and devices, never a value; `limits_changed` holds
+old and new values.
+
+**The client certificate.** The rotation needs the cluster's name as its confirm and runs once per
+cluster at a time. The new certificate is stored before the old one leaves the trust store; a lost
+add is taken back by its own fingerprint, never sent again, and a removal that cannot be read back
+keeps the claim up to 300 s and says the old certificate may still be trusted.
+`incus.identity.rotated` names the request user and the first 12 characters of both fingerprints,
+never a key or a PEM; a rotation that failed writes no row while the old certificate still signs
+in; where that cannot be told, `incus.identity.rotate_unknown` names the request user and the first
+12 characters of the old fingerprint.
+
+**Re-pin, hardware, warnings.** The SSH re-pin takes its hosts from `member_node_ip` (no link-local,
+metadata or loopback address) and its ports from `node_ssh_port`, never from the request, drops
+nothing while the members are not read, and keeps the pin of a host another cluster dials unless
+the caller reaches that cluster too; another Incus cluster whose members were not read counts as
+dialling every host, so its pins stay unless the caller reaches it. A member's hardware needs `node.view` and `require_unconfined`;
+a name that is no member reaches nothing, and the answer is capped at 4 MiB with the system, board
+and chassis identifiers left out. The warnings need the server-wide right `can_edit`: a restricted
+certificate's `403` is read as not read, and PegaProx writes nothing to them. Their alerts follow
+the alert scope (a confined user sees those of its own guests, none of a member or the cluster),
+with the text scrubbed and cut to 500 characters.
+
+**Drift, the hardening check and the CVE scan.** Drift baselines and events never hold the value of
+a `cloud-init.*`, `user.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*`
+or `smbios11.*` key (masked on read as well), of a key that names a credential, or a host path
+or proxy address of a device: a digest stands in (`<redacted:` + 16 hex of sha256 + `>`). The digest
+is not keyed, as on Proxmox VE: whoever may read the drift can test a guessed value against it, so it
+hides a long or random value, not a short one that can be guessed. The drift
+routes keep their rights and refuse a caller limited to some guests. The hardening check and the
+CVE scan are SSH commands built from constants only, write nothing on the member and pass the HA
+guard as reads (`ha.reading()`, `tests/test_ha_exits.py`); apply, rollback, the debsecan install and
+the compensations stay refused by the gate. Costs, the migration history and the topology are scoped
+for a confined caller as on Proxmox VE (`scope_vm_rows`, `user_can_access_vm`, `caller_guest_nodes`).
 
 ---
 
