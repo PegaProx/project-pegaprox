@@ -1823,7 +1823,7 @@
           }
         },
         "summary": "Rotate the client certificate PegaProx signs in to an Incus cluster with",
-        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\n{\"confirm\": \"<the cluster's name as PegaProx shows it>\"}. A new key and certificate\nare made and stored as pending, then added to the trust store of Incus under the name\nof the old one, checked to sign in and stored; only then is the old certificate\nremoved. A certificate restricted to projects replaces itself instead, checked the\nsame way; should PegaProx stop after Incus took it, the next connect signs in with the\npending one and stores it. When Incus does not confirm the removal, the old certificate\nis read back: old_removed is true only when Incus said or showed it gone, false means\nit may still be trusted, the warnings name its fingerprint and the cluster list shows\nit under incus_old_certificates until it is seen gone or an admin clears it\n(DELETE .../incus/identity/old-certificates/<fingerprint>). The server certificate of\nIncus is not changed.\n\n400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409\nINCUS_ROTATE_BUSY while another rotation or a re-configure without a token of this\ncluster runs, or the outcome of a rotation is not known yet, 503 while the cluster is\nnot connected or Incus does not answer, 502 with the code of a refusal\n(INCUS_UNTRUSTED: Incus did not take the new certificate), 500 INCUS_ROTATE_FAILED\nwhen PegaProx could not finish it itself. A rotation that failed leaves the old\ncertificate in use and says whether PegaProx still signs in with it (signs_in); where\nthat is not known the audit row incus.identity.rotate_unknown says so and the claim\nstays until a read tells.",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\n{\"confirm\": \"<the cluster's name as PegaProx shows it>\"}. A new key and certificate\nare made and stored as pending, then added to the trust store of Incus under the name\nof the old one, checked to sign in and stored; only then is the old certificate\nremoved. A certificate restricted to projects replaces itself instead, checked the\nsame way; should PegaProx stop after Incus took it, the next connect signs in with the\npending one and stores it. When Incus does not confirm the removal, the old certificate\nis read back: old_removed is true only when Incus said or showed it gone, false means\nit may still be trusted, the warnings name its fingerprint and the cluster list shows\nit under incus_old_certificates until it is seen gone or an admin clears it\n(DELETE .../incus/identity/old-certificates/<fingerprint>). The server certificate of\nIncus is not changed.\n\n400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409\nINCUS_ROTATE_BUSY while another rotation or a re-configure without a token of this\ncluster runs, or the outcome of a rotation is not known yet, 409 before anything is\nsent to Incus: INCUS_OLD_CERTIFICATES_FULL while 16 old certificates are listed,\nINCUS_ROTATION_NOT_STORED while PegaProx signs in with the pending certificate of a\nrotation that did not finish and could not store it yet; 409 CLUSTER_CHANGED when the\ncluster was re-configured with a token meanwhile (the new certificate is not stored),\n503 while the cluster is not connected or Incus does not answer, 502 with the code of\na refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500\nINCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed\nleaves the old certificate in use and says whether PegaProx still signs in with it\n(signs_in); where that is not known the audit row incus.identity.rotate_unknown says\nso and the claim stays until a read tells. A new certificate Incus took and is not\nseen to have dropped again goes on incus_old_certificates (audit row\nincus.identity.new_listed).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2091,7 +2091,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}), INCUS_PROFILE_EXISTS or INCUS_PROFILE_BUSY; nothing was made"
+            "description": "INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}) or INCUS_PROFILE_BUSY: nothing was made. INCUS_PROFILE_EXISTS: the project has a profile of that name that is not as this create asked for it; after an answer of Incus that was lost it may be the one this create made and someone changed since, so read it before it is used"
           },
           "504": {
             "description": "INCUS_PROFILE_UNKNOWN: Incus did not answer and the profile could not be read back"
@@ -39302,7 +39302,7 @@
           }
         },
         "summary": "Scan all nodes in a cluster for package vulnerabilities",
-        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster runs. A member that\ndid not answer is a row with error and code, never one of 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked) and\nsummary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security\nupdate), nodes_with_findings, nodes_failed and nodes_not_checked add up to\nnodes_scanned.",
+        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its\nmembers runs; a scan that ran writes the audit row cluster.cve_scanned. A member that\ndid not answer is a row with error and code, never one of 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked) and\nsummary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security\nupdate), nodes_with_findings, nodes_failed and nodes_not_checked add up to\nnodes_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -39358,7 +39358,7 @@
           }
         },
         "summary": "Scan a single node for package vulnerabilities",
-        "description": "On an Incus cluster a name that is no member is a 404 and reaches nothing; a scan that\ndid not come back whole answers {node, error, code} with the status of that attempt.",
+        "description": "On an Incus cluster a name that is no member is a 404 and reaches nothing, 409\nINCUS_SCAN_RUNNING while a scan of the cluster or of one of its members runs; a scan\nthat did not come back whole answers {node, error, code} with the status of that\nattempt. Each scan that ran writes the audit row node.cve_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -53537,7 +53537,7 @@
           }
         },
         "summary": "The network topology of a cluster as one graph",
-        "description": "Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for\nthe view that draws them. A confined caller gets the nodes its own guests run on and\nthose guests only. On an Incus cluster: the members, each network on each member it is\non (an OVN network as a vnet) and the guests Incus lists as using it; counts.networks\nis how many networks the graph shows, and a read that did not answer (the members, the\nnetworks, the guests) is its 503 or 504.",
+        "description": "Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for\nthe view that draws them. A confined caller gets the nodes its own guests run on and\nthose guests only. On an Incus cluster: the members, each network on each member it is\non (an OVN network as a vnet) and the guests Incus lists as using it, for a confined\ncaller only the networks one of its guests is on; counts.networks is how many networks\nthe graph shows, and a read that did not answer (the members, the networks, the guests)\nis its 503 or 504.",
         "parameters": [
           {
             "name": "cluster_id",

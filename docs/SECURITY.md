@@ -1255,14 +1255,21 @@ old and new values.
 cluster at a time; a re-configure without a token takes the same claim, so it never installs a
 manager with a certificate a rotation is retiring. The new pair is stored as pending, sealed, before
 Incus is asked; it becomes the identity only once it signed in, at once or, after a stop of
-PegaProx in between, at the next connect, which tries it only when Incus refuses the stored one. The
+PegaProx in between, at the next connect, which tries it only when a host that presented the pinned
+certificate refused the stored one (each host's pin is checked on each try); while it signs in and
+is not stored yet, no rotation stages another (`409 INCUS_ROTATION_NOT_STORED`). The
 new certificate is stored before the old one leaves the trust store; a lost add is taken back by its
 own fingerprint, never sent again, and a removal that cannot be read back keeps the claim up to
 300 s and says the old certificate may still be trusted. An old certificate not seen removed stays
 on a list the cluster list shows (`incus_old_certificates`) until a read after a start shows it gone,
 PegaProx removes it, or an admin limited to no tenant or clusters takes it off; each writes its audit
-row (`incus.identity.old_gone`, `old_removed`, `old_cleared`). A standby tries a pending pair to sign
-in and writes nothing.
+row (`incus.identity.old_gone`, `old_removed`, `old_cleared`). A new certificate Incus took in a rotation
+that failed and is not seen to have dropped again goes on that list too (`incus.identity.new_listed`).
+None leaves the list unseen: with 16 on it a rotation is refused before Incus is asked
+(`409 INCUS_OLD_CERTIFICATES_FULL`). A rotation stores its pair only while its manager is still the
+installed one, under the lock a re-configure swaps managers under, so it never writes over a
+re-enrolment with a token (`409 CLUSTER_CHANGED`); that re-enrolment stays free of the rotation's
+claim, it is the way back. A standby tries a pending pair to sign in and writes nothing.
 `incus.identity.rotated` names the request user and the first 12 characters of both fingerprints,
 never a key or a PEM; a rotation that failed writes no row while the old certificate still signs
 in; where that cannot be told, `incus.identity.rotate_unknown` names the request user and the first
@@ -1271,11 +1278,13 @@ in; where that cannot be told, `incus.identity.rotate_unknown` names the request
 **Re-pin, hardware, warnings.** The SSH re-pin takes its hosts from `member_node_ip` (no link-local,
 metadata or loopback address) and its ports from `node_ssh_port`, never from the request, drops
 only the pin of each (host, port) a member is dialled at (`ssh_security.remove_host_key_pairs`: a pin
-of that host on another port stays), nothing while the members are not read, and keeps the pin of a
+of that host on another port stays, and a line naming other hosts beside it keeps them), nothing
+while the members are not read, and keeps the pin of a
 host another cluster dials unless the caller reaches that cluster too (IPv6 compared without its
 brackets); another Incus cluster whose members were not read counts as dialling every host, so its
-pins stay unless the caller reaches it. A pin file that could not be rewritten is an error, never a
-removal: `remove_host_keys` logs it and counts nothing removed. A member's hardware needs `node.view` and `require_unconfined`;
+pins stay unless the caller reaches it. A pin file that could not be read or rewritten (a directory
+without search permission is no missing file) is an error, never a removal: `remove_host_keys`
+logs it and counts nothing removed. A member's hardware needs `node.view` and `require_unconfined`;
 a name that is no member reaches nothing, and the answer is capped at 4 MiB with the system, board
 and chassis identifiers left out. The warnings need the server-wide right `can_edit`: a restricted
 certificate's `403` is read as not read, and PegaProx writes nothing to them. Their alerts follow
@@ -1294,8 +1303,14 @@ routes keep their rights and refuse a caller limited to some guests; a manual sc
 reset write an audit row with the request user and address. The hardening check and the
 CVE scan are SSH commands built from constants only, write nothing on the member and pass the HA
 guard as reads (`ha.reading()`, `tests/test_ha_exits.py`); apply, rollback, the debsecan install and
-the compensations stay refused by the gate. Costs, the migration history and the topology are scoped
-for a confined caller as on Proxmox VE (`scope_vm_rows`, `user_can_access_vm`, `caller_guest_nodes`).
+the compensations stay refused by the gate. The two SSH controls leave undecided what an `Include`
+outside `sshd_config.d/*.conf` may change. One CVE scan per cluster runs at a time, of the cluster or
+of a member, so an older one never resolves what a newer one found, and each writes an audit row with
+the request user and address (`node.cve_scanned`, `cluster.cve_scanned`). Costs, the migration history
+and the topology are scoped for a confined caller as on Proxmox VE (`scope_vm_rows`,
+`user_can_access_vm`, `caller_guest_nodes`); the topology of an Incus cluster shows such a caller a
+network only once one of its guests is on it, where the Proxmox VE graph shows every bridge of its
+nodes.
 
 ---
 

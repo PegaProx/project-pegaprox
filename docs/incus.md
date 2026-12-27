@@ -221,7 +221,10 @@ Incus refuses it).
 - While one of these writes runs on a project, or its outcome is not known yet, Pool Permissions
   gives no grant on that project and another write of it waits: `409 INCUS_PROJECT_BUSY`. A grant
   goes only on a project Incus has at that moment; if that cannot be read, the grant route
-  answers `503`.
+  answers `503`. A rename PegaProx sent before it stopped holds no claim after a start, and Incus
+  names no project on a rename operation: while Incus runs a rename of any project of the cluster,
+  no grant goes on (`409 INCUS_PROJECT_BUSY`; a certificate restricted to projects renames none and
+  is not asked).
 
 ### Changing the limits
 
@@ -339,7 +342,9 @@ one with its `etag` (also the `ETag` header).
 one that reads as the write made it is the write done; one that reads as before is a write that did
 not happen (`504 INCUS_PROFILE_LOST`, try once more). If the read fails too, the answer is
 `504 INCUS_PROFILE_UNKNOWN`: the outcome is not known. A second write of that profile then waits
-(`409 INCUS_PROFILE_BUSY`) until a read of it answers again, at most 5 minutes.
+(`409 INCUS_PROFILE_BUSY`) until a read of it answers again, at most 5 minutes. A create whose
+profile reads back as not what it asked for answers `409 INCUS_PROFILE_EXISTS`: someone else made
+that profile, or changed the one this create made before the read; look at it before it is used.
 
 **Audit.** `incus.profile.created`, `incus.profile.updated`, `incus.profile.renamed` and
 `incus.profile.deleted` name the account that asked, the profile, its project, the names of the
@@ -1778,10 +1783,11 @@ when none is set):
 hardening). It drops the pins of the addresses PegaProx dials the members at, each on its SSH port,
 and of the cluster's host; the next connection pins the new keys.
 - Only the pin of each address on the port a member is dialled at goes: a pin of the same host on
-  another port, plain or hashed, stays.
+  another port, plain or hashed, stays. A line of the pin file that names other hosts beside it
+  (`198.51.100.9,[198.51.100.9]:2222 ...`) keeps them with its key; only that name leaves it.
 - The addresses come from Incus' member list, never from the request. While the members are not
-  read, nothing is dropped. A pin file that could not be rewritten is a `500`, and no pin counts as
-  dropped.
+  read, nothing is dropped. A pin file that could not be read or rewritten (a `config/` directory
+  PegaProx may not enter included) is a `500`, and no pin counts as dropped.
 - A member PegaProx does not dial (a link-local or metadata address) is listed as `skipped`.
 - A host another cluster dials too keeps its pin unless the caller reaches that cluster as well, as
   on Proxmox VE, an IPv6 host the same with or without its brackets. Another Incus cluster whose
@@ -2042,8 +2048,9 @@ the server lists its routes for Incus.
   one network of the whole cluster. PegaProx reads the members, the networks (cached 30 s) and the
   guests: no call per guest or per member. A user limited to some projects sees the members their
   guests run on (taken from the same read of the guests as the graph: a guest that moved shows on its
-  new member, with that member's networks), the networks of those members and their own guests, and
-  an OVN network only once one of their guests is on it. The topology offers no affinity rules on Incus (they belong to the
+  new member), their own guests, and a network, of a member or an OVN one, only once one of their
+  guests is on it: another network on the same member is not theirs to see (on Proxmox VE the graph
+  shows such a user every bridge of their nodes, as before). The topology offers no affinity rules on Incus (they belong to the
   balancer of Proxmox VE) and says so.
 - **Network map** (Corporate Redesigned) shows per member the networks Incus has there (bridge,
   macvlan, sriov, physical) and the cluster's OVN networks, whether Incus manages and NATs each, and
@@ -2066,7 +2073,9 @@ the server lists its routes for Incus.
   SSH. These reads run beside the scrape, never in it: each scrape starts at most 8 new reads per
   cluster (members never read first, then those read longest ago); a result is kept 15 minutes and
   shown up to 30 minutes; a read that failed is retried after 5 minutes; a standby starts no read.
-  The members of one scrape are read side by side. A member that could not be read, is offline, or
+  The members of one scrape are read side by side; a read still running when the reads of a scrape
+  end (after 150 s) is cut and that member is unknown from then on, not its value of before. A member
+  that could not be read, is offline, or
   has no package lists (no `*_Packages` file under `/var/lib/apt/lists`: `apt-get update` never went
   through there, and its plan says "0 upgraded" without knowing) has no sample: unknown is not "no
   updates".
@@ -2125,7 +2134,10 @@ a member routes for its bridges.
 - `ssh_root_login` and `ssh_password_auth` read `sshd -T`, which shows no `Match` block. With a
   `Match` block in `sshd_config` or `sshd_config.d/*.conf` a connection may get other settings than
   the global ones, so a control the global settings would pass is "not checked" with that reason (the
-  evidence lists the `Match` lines); a global setting that fails is failed. `incus_admin_group`
+  evidence lists the `Match` lines); a global setting that fails is failed. Only those files are
+  searched: an `Include` of anything other than `sshd_config.d/*.conf` may hold a `Match` block too,
+  so with one the two controls are "not checked" as well (the evidence lists the `Include` lines).
+  `incus_admin_group`
   counts an account whose primary group is `incus-admin` as well as the members the group names.
 - It runs as one SSH command per member, as root. A login other than root uses `sudo -n`, and that
   sudo must not ask for a password, else the check answers `409 INCUS_SSH_SUDO`. Every check only
@@ -2150,6 +2162,8 @@ where `debsecan` is installed, its CVEs in the shape of the Proxmox VE scan, plu
 - A plan of apt-get that failed is an error (`INCUS_APT_FAILED`), not a member without updates, and
   so is a member without package lists (`409 INCUS_APT_NO_LISTS`: `apt-get update` never went through
   there, so its plan knows nothing; Refresh on its updates page, or `apt-get update`, fixes it). A
+  member whose last refresh failed while its old lists are still there is not scanned until a
+  refresh goes through (`502 INCUS_APT_FAILED`, as its package list says). A
   scan that did not finish within 120 s, or answered more than 2 MiB, shows nothing of itself
   (`INCUS_SCAN_INCOMPLETE`). It runs as the login, without sudo.
 - Bounds: 4000 CVEs with a fix, or 500 of the full list when none has a fix (the caps of the Proxmox
@@ -2159,7 +2173,10 @@ where `debsecan` is installed, its CVEs in the shape of the Proxmox VE scan, plu
   read of every finding (debsecan's full list, which it gives when none has a fix): the list of the
   fixed ones leaves out what has no fix yet. A CVE seen again is not resolved any more.
 - The cluster scan reads at most eight members at a time and starts none after 15 minutes; one scan
-  of a cluster runs at a time (`409 INCUS_SCAN_RUNNING` for a second one). An offline member, or one
+  of a cluster runs at a time, of the whole cluster or of one member (`409 INCUS_SCAN_RUNNING` for a
+  second one): an older scan cannot mark resolved what a newer one found. Each scan that ran writes
+  an audit row with the user and the address (`node.cve_scanned`, `cluster.cve_scanned`) with what
+  it found. An offline member, or one
   that did not answer, is a row with an error, never one with 0 CVEs. The summary counts the members
   whose CVEs were read and found nothing, with no security update due (`nodes_ok`, as on Proxmox VE),
   those whose CVEs were read with findings (`nodes_with_findings`), those that failed and those not
@@ -2214,8 +2231,11 @@ was added, which can differ from the name shown after a rename. PegaProx then:
 
 A certificate restricted to projects replaces itself instead. Should PegaProx stop between the swap
 in Incus and step 3, the next connect finds the stored certificate refused, signs in with the pending
-one and stores it (audit row `incus.identity.rotation_completed`); a pending one that never reached
-Incus is dropped then, and an unrestricted one that may have reached it is removed again. The answer and the page give the new
+one and stores it (audit row `incus.identity.rotation_completed`); that is so when the host does not
+answer and a fallback host refuses the stored certificate, too. A pending one that never reached
+Incus is dropped then, and an unrestricted one that may have reached it is removed again. While the
+pending certificate signs in but could not be stored yet, a rotation stores it first and is refused
+while that fails (`409 INCUS_ROTATION_NOT_STORED`), so no new pending one takes its place. The answer and the page give the new
 fingerprint and whether Incus confirmed that the old certificate left its trust store. If Incus did
 not confirm it, PegaProx reads it back; if the read does not tell either, the page says the old
 certificate may still be trusted and names its fingerprint for `incus config trust remove`, and a
@@ -2237,7 +2257,17 @@ re-configure without a trust token waits for a rotation and a rotation for it
 while PegaProx could not tell whether the old certificate still signs in writes
 `incus.identity.rotate_unknown` (the first 12 characters of the old fingerprint) and keeps the claim.
 A failure of PegaProx itself (the new identity could not be stored) answers `500 INCUS_ROTATE_FAILED`:
-the new certificate is taken out of Incus again and the old one stays in use.
+the new certificate is taken out of Incus again and the old one stays in use. Where Incus is not
+seen to drop the new one, it goes on the same list (`incus.identity.new_listed`). Nothing leaves the
+list unseen: with 16 certificates on it a rotation is refused before Incus is asked anything
+(`409 INCUS_OLD_CERTIFICATES_FULL`) until you remove some in Incus and take them off the list.
+
+A re-configure with a trust token does not wait for a rotation, it is the way back when one went
+wrong. A rotation stores its new certificate only while its manager is still the one in use, under
+the lock the re-configure swaps the manager under: after a re-configure with a token meanwhile it
+answers `409 CLUSTER_CHANGED`, nothing of it is stored and its new certificate is taken back or
+listed. The re-configure removes the certificate the old manager signed in with last, a rotation's
+new one included.
 
 Replacing the cluster's own server certificate is not in this release
 ([When the certificate of the cluster changes](#when-the-certificate-of-the-cluster-changes)).
