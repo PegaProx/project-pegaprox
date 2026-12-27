@@ -479,6 +479,17 @@ def xhm_start():
         _incus, refused = _incus_start_fields(leg, data)
         if refused:
             return refused
+    # MK Dec 2026 - a source that goes takes its backups along: one the start does not name (made
+    # after the plan was read) is refused here with every name, so the dialog asks again. The move
+    # reads them once more before it sends anything
+    if leg and leg.direction == 'incus_to_incus' and data.get('remove_source') is True:
+        check = getattr(src_mgr, 'remote_backups_refusal', None)
+        got = check(vmid_int, leg.vm_type, data.get('drop_backups'), caller=leg.caller) if callable(check) else None
+        if isinstance(got, dict) and got.get('success') is False:
+            status = got.get('http_status')
+            if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+                status = 409
+            return jsonify({k: v for k, v in got.items() if k != 'http_status'}), status
 
     # MK Oct 2026 - the copy is a new guest on the target, the size of its source. It counts
     # for the tenant quota unless it only moves between two clusters the tenant has.

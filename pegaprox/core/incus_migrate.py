@@ -49,6 +49,7 @@ cache) and the custom volumes of its local disks. Every move is refused without 
 import threading
 import time
 from contextlib import contextmanager
+from urllib.parse import unquote
 
 from pegaprox.core import incus_policy as pol
 from pegaprox.core.incus_client import (
@@ -225,14 +226,19 @@ class IncusMigrateMixin:
         return (got if isinstance(got, dict) else {}), None
 
     def _mig_backups(self, client, ref):
-        """The names of the backups Incus keeps of the guest; raises IncusError."""
-        rows = client.get(instance_path(ref['name'], 'backups'), project=ref['project'])
+        """The names of the backups Incus keeps of the guest, whole; raises IncusError.
+
+        MK Dec 2026 - read as records (recursion=1), the names the backup list of the dialog shows:
+        the tails of the URL list were compared as they came, cut to 64, while Incus 7.0.2 puts a
+        name into its URL unescaped (a '?' cut it short) and others escape it. A URL that comes all
+        the same is decoded."""
+        rows = client.get(instance_path(ref['name'], 'backups'), project=ref['project'], recursion=1)
         out = []
         for row in rows if isinstance(rows, list) else ():
             name = row.get('name') if isinstance(row, dict) else \
-                str(row).split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1]
+                unquote(str(row).split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1])
             if isinstance(name, str) and name:
-                out.append(_text(name, 64))
+                out.append(_text(name.rsplit('/', 1)[-1], 255))
         return out
 
     def _mig_networks(self):

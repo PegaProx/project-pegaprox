@@ -170,6 +170,39 @@ class IncusRemoteMixin:
         return {'guest': look['guest'], 'blocks': blocks, 'needs': needs, 'warnings': list(look['warnings']),
                 'target': look['offer'], 'network_map': look['suggested']}
 
+    def remote_backups_refusal(self, vmid, vm_type, drop_backups, *, caller):
+        """The start of a move whose source goes, before it answers: the refusal of a guest
+        with a backup drop_backups does not name (409 INCUS_HAS_BACKUPS, 'backups' every name
+        read, which the dialog asks for again), None when it may start. One read of the
+        backups; the move reads them again before anything is sent, and before the source
+        goes. MK Dec 2026 - the start answered 202 and the move failed later with a text, so
+        the dialog never showed the backup made after the plan."""
+        why = pol.caller_refusal(caller, self.id)
+        if why:
+            return why.result()
+        if not caller.is_admin:
+            return pol.Refusal('Only an admin moves a guest to another Incus cluster', pol.ADMIN_ONLY).result()
+        drop = pol.drop_names(drop_backups)
+        if drop is None:
+            return dict(_failure(pol.DROP_RULE, 400), code=pol.BAD_REQUEST, field='drop_backups')
+        _inst, _etag, ref, err = self._fetch_guest(vmid, vm_type)
+        if err:
+            return err
+        client = self._client
+        if client is None:
+            return dict(_failure('The source cluster is not connected', 503), code='INCUS_UNREACHABLE')
+        what = f'{_kind(ref["itype"])} {vmid}'
+        try:
+            backups = self._mig_backups(client, ref)
+        except IncusError as e:
+            return dict(_failure(f'The backups of {what} could not be read: {e.message}', 502), code='INCUS_UNREAD')
+        left = [b for b in backups if b not in drop]
+        if not left:
+            return None
+        return dict(_failure(f'{what} has backups ({named(left)}), and they go with the source once it is removed: '
+                             f'name them in drop_backups to let them go, keep the source, or export them first', 409),
+                    code='INCUS_HAS_BACKUPS', backups=list(backups))
+
     def _rmt_conditions(self, look, keep_source, restart, drop):
         """The blocks of what the start said about a running guest, its backups (drop: the
         names of those that may go) and its protection."""

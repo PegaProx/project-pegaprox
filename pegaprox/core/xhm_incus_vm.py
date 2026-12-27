@@ -988,11 +988,14 @@ def plan_incus_to_pve(source_cluster_id, source_node, source_vmid, target_cluste
 
 
 def _map_to_pve(task, nics, bridges):
-    """[(nic, bridge)] of the Incus NICs by the task's network map, or the refusal text."""
+    """[(nic, bridge)] of the Incus NICs by the task's network map (by the NIC's device name,
+    the network it is on, or its place), or the refusal text. MK Dec 2026 - the device name
+    first, as the dialog keys them: a NIC added after the plan is no other one's"""
     out, missing, unknown = [], [], []
     for i, nic in enumerate(nics):
         key = nic.get('network') or nic.get('parent') or ''
-        bridge = (task.network_map.get(key) if key else None) or task.network_map.get(str(i))
+        bridge = (task.network_map.get(nic['id']) if nic.get('id') else None) \
+            or (task.network_map.get(key) if key else None) or task.network_map.get(str(i))
         if not bridge:
             missing.append(f"{nic['id']} ({key or 'no network'})")
         elif not isinstance(bridge, str) or not _BRIDGE_RE.match(bridge) or bridge not in bridges:

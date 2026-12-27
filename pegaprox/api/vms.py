@@ -9312,9 +9312,10 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 
     Proxmox VE: {storage, delete} (delete, true by default: the source volume is freed once
     copied). Incus, the root disk to another pool of its member, cold: {storage, restart,
-    drop_backups}. A running guest moves with restart (true or false) only. Incus deletes the
-    guest's backups with the move, so drop_backups lists the names of those that may go, as
-    the dialog showed them: a guest with a backup the list does not name is refused (409
+    drop_backups}. A running guest moves only with restart true (shut down, moved, started
+    again; without it 409 INCUS_RUNNING), a stopped one without it. Incus deletes the guest's
+    backups with the move, so drop_backups lists the names of those that may go, as the
+    dialog showed them: a guest with a backup the list does not name is refused (409
     INCUS_HAS_BACKUPS, with the names in backups), and true is refused (400). Incus keeps no
     copy, so delete false is refused there."""
     ok, err = check_cluster_access(cluster_id)
