@@ -6254,8 +6254,10 @@ class PegaProxDB:
     def incus_save_identity(self, cluster_id, cert_pem, key_pem, server_cert_pem, server_fingerprint,
                             cert_name='', restricted=False, projects=(), commit=True, revoke=None):
         """commit=False leaves the write in the open transaction, for the cluster row's commit
-        to take both (api/clusters.py _incus_settle). A pending pair is dropped; revoke: the
-        fingerprint of an old certificate that leaves the trust store after this."""
+        to take both (api/clusters.py _incus_settle). A pending pair is dropped; one that is
+        not the pair stored here (a rotation a re-configure overtook) is listed under the
+        server pinned before. revoke: the fingerprint of an old certificate that leaves the
+        trust store after this."""
         if not cluster_id or not cert_pem or not key_pem or not server_cert_pem:
             raise ValueError('An Incus identity needs both certificates and the key')
         fp = str(server_fingerprint or '').strip().lower()
@@ -6269,8 +6271,14 @@ class PegaProxDB:
         names = [p for p in (projects or ()) if isinstance(p, str)]
         now = datetime.now().isoformat()
         cur = self.conn.cursor()
-        was = cur.execute('SELECT server_fingerprint, revoke_json FROM incus_identities WHERE cluster_id = ?',
-                          (cluster_id,)).fetchone()
+        was = cur.execute('SELECT server_fingerprint, revoke_json, pending_cert_pem FROM incus_identities '
+                          'WHERE cluster_id = ?', (cluster_id,)).fetchone()
+        # MK Dec 2026 - the pending pair of a rotation this store overtakes may be in Incus
+        # already: dropped without a listing, a stop before the rotation lists it leaves it
+        # trusted with no record of it
+        overtaken = self._incus_pem_fingerprint(was['pending_cert_pem'] if was else '')
+        if overtaken and overtaken == self._incus_pem_fingerprint(cert_pem):
+            overtaken = ''
         if was and was['server_fingerprint'] and was['server_fingerprint'] != fp:
             # MK Dec 2026 - pinned to another server: what is listed so far is in the trust store
             # of the one before, and the new one cannot say it is gone from there
@@ -6290,6 +6298,8 @@ class PegaProxDB:
                 updated_at = excluded.updated_at
         ''', (cluster_id, str(cert_name or '')[:255], str(cert_pem).strip() + '\n', self._encrypt(key_pem),
               str(server_cert_pem).strip() + '\n', fp, 1 if restricted else 0, json.dumps(names), now, now))
+        if overtaken:
+            self._incus_revoke_add(cur, cluster_id, overtaken, was['server_fingerprint'])
         if revoke:
             self._incus_revoke_add(cur, cluster_id, revoke)
         if commit:
@@ -6313,6 +6323,17 @@ class PegaProxDB:
         self.conn.commit()
         dbcrypto.sync_wal(self.db_path)
 
+    @staticmethod
+    def _incus_pem_fingerprint(pem):
+        """sha256 of the DER of a PEM certificate, '' when there is none or it does not parse."""
+        if not pem:
+            return ''
+        import ssl as _ssl
+        try:
+            return hashlib.sha256(_ssl.PEM_cert_to_DER_cert(str(pem).strip())).hexdigest()
+        except ValueError:
+            return ''
+
     def _incus_pending_pem(self, cur, cluster_id, pending):
         """The stored pending certificate while it is the one of fingerprint `pending` (None:
         any), else ''. A re-configure may have stored another identity since the caller read it."""
@@ -6321,12 +6342,8 @@ class PegaProxDB:
         pem = (row['pending_cert_pem'] if row else '') or ''
         if not pem or pending is None:
             return pem
-        import ssl as _ssl
-        try:
-            seen = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(pem.strip())).hexdigest()
-        except ValueError:
-            return ''
-        return pem if hmac.compare_digest(seen, str(pending).lower()) else ''
+        seen = self._incus_pem_fingerprint(pem)
+        return pem if seen and hmac.compare_digest(seen, str(pending).lower()) else ''
 
     def incus_drop_pending(self, cluster_id, revoke=None, pending=None, server=None):
         """Forget the pending pair, only while it is the one of fingerprint `pending` (None: any);

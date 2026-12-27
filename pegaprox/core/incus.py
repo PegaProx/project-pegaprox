@@ -774,7 +774,10 @@ class IncusCore:
         staged = []
 
         def stage(new):
-            get_db().incus_stage_identity(self.id, new.cert_pem, new.key_pem)
+            # under the fence too: a re-configure that stored its own pair meanwhile would
+            # get this one as its pending pair
+            with fence() if fence else nullcontext():
+                get_db().incus_stage_identity(self.id, new.cert_pem, new.key_pem)
             staged.append(new)
 
         def persist(new):
@@ -904,14 +907,12 @@ class IncusCore:
     def _drop_pending(self, ident):
         """The stored pair signs in: a staged one is a rotation that did not get as far as a
         swap. Unrestricted, Incus may hold it beside the old one: it goes on the list."""
-        from pegaprox.core.db import get_db
         self._identity = {k: v for k, v in ident.items() if not k.startswith('pending_')}
         if not ha.is_active():
             return
         try:
             fp = cert_fingerprint(ident['pending_cert_pem'])
-            get_db().incus_drop_pending(self.id, revoke=None if self.restricted else fp, pending=fp,
-                                        server=self.server_fingerprint or None)
+            self._drop_staged(fp, None if self.restricted else fp, 'did not get as far as a swap')
         except Exception as e:
             self.logger.error(f'The staged certificate of a rotation could not be dropped: {type(e).__name__}')
 
