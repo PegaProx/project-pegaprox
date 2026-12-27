@@ -1272,7 +1272,9 @@ before a re-configure with a token pinned another is never settled by what the n
 only an admin takes it off, and the cluster list names its server
 (`incus_old_certificates_elsewhere`); one a rotation of the manager before lists after that
 re-configure is listed under the server that rotation spoke to, and it drops only the pending pair
-it staged itself. A new certificate Incus took in a rotation
+it staged itself. That re-configure lists a pending pair it replaces itself, under the server pinned
+before, and a rotation stages its pair under the same lock as its store, so none of a manager that
+was replaced is staged. A new certificate Incus took in a rotation
 that failed and is not seen to have dropped again goes on that list too (`incus.identity.new_listed`).
 None leaves the list unseen: with 16 on it a rotation is refused before anything is written to
 Incus (`409 INCUS_OLD_CERTIFICATES_FULL`). A rotation stores its pair only while its manager is still the
@@ -1311,8 +1313,8 @@ of a key that names a credential (password, secret, token, key, passphrase, priv
 a host path or proxy address of a device: a digest stands in (`<redacted:` + 16 hex of sha256 + `>`). The digest
 is not keyed, as on Proxmox VE: whoever may read the drift can test a guessed value against it, so it
 hides a long or random value, not a short one that can be guessed. The drift
-routes keep their rights and refuse a caller limited to some guests; a manual scan and a baseline
-reset write an audit row with the request user and address. The hardening check and the
+routes keep their rights and refuse a caller limited to some guests; a manual scan, a baseline
+reset, an acknowledgement and a Promote write an audit row with the request user and address. The hardening check and the
 CVE scan are SSH commands built from constants only, write nothing on the member and pass the HA
 guard as reads (`ha.reading()`, `tests/test_ha_exits.py`); apply, rollback, the debsecan install and
 the compensations stay refused by the gate. The two SSH controls leave undecided what an `Include`

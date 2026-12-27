@@ -2117,14 +2117,17 @@ five kinds of objects:
   projects one by one, and no networks and storage pools: Incus does not show their config to such a
   certificate. An object in a project the certificate does not have is never reported as removed, and
   a kind with a baseline in such a project shows as partial, not checked.
-- "Scan now" writes the audit row `drift.scanned` and a baseline reset `drift.baseline_reset`, each
-  with the account that asked; the baselines a seeded scan makes name that account too. A seeding
-  whose write fails is rolled back whole, counts no baseline (`seeded_baselines` 0) and says so
-  (`seeding_failed: true`, and in the audit row). An event promoted to the baseline (Promote) whose
-  write fails is not acknowledged either (`500`), nor one whose object this read could not see, a
-  profile list that did not answer for example (`502`): its baseline stays as it was. A baseline
-  reset that fails half way leaves the baselines and the events as they were. All of that holds on
-  Proxmox VE too.
+- "Scan now" writes the audit row `drift.scanned`, a baseline reset `drift.baseline_reset`, an
+  acknowledgement `drift.acknowledged` and a Promote `drift.baseline_promoted`, each with the account
+  that asked and its address; the baselines a seeded scan makes name that account too. A seeding
+  writes only where a scope has no baseline yet, so a reset or a Promote that wrote one meanwhile
+  stays, and one whose write fails is rolled back whole, counts no baseline (`seeded_baselines` 0)
+  and says so (`seeding_failed: true`, and in the audit row). An event promoted to the baseline
+  (Promote) whose write fails is not acknowledged either (`500`), nor one whose object this read could
+  not see, a profile list that did not answer for example, or whose cluster is not loaded (`502`):
+  its baseline stays as it was. A baseline reset keeps the baseline and the open events of what it
+  could not read, and one that fails half way leaves the baselines and the events as they were. All
+  of that holds on Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
 
@@ -2278,7 +2281,10 @@ removed there and each stays until an admin clears it (`state: cleared`). The cl
 that server for each under `incus_old_certificates_elsewhere`. So does a certificate a rotation of
 the manager before lists after that re-configure (its store was fenced, or it failed): it is listed
 under the server that rotation spoke to, and a pending certificate the new manager staged meanwhile
-is not touched by it. A
+is not touched by it. The re-configure lists such a pending certificate itself when it stores its
+own, under the server pinned before, so a stop of PegaProx before the rotation gets to it leaves
+no certificate Incus may hold without a record; and a rotation stages nothing once its cluster was
+re-configured (`409 CLUSTER_CHANGED`, nothing written to Incus). A
 re-configure without a trust token waits for a rotation and a rotation for it
 (`409 INCUS_ROTATE_BUSY`): it takes the certificate in use into the new manager. A rotation that failed
 while PegaProx could not tell whether the old certificate still signs in writes
@@ -2381,9 +2387,9 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 The identity and the guest IDs are synced to a standby, which builds its own manager of
 the cluster and reads from it; actions go through the active instance. A rotation does not wait
 for the standby: one that takes over right after a restricted certificate swapped itself in Incus,
-before it received the new pair, has only the old certificate, which Incus refuses. Start the old
-active instance again (it signs in with the pending one), or re-configure the cluster on the new
-active one with a new trust token. A standby hands out
+before it received the new pair, has only the old certificate, which Incus refuses. Re-configure
+the cluster on the new active instance with a new trust token: the old active one, started again as
+a standby, signs in with the pending pair but neither stores it nor hands it on. A standby hands out
 no new guest IDs. A standby that serves no users refuses the console, the shell, the
 graphical console, the member shell and the download of a backup before it calls Incus. One
 that serves users opens them itself: the session of a graphical console is made there and its
