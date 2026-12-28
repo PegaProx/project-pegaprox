@@ -628,6 +628,13 @@ def _read_baselines(c, cluster_id):
     return out
 
 
+def _baseline_scopes(c, cluster_id):
+    """The (kind, scope) of each baseline of the cluster, read with cursor c and no snapshot
+    parsed. Raises when the read fails."""
+    c.execute('SELECT DISTINCT kind, scope FROM drift_baselines WHERE cluster_id = ?', (cluster_id,))
+    return {(r['kind'], r['scope']) for r in c.fetchall()}
+
+
 def _load_baselines(cluster_id):
     try:
         return _read_baselines(get_db().conn.cursor(), cluster_id)
@@ -727,6 +734,11 @@ def _record_event(cluster_id, kind, scope, diffs, severity, summary, category=CA
     except Exception as e:
         logging.warning(f"[drift] record_event failed: {e}")
         return None
+
+
+def _not_open(status):
+    return jsonify({'error': f"This event is {status}, so it was not promoted: promote an open event "
+                             'of the scope', 'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
 
 
 def _refuse_baseline_write(what='changing a drift baseline'):
@@ -1711,8 +1723,11 @@ def acknowledge_event(eid):
 
     A promote whose new baseline cannot be written answers 500, and one whose object this
     read could not see, or whose cluster no manager here reads, answers 502; both leave the
-    baseline and the event as they were. Only an open event is promoted: one a reset
-    superseded or that was acknowledged answers 409 DRIFT_EVENT_NOT_OPEN. A promote of an object that was read and is gone
+    baseline and the event as they were. Only an open deviation is promoted (a policy violation
+    has no baseline, 400): one a reset or a promote of another event of its scope superseded, or
+    that was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its
+    read. A promote supersedes the other open deviations of the scope found before its read,
+    raised against the baseline it replaces. A promote of an object that was read and is gone
     drops its baseline. A presence-unknown event is acknowledged without a read and keeps
     its baseline. Done, it answers rebased (whether the baseline became the current state)
     and writes the audit row drift.baseline_promoted when it did, else drift.acknowledged."""
@@ -1758,14 +1773,14 @@ def acknowledge_event(eid):
                 # MK Dec 2026 - a reset superseded it, or it was acknowledged: the baseline may
                 # be a newer one than it was raised against, and a promote would rewrite or drop
                 # that one for an old change
-                return jsonify({'error': f"This event is {ev['status']}, so it was not promoted: promote "
-                                         'an open event of the scope', 'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
-        c.execute('''UPDATE drift_events SET status='acknowledged',
-                     acknowledged_at=?, acknowledged_by=? WHERE id=?''',
-                  (datetime.now().isoformat(), user, eid))
+                return _not_open(ev['status'])
         rebased = False
+        acked = (datetime.now().isoformat(), user, eid)
 
-        if promote:
+        if not promote:
+            c.execute('''UPDATE drift_events SET status='acknowledged',
+                         acknowledged_at=?, acknowledged_by=? WHERE id=?''', acked)
+        else:
             # re-fetch the live state for that scope and store as new baseline.
             # A presence-unknown row (#968) has no change to accept: rebaselining
             # it once the node is back would swallow whatever changed meanwhile.
@@ -1774,40 +1789,60 @@ def acknowledge_event(eid):
                 unknown = _is_presence_unknown(json.loads(ev['diff'] or '[]'))
             except Exception:
                 unknown = False
-            cid = ev['cluster_id']
+            cid, kind, scope = ev['cluster_id'], ev['kind'], ev['scope']
             mgr = cluster_managers.get(cid)
             if not mgr and not unknown:
                 # MK Dec 2026 - nothing reads it here: acknowledged alone, the next scan that
                 # does raises the same deviation again
-                _rollback()
                 return jsonify({'error': 'The cluster of this event is not loaded, so its current state '
                                          'could not be read: the event was not acknowledged'}), 502
-            if mgr and not unknown:
-                if ev['kind'] == 'firewall' and ev['scope'].startswith('guest/'):
+            rebase = bool(mgr) and not unknown
+            snap = None
+            read_at = datetime.now().isoformat()
+            if rebase:
+                if kind == 'firewall' and scope.startswith('guest/'):
                     # the baseline must be what the guest has now, not a read from earlier
                     with _fw_cache_lock:
-                        _fw_guest_cache.pop((cid, ev['scope'].split('/', 1)[1]), None)
+                        _fw_guest_cache.pop((cid, scope.split('/', 1)[1]), None)
+                # read before the write lock is taken, which a slow cluster would hold up
                 state = _fetch_state(mgr, cid)
-                for kind, scope, snap in state:
-                    if kind == ev['kind'] and scope == ev['scope']:
-                        # its rollback takes the acknowledgement above with it
-                        if not _set_baseline(cid, kind, scope, snap, user):
-                            return jsonify({'error': 'The new baseline could not be written, the event was '
-                                                     'not acknowledged'}), 500
-                        rebased = True
-                        break
+                snap = next((s for k, sc, s in state if k == kind and sc == scope), None)
+                # MK Dec 2026 - not read this time is not "gone": the baseline stays, and so
+                # does the event, or the next scan that reads it raises the same deviation
+                # (a guest listed on a node that is offline is one whose read failed)
+                if snap is None and _not_read(state, kind, scope):
+                    return jsonify({'error': 'The current state of this object could not be read, the '
+                                             'event was not acknowledged'}), 502
+            conn = get_db().conn
+            # MK Dec 2026 - still open is decided under the write lock, with the writes: a reset, or
+            # a Promote of another event of the scope, that closed it during the read above wrote
+            # the newer baseline
+            if not conn.in_transaction:
+                conn.execute('BEGIN IMMEDIATE')
+            c = conn.cursor()
+            c.execute("UPDATE drift_events SET status='acknowledged', acknowledged_at=?, acknowledged_by=? "
+                      "WHERE id=? AND status='open'", acked)
+            if c.rowcount != 1:
+                _rollback()
+                row = c.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()
+                return _not_open(row['status'] if row else 'gone')
+            if rebase:
+                # the other open deviations of the scope were raised against the baseline this one
+                # replaces: promoted later, one would rewrite or drop the new baseline for an old
+                # change. One found after this read began may hold a change it did not see
+                c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND kind=? "
+                          "AND scope=? AND status='open' AND category=? AND id<>? AND detected_at<?",
+                          (cid, kind, scope, CATEGORY_DEVIATION, eid, read_at))
+                if snap is not None:
+                    # its rollback takes the acknowledgement above with it
+                    if not _set_baseline(cid, kind, scope, snap, user):
+                        return jsonify({'error': 'The new baseline could not be written, the event was '
+                                                 'not acknowledged'}), 500
                 else:
-                    # MK Dec 2026 - not read this time is not "gone": the baseline stays, and so
-                    # does the event, or the next scan that reads it raises the same deviation
-                    # (a guest listed on a node that is offline is one whose read failed)
-                    if _not_read(state, ev['kind'], ev['scope']):
-                        _rollback()
-                        return jsonify({'error': 'The current state of this object could not be read, the '
-                                                 'event was not acknowledged'}), 502
                     # read and gone: the removal is the state now, and its baseline goes with it
                     c.execute('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
-                              (cid, ev['kind'], ev['scope']))
-                    rebased = True
+                              (cid, kind, scope))
+                rebased = True
         get_db().conn.commit()
         _audit_drift(user, 'drift.baseline_promoted' if rebased else 'drift.acknowledged', ev['cluster_id'],
                      f"Drift event {eid} acknowledged ({ev['kind']} {ev['scope']})"
@@ -1899,13 +1934,13 @@ def reset_baseline(cluster_id):
             conn.execute('BEGIN IMMEDIATE')
         c = conn.cursor()
         # a read that fails is no empty store: it would drop every baseline kept below
-        baselines = _read_baselines(c, cluster_id)
+        baselines = _baseline_scopes(c, cluster_id)
         keep = {key for key in baselines if unseen(key)}
         if keep:
             # by scope, not by the ids read above: a baseline a scan seeded since then would stay
             # beside the one written here, and a later scan compare against either
             c.executemany('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
-                          [(cluster_id, kind, scope) for kind, scope in (set(baselines) | fresh) - keep])
+                          [(cluster_id, kind, scope) for kind, scope in (baselines | fresh) - keep])
         else:
             c.execute('DELETE FROM drift_baselines WHERE cluster_id=?', (cluster_id,))
         # policy violations and incidents do not depend on a baseline
