@@ -37,8 +37,10 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # and with the add dialog in four parts, which Corporate Redesigned draws in its own kit (CrAddClusterDialog), with
 # the reverse proxy switch of a Proxmox VE cluster (LW Dec 2026), its state told to who may not switch it and the
 # type bar of the redesign as toggle buttons, a Tab there that keeps the field in sight and the warning that the
-# switch is not recommended; the create wizard before it is byte for byte as it was
-CLASSIC_SHA256 = '1ac827a7e3ad614c581d91378dd1265e7e38cf41f2ed425d76a291bde3505d84'
+# switch is not recommended, and with the refusal of an Incus add or re-configure that gives a code with a
+# headline of its own its headline and names a certificate it may have left in Incus (LW Dec 2026, #542 phase 4b);
+# the create wizard before it is byte for byte as it was
+CLASSIC_SHA256 = 'f506a167685378f337e7bf3b79be5403b2d3ab9c3664695490c9c87b2a9025ad'
 
 
 def _read(*parts):
