@@ -18,6 +18,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 # NS May 2026 — SSRF guard for admin-supplied OIDC URLs (discovery / token / userinfo).
 from pegaprox.utils.url_security import sanitize_outbound_url, SsrfError, resolve_and_pin_url
+from pegaprox.constants import PEGAPROX_VERSION
 
 # auth_source values that mean "this row is owned by an OIDC-family IdP", i.e.
 # the ones whose oidc_sub is meaningful. 'local' and 'ldap' rows are excluded on
@@ -187,6 +188,10 @@ def get_oidc_settings() -> dict:
 
 _oidc_discovery_cache = {}  # authority_url -> {'data': {...}, 'expires': timestamp}
 _jwks_clients = {}  # jwks_uri -> PyJWKClient instance (has its own cache)
+# MK Dec 2026 (#1474) - PyJWT fetches the key set with urllib, whose own User-Agent
+# (Python-urllib/3.x) the Browser Integrity Check of Cloudflare in front of an IdP answers
+# with 403 (error 1010): the keys never loaded and every sign-in took the unverified fallback
+_JWKS_HEADERS = {'User-Agent': f'PegaProx/{PEGAPROX_VERSION}'}
 
 def get_oidc_endpoints(config: dict) -> dict:
     """Build OIDC endpoint URLs based on provider
@@ -657,9 +662,10 @@ def _oidc_jwks_client(config: dict, jwks_uri: str):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             _jwks_clients[jwks_key] = PyJWKClient(jwks_fetch, cache_keys=True, lifespan=3600,
-                                                  ssl_context=ctx)
+                                                  headers=dict(_JWKS_HEADERS), ssl_context=ctx)
         else:
-            _jwks_clients[jwks_key] = PyJWKClient(jwks_uri, cache_keys=True, lifespan=3600)
+            _jwks_clients[jwks_key] = PyJWKClient(jwks_uri, cache_keys=True, lifespan=3600,
+                                                  headers=dict(_JWKS_HEADERS))
     return _jwks_clients[jwks_key]
 
 
