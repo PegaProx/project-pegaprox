@@ -604,28 +604,33 @@ def _baseline_key(cluster_id, kind, scope):
     return f"{cluster_id}:{kind}:{scope}"
 
 
+def _read_baselines(c, cluster_id):
+    """The baselines of the cluster by (kind, scope), read with cursor c. Raises when the
+    read fails."""
+    c.execute(
+        "SELECT id, kind, scope, snapshot, created_at, created_by "
+        "FROM drift_baselines WHERE cluster_id = ? ORDER BY created_at, rowid",
+        (cluster_id,)
+    )
+    # where a scope has two rows, the one written last is its baseline
+    out = {}
+    for r in c.fetchall():
+        try:
+            snap = json.loads(r['snapshot'])
+        except Exception:
+            snap = {}
+        out[(r['kind'], r['scope'])] = {
+            'id': r['id'],
+            'snapshot': snap,
+            'created_at': r['created_at'],
+            'created_by': r['created_by'] or '',
+        }
+    return out
+
+
 def _load_baselines(cluster_id):
     try:
-        c = get_db().conn.cursor()
-        c.execute(
-            "SELECT id, kind, scope, snapshot, created_at, created_by "
-            "FROM drift_baselines WHERE cluster_id = ? ORDER BY created_at",
-            (cluster_id,)
-        )
-        # where a scope has two rows, the newer one is its baseline
-        out = {}
-        for r in c.fetchall():
-            try:
-                snap = json.loads(r['snapshot'])
-            except Exception:
-                snap = {}
-            out[(r['kind'], r['scope'])] = {
-                'id': r['id'],
-                'snapshot': snap,
-                'created_at': r['created_at'],
-                'created_by': r['created_by'] or '',
-            }
-        return out
+        return _read_baselines(get_db().conn.cursor(), cluster_id)
     except Exception as e:
         logging.warning(f"[drift] baseline load failed: {e}")
         return {}
@@ -1706,7 +1711,8 @@ def acknowledge_event(eid):
 
     A promote whose new baseline cannot be written answers 500, and one whose object this
     read could not see, or whose cluster no manager here reads, answers 502; both leave the
-    baseline and the event as they were. A promote of an object that was read and is gone
+    baseline and the event as they were. Only an open event is promoted: one a reset
+    superseded or that was acknowledged answers 409 DRIFT_EVENT_NOT_OPEN. A promote of an object that was read and is gone
     drops its baseline. A presence-unknown event is acknowledged without a read and keeps
     its baseline. Done, it answers rebased (whether the baseline became the current state)
     and writes the audit row drift.baseline_promoted when it did, else drift.acknowledged."""
@@ -1748,6 +1754,12 @@ def acknowledge_event(eid):
             _werr = _refuse_baseline_write()
             if _werr:
                 return _werr
+            if ev['status'] != 'open':
+                # MK Dec 2026 - a reset superseded it, or it was acknowledged: the baseline may
+                # be a newer one than it was raised against, and a promote would rewrite or drop
+                # that one for an old change
+                return jsonify({'error': f"This event is {ev['status']}, so it was not promoted: promote "
+                                         'an open event of the scope', 'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
         c.execute('''UPDATE drift_events SET status='acknowledged',
                      acknowledged_at=?, acknowledged_by=? WHERE id=?''',
                   (datetime.now().isoformat(), user, eid))
@@ -1879,10 +1891,16 @@ def reset_baseline(cluster_id):
 
     def unseen(key):
         return key not in fresh and _not_read(state, *key)
-    baselines = _load_baselines(cluster_id)
-    keep = {key for key in baselines if unseen(key)}
     try:
-        c = get_db().conn.cursor()
+        conn = get_db().conn
+        # MK Dec 2026 - the baselines are read under the write lock: one a scan seeds for a
+        # scope this read did not see, between that read and the deletes, would go with them
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+        c = conn.cursor()
+        # a read that fails is no empty store: it would drop every baseline kept below
+        baselines = _read_baselines(c, cluster_id)
+        keep = {key for key in baselines if unseen(key)}
         if keep:
             # by scope, not by the ids read above: a baseline a scan seeded since then would stay
             # beside the one written here, and a later scan compare against either
