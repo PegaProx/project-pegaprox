@@ -18,18 +18,13 @@ Against the protocol fake (tests/_incus_fake.py). MK Dec 2026 (#542)
 """
 import pytest
 
-from _incus_project_admin_env import (BASE, CID, admin, app_lab, audit, audit_like, fail_after, held,  # noqa: F401
-                                      lab, listed, tenant, writes)
+from _incus_project_admin_env import (BASE, CID, _no_claims_left, admin, app_lab, audit, audit_like,  # noqa: F401
+                                      etag_of as _etag, fail_after, grants_unread, held, lab, listed, tenant,
+                                      writes)
 from pegaprox.core import incus_policy as pol
 from pegaprox.core import incus_projects as pj
 from pegaprox.core import incus_routes, incus_storage
 from pegaprox.core.incus_client import api_path
-
-
-def _etag(client, project):
-    r = client.get(f'{BASE}/{project}')
-    assert r.status_code == 200, r.get_json()
-    return r.get_json()['etag']
 
 
 # -- the editor's read --------------------------------------------------------------------------
@@ -59,11 +54,7 @@ def test_the_editor_reads_a_project_with_its_etag_and_what_names_it(app_lab, see
 
 def test_grants_that_cannot_be_read_are_none_not_zero(app_lab, seed, monkeypatch):
     api, mgr, fake = app_lab
-    from pegaprox.core import db as dbmod
-
-    def broken(*_a, **_kw):
-        raise RuntimeError('database is locked')
-    monkeypatch.setattr(dbmod.get_db(), 'get_pool_permissions', broken)
+    grants_unread(monkeypatch)
     body = admin(api, seed).get(f'{BASE}/tenant-c').get_json()
     assert body['grants'] is None
 
@@ -210,6 +201,15 @@ def test_the_routes_walk_as_the_gate_walks_them(app_lab, seed, monkeypatch):
 
 # -- create --------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize('description', [False, 0, [], {}])
+def test_a_description_that_is_no_text_makes_no_project(app_lab, seed, description):
+    api, mgr, fake = app_lab
+    fake.clear_calls()
+    r = admin(api, seed).post(BASE, json={'name': 'tenant-d', 'description': description})
+    assert r.status_code == 400 and r.get_json().get('field') == 'description', r.get_json()
+    assert writes(fake) == [] and 'tenant-d' not in fake.projects
+
+
 def test_a_create_sends_the_preset_of_d15_and_nothing_else(app_lab, seed, db):
     api, mgr, fake = app_lab
     client = admin(api, seed)
@@ -276,11 +276,7 @@ def test_a_create_onto_a_name_there_or_granted_is_refused(app_lab, seed, db, mon
 
 def test_grants_that_cannot_be_read_refuse_the_create(app_lab, seed, monkeypatch):
     api, mgr, fake = app_lab
-    from pegaprox.core import db as dbmod
-
-    def broken(*_a, **_kw):
-        raise RuntimeError('database is locked')
-    monkeypatch.setattr(dbmod.get_db(), 'get_pool_permissions', broken)
+    grants_unread(monkeypatch)
     fake.clear_calls()
     r = admin(api, seed).post(BASE, json={'name': 'tenant-d'})
     assert r.status_code == 503 and r.get_json()['code'] == 'INCUS_UNREAD'
@@ -696,6 +692,26 @@ def test_no_grant_is_stored_while_a_project_write_holds_the_project(app_lab, see
     assert not held('tenant-c')
 
 
+def test_a_grant_whose_database_does_not_open_lets_go_of_the_claim(app_lab, seed, monkeypatch):
+    from pegaprox.api import users
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    seed.user('tina', role='user')
+    real = users.get_db
+
+    def locked():
+        if held('tenant-c'):
+            raise RuntimeError('database is locked')
+        return real()
+    monkeypatch.setattr(users, 'get_db', locked)
+    # the test app hands the exception on; a served one answers 500
+    with pytest.raises(RuntimeError, match='database is locked'):
+        _grant(client, 'tenant-c')
+    monkeypatch.undo()
+    assert not held('tenant-c')
+    assert seed.db.get_pool_permissions(CID, 'tenant-c') == []
+
+
 def test_a_grant_goes_only_on_a_project_incus_has_now(app_lab, seed):
     """The list of the last pass may still have a project that is gone: the grant route asks
     Incus under the claim."""
@@ -727,3 +743,67 @@ def test_the_grant_route_of_proxmox_ve_takes_no_claim_and_asks_nothing(api, seed
     assert r.status_code == 200, r.get_json()
     assert not pve.project_exists.called
     assert seed.db.get_user_pool_permissions('pve0b3pa', 'tina', [])['gold'] == ['pool.view']
+
+
+def test_no_grant_is_stored_while_incus_still_renames_a_project(app_lab, seed):
+    """A rename PegaProx sent before it stopped holds no claim after the start, and Incus may
+    still run it: its operation names no project, so no grant goes on while one runs."""
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    seed.user('tina', role='user')
+    fake.plan_operation(hold=True)
+    mgr._client.post(api_path('projects', 'tenant-c'), {'name': 'tenant-d'})
+    assert not held('tenant-c') and 'tenant-c' in fake.projects
+    r = _grant(client, 'tenant-c')
+    assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_PROJECT_BUSY', r.get_json()
+    assert seed.db.get_pool_permissions(CID) == [] and not held('tenant-c')
+    [op] = [o for o in fake.operations.values() if o.description == pj.RENAME_OP]
+    fake.finish_operation(op.id)
+    assert _grant(client, 'tenant-c').status_code == 404
+    assert mgr.refresh_now('storage')
+    assert _grant(client, 'tenant-d').status_code == 200
+    assert [p['pool_id'] for p in seed.db.get_pool_permissions(CID)] == ['tenant-d']
+
+
+def test_a_rename_that_ends_between_the_two_reads_of_a_grant_grants_nothing(app_lab, seed, monkeypatch):
+    """Whichever of the two reads comes first, the rename ends right after it: the old name
+    must not be granted."""
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    seed.user('tina', role='user')
+    fake.plan_operation(hold=True)
+    mgr._client.post(api_path('projects', 'tenant-c'), {'name': 'tenant-d'})
+    [op] = [o for o in fake.operations.values() if o.description == pj.RENAME_OP]
+    reads = []
+
+    def then_end(name):
+        real = getattr(mgr, name)
+
+        def read(*a, **kw):
+            out = real(*a, **kw)
+            reads.append(name)
+            if len(reads) == 1:
+                fake.finish_operation(op.id)
+            return out
+        monkeypatch.setattr(mgr, name, read)
+    then_end('project_exists')
+    then_end('project_renaming')
+    r = _grant(client, 'tenant-c')
+    assert r.status_code in (404, 409), r.get_json()
+    assert seed.db.get_pool_permissions(CID) == [] and not held('tenant-c')
+    assert reads[0] == 'project_renaming'
+
+
+@pytest.mark.parametrize('which', ['project_exists', 'project_renaming'])
+def test_a_read_of_a_grant_that_raises_lets_go_of_the_claim(app_lab, seed, monkeypatch, which):
+    from pegaprox.api import users
+    api, mgr, fake = app_lab
+    seed.user('tina', role='user')
+
+    def broken(*_a, **_kw):
+        raise RuntimeError('the read broke')
+    monkeypatch.setattr(mgr, which, broken)
+    with api.app.app_context(), pytest.raises(RuntimeError, match='the read broke'):
+        users._incus_grant_claim(mgr, CID, 'tenant-c')
+    assert not held('tenant-c')
+    assert seed.db.get_pool_permissions(CID) == []

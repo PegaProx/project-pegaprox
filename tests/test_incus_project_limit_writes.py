@@ -18,15 +18,9 @@ Against the protocol fake (tests/_incus_fake.py). MK Dec 2026 (#542)
 """
 import pytest
 
-from _incus_project_admin_env import (BASE, admin, app_lab, audit, audit_like, fail_after, held,  # noqa: F401
-                                      lab, listed, tenant, writes)
+from _incus_project_admin_env import (BASE, _no_claims_left, admin, app_lab, audit, audit_like,  # noqa: F401
+                                      etag_of as _etag, fail_after, held, lab, listed, tenant, writes)
 from pegaprox.core import incus_projects as pj
-
-
-def _etag(client, project):
-    r = client.get(f'{BASE}/{project}')
-    assert r.status_code == 200, r.get_json()
-    return r.get_json()['etag']
 
 
 def _set(client, project, limits, etag=None, **more):

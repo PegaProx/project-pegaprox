@@ -466,8 +466,7 @@ class IncusNodesMixin:
         out = []
         for p in self._cache.get('pools') or ():
             shared = p['driver'] in remote
-            where = [m['name'] for m in self._cache.get('members') or ()
-                     if not p['locations'] or m['api'] in p['locations'] or m['name'] in p['locations']]
+            where = [m['name'] for m in _pool_members(p, self._cache.get('members') or ())]
             if node is not None:
                 where = [n for n in where if n == node]
             if shared and where:
@@ -530,8 +529,7 @@ class IncusNodesMixin:
         rows = []
         for p in pools:
             shared = p['driver'] in remote
-            where = [m for m in members
-                     if not p['locations'] or m['api'] in p['locations'] or m['name'] in p['locations']]
+            where = _pool_members(p, members)
             created = p['status'] == 'Created'
             if shared:
                 row = _pool_row(p, '', True)
@@ -783,6 +781,13 @@ def _resources(res):
     return {'cpus': int(_num(cpu.get('total'))) or cores, 'cores': cores, 'sockets': len(sockets),
             'model': _text(model, 120), 'mem_total': total,
             'mem_used': int(used) if isinstance(used, (int, float)) and not isinstance(used, bool) else None}
+
+
+def _pool_members(pool, members):
+    """The members a pool has: those its locations name (by API address or name), every
+    member for a pool that names none."""
+    locs = pool['locations']
+    return [m for m in members if not locs or m['api'] in locs or m['name'] in locs]
 
 
 def _pool_row(p, node, shared):

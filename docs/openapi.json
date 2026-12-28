@@ -1340,6 +1340,9 @@
           "200": {
             "description": "Success"
           },
+          "201": {
+            "description": "Made: the project as the editor reads it, with action created, its etag and grants 0"
+          },
           "400": {
             "description": "Bad request"
           },
@@ -1348,6 +1351,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "INCUS_PROJECT_EXISTS, INCUS_PROJECT_GRANTED (a grant names a project of that name already) or INCUS_PROJECT_BUSY; nothing was made"
+          },
+          "504": {
+            "description": "INCUS_PROJECT_UNKNOWN: Incus did not answer and the project could not be read back"
           }
         },
         "summary": "Create a project on an Incus cluster",
@@ -1814,7 +1823,7 @@
           }
         },
         "summary": "Rotate the client certificate PegaProx signs in to an Incus cluster with",
-        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\n{\"confirm\": \"<the cluster's name as PegaProx shows it>\"}. A new key and certificate\nare made, added to the trust store of Incus under the name of the old one, checked to\nsign in and stored; only then is the old certificate removed. A certificate\nrestricted to projects replaces itself instead, checked the same way. When Incus does\nnot confirm the removal, the old certificate is read back: old_removed is true only\nwhen Incus said or showed it gone, false means it may still be trusted and the\nwarnings name its fingerprint. The server certificate of Incus is not changed.\n\n400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409\nINCUS_ROTATE_BUSY while another rotation of this cluster runs or its outcome is not\nknown yet, 503 while the cluster is not connected or Incus does not answer, 502 with\nthe code of a refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500\nINCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed\nleaves the old certificate in use and says whether PegaProx still signs in with it\n(signs_in); where that is not known the audit row incus.identity.rotate_unknown says so\nand the claim stays until a read tells.",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\n{\"confirm\": \"<the cluster's name as PegaProx shows it>\"}. A new key and certificate\nare made and stored as pending, then added to the trust store of Incus under the name\nof the old one, checked to sign in and stored; only then is the old certificate\nremoved. A certificate restricted to projects replaces itself instead, checked the\nsame way; should PegaProx stop after Incus took it, the next connect signs in with the\npending one and stores it. When Incus does not confirm the removal, the old certificate\nis read back: old_removed is true only when Incus said or showed it gone, false means\nit may still be trusted, the warnings name its fingerprint and the cluster list shows\nit under incus_old_certificates until it is seen gone or an admin clears it\n(DELETE .../incus/identity/old-certificates/<fingerprint>). The server certificate of\nIncus is not changed.\n\n400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409\nINCUS_ROTATE_BUSY while another rotation or a re-configure without a token of this\ncluster runs, or the outcome of a rotation is not known yet, 409 before anything is\nsent to Incus: INCUS_OLD_CERTIFICATES_FULL while 16 old certificates are listed,\nINCUS_ROTATION_NOT_STORED while PegaProx signs in with the pending certificate of a\nrotation that did not finish and could not store it yet, or while a pending one an\nearlier rotation left beside the stored one could not be settled (unrestricted it goes\non incus_old_certificates unless Incus shows it gone, restricted it is dropped while\nthe stored one signs in); 409 CLUSTER_CHANGED when the cluster was re-configured with\na token meanwhile (the new certificate is not stored),\n503 while the cluster is not connected or Incus does not answer, 502 with the code of\na refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500\nINCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed\nleaves the old certificate in use and says whether PegaProx still signs in with it\n(signs_in); where that is not known the audit row incus.identity.rotate_unknown says\nso and the claim stays until a read tells. A new certificate Incus took and is not\nseen to have dropped again goes on incus_old_certificates (audit row\nincus.identity.new_listed).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -1835,6 +1844,60 @@
             }
           }
         },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/identity/old-certificates/{fingerprint}": {
+      "delete": {
+        "operationId": "incus_cluster.clear_old_certificate_delete",
+        "tags": [
+          "incus_cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Take an old certificate of a rotation off the list of the cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. For a\nfingerprint the cluster list shows under incus_old_certificates: an old client\ncertificate of PegaProx that a rotation left in the trust store of Incus without\nseeing it removed. While the cluster is connected it is read first, and an\nunrestricted certificate removes it from the trust store; the mark goes in any case.\nOne listed under the server pinned before a re-configure with a token pinned another\n(incus_old_certificates_elsewhere names that server) is not read: the server pinned\nnow cannot say it is gone from the other trust store. 200 {success, fingerprint,\nstate}: gone (Incus shows none), removed (PegaProx removed it now) or cleared (Incus\nmay still trust it; the audit row says so). 404 INCUS_NO_OLD_CERTIFICATE for one that\nis not on the list, 409 INCUS_ROTATE_BUSY while a rotation runs.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -2015,6 +2078,9 @@
           "200": {
             "description": "Success"
           },
+          "201": {
+            "description": "Made: {success, name, project (where it was made), asked, action created, etag, used_by, applied_to_all, warnings, message}"
+          },
           "400": {
             "description": "Bad request"
           },
@@ -2023,6 +2089,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}) or INCUS_PROFILE_BUSY: nothing was made. INCUS_PROFILE_EXISTS: the project has a profile of that name that is not as this create asked for it; after an answer of Incus that was lost it may be the one this create made and someone changed since, so read it before it is used"
+          },
+          "504": {
+            "description": "INCUS_PROFILE_UNKNOWN: Incus did not answer and the profile could not be read back"
           }
         },
         "summary": "Make a profile in an Incus project",
@@ -2134,7 +2206,7 @@
           }
         },
         "summary": "Change a profile of an Incus project",
-        "description": "Admin only, for an account limited to no tenant and to no clusters. Body: {\"project\",\n\"etag\" (of the GET the editor showed), \"description\", \"config\": {key: text, \"\" removes\nit}, \"delete\": [key], \"devices\": {name: the whole device}, \"delete_devices\": [name],\n\"confirm_used\"}. A diff against the profile as Incus has it now: a key or a device the\nbody does not name stays as it is, and a masked value (***) is never taken back. Sent\nas a PUT with If-Match. 428 INCUS_ETAG_REQUIRED without an etag, 409 INCUS_CHANGED when\nthe profile changed since it was loaded. A profile guests use, whose change reaches\nthe running ones at once, and one of the default project reached through a project\nwithout profiles of its own, answer 409 INCUS_PROFILE_CONFIRM {used_by, lands_in}\nuntil confirm_used is true. A change Incus saved but could not apply to every guest\nanswers 200 with applied_to_all false and Incus' text in warnings; one whose answer was\nlost and that reads back as saved, while guests use the profile, with applied_to_all\nnull (whether every guest took it is not known). 504 INCUS_PROFILE_UNKNOWN when Incus\ndid not answer and the profile could not be read back.",
+        "description": "Admin only, for an account limited to no tenant and to no clusters. Body: {\"project\",\n\"etag\" (of the GET the editor showed), \"description\", \"config\": {key: text, \"\" removes\nit}, \"delete\": [key], \"devices\": {name: the whole device}, \"delete_devices\": [name],\n\"confirm_used\"}. A diff against the profile as Incus has it now: a key or a device the\nbody does not name stays as it is, and a masked value (***) is never taken back. Sent\nas a PUT with If-Match. 428 INCUS_ETAG_REQUIRED without an etag, 409 INCUS_CHANGED when\nthe profile changed since it was loaded. A profile guests use, whose change reaches\nthe running ones at once, and one of the default project reached through a project\nwithout profiles of its own, answer 409 INCUS_PROFILE_CONFIRM {used_by, lands_in}\nuntil confirm_used is true. A change Incus saved but could not apply to every guest\nanswers 200 with applied_to_all false and Incus' text in warnings; one whose answer was\nlost and that reads back as saved, while guests use the profile, with applied_to_all\nnull (whether every guest took it is not known). A change that changes nothing sends\nnothing and answers changed false, with applied_to_all null while guests use the\nprofile: PegaProx does not read whether each has it. The answer names changed_keys,\nchanged_devices and description_changed. 504 INCUS_PROFILE_UNKNOWN when Incus did not\nanswer and the profile could not be read back.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -5518,7 +5590,7 @@
           }
         },
         "summary": "Drop the pinned SSH host keys for this cluster's hosts so the next connection re-learns them via TOFU.",
-        "description": "#717: after CIS hardening or a reinstall a node regenerates its SSH host key; the\npinned key then trips reject-on-change and every SSH feature fails - and it reads\nlike an auth error, not a host-key one. Deleting + re-adding the cluster already\nclears the pins on the way out; this exposes that same cleanup on its own so an\noperator doesn't have to tear the cluster down to recover. The next SSH connect\npins the new key.\n\nOn an Incus cluster the hosts are the addresses PegaProx dials its members at over\nSSH, each on its own SSH port, read from one list of the members (an error while that\nwas not read, and nothing is dropped: never a part of them), and the cluster's host;\n`skipped` names the members PegaProx does not dial. Another Incus cluster whose members\nwere not read counts as one that dials every one of these hosts.",
+        "description": "#717: after CIS hardening or a reinstall a node regenerates its SSH host key; the\npinned key then trips reject-on-change and every SSH feature fails - and it reads\nlike an auth error, not a host-key one. Deleting + re-adding the cluster already\nclears the pins on the way out; this exposes that same cleanup on its own so an\noperator doesn't have to tear the cluster down to recover. The next SSH connect\npins the new key.\n\nOn an Incus cluster the hosts are the addresses PegaProx dials its members at over\nSSH, each on its own SSH port, read from one list of the members (an error while that\nwas not read, and nothing is dropped: never a part of them), and the cluster's host;\n`skipped` names the members PegaProx does not dial. Another Incus cluster whose members\nwere not read counts as one that dials every one of these hosts.\n\nA host another cluster dials as well keeps its pin unless the caller could re-pin that\ncluster too (one of its clusters, no pool or VM grant confining it there). A host\nPegaProx dials as a backup server, an ESXi server or a QNetd host always keeps it; the\nQNetd hosts not read is a 500 and nothing is dropped. `kept` counts both.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -39230,7 +39302,7 @@
           }
         },
         "summary": "Scan all nodes in a cluster for package vulnerabilities",
-        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read. A member that did not answer is a row with error and code, never one of\n0 CVEs; where debsecan is missing or did not answer, debsecan_available is false (not\nchecked) and summary.nodes_not_checked counts it.",
+        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its\nmembers runs; a scan that ran writes the audit row cluster.cve_scanned. A member that\ndid not answer is a row with error and code, never one of 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked) and\nsummary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security\nupdate), nodes_with_findings, nodes_failed and nodes_not_checked add up to\nnodes_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -39286,7 +39358,7 @@
           }
         },
         "summary": "Scan a single node for package vulnerabilities",
-        "description": "On an Incus cluster a name that is no member is a 404 and reaches nothing; a scan that\ndid not come back whole answers {node, error, code} with the status of that attempt.",
+        "description": "On an Incus cluster a name that is no member is a 404 and reaches nothing, 409\nINCUS_SCAN_RUNNING while a scan of the cluster or of one of its members runs; a scan\nthat did not come back whole answers {node, error, code} with the status of that\nattempt. Each scan that ran writes the audit row node.cve_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -52359,7 +52431,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "#502 - per-tenant cost rollup (chargeback/showback). Aggregates per-VM costs across the tenant's clusters into a statement: per-cluster subtotals + a per-VM breakdown + a monthly extrapolation. On-demand (no persistence). Query: ?days=1..30 (default 30), ?format=csv for a CSV download. An Incus cluster whose guest list did not answer is a by_cluster line with unread true and error, none of its guests in the rows, and the statement says complete false.",
+        "summary": "#502 - per-tenant cost rollup (chargeback/showback). Aggregates per-VM costs across the tenant's clusters into a statement: per-cluster subtotals + a per-VM breakdown + a monthly extrapolation. On-demand (no persistence). Query: ?days=1..30 (default 30), ?format=csv for a CSV download. An Incus cluster whose guest list did not answer is a by_cluster line with unread true and error, none of its guests in the rows, and the statement says complete false. The CSV of such a statement ends in a line that names each of those clusters, and carries the X-Unread-Clusters header (a JSON list of their ids); the header is absent when every cluster was read.",
         "parameters": [
           {
             "name": "tenant_id",
@@ -52481,19 +52553,32 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Acknowledged: {ok, rebased}, rebased when a Promote made the current state the baseline"
           },
           "400": {
-            "description": "Bad request"
+            "description": "A Promote of a policy violation, which has no baseline"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such event, or one on a cluster the caller does not reach"
+          },
+          "409": {
+            "description": "DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its scope superseded, or that was acknowledged; the baseline stays as it is"
+          },
+          "500": {
+            "description": "The new baseline of a Promote could not be written; the event was not acknowledged"
+          },
+          "502": {
+            "description": "A Promote whose object could not be read, or whose cluster is not loaded here; the event was not acknowledged"
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open deviation is promoted (a policy violation\nhas no baseline, 400): one a reset or a promote of another event of its scope superseded, or\nthat was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its\nread. A promote supersedes the other open deviations of the scope found before its read,\nraised against the baseline it replaces. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
         "parameters": [
           {
             "name": "eid",
@@ -52549,7 +52634,7 @@
           }
         },
         "summary": "Trigger immediate scan. Body: {seed: bool} — if true and no baseline exists, write current state as baseline silently (initial setup).",
-        "description": "On an Incus cluster the scan reads one list per kind; a kind, project or object that\ndid not answer keeps its baseline and is named in unread (unread_why says why).",
+        "description": "On an Incus cluster the scan reads one list per kind; a kind, project or object that\ndid not answer keeps its baseline and is named in unread (unread_why says why), also\non a first scan that has no baseline of it yet. A scan that ran writes the audit row\ndrift.scanned with the request user, who is also the one a seeded baseline names.\nseeding_failed is true when the baselines it read could not be written; none is\nseeded then and a later scan with seed seeds them.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -52592,19 +52677,25 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Reset: {ok, baselines, kept_unread, unread}, the kinds of what this read could not see keep their baselines"
           },
           "400": {
-            "description": "Bad request"
+            "description": "The cluster cannot be scanned now (the reason is the error)"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such cluster"
+          },
+          "500": {
+            "description": "The reset failed half way, its read of the baselines too; the baselines and the events are as they were"
           }
         },
-        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines).",
+        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines); an object this read could not see keeps its baseline and its open events. The audit row drift.baseline_reset names the request user. A reset that fails half way (500) leaves the baselines and the events as they were.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -53465,7 +53556,7 @@
           }
         },
         "summary": "The network topology of a cluster as one graph",
-        "description": "Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for\nthe view that draws them. A confined caller gets the nodes its own guests run on and\nthose guests only. On an Incus cluster: the members, each network on each member it is\non (an OVN network as a vnet) and the guests Incus lists as using it; counts.networks\nis how many networks the graph shows, and a read that did not answer (the members, the\nnetworks, the guests) is its 503 or 504.",
+        "description": "Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for\nthe view that draws them. A confined caller gets the nodes its own guests run on and\nthose guests only. On an Incus cluster: the members, each network on each member it is\non (an OVN network as a vnet) and the guests Incus lists as using it, for a confined\ncaller only the networks one of its guests is on; counts.networks is how many networks\nthe graph shows, and a read that did not answer (the members, the networks, the guests)\nis its 503 or 504.",
         "parameters": [
           {
             "name": "cluster_id",

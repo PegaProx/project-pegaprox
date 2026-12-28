@@ -91,6 +91,11 @@ def _events(db, cid=CID):
         (cid,)).fetchall()]
 
 
+def _baselines(db, kind='incus_instance', cid=CID):
+    return db.conn.execute('SELECT COUNT(*) FROM drift_baselines WHERE cluster_id=? AND kind=?',
+                           (cid, kind)).fetchone()[0]
+
+
 # -- the fetch ----------------------------------------------------------------------------------
 
 def test_one_list_per_kind_and_the_snapshots_of_the_lab(mgr, lab):
@@ -199,6 +204,21 @@ def test_a_credential_in_a_network_or_pool_config_and_a_host_path_go_in_as_diges
     assert again['source'].startswith('<redacted:') and again['source'] != dev['source']
 
 
+def test_the_user_metadata_of_a_device_goes_in_as_a_digest(mgr, lab):
+    """The rule of a guest read (incus_guests.masked_key) is the rule of a snapshot: a
+    device's user.* field goes in by its digest, in a guest and in a profile."""
+    lab.add_profile('noted', devices={'eth9': {'type': 'nic', 'network': 'incusbr0', 'user.note': 'dev-note-secret'}})
+    lab.instance('vm1')['devices']['side'] = {'type': 'nic', 'network': 'incusbr0', 'user.owner': 'own-secret'}
+    rows = _rows(incus_drift.fetch_state(mgr))
+    prof = rows[('incus_profile', 'default/noted')]['device:eth9']
+    assert prof['network'] == 'incusbr0' and prof['user.note'].startswith('<redacted:'), prof
+    dev = rows[('incus_instance', 'default/vm1')]['device:side']
+    assert dev['user.owner'].startswith('<redacted:'), dev
+    text = json.dumps(sorted(rows.items(), key=str))
+    for word in ('dev-note-secret', 'own-secret'):
+        assert word not in text, word
+
+
 def test_a_long_value_is_a_digest_and_too_many_keys_leave_the_object_unread(mgr, lab, monkeypatch):
     lab.instance('web1')['config']['raw.lxc'] = 'lxc.x = ' + 'y' * 5000
     rows = _rows(incus_drift.fetch_state(mgr))
@@ -223,9 +243,7 @@ def test_an_instance_list_that_failed_is_unread_and_removes_nothing(mgr, lab, db
     assert res['kinds']['incus_instance'] == 'not_checked' and res['kinds']['incus_profile'] == 'checked'
     assert 'incus_instance' in res['unread_why']
     assert _events(db) == []
-    n = db.conn.execute("SELECT COUNT(*) FROM drift_baselines WHERE cluster_id=? AND kind='incus_instance'",
-                        (CID,)).fetchone()[0]
-    assert n == 4
+    assert _baselines(db) == 4
     # once it answers, a guest that is really gone is a removal
     lab.clear_faults()
     lab.instances.pop(('default', 'vm1'))
@@ -296,6 +314,49 @@ def test_a_restricted_certificate_reads_project_by_project(db, lab):
     assert not drift._not_read(state, 'incus_instance', 'tenant-a/web9')
 
 
+def test_a_first_scan_names_a_list_that_failed_though_it_has_no_baseline(mgr, lab, quiet):
+    lab.fail('/1.0/instances', status=500, message='Failed to fetch instances', exact=True, times=None)
+    res = drift._scan_cluster(CID, autobaseline=True)
+    assert res['ok'] is True and res['suppressed_unread'] == 0, res
+    assert res['unread'] == ['incus_instance'] and 'incus_instance' in res['unread_why']
+    assert res['kinds']['incus_instance'] == 'not_checked'
+
+
+def test_the_baselines_of_projects_a_restricted_certificate_does_not_list_leave_their_kinds_partial(db, lab, quiet):
+    """Seeded with every project; then the certificate sees tenant-a only: what it does not
+    list keeps its baseline, and its kinds are partly read, not checked."""
+    import pegaprox.globals as ppglobals
+    whole = _connect(db, lab)
+    ppglobals.cluster_managers[CID] = whole
+    try:
+        assert drift._scan_cluster(CID, autobaseline=True)['seeded_baselines'] == 12
+    finally:
+        whole.stop()
+    m = _connect(db, lab, restricted=True, projects=('tenant-a',))
+    ppglobals.cluster_managers[CID] = m
+    try:
+        res = drift._scan_cluster(CID)
+    finally:
+        ppglobals.cluster_managers.pop(CID, None)
+        m.stop()
+    assert res['removed'] == [] and res['suppressed_unread'] > 0, res
+    assert res['kinds']['incus_instance'] == 'partial' and res['kinds']['incus_project'] == 'partial', res['kinds']
+    assert 'incus_instance' in res['unread'] and 'incus_project' in res['unread']
+
+
+def test_a_manual_scan_and_a_reset_are_audited_with_the_request_user(app, db):
+    admin, base = app.admin, f'/api/clusters/{CID}/drift'
+    r = admin.post(f'{base}/scan', json={'seed': True})
+    assert r.status_code == 200 and r.get_json()['seeded_baselines'] == 12, r.get_json()
+    who = {r[0] for r in db.conn.execute('SELECT created_by FROM drift_baselines WHERE cluster_id=?', (CID,))}
+    assert who == {'root'}, who
+    (row,) = [r for r in app.seed.db.get_audit_log(limit=50) if r.get('action') == 'drift.scanned']
+    assert row['user'] == 'root' and '12 baseline(s) seeded' in row['details']
+    assert admin.post(f'{base}/baseline', json={}).status_code == 200
+    (row,) = [r for r in app.seed.db.get_audit_log(limit=50) if r.get('action') == 'drift.baseline_reset']
+    assert row['user'] == 'root' and 'reset: 12' in row['details']
+
+
 # -- the scan and the routes --------------------------------------------------------------------
 
 def test_a_changed_profile_is_an_event_with_the_key_that_changed(mgr, lab, db, quiet):
@@ -338,9 +399,7 @@ def test_the_routes_on_an_incus_cluster(app, db):
     app.fake.fail('/1.0/instances', status=500, exact=True, times=None)
     r = admin.post(f'{base}/baseline', json={})
     assert r.status_code == 200 and r.get_json()['kept_unread'] == 4 and r.get_json()['unread'] == ['incus_instance']
-    n = db.conn.execute("SELECT COUNT(*) FROM drift_baselines WHERE cluster_id=? AND kind='incus_instance'",
-                        (CID,)).fetchone()[0]
-    assert n == 4
+    assert _baselines(db) == 4
 
 
 def _tenant(api, seed, name, project):
@@ -408,3 +467,21 @@ def test_a_proxmox_cluster_keeps_its_fetch_kinds_and_policy(api, seed, db, monke
     assert drift._severity_for('network', [{'path': 'address'}]) == 'critical'
     assert drift._severity_for('vm_config', [{'path': 'description'}]) == 'info'
     assert drift._not_read(drift._State(), 'vm_config', 'qemu/101') is False
+
+
+def test_the_seeded_baselines_of_a_scan_go_in_one_write(mgr, lab, db, quiet, monkeypatch):
+    """One transaction for every baseline a first scan seeds, not a commit per scope."""
+    per_scope, batches = [], []
+    real = drift._seed_baselines
+    monkeypatch.setattr(drift, '_set_baseline', lambda *a, **k: per_scope.append(a[1:3]))
+
+    def batch(cid, rows, user):
+        batches.append(len(rows))
+        return real(cid, rows, user)
+    monkeypatch.setattr(drift, '_seed_baselines', batch)
+    assert drift._scan_cluster(CID, autobaseline=True, by='root')['seeded_baselines'] == 12
+    assert per_scope == [] and batches == [12]
+    assert db.conn.execute('SELECT COUNT(*) FROM drift_baselines WHERE cluster_id=? AND created_by=?',
+                           (CID, 'root')).fetchone()[0] == 12
+    # a second scan seeds nothing and writes no batch of baselines
+    assert drift._scan_cluster(CID, autobaseline=True)['seeded_baselines'] == 0 and batches[1:] in ([], [0])

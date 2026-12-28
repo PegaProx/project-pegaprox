@@ -70,6 +70,10 @@ STREAM_KEEP = 2000
 BOOT_LOOK = 'cat /proc/sys/kernel/random/boot_id /proc/uptime'
 NO_APT = 97
 HAS_APT = f'command -v apt-get >/dev/null || exit {NO_APT}'
+# MK Dec 2026 - a member whose apt-get update never ran has no Packages file: its plan is
+# "0 upgraded" and says nothing of what is due
+NO_LISTS = 96
+HAS_LISTS = f"ls /var/lib/apt/lists 2>/dev/null | grep -q _Packages || exit {NO_LISTS}"
 APT_ENV = 'env DEBIAN_FRONTEND=noninteractive LC_ALL=C '
 # a mirror that did not answer is an error, not the W: lines of apt 3.0 with exit code 0
 APT_REFRESH = 'apt-get -q -o APT::Update::Error-Mode=any update'
@@ -88,6 +92,7 @@ NO_SSH = 'INCUS_NO_SSH'
 NOT_APT = 'INCUS_NOT_APT'
 SUDO_REFUSED = 'INCUS_SSH_SUDO'
 APT_FAILED = 'INCUS_APT_FAILED'
+APT_NO_LISTS = 'INCUS_APT_NO_LISTS'
 
 # why _ssh_open gave no client: (HTTP status, code); anything else is a 502 NO_SSH
 _KINDS = {
@@ -136,6 +141,11 @@ def _sudo_refused(rc, err):
 
 def _no_apt(node):
     return f'{node} has no apt-get: PegaProx updates Debian and Ubuntu members only'
+
+
+def _no_lists(node):
+    return (f'{node} has no package lists (apt-get update never went through there): what an upgrade would '
+            f'install is not known')
 
 
 def _refresh_cmd(sudo):
@@ -330,20 +340,22 @@ class IncusSshMixin:
         """What an upgrade of member `node` would install, as Proxmox VE's apt list: Package,
         OldVersion ('' for a new package), Version, Origin, Section (the suite) and Arch. An
         UnreadList when it was not read, after a failed apt-get update on the member too,
-        and for a member without apt-get (409)."""
+        for a member without apt-get and for one without package lists (409)."""
         from pegaprox.core.manager import UnreadList
         stale = self._ssh_state('_incus_apt_stale').get(node)
         if stale:
             return UnreadList(f'the package lists of {node} could not be refreshed: {stale}'[:300])
         failure = {}
         with ha.reading():
-            rc, out, err = self._ssh_exec(node, f'{HAS_APT}; {APT_PLAN}', timeout=APT_PLAN_TIMEOUT,
+            rc, out, err = self._ssh_exec(node, f'{HAS_APT}; {HAS_LISTS}; {APT_PLAN}', timeout=APT_PLAN_TIMEOUT,
                                           failure=failure)
         if rc == -1:
             status, code, why = self._ssh_failed(failure)
             return UnreadList(why, status=status if status < 500 else 0, code=code)
         if rc == NO_APT:
             return UnreadList(_no_apt(node), status=409, code=NOT_APT)
+        if rc == NO_LISTS:
+            return UnreadList(_no_lists(node), status=409, code=APT_NO_LISTS)
         if rc != 0:
             return UnreadList(f'apt-get -s dist-upgrade ended with exit code {rc}: {_first_errors(err, out)}'[:300])
         return plan_rows(out)

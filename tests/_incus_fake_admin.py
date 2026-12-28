@@ -694,9 +694,11 @@ class AdminMixin:
         """AllowProjectUpdate: the new limits against what the project holds now."""
         instances = [i for i in self.instances.values() if i['project'] == name]
         aggregate = []
+        conflict = None             # the same for every restricted.* key: worked out once
         for key in changed:
             if key.startswith('restricted.'):
-                conflict = self._restriction_conflict(name, cfg, instances)
+                if conflict is None:
+                    conflict = self._restriction_conflict(name, cfg, instances) or ''
                 if conflict:
                     return (f'Conflict detected when changing {json.dumps(key)} in project {json.dumps(name)}: '
                             f'{conflict}')

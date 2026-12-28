@@ -11,6 +11,8 @@ api/costs.py cluster_summary and per_vm, api/history.py get_vm_migration_history
 
 Against the protocol fake; the 5-minute snapshots are handed in. MK Dec 2026 (#542)
 """
+import json
+
 import pytest
 
 from _incus_env import GIB
@@ -124,6 +126,9 @@ def test_the_chargeback_of_a_tenant_says_which_incus_cluster_it_could_not_read(c
     body = client.get('/api/tenants/tenant_x/chargeback?days=7').get_json()
     (line,) = body['by_cluster']
     assert line['enough_data'] is True and line['vm_count'] == 4 and 'unread' not in line, line
+    whole = client.get('/api/tenants/tenant_x/chargeback?days=7&format=csv')
+    assert 'X-Unread-Clusters' not in whole.headers and 'incomplete' not in whole.get_data(as_text=True)
+    assert len(whole.get_data(as_text=True).splitlines()) == 5
     live = {g['vmid']: g for g in mgr.get_vm_resources()}
     assert 'complete' not in body and {int(r['vmid']): (r['name'], r['disk_gb']) for r in body['rows']} == \
         {v: (g['name'], round(g['maxdisk'] / GIB, 2)) for v, g in live.items()}
@@ -134,8 +139,14 @@ def test_the_chargeback_of_a_tenant_says_which_incus_cluster_it_could_not_read(c
     (line,) = body['by_cluster']
     assert line['unread'] is True and line['enough_data'] is False and 'could not be read' in line['error'], line
     assert body['rows'] == [] and body['total'] == 0 and body['complete'] is False
-    csv = client.get('/api/tenants/tenant_x/chargeback?days=7&format=csv').get_data(as_text=True)
-    assert csv.count('\n') == 1, csv
+    # the download says it as well: a last line names the cluster, a header its id
+    r = client.get('/api/tenants/tenant_x/chargeback?days=7&format=csv')
+    import csv
+    lines = list(csv.reader(r.get_data(as_text=True).splitlines()))
+    assert len(lines) == 2 and lines[0][:2] == ['cluster', 'vmid'], lines
+    assert lines[1] == [f"incomplete: the guests of {line['cluster_name']} could not be read, their costs are not "
+                        f"in this statement"], lines
+    assert json.loads(r.headers['X-Unread-Clusters']) == [CID]
 
 
 def test_the_chargeback_of_a_proxmox_cluster_reads_as_before(api, seed, monkeypatch):

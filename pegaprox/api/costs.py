@@ -483,7 +483,10 @@ def tenant_chargeback(tenant_id):
     a per-VM breakdown + a monthly extrapolation. On-demand (no persistence).
     Query: ?days=1..30 (default 30), ?format=csv for a CSV download.
     An Incus cluster whose guest list did not answer is a by_cluster line with unread true
-    and error, none of its guests in the rows, and the statement says complete false."""
+    and error, none of its guests in the rows, and the statement says complete false. The
+    CSV of such a statement ends in a line that names each of those clusters, and carries
+    the X-Unread-Clusters header (a JSON list of their ids); the header is absent when every
+    cluster was read."""
     try:
         import pegaprox.utils.rbac as _rbac
         try:
@@ -516,7 +519,7 @@ def tenant_chargeback(tenant_id):
         grand_total = 0.0
         currency = 'EUR'
         computed_at = None  # the oldest of the clusters' figures
-        unread = 0          # Incus clusters whose guests were not read: the total leaves them out
+        unread = []         # Incus clusters whose guests were not read: the total leaves them out
         for cid, mgr in list(cluster_managers.items()):
             if allowed is not None and cid not in allowed:
                 continue
@@ -533,7 +536,7 @@ def tenant_chargeback(tenant_id):
                 # statement line that says so, never rows without names, hosts or disks
                 guests, bad = _incus_guests(cid)
                 if bad:
-                    unread += 1
+                    unread.append((cid, cname))
                     by_cluster.append({'cluster_id': cid, 'cluster_name': cname, 'subtotal': 0.0,
                                        'monthly_subtotal': 0.0, 'vm_count': 0, 'enough_data': False,
                                        'unread': True, 'error': 'the guests of this cluster could not be read'})
@@ -576,8 +579,15 @@ def tenant_chargeback(tenant_id):
                             r.get('cores'), r.get('memory_gb'), r.get('disk_gb'), r.get('cost_cpu'),
                             r.get('cost_memory'), r.get('cost_storage'), r.get('cost_total'),
                             r.get('monthly_total'), currency])
-            return Response(buf.getvalue(), mimetype='text/csv',
-                            headers={'Content-Disposition': f'attachment; filename="chargeback-{tenant_id}-{days}d.csv"'})
+            headers = {'Content-Disposition': f'attachment; filename="chargeback-{tenant_id}-{days}d.csv"'}
+            if unread:
+                # MK Dec 2026 - a download is passed on without the JSON around it: the file says
+                # itself that the total leaves clusters out, not only a field of the screen
+                names = ', '.join(sanitize_csv_field(n) for _c, n in unread)
+                w.writerow([f'incomplete: the guests of {names} could not be read, their costs are not in '
+                            f'this statement'])
+                headers['X-Unread-Clusters'] = json.dumps([c for c, _n in unread])
+            return Response(buf.getvalue(), mimetype='text/csv', headers=headers)
 
         return jsonify({
             'tenant_id': tenant_id,

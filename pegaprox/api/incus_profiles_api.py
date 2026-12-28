@@ -31,17 +31,15 @@ core/incus_routes.py refuses it on an Incus cluster until it is listed there.
 from flask import Blueprint, jsonify, request
 
 from pegaprox.api import helpers
-from pegaprox.api.helpers import check_cluster_access, refuse_confined, unread_failure
+from pegaprox.api.helpers import incus_admin_gate, incus_gate as _gate, unread_failure
 from pegaprox.core.incus_client import valid_project
 from pegaprox.core.incus_policy import caller_of
-from pegaprox.globals import cluster_managers
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.audit import get_client_ip, log_audit
 from pegaprox.utils.auth import build_authz_user, require_auth
 
 bp = Blueprint('incus_profiles', __name__)
 
-ONLY_ON_INCUS = {'error': 'Only available on an Incus cluster', 'code': 'ONLY_ON_INCUS'}
 ADMIN_WHAT = 'Managing the profiles of an Incus cluster'
 # what a failure answer carries besides its text and code
 _FAILURE_KEYS = ('confirm', 'field', 'used_by', 'outcome')
@@ -50,19 +48,6 @@ _UNKNOWN = 'INCUS_PROFILE_UNKNOWN'
 
 def _sl(value, limit=80):
     return ''.join(c if c.isprintable() else '?' for c in str(value))[:limit]
-
-
-def _gate(cluster_id):
-    """(manager, None) for an Incus cluster the caller reaches, else (None, the response)."""
-    ok, err = check_cluster_access(cluster_id)
-    if not ok:
-        return None, err
-    mgr = cluster_managers.get(cluster_id)
-    if mgr is None:
-        return None, (jsonify({'error': 'Cluster not found'}), 404)
-    if getattr(mgr, 'cluster_type', None) != 'incus':
-        return None, (jsonify(ONLY_ON_INCUS), 400)
-    return mgr, None
 
 
 def _who(cluster_id):
@@ -146,10 +131,7 @@ def _admin_write(cluster_id):
     """(manager, username, caller, body, None) of an admin's write, or (None, ..., the
     response): the role was asked by require_auth, then the bar of the whole installation,
     the cluster, the body."""
-    refused = refuse_confined(ADMIN_WHAT)
-    if refused:
-        return None, None, None, None, refused
-    mgr, err = _gate(cluster_id)
+    mgr, err = incus_admin_gate(cluster_id, ADMIN_WHAT)
     if err:
         return None, None, None, None, err
     body = request.get_json(silent=True)
@@ -176,6 +158,8 @@ def _audit_text(result, verb):
         text += f'; keys {_sl(", ".join(keys), 400)}'
     if devs:
         text += f'; devices {_sl(", ".join(devs), 200)}'
+    if result.get('description_changed'):
+        text += '; description changed'
     if result.get('read_back'):
         text += '; Incus did not answer clearly, read back'
     if result.get('success') and result.get('applied_to_all') is False:
@@ -282,8 +266,11 @@ def update_profile(cluster_id, name):
     until confirm_used is true. A change Incus saved but could not apply to every guest
     answers 200 with applied_to_all false and Incus' text in warnings; one whose answer was
     lost and that reads back as saved, while guests use the profile, with applied_to_all
-    null (whether every guest took it is not known). 504 INCUS_PROFILE_UNKNOWN when Incus
-    did not answer and the profile could not be read back.
+    null (whether every guest took it is not known). A change that changes nothing sends
+    nothing and answers changed false, with applied_to_all null while guests use the
+    profile: PegaProx does not read whether each has it. The answer names changed_keys,
+    changed_devices and description_changed. 504 INCUS_PROFILE_UNKNOWN when Incus did not
+    answer and the profile could not be read back.
     """
     mgr, username, caller, body, err = _admin_write(cluster_id)
     if err:

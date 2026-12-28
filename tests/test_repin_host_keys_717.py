@@ -24,7 +24,7 @@ def test_repin_admin_clears_pins_200(api, seed, monkeypatch):
 
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured['hosts'] = set(hosts)
         return 3
 
@@ -49,7 +49,7 @@ def _shared_host_setup(api, monkeypatch, reachable):
     api.set_manager('cluster_2', other)
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured['hosts'] = set(hosts)
         return 0
 
@@ -73,3 +73,24 @@ def test_repin_drops_a_shared_host_when_caller_reaches_every_cluster_using_it(ap
     resp = api.as_user(admin).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert '203.0.113.10' in captured['hosts']
+
+
+def test_repin_keeps_the_pin_of_a_backup_server_on_a_node_host(api, seed, monkeypatch):
+    """A Proxmox Backup Server installed on a node is dialled over SSH at that host as well:
+    a re-pin of the cluster leaves its pin to it."""
+    import types
+    import pegaprox.globals as ppglobals
+    admin = seed.user('root', role='admin', tenant_id='default')
+    fake = api.make_fake_manager(cluster_id='cluster_1', get_nodes=[])
+    fake.host = '203.0.113.10'
+    api.set_manager('cluster_1', fake)
+    monkeypatch.setitem(ppglobals.pbs_managers, 'pbs1', types.SimpleNamespace(host='203.0.113.10'))
+    captured = {}
+
+    def fake_remove(hosts, ports=(), **kw):
+        captured['hosts'] = set(hosts)
+        return 0
+    monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_keys', fake_remove)
+    resp = api.as_user(admin).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert '203.0.113.10' not in captured['hosts'] and resp.get_json()['kept'] == 1

@@ -296,5 +296,5 @@ def test_the_key_client_is_built_as_before_where_the_switch_does_not_apply(monke
     monkeypatch.setattr(url_security, '_resolve_all', lambda host: [ipaddress.ip_address('203.0.113.7')])
     cfg = {'provider': provider, 'tenant_id': 't', 'client_id': 'pegaprox', 'oidc_skip_ssl_verify': switch}
     oidc.oidc_decode_id_token('a.b.c', config=cfg)
-    assert built == [((jwks,), {'cache_keys': True, 'lifespan': 3600})], built
+    assert built == [((jwks,), {'cache_keys': True, 'lifespan': 3600, 'headers': dict(oidc._JWKS_HEADERS)})], built
     assert list(oidc._jwks_clients) == [jwks]

@@ -111,7 +111,7 @@ def get_clusters():
         pass
 
     clusters = []
-    for cluster_id, mgr in cluster_managers.items():
+    for cluster_id, mgr in list(cluster_managers.items()):
         # filter by tenant
         if allowed is not None and cluster_id not in allowed:
             # fallback: allow if user has VM ACLs in this cluster
@@ -201,6 +201,12 @@ def get_clusters():
                 'paused_note': getattr(mgr.config, 'paused_note', '') or '',
                 'pve_cluster_id': getattr(mgr.config, 'pve_cluster_id', '') or '',
             })
+            if getattr(mgr, 'cluster_type', None) == 'incus' and callable(getattr(mgr, 'old_certificates', None)):
+                # MK Dec 2026 - old client certificates a rotation did not see leave the trust
+                # store of Incus (None: the list could not be read); _elsewhere: the server
+                # fingerprint of each one listed under the server pinned before
+                clusters[-1]['incus_old_certificates'] = mgr.old_certificates()
+                clusters[-1]['incus_old_certificates_elsewhere'] = mgr.old_certificates_elsewhere()
 
     _mark_added_twice(clusters)
 
@@ -245,6 +251,9 @@ def _added_already(pve_id, exclude=None):
 
 
 _adding = threading.Lock()
+# MK Dec 2026 - the Incus clusters a delete cleans up, under _adding: no re-configure installs
+# another manager for one of them meanwhile
+_incus_deleting = set()
 
 
 def _caller_lists(cluster_id):
@@ -795,17 +804,38 @@ def _incus_cert_in_use(manager):
 def _incus_drop(manager):
     """A manager an add or re-enrol built and does not keep: its certificate leaves the
     trust store again (best effort), its connection is closed. A certificate a cluster
-    entered here holds stays: taking it back would lock that cluster out."""
+    entered here holds stays: taking it back would lock that cluster out. Returns the
+    fingerprint of the certificate that may stay trusted when Incus did not confirm its
+    removal (a restricted one cannot remove itself): nothing here holds it once this
+    manager is gone, so the refusal names it (_naming_left). None otherwise."""
+    left = None
     try:
         if _incus_cert_in_use(manager):
             logging.warning("[INCUS] the certificate of a refused cluster is held by a cluster added here, "
                             "it stays in the trust store")
-        else:
-            manager.forget_identity()
+        elif not manager.forget_identity():
+            left = getattr(manager, 'client_fingerprint', '') or None
     except Exception as e:
+        left = getattr(manager, 'client_fingerprint', '') or None
         logging.warning(f"[INCUS] could not take back the certificate of a refused cluster: "
                         f"{incus_client.scrub(e)}")
+    if left:
+        logging.warning(f"[INCUS] the certificate {left[:12]}... of a refused cluster may stay in the trust "
+                        f"store of Incus, remove it there (incus config trust remove {left})")
     manager.disconnect()
+    return left
+
+
+def _naming_left(refused, left):
+    """A refusal (response, status) of an add or re-configure, with the certificate it may
+    have left trusted in Incus (incus_certificate_left, from _incus_drop)."""
+    if not left or not isinstance(refused, tuple) or len(refused) != 2:
+        return refused
+    body = refused[0].get_json(silent=True)
+    if not isinstance(body, dict):
+        return refused
+    body['incus_certificate_left'] = left
+    return jsonify(body), refused[1]
 
 
 def _incus_restore_identity(cluster_id, ident):
@@ -1072,17 +1102,16 @@ def _add_incus_cluster(data):
         _incus_take_back(ident, host, port, cluster_id)
         return jsonify({'error': 'The Incus cluster could not be set up - check the server logs'}), 500
     if not manager.connect():
-        _incus_drop(manager)
-        return jsonify({'error': f'Failed to connect: {manager.connection_error or "unknown"}',
-                        'code': manager.connection_error_code,
-                        'error_code': manager.connection_error_code}), 400
+        left = _incus_drop(manager)
+        return _naming_left((jsonify({'error': f'Failed to connect: {manager.connection_error or "unknown"}',
+                                      'code': manager.connection_error_code,
+                                      'error_code': manager.connection_error_code}), 400), left)
 
     # the check and the entry go together; what is refused is undone after the lock
     with _adding:
         refused = _incus_added_refusal(ident['server_fingerprint']) or _incus_enter(cluster_id, manager, ident)
     if refused:
-        _incus_drop(manager)
-        return refused
+        return _naming_left(refused, _incus_drop(manager))
 
     env = manager.server.get('environment') or {}
     log_audit(user, 'cluster.added', f"Added Incus cluster: {config.name} ({host}:{port}), certificate "
@@ -1175,7 +1204,8 @@ def export_cluster_config(cluster_id):
         out['incus'] = {'server_fingerprint': mgr.server_fingerprint,
                         'client_fingerprint': mgr.client_fingerprint, 'cert_name': mgr.cert_name,
                         'restricted': mgr.restricted, 'projects': list(mgr.projects),
-                        'client_certificate': (getattr(mgr, '_identity', None) or {}).get('client_cert_pem', '')}
+                        'client_certificate': (getattr(mgr, '_identity', None) or {}).get('client_cert_pem', ''),
+                        'old_certificates': mgr.old_certificates()}
     return jsonify(out)
 
 
@@ -1600,7 +1630,24 @@ def _reconfigure_incus(cluster_id, data, username):
     enrolled anew - a new key and certificate, pinned to the certificate the token names,
     so this is also how a cluster whose certificate changed is pinned again - stored
     before the old certificate leaves the trust store. 200 {success, message, re_enrolled,
-    old_certificate_removed (with a token), server_fingerprint, client_fingerprint}."""
+    old_certificate_removed (with a token), server_fingerprint, client_fingerprint}.
+    Without a token it holds the claim of a rotation (409 INCUS_ROTATE_BUSY while one
+    runs): the new manager takes the certificate in use, which a rotation would retire."""
+    token = data.get('trust_token')
+    if isinstance(token, str) and token.strip():
+        return _reconfigure_incus_with(cluster_id, data, username)
+    from pegaprox.api.incus_cluster_api import ROTATE_CLAIM
+    from pegaprox.core import incus_storage
+    if not incus_storage.claim(cluster_id, ROTATE_CLAIM):
+        return jsonify({'error': 'A rotation of the certificate of this cluster is under way, or the outcome of '
+                                 'the last one is not known yet', 'code': 'INCUS_ROTATE_BUSY'}), 409
+    try:
+        return _reconfigure_incus_with(cluster_id, data, username)
+    finally:
+        incus_storage.release(cluster_id, ROTATE_CLAIM)
+
+
+def _reconfigure_incus_with(cluster_id, data, username):
     old_mgr = cluster_managers[cluster_id]
     old_cfg = old_mgr.config
     data.setdefault('name', old_cfg.name)
@@ -1654,22 +1701,28 @@ def _reconfigure_incus(cluster_id, data, username):
             _incus_take_back(ident, host, port, cluster_id)
         return jsonify({'error': 'The Incus cluster could not be re-configured - check the server logs'}), 500
     if not new_mgr.connect():
+        left = None
         if token:
-            _incus_drop(new_mgr)
+            left = _incus_drop(new_mgr)
         else:
             new_mgr.disconnect()
-        return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
-                        'code': new_mgr.connection_error_code,
-                        'error_code': new_mgr.connection_error_code}), 400
+        return _naming_left((jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
+                                      'code': new_mgr.connection_error_code,
+                                      'error_code': new_mgr.connection_error_code}), 400), left)
 
     # the checks and the swap under the lock an add and a pause take; what is refused is
     # undone after it, a new certificate taken out of the trust store again
-    old_ident = old_mgr._identity
     keep_new = False
     with _adding:
+        # MK Dec 2026 - read under the lock a rotation stores its pair under (_installed):
+        # one read before it can be the pair a rotation retired meanwhile
+        old_ident = old_mgr._identity
         refused = None
         now = cluster_managers.get(cluster_id)
-        if now is not old_mgr or cluster_paused(old_mgr):
+        if cluster_id in _incus_deleting:
+            refused = (jsonify({'error': 'The cluster is being deleted - nothing was re-configured',
+                                'code': 'CLUSTER_CHANGED'}), 409)
+        elif now is not old_mgr or cluster_paused(old_mgr):
             refused = (jsonify({'error': 'Cluster not found'}), 404) if now is None else (
                 paused_refusal(now) or (jsonify({
                     'error': 'The cluster was changed while the connection was tested - nothing was '
@@ -1698,11 +1751,14 @@ def _reconfigure_incus(cluster_id, data, username):
                 logging.error(f"[INCUS] the new settings of {_sl(cluster_id)} could not be stored: "
                               f"{type(e).__name__}")
                 cluster_managers[cluster_id] = old_mgr
-                # the new identity went with the row's rollback; the old one is stored again in
-                # case it did not, and the new certificate stays trusted while it is the stored one
+                # the new identity went with the row's rollback; the old one is stored again only
+                # where it did not (the row is still the new one: a row the rollback left may hold
+                # a pending pair the write would clear), and the new certificate stays trusted
+                # while it is the stored one
                 _incus_settle(False)
                 if token:
-                    _incus_restore_identity(cluster_id, old_ident)
+                    if _incus_holds_identity(cluster_id, new_mgr.client_fingerprint):
+                        _incus_restore_identity(cluster_id, old_ident)
                     keep_new = _incus_holds_identity(cluster_id, new_mgr.client_fingerprint)
                 refused = (jsonify({'error': 'The re-configured Incus cluster could not be stored, nothing '
                                              'was re-configured - check the server logs'}), 500)
@@ -1711,13 +1767,18 @@ def _reconfigure_incus(cluster_id, data, username):
                 old_mgr.stop()
             except Exception:
                 pass
+            if token:
+                # MK Dec 2026 - it connected before the store listed a pending certificate the
+                # new identity overtook: its loop settles the list from here on
+                new_mgr._unsettle()
             new_mgr.start()
     if refused:
+        left = None
         if token and not keep_new:
-            _incus_drop(new_mgr)
+            left = _incus_drop(new_mgr)
         else:
             new_mgr.disconnect()
-        return refused
+        return _naming_left(refused, left)
     out = {'success': True, 'message': 'Cluster re-configured successfully', 're_enrolled': bool(token),
            'server_fingerprint': new_mgr.server_fingerprint, 'client_fingerprint': new_mgr.client_fingerprint}
     if token:
@@ -2089,6 +2150,11 @@ def repin_cluster_host_keys(cluster_id):
     was not read, and nothing is dropped: never a part of them), and the cluster's host;
     `skipped` names the members PegaProx does not dial. Another Incus cluster whose members
     were not read counts as one that dials every one of these hosts.
+
+    A host another cluster dials as well keeps its pin unless the caller could re-pin that
+    cluster too (one of its clusters, no pool or VM grant confining it there). A host
+    PegaProx dials as a backup server, an ESXi server or a QNetd host always keeps it; the
+    QNetd hosts not read is a 500 and nothing is dropped. `kept` counts both.
     """
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2122,32 +2188,17 @@ def repin_cluster_host_keys(cluster_id):
                     hosts.add(ip)
         except Exception:
             pass
-        # A host another cluster also reaches keeps its pin unless the caller may act on
-        # every cluster that reaches it: dropping it re-learns the key for that cluster too.
-        from pegaprox.api.helpers import acting_user
-        from pegaprox.utils.rbac import get_user_clusters
-        mine = get_user_clusters(acting_user(), include_pools=False)
-        shared = {}
-        for _cid, _other in list(cluster_managers.items()):
-            if _cid == cluster_id:
-                continue
-            v = getattr(_other, 'host', None) or getattr(getattr(_other, 'config', None), 'host', None)
-            if v:
-                shared.setdefault(v, set()).add(_cid)
-        for (_cid, _node), val in list(_node_ip_cache.items()):
-            if _cid != cluster_id and val and val[0]:
-                shared.setdefault(val[0], set()).add(_cid)
-        # the addresses node_endpoints gives nodes, pinned per port; one forward can serve
-        # another cluster as well
+        # the addresses node_endpoints gives nodes, pinned per port
         own_eps, ep_ports = _endpoint_pins(mgr)
         hosts |= own_eps
-        for _cid, _other in list(cluster_managers.items()):
-            if _cid != cluster_id:
-                for h in _endpoint_pins(_other)[0]:
-                    shared.setdefault(h, set()).add(_cid)
-        kept = {h for h in hosts if mine is not None and not shared.get(h, set()) <= set(mine)}
+        # A host another cluster also reaches keeps its pin unless the caller may act on
+        # every cluster that reaches it: dropping it re-learns the key for that cluster too.
+        kept = _repin_kept(hosts, _hosts_others_dial(cluster_id, hosts), _other_ssh_hosts())
         hosts -= kept
-        removed = remove_host_keys(hosts, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports])
+        # MK Dec 2026 - a pin file that could not be rewritten is a 500, not "0 dropped"; a line
+        # naming another host beside one of these keeps that name
+        removed = remove_host_keys(hosts, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports],
+                                   strict=True, tokens_only=True)
         logging.info(f"[SSH] host-key re-pin for cluster {cluster_id}: dropped {removed} pin(s) "
                      f"across {len(hosts)} host(s) — next connect re-learns")
         log_audit(request.session['user'], 'cluster.ssh_host_keys_repinned',
@@ -2160,40 +2211,112 @@ def repin_cluster_host_keys(cluster_id):
         return jsonify({'error': safe_error(e, 'Re-pin failed')}), 500
 
 
+def _other_ssh_hosts():
+    """The hosts PegaProx dials over SSH as something other than a cluster - its backup
+    servers, its ESXi servers and its QNetd hosts - as _host_key. A re-pin or delete of a
+    cluster keeps their pins whatever its nodes or members say they are at: one dropped would
+    re-learn that server's key at its next connect. Raises when the QNetd hosts could not be
+    read: then no pin is dropped."""
+    hosts = set()
+    for m in list(pbs_managers.values()) + list(vmware_managers.values()):
+        h = getattr(m, 'host', None)
+        if isinstance(h, str) and h.strip():
+            hosts.add(_host_key(h))
+    for row in get_db().list_qnetd_hosts():
+        for key in ('ssh_host', 'address'):
+            if isinstance(row.get(key), str) and row[key].strip():
+                hosts.add(_host_key(row[key]))
+    return hosts
+
+
+def _hosts_others_dial(cluster_id, hosts):
+    """{_host_key: the ids of the other clusters that dial that host over SSH}, from what
+    PegaProx holds of them, no call to a cluster: the host of each, the addresses its
+    node_endpoints give, those _node_ip_cache resolved for its nodes, and for an Incus cluster
+    the addresses of one read of its members (cached). An Incus cluster whose members are not
+    read, or that is not connected, counts as one that dials every host of `hosts`. The re-pin
+    of either cluster type and the delete of a cluster keep what this names."""
+    from pegaprox.utils.ssh import _node_ip_cache
+    shared = {}
+    for cid, other in list(cluster_managers.items()):
+        if cid == cluster_id:
+            continue
+        if getattr(other, 'cluster_type', None) == 'incus':
+            # MK Dec 2026 - one read of its members: unread is no "it dials none of ours"
+            try:
+                read = other.get_node_status() if getattr(other, 'is_connected', False) else None
+            except Exception:
+                read = None
+            if not read or getattr(read, 'unavailable', False):
+                theirs = set(hosts) | {h for h, _p in _incus_ssh_hosts(other, [])[0]}
+            else:
+                theirs = {h for h, _p in _incus_ssh_hosts(other, list(read))[0]}
+        else:
+            v = getattr(other, 'host', None) or getattr(getattr(other, 'config', None), 'host', None)
+            theirs = ({v} if isinstance(v, str) and v else set()) | _endpoint_pins(other)[0]
+        for h in theirs:
+            shared.setdefault(_host_key(h), set()).add(cid)
+    for (cid, _node), val in list(_node_ip_cache.items()):
+        if cid != cluster_id and val and val[0]:
+            shared.setdefault(_host_key(val[0]), set()).add(cid)
+    return shared
+
+
+def _repin_kept(hosts, shared, others):
+    """The hosts of a re-pin that keep their pin: one in `others` (_other_ssh_hosts), and one
+    another cluster dials too (shared: _hosts_others_dial) unless the caller could re-pin
+    each of them itself - a cluster it reaches without a pool or VM grant confining it there,
+    what require_unconfined asks of a re-pin of that one."""
+    from pegaprox.api.helpers import acting_user, caller_is_scoped
+    from pegaprox.utils.rbac import get_user_clusters
+    mine = get_user_clusters(acting_user(), include_pools=False)
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    whole = {}
+
+    def reaches(cid):
+        if cid not in whole:
+            try:
+                whole[cid] = (mine is None or cid in mine) and not caller_is_scoped(user, cid)
+            except Exception:
+                whole[cid] = False
+        return whole[cid]
+    return {h for h in hosts if _host_key(h) in others
+            or not all(reaches(c) for c in shared.get(_host_key(h), ()))}
+
+
 def _incus_ssh_hosts(mgr, names=None):
-    """(hosts, SSH ports, the members PegaProx does not dial) of an Incus cluster: the
-    addresses and ports incus_ssh._ssh_open dials the members `names` at (member_node_ip,
-    node_ssh_port; every member the manager holds without `names`), and the cluster's own
-    host on the cluster's port."""
+    """((host, SSH port) pairs, the members PegaProx does not dial) of an Incus cluster:
+    the address and port incus_ssh._ssh_open dials each member of `names` at
+    (member_node_ip, node_ssh_port; every member the manager holds without `names`), and
+    the cluster's own host on the cluster's port."""
     from pegaprox.core.incus_client import parse_address
     from pegaprox.utils.ssh import node_ssh_port
     if names is None:
         names = [m.get('name') for m in (getattr(mgr, '_cache', None) or {}).get('members') or ()]
-    hosts, ports, skipped = set(), set(), []
+    pairs, skipped = set(), []
     for name in sorted(n for n in names if isinstance(n, str)):
         host = mgr.member_node_ip(name)
         if not host:
             skipped.append(name)
             continue
-        hosts.add(host)
-        ports.add(node_ssh_port(mgr.config, name, host))
+        pairs.add((host, node_ssh_port(mgr.config, name, host)))
     own = parse_address(getattr(mgr.config, 'host', '') or '')
     if own is not None:
-        hosts.add(own[0])
-        ports.add(node_ssh_port(mgr.config))
-    return hosts, ports, skipped
+        pairs.add((own[0], node_ssh_port(mgr.config)))
+    return pairs, skipped
 
 
 def _repin_incus(cluster_id, mgr):
     """repin_cluster_host_keys for an Incus cluster. The members are those of one read of
     get_node_status(): unread is its error and nothing is dropped, an offline cluster a 503.
-    A host another cluster dials too keeps its pin under the rule of the Proxmox VE arm; an
-    Incus cluster whose members are not read (or that is not connected) may dial any of
-    them, so each counts as shared with it."""
-    from pegaprox.api.helpers import acting_user
-    from pegaprox.utils.rbac import get_user_clusters
-    from pegaprox.utils.ssh import _node_ip_cache
-    from pegaprox.utils.ssh_security import remove_host_keys
+    Only the pin of each (host, port) a member is dialled at goes (ssh_security
+    remove_host_key_pairs), never one of that host on another port. A host another cluster
+    dials too keeps its pin under the rule of the Proxmox VE arm, hosts compared without
+    the brackets of IPv6; an Incus cluster whose members are not read (or that is not
+    connected) may dial any of them, so each counts as shared with it. A host of a backup
+    server, an ESXi server or a QNetd host keeps its pin (_other_ssh_hosts). A pin file that
+    could not be rewritten is a 500, never a removal."""
+    from pegaprox.utils.ssh_security import remove_host_key_pairs
     if not getattr(mgr, 'is_connected', False):
         return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
     members = mgr.get_node_status()
@@ -2201,33 +2324,15 @@ def _repin_incus(cluster_id, mgr):
     if bad:
         return bad
     try:
-        hosts, ports, skipped = _incus_ssh_hosts(mgr, list(members))
-        mine = get_user_clusters(acting_user(), include_pools=False)
-        shared = {}
-        for _cid, other in list(cluster_managers.items()):
-            if _cid == cluster_id:
-                continue
-            if getattr(other, 'cluster_type', None) == 'incus':
-                # MK Dec 2026 - one read of its members: unread is no "it dials none of ours"
-                try:
-                    read = other.get_node_status() if getattr(other, 'is_connected', False) else None
-                except Exception:
-                    read = None
-                if not read or getattr(read, 'unavailable', False):
-                    theirs = set(hosts) | _incus_ssh_hosts(other, [])[0]
-                else:
-                    theirs = _incus_ssh_hosts(other, list(read))[0]
-            else:
-                v = getattr(other, 'host', None) or getattr(getattr(other, 'config', None), 'host', None)
-                theirs = ({v} if isinstance(v, str) and v else set()) | _endpoint_pins(other)[0]
-            for h in theirs:
-                shared.setdefault(h, set()).add(_cid)
-        for (_cid, _node), val in list(_node_ip_cache.items()):
-            if _cid != cluster_id and val and val[0]:
-                shared.setdefault(val[0], set()).add(_cid)
-        kept = {h for h in hosts if mine is not None and not shared.get(h, set()) <= set(mine)}
+        pairs, skipped = _incus_ssh_hosts(mgr, list(members))
+        hosts = {_host_key(h) for h, _p in pairs}
+        shared = _hosts_others_dial(cluster_id, hosts)
+        # MK Dec 2026 - the members are where Incus says they are: a host it names that another
+        # part of PegaProx dials keeps its pin, as does one of a cluster the caller may not re-pin
+        kept = _repin_kept(hosts, shared, _other_ssh_hosts())
+        pairs = {(h, p) for h, p in pairs if _host_key(h) not in kept}
         hosts -= kept
-        removed = remove_host_keys(hosts, ports=sorted(ports))
+        removed = remove_host_key_pairs(pairs)
         logging.info(f"[SSH] host-key re-pin for Incus cluster {cluster_id}: dropped {removed} pin(s) "
                      f"across {len(hosts)} host(s) - next connect re-learns")
         log_audit(request.session['user'], 'cluster.ssh_host_keys_repinned',
@@ -2721,6 +2826,35 @@ def delete_cluster(cluster_id):
         return _cerr
     
     mgr = cluster_managers[cluster_id]
+    if getattr(mgr, 'cluster_type', None) != 'incus':
+        return _delete_cluster(cluster_id, mgr)
+    # MK Dec 2026 - not while a rotation runs, nor while the outcome of the last one is not
+    # known: one that stores its pair after _delete_cluster read the list would leave a
+    # certificate trusted that no record names once the cluster is gone
+    from pegaprox.api.incus_cluster_api import ROTATE_CLAIM
+    from pegaprox.core import incus_storage
+    if not incus_storage.claim(cluster_id, ROTATE_CLAIM):
+        return jsonify({'error': 'A rotation of the certificate of this cluster is under way, or the outcome of '
+                                 'the last one is not known yet', 'code': 'INCUS_ROTATE_BUSY'}), 409
+    try:
+        # the manager as it is under the claim: a re-configure with a token may have installed
+        # another one since the read above, and none does from here until the delete is done
+        with _adding:
+            mgr = cluster_managers.get(cluster_id)
+            if mgr is not None:
+                _incus_deleting.add(cluster_id)
+        if mgr is None:
+            return jsonify({'error': 'Cluster not found'}), 404
+        try:
+            return _delete_cluster(cluster_id, mgr)
+        finally:
+            with _adding:
+                _incus_deleting.discard(cluster_id)
+    finally:
+        incus_storage.release(cluster_id, ROTATE_CLAIM)
+
+
+def _delete_cluster(cluster_id, mgr):
     cluster_name = mgr.config.name
 
     # NS: revoke auto-created API token on PVE before removing cluster (#110)
@@ -2747,8 +2881,25 @@ def delete_cluster(cluster_id):
     # Incus 7.0 refuses a restricted certificate removing itself (403 "Certificate is
     # restricted", lab 23.12.): the answer names the one left, so the admin is told, not
     # only the log
-    trust_left = None
+    trust_left = old_left = None
+    # MK Dec 2026 - elsewhere: {certificate: server} of the ones left that are listed under the
+    # server pinned before a re-configure with a token, in that one's trust store; the record
+    # goes with the cluster, so the answer names it
+    old_unread, elsewhere = False, {}
     if getattr(mgr, 'cluster_type', None) == 'incus':
+        # the old certificates of rotations first, while ours may still remove them: their
+        # list goes with the cluster, so the answer and the audit row name the ones left
+        try:
+            old_left = mgr.forget_old_certificates(servers=elsewhere)
+        except Exception:
+            old_left = None
+        old_unread = old_left is None
+        if old_unread:
+            logging.error(f"The old certificates of rotations of Incus cluster {_sl(cluster_name)} could not "
+                          f"be read, some may stay in its trust store (incus config trust list)")
+        elif old_left:
+            logging.warning(f"{len(old_left)} old certificate(s) of rotations stay in the trust store of Incus "
+                            f"cluster {_sl(cluster_name)}, remove them there (incus config trust remove)")
         try:
             gone = mgr.forget_identity()
         except Exception:
@@ -2794,26 +2945,20 @@ def delete_cluster(cluster_id):
         # for the same box). Dropping its pin here would silently re-TOFU it for the OTHER
         # cluster on its next SSH connection, which is exactly the window reject-on-change
         # exists to close. Keep any host another manager still points at; only local state is
-        # consulted, no per-cluster network calls.
-        still_pinned = set()
-        for _cid, _other in list(cluster_managers.items()):
-            if _cid == cluster_id:
-                continue
-            v = getattr(_other, 'host', None) or getattr(getattr(_other, 'config', None), 'host', None)
-            if v:
-                still_pinned.add(v)
-        for (_cid, _node), val in list(_node_ip_cache.items()):
-            if _cid != cluster_id and val and val[0]:
-                still_pinned.add(val[0])
-        # the node_endpoints addresses too, per port, unless another cluster dials them
+        # consulted, no per-cluster network calls. MK Dec 2026 - the members of an Incus
+        # cluster as well (_hosts_others_dial, the rule of the re-pin)
         own_eps, ep_ports = _endpoint_pins(mgr)
         hosts_to_clean |= own_eps
-        for _cid, _other in list(cluster_managers.items()):
-            if _cid != cluster_id:
-                still_pinned |= _endpoint_pins(_other)[0]
+        shared = _hosts_others_dial(cluster_id, hosts_to_clean)
+        still_pinned = {h for h in hosts_to_clean if _host_key(h) in shared}
         hosts_to_clean -= still_pinned
+        # MK Dec 2026 - a backup server, ESXi server or QNetd host on a node's host keeps its pin too
+        # (the QNetd hosts unread raises: then none is dropped)
+        others = _other_ssh_hosts()
+        hosts_to_clean = {h for h in hosts_to_clean if _host_key(h) not in others}
 
-        n_removed = remove_host_keys(hosts_to_clean, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports])
+        n_removed = remove_host_keys(hosts_to_clean, ports=[getattr(mgr.config, 'ssh_port', 22) or 22, *ep_ports],
+                                     tokens_only=True)
         if n_removed:
             logging.info(f"Removed {n_removed} SSH host-key pin(s) for deleted cluster {cluster_id}")
         if still_pinned:
@@ -2884,12 +3029,23 @@ def delete_cluster(cluster_id):
     except Exception as e:
         logging.error(f"Failed to delete cluster from database: {e}")
     
+    old_text = ', '.join(fp[:12] + '...' + (f' (server {elsewhere[fp][:12]}...)' if elsewhere.get(fp) else '')
+                         for fp in old_left or ())
     log_audit(request.session['user'], 'cluster.deleted', f"Deleted cluster: {cluster_name}"
-              + (f" (our cluster claim: {claim.get('state')})" if claim else ''))
+              + (f" (our cluster claim: {claim.get('state')})" if claim else '')
+              + (f", old certificates that may stay in its trust store: {old_text}" if old_left else '')
+              + (", the list of its old certificates could not be read" if old_unread else ''))
 
     result = {'message': 'Cluster deleted successfully'}
     if trust_left:
         result['incus_trust_left'] = trust_left
+    if old_left:
+        result['incus_old_certificates_left'] = [fp[:12] for fp in old_left]
+    if elsewhere:
+        # {certificate: the server whose trust store holds it}, both cut as the list above
+        result['incus_old_certificates_elsewhere'] = {fp[:12]: str(srv or '')[:12] for fp, srv in elsewhere.items()}
+    if old_unread:
+        result['incus_old_certificates_unread'] = True
     if claim:
         # the cluster is gone from here either way; what is left on it has to be said
         result['claim'] = claim

@@ -66,6 +66,22 @@ def admin(api, seed, name='root'):
     return api.as_user(seed.user(name, role='admin'))
 
 
+def etag_of(client, project):
+    """The ETag of a project as the editor reads it."""
+    r = client.get(f'{BASE}/{project}')
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()['etag']
+
+
+def grants_unread(monkeypatch):
+    """The pool grants of the database cannot be read from now on."""
+    from pegaprox.core import db as dbmod
+
+    def broken(*_a, **_kw):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(dbmod.get_db(), 'get_pool_permissions', broken)
+
+
 def tenant(api, seed, name, grants, cid=CID, **kw):
     """A client signed in as `name`, a user holding the pool grants {project: [permissions]}
     on cluster `cid`: confined in it."""

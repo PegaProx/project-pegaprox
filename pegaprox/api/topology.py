@@ -68,9 +68,11 @@ def _vm_net_bridges(vm_cfg):
 
 
 def _incus_topology(cluster_id, mgr, mine):
-    """The graph of an Incus cluster, in the shape of the Proxmox VE one. mine: the members
-    a confined caller's guests run on (caller_guest_nodes), None for a caller who sees the
-    whole cluster. A read that did not answer is its error, never a graph without it."""
+    """The graph of an Incus cluster, in the shape of the Proxmox VE one. mine: None for a
+    caller who sees the whole cluster; for a confined one the members are those its guests
+    run on in the guest rows of this graph (a guest that moved has its member with it), and
+    a network, bridge or vnet, shows only once one of its guests is on it. A read that did
+    not answer is its error, never a graph without it."""
     if not getattr(mgr, 'is_connected', False):
         return jsonify({'error': 'Cluster not connected', 'offline': True}), 503
     status = mgr.get_node_status()
@@ -89,8 +91,13 @@ def _incus_topology(cluster_id, mgr, mine):
     label = getattr(getattr(mgr, 'config', None), 'name', cluster_id) or cluster_id
     nodes_out = [{'id': root, 'kind': 'cluster', 'label': label}]
     links_out = []
+    # scoped as the Proxmox VE graph is: a confined caller sees its own guests only
+    rows = [r for r in scope_vm_rows(cluster_id, resources) if r.get('type') in ('qemu', 'lxc')
+            and r.get('node') and r.get('vmid') is not None]
     members = sorted(n for n in status if isinstance(n, str))
     if mine is not None:
+        # MK Dec 2026 - from these rows, not a set read up to 30 s before them
+        mine = {r['node'] for r in rows}
         members = [n for n in members if n in mine]
     for name in members:
         st = status.get(name) or {}
@@ -101,7 +108,10 @@ def _incus_topology(cluster_id, mgr, mine):
         links_out.append({'source': root, 'target': node_id, 'kind': 'tree'})
 
     shown = set(members)
-    bridges, held_vnets, on_net, nets_shown = 0, {}, {}, set()
+    # MK Dec 2026 - a confined caller gets a network of a member only with a guest of its own
+    # on it, a bridge as a vnet: the names, addresses and NAT of the others are not its own.
+    # Unlike the Proxmox VE graph, where a node's bridges are the node's (topology() below)
+    bridges, held_vnets, held_bridges, on_net, nets_shown = 0, {}, {}, {}, set()
     for n in nets.get('networks') or ():
         name = n.get('name')
         if not isinstance(name, str) or not name:
@@ -124,16 +134,16 @@ def _incus_topology(cluster_id, mgr, mine):
             if member not in shown:
                 continue
             br_id = f'br:{member}:{name}'
-            nodes_out.append({'id': br_id, 'kind': 'bridge', 'label': name, 'parent_id': f'node:{member}',
-                              'meta': meta})
+            entry = {'id': br_id, 'kind': 'bridge', 'label': name, 'parent_id': f'node:{member}', 'meta': meta}
+            if mine is not None:
+                held_bridges[br_id] = entry
+                continue
+            nodes_out.append(entry)
             links_out.append({'source': f'node:{member}', 'target': br_id, 'kind': 'has-iface'})
             bridges += 1
             nets_shown.add(name)
-    targets = {n['id'] for n in nodes_out if n['kind'] in ('bridge', 'sdn_vnet')} | set(held_vnets)
-
-    # scoped as the Proxmox VE graph is: a confined caller sees its own guests only
-    rows = [r for r in scope_vm_rows(cluster_id, resources) if r.get('type') in ('qemu', 'lxc')
-            and r.get('node') and r.get('vmid') is not None]
+    targets = ({n['id'] for n in nodes_out if n['kind'] in ('bridge', 'sdn_vnet')} | set(held_vnets)
+               | set(held_bridges))
     for r in rows:
         vmid, node = r['vmid'], r['node']
         vm_id = f"{'vm' if r['type'] == 'qemu' else 'ct'}:{vmid}"
@@ -147,6 +157,11 @@ def _incus_topology(cluster_id, mgr, mine):
             if target in held_vnets:
                 nodes_out.append(held_vnets.pop(target))
                 links_out.append({'source': root, 'target': target, 'kind': 'sdn'})
+                nets_shown.add(net)
+            elif target in held_bridges:
+                nodes_out.append(held_bridges.pop(target))
+                links_out.append({'source': f'node:{node}', 'target': target, 'kind': 'has-iface'})
+                bridges += 1
                 nets_shown.add(net)
             links_out.append({'source': vm_id, 'target': target, 'kind': 'attached'})
     return jsonify({
@@ -167,9 +182,10 @@ def topology(cluster_id):
     Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for
     the view that draws them. A confined caller gets the nodes its own guests run on and
     those guests only. On an Incus cluster: the members, each network on each member it is
-    on (an OVN network as a vnet) and the guests Incus lists as using it; counts.networks
-    is how many networks the graph shows, and a read that did not answer (the members, the
-    networks, the guests) is its 503 or 504.
+    on (an OVN network as a vnet) and the guests Incus lists as using it, for a confined
+    caller only the networks one of its guests is on; counts.networks is how many networks
+    the graph shows, and a read that did not answer (the members, the networks, the guests)
+    is its 503 or 504.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err

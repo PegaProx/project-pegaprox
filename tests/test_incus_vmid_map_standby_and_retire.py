@@ -35,7 +35,8 @@ def _uuid(inst):
 
 def test_the_map_is_shared_configuration():
     assert {'incus_vmid_map', 'incus_identities'} <= set(ha.SYNC_TABLES)
-    assert ha.ENCRYPTED_COLUMNS['incus_identities'] == ('client_key_encrypted',)
+    # the key in use and the pending one of a rotation under way, both sealed
+    assert ha.ENCRYPTED_COLUMNS['incus_identities'] == ('client_key_encrypted', 'pending_key_encrypted')
 
 
 def test_a_standby_looks_ids_up_and_hands_none_out(db, fake, monkeypatch):

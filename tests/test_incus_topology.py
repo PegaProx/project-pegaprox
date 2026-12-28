@@ -6,8 +6,8 @@ _incus_topology, phase 4b), in the graph the view draws for Proxmox VE.
     from a profile included; counts has networks as well
   * three reads the manager holds (members, networks with their used_by, guests): no call
     per guest or per member
-  * a confined caller gets the members its guests run on, their networks, its guests only,
-    and a vnet only once one of its guests is on it
+  * a confined caller gets the members its guests run on, its guests only, and a network
+    (a bridge of a member or a vnet) only once one of its guests is on it
   * a read that did not answer is its error, never a graph without that part
   * a Proxmox VE cluster is built as before
 
@@ -61,8 +61,8 @@ def test_the_members_networks_and_guests_of_the_cluster(graph, seed):
     assert br['meta'] == {'address': '10.61.0.1/24', 'type': 'bridge', 'managed': True, 'nat': True}
     assert body['counts'] == {'nodes': 3, 'bridges': 6, 'vms': 1, 'cts': 3, 'networks': 2}
     # one list of the networks and one of the pools, nothing per guest or per member
-    assert sorted({(c.method, c.path) for c in fake.calls}) == [('GET', '/1.0/networks'),
-                                                                 ('GET', '/1.0/storage-pools')]
+    assert sorted((c.method, c.path) for c in fake.calls) == [('GET', '/1.0/networks'),
+                                                               ('GET', '/1.0/storage-pools')]
     fake.clear_calls()
     assert admin(api, seed).get(URL).status_code == 200
     assert fake.calls == []
@@ -93,18 +93,39 @@ def test_a_tenant_sees_its_members_its_networks_and_its_guests_only(graph, seed)
     assert r.status_code == 200, r.get_json()
     body = r.get_json()
     assert _ids(body, 'node') == ['node:incus-2']
-    assert _ids(body, 'bridge') == ['br:incus-2:incusbr0', 'br:incus-2:incusbr1']
+    # incusbr1 is on her member too, and none of her guests is on it: not hers to see
+    assert _ids(body, 'bridge') == ['br:incus-2:incusbr0']
+    assert 'incusbr1' not in str(body) and '10.62.' not in str(body)
+    assert _links(body, 'has-iface') == [('node:incus-2', 'br:incus-2:incusbr0')]
     assert _ids(body, 'ct') == [f'ct:{a_web1}'] and _ids(body, 'vm') == []
     # the vnet of another tenant's guest is not shown to her
     assert _ids(body, 'sdn_vnet') == []
     assert _links(body, 'attached') == [(f'ct:{a_web1}', 'br:incus-2:incusbr0')]
-    assert body['counts'] == {'nodes': 1, 'bridges': 2, 'vms': 0, 'cts': 1, 'networks': 2}
+    assert body['counts'] == {'nodes': 1, 'bridges': 1, 'vms': 0, 'cts': 1, 'networks': 1}
+    # an admin, not confined, sees the network on that member
+    full = admin(api, seed).get(URL).get_json()
+    assert 'br:incus-2:incusbr1' in _ids(full, 'bridge') and full['counts']['bridges'] == 6
     # once her guest is on it, it is
     (inst,) = [i for i in fake.instances.values() if i['name'] == 'web1' and i['project'] == 'tenant-a']
     inst['devices']['eth9'] = {'type': 'nic', 'network': 'ovn1', 'name': 'eth9'}
     mgr.__dict__.pop('_net_overview', None)
     body = tina.get(URL).get_json()
     assert _ids(body, 'sdn_vnet') == ['sdn:ovn1'] and (f'ct:{a_web1}', 'sdn:ovn1') in _links(body, 'attached')
+
+
+def test_a_tenant_whose_guest_moved_sees_the_member_it_is_on_now(graph, seed, monkeypatch):
+    """The members of a confined caller come from the guest rows of the graph itself, not
+    from a set of its guests' members read up to 30 s before (caller_guest_nodes)."""
+    from pegaprox.api import topology
+    api, mgr, fake = graph
+    a_web1 = vmid(mgr, 'web1', 'tenant-a')
+    tina = tenant(api, seed, 'tina', {'tenant-a': ['vm.view']})
+    monkeypatch.setattr(topology, 'caller_guest_nodes', lambda cid: {'incus-3'})
+    body = tina.get(URL).get_json()
+    assert _ids(body, 'node') == ['node:incus-2'], _ids(body, 'node')
+    parents = {n['id']: n.get('parent_id') for n in body['nodes']}
+    assert parents[f'ct:{a_web1}'] == 'node:incus-2'
+    assert _links(body, 'attached') == [(f'ct:{a_web1}', 'br:incus-2:incusbr0')]
 
 
 @pytest.mark.parametrize('part', ['members', 'networks', 'guests'])

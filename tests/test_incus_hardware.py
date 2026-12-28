@@ -65,7 +65,7 @@ def test_the_hardware_of_a_member_in_the_shape_the_view_reads(app_lab, seed):
     text = r.get_data(as_text=True)
     for word in ('4c4c4544', 'system-serial', 'chassis-serial', 'board-serial', 'sku-1', 'GPU-secret-uuid',
                  'bmc', 'sensor'):
-        assert word not in text.lower(), word
+        assert word.lower() not in text.lower(), word
 
 
 def test_every_list_and_text_is_cut_and_the_answer_says_what_went(app_lab, seed):

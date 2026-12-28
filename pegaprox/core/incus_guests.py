@@ -81,9 +81,11 @@ POWER = {
 # free-form metadata (a key, a credential under any name), so none of its values goes out,
 # only the key names. MK Dec 2026 - phase 4b (profiles are read masked too): the systemd
 # credentials Incus hands the guest (systemd.credential.*, systemd.credential-binary.*) and
-# the free-form SMBIOS type 11 strings of a VM, which carry them as well
+# the free-form SMBIOS type 11 strings of a VM, which carry them as well. The one rule of the
+# config and the device fields of a guest, a profile and a project: reads, previews, audit
+# lines and drift all go by masked_key
 _MASKED_PREFIXES = ('cloud-init.', 'environment.', 'user.', 'systemd.credential', 'smbios11.')
-_MASKED_WORDS = ('password', 'secret', 'token', 'passphrase', 'private', 'credential')
+_MASKED_WORDS = ('password', 'secret', 'token', 'key', 'passphrase', 'private', 'credential')
 MASK = '***'
 
 
@@ -141,8 +143,9 @@ def _epoch(text):
 
 
 def masked_key(key):
-    """Whether the value of config key `key` is never handed out: code or a secret for the
-    guest (the read of a config, the preview of a create, the audit line of a change)."""
+    """Whether the value of config or device key `key` is never handed out: code or a
+    secret for the guest (the read of a config, the preview of a create, the audit line of
+    a change, a drift snapshot)."""
     low = str(key).lower()
     return low.startswith(_MASKED_PREFIXES) or any(w in low for w in _MASKED_WORDS)
 
@@ -164,7 +167,8 @@ def masked_config(cfg):
 
 
 def masked_devices(devs):
-    """Devices as they may be shown: the host path of a disk is not the guest's business."""
+    """Devices as they may be shown: the host path of a disk is not the guest's business,
+    and a field masked_key names (user.* metadata, a credential) is masked as in a config."""
     out = {}
     for name, dev in (devs or {}).items():
         if not isinstance(name, str) or not isinstance(dev, dict):
@@ -183,7 +187,7 @@ def masked_devices(devs):
                 if d.get(k):
                     d[k] = MASK
         for k in list(d):
-            if any(w in k.lower() for w in _MASKED_WORDS):
+            if masked_key(k):
                 d[k] = MASK
         out[name] = d
     return out

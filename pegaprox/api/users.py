@@ -2683,16 +2683,27 @@ def _incus_grant_claim(mgr, cluster_id, pool_id):
                                   f'write is not known yet: grant it once that is done',
                          'code': 'INCUS_PROJECT_BUSY'}), 409), False
     there = None
+    granted = False
     try:
-        there = mgr.project_exists(pool_id)
+        # a rename started before a stop of PegaProx left no claim (a restricted certificate
+        # renames none). Asked before the project: one that ends after this read has moved
+        # it before the read below.
+        moving = False if mgr.restricted else mgr.project_renaming()
+        there = mgr.project_exists(pool_id) if moving is False else 'moving' if moving else None
+        granted = there is True
     finally:
-        if there is not True:
+        # any way out but a grant, an exception too, lets go
+        if not granted:
             incus_storage.release(cluster_id, PROJECT_CLAIM, pool_id)
     if there is True:
         return None, True
+    if there == 'moving':
+        return (jsonify({'error': 'Incus is renaming a project of this cluster: grant it once that is done',
+                         'code': 'INCUS_PROJECT_BUSY'}), 409), False
     if there is None:
-        return (jsonify({'error': f'Whether project {pool_id} is there could not be read from Incus: nothing was '
-                                  f'granted', 'code': 'INCUS_UNREAD'}), 503), False
+        return (jsonify({'error': f'Whether project {pool_id} is there, and whether a project of this cluster is '
+                                  f'being renamed, could not be read from Incus: nothing was granted',
+                         'code': 'INCUS_UNREAD'}), 503), False
     return (jsonify({'error': f'This cluster has no project {pool_id}', 'code': 'INCUS_NO_PROJECT'}), 404), False
 
 
@@ -2896,9 +2907,9 @@ def add_pool_permission_api(cluster_id, pool_id):
         if _bad:
             return _bad
 
-    db = get_db()
     try:
-        success = db.save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
+        # inside the try: a database that does not open lets go of the claim too
+        success = get_db().save_pool_permission(cluster_id, pool_id, subject_type, subject_id, permissions)
     finally:
         if _claimed:
             from pegaprox.core import incus_storage

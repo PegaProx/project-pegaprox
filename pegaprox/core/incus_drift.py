@@ -36,6 +36,7 @@ import logging
 from pegaprox.core.incus_client import (
     IncusError, LIST_CAP, api_path, valid_instance_name, valid_project,
 )
+from pegaprox.core.incus_guests import MASK, masked_devices, masked_key
 
 INCUS_KINDS = ('incus_instance', 'incus_profile', 'incus_project', 'incus_network', 'incus_storage_pool')
 
@@ -50,10 +51,8 @@ DEVICES_MAX = 500           # devices of one object
 VALUE_MAX = 4096            # a longer value goes in as its digest
 NAME_MAX = 255
 
-# values that never go into a baseline or an event: code or secrets for the guest, and
-# whatever names a credential (D22). Their digest does, so a change is still a change
-_HIDDEN_PREFIXES = ('cloud-init.', 'user.', 'environment.', 'systemd.credential', 'smbios11.')
-_HIDDEN_WORDS = ('password', 'secret', 'token', 'key', 'passphrase', 'private', 'credential')
+# values that never go into a baseline or an event (D22) are those a guest read masks
+# (incus_guests.masked_key). Their digest does, so a change is still a change
 _LEFT_OUT = ('volatile.', 'image.')
 
 # the kinds whose scope starts with the project
@@ -105,14 +104,9 @@ def _text(value):
     return value if isinstance(value, str) else ('' if value is None else str(value))
 
 
-def _hidden(key, prefixes=True):
-    low = key.lower()
-    return (prefixes and low.startswith(_HIDDEN_PREFIXES)) or any(w in low for w in _HIDDEN_WORDS)
-
-
 def _value(key, value, hidden=None):
     v = _text(value)
-    if hidden if hidden is not None else _hidden(key):
+    if hidden if hidden is not None else masked_key(key):
         return _digest(v)
     return _long(v) if len(v) > VALUE_MAX else v
 
@@ -137,7 +131,6 @@ def _devices(devs):
     """{'device:<name>': device} with what incus_guests.masked_devices hides from a guest
     page (a host path, a proxy address, a credential) as its digest. None past
     DEVICES_MAX or KEYS_MAX."""
-    from pegaprox.core.incus_guests import MASK, masked_devices
     if not isinstance(devs, dict):
         return {}
     if len(devs) > DEVICES_MAX:
@@ -153,7 +146,7 @@ def _devices(devs):
             if k not in raw:
                 continue                    # what masked_devices adds (source_kind)
             orig = _text(raw[k])
-            d[k] = _value(k, orig, hidden=(v == MASK and orig != MASK) or _hidden(k, prefixes=False))
+            d[k] = _value(k, orig, hidden=(v == MASK and orig != MASK) or masked_key(k))
         out[f'device:{name}'] = d
     return out
 

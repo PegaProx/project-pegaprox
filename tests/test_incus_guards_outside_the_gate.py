@@ -340,6 +340,10 @@ def test_g5_drift_scans_an_incus_cluster_with_its_own_reads_and_leaves_xcpng_out
             return real(m, cid)
         return real(types.SimpleNamespace(host=m.host, api_port=m.api_port, _api_get=lambda *a, **kw: None), cid)
     monkeypatch.setattr(drift, '_fetch_state', fetch)
+    # what the scans leave of themselves goes with the test, also when an assertion fails
+    for cid in (INC, PVE):
+        monkeypatch.setitem(drift._last_scan, cid, None)
+        drift._last_scan.pop(cid)
     res = drift._scan_cluster(INC)
     assert res['ok'] is True and res['not_checked'] == sorted(res['kinds']) and 'incus_instance' in res['kinds']
     assert drift._scan_cluster(XCP)['error'] == 'drift detection is not available on an XCP-ng pool'
@@ -354,8 +358,6 @@ def test_g5_drift_scans_an_incus_cluster_with_its_own_reads_and_leaves_xcpng_out
     said = [r.getMessage() for r in caplog.records if r.getMessage().startswith('[drift] scheduled scan of')]
     assert said == [f'[drift] scheduled scan of {XCP} skipped: drift detection is not available on an XCP-ng pool']
     assert not [r for r in caplog.records if 'AttributeError' in r.getMessage() or 'api_port' in r.getMessage()]
-    drift._last_scan.pop(INC, None)
-    drift._last_scan.pop(PVE, None)
 
 
 def test_g5_a_baseline_reset_of_an_incus_cluster_is_refused(clusters, monkeypatch):

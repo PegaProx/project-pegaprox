@@ -145,6 +145,28 @@ def test_a_systemd_credential_of_a_profile_is_read_masked(mgr, lab):
     assert mgr.get_profile('creds', caller=ADMIN)['config']['systemd.credential.db'] == '***'
 
 
+def test_the_user_metadata_of_a_device_is_read_masked_in_a_profile_and_a_guest(mgr, lab):
+    """A device takes free-form user.* fields as a config does: shown by their keys, never
+    their values, in the profile read and in the config read of a guest that uses it."""
+    lab.add_profile('noted', devices={'eth9': {'type': 'nic', 'network': 'incusbr0', 'user.note': 'dev-note-secret',
+                                               'user.Vault': 'dev-vault-secret'}})
+    lab.instance('alp1')['devices']['side'] = {'type': 'nic', 'network': 'incusbr0', 'user.owner': 'own-secret'}
+    lab.instance('alp1')['profiles'].append('noted')
+    mgr.refresh_cache(force=True)
+    rows = {r['name']: r for r in mgr.get_profiles('default', caller=ADMIN)['profiles']}
+    assert rows['noted']['devices']['eth9'] == {'type': 'nic', 'network': 'incusbr0', 'user.note': '***',
+                                                'user.Vault': '***'}
+    assert mgr.get_profile('noted', caller=ADMIN)['devices']['eth9']['user.note'] == '***'
+    got = mgr.get_vm_config(None, _vmid(mgr, 'alp1'), 'lxc')
+    assert got.get('success') is True, got
+    cfg = got['config']
+    text = repr(cfg) + repr(rows)
+    for word in ('dev-note-secret', 'dev-vault-secret', 'own-secret'):
+        assert word not in text, word
+    assert cfg['incus']['devices']['side']['user.owner'] == '***'
+    assert cfg['incus']['expanded_devices']['eth9']['user.note'] == '***'
+
+
 def test_a_project_without_profiles_of_its_own_reads_those_of_default(mgr, lab):
     got = mgr.get_profiles('tenant-a', caller=ADMIN)
     assert got['project'] == 'tenant-a' and got['profiles_project'] == 'default' and got['shared'] is True
@@ -490,10 +512,26 @@ def test_a_change_is_a_diff_and_keeps_what_was_shown_masked(app):
     assert prof['description'] == 'now'
     assert r.get_json()['changed_keys'] == ['limits.cpu', 'limits.memory']
     assert r.get_json()['changed_devices'] == ['eth1']
-    # nothing to change sends nothing
+    # nothing to change sends nothing; no guest uses it, so there is nothing to apply
     lab.clear_calls()
     r = admin.put(f'{BASE}/web', json={'etag': r.get_json()['etag'], 'config': {'limits.cpu': '2'}})
     assert r.status_code == 200 and r.get_json()['changed'] is False and _writes(lab) == []
+    assert r.get_json()['applied_to_all'] is True and r.get_json()['used_by'] == 0
+
+
+def test_a_change_of_the_description_alone_is_named_in_its_audit_row(app, seed):
+    _api, m, lab, admin = app
+    lab.add_profile('noted', config={'limits.cpu': '1'})
+    shown = admin.get(f'{BASE}/noted').get_json()['etag']
+    r = admin.put(f'{BASE}/noted', json={'etag': shown, 'description': 'for the web guests'})
+    assert r.status_code == 200 and r.get_json()['description_changed'] is True, r.get_json()
+    assert r.get_json()['changed_keys'] == [] and r.get_json()['changed_devices'] == []
+    (row,) = _audit(seed, 'incus.profile.updated')
+    assert '; description changed' in row['details'] and 'for the web guests' not in row['details']
+    shown = r.get_json()['etag']
+    r = admin.put(f'{BASE}/noted', json={'etag': shown, 'config': {'limits.cpu': '2'}})
+    assert r.get_json()['description_changed'] is False
+    assert 'description changed' not in _audit(seed, 'incus.profile.updated')[0]['details']
 
 
 def test_raw_keys_stay_out_of_a_change_and_one_made_elsewhere_stays_as_it_is(mgr, lab):
@@ -518,10 +556,18 @@ def test_a_used_profile_asks_before_a_change_reaches_its_guests(app, seed):
     assert r.status_code == 409 and r.get_json()['code'] == prf.CONFIRM, r.get_json()
     assert r.get_json()['confirm'] == {'used_by': 1, 'lands_in': 'default'}
     assert 'running ones at once' in r.get_json()['error']
+    assert r.get_json()['error'].startswith('1 guest uses profile extra-nic,'), r.get_json()['error']
     assert _writes(lab) == []
     r = admin.put(f'{BASE}/extra-nic', json={'etag': shown, 'config': {'limits.cpu': '2'}, 'confirm_used': True})
     assert r.status_code == 200 and r.get_json()['used_by'] == 1 and r.get_json()['applied_to_all'] is True
     assert lab.profiles[('default', 'extra-nic')]['config'] == {'limits.cpu': '2'}
+    # the same values again send nothing, and say nothing of whether the guest has them
+    lab.clear_calls()
+    r = admin.put(f'{BASE}/extra-nic', json={'etag': r.get_json()['etag'], 'config': {'limits.cpu': '2'},
+                                             'confirm_used': True})
+    body = r.get_json()
+    assert r.status_code == 200 and body['changed'] is False and _writes(lab) == []
+    assert body['applied_to_all'] is None and 'not known' in body['message'], body
 
 
 def test_a_change_in_a_project_without_profiles_lands_in_default_and_asks(app, seed):
@@ -665,6 +711,11 @@ def test_a_restricted_certificate_changes_no_profile_of_default(db, lab):
         assert got['http_status'] == 403 and got['code'] == prf.RESTRICTED, got
         assert m.update_profile('extra-nic', 'default', etag=etag, caller=ADMIN)['code'] == prf.RESTRICTED
         assert m.delete_profile('extra-nic', 'tenant-a', confirm_used=True, caller=ADMIN)['code'] == prf.RESTRICTED
+        # nor makes one there: tenant-a has no profiles of its own, so a create lands in default
+        got = m.create_profile('ta-new', 'tenant-a', config={'limits.cpu': '1'}, confirm_used=True, caller=ADMIN)
+        assert got['http_status'] == 403 and got['code'] == prf.RESTRICTED, got
+        assert 'default' in got['error'], got
+        assert ('default', 'ta-new') not in lab.profiles
         assert _writes(lab) == []
         # it reads them, as Incus lets it read the profiles of default it inherits
         assert {p['name'] for p in m.get_profiles('tenant-a', caller=ADMIN)['profiles']} == {'default', 'extra-nic'}
@@ -752,6 +803,8 @@ def test_a_used_profile_is_not_deleted_and_no_confirm_helps(app):
     r = admin.delete(f'{BASE}/extra-nic?confirm_used=1')
     assert _writes(lab) == [] and ('default', 'extra-nic') in lab.profiles
     assert r.status_code == 409 and r.get_json()['code'] == prf.IN_USE and r.get_json()['used_by'] == 1
+    assert r.get_json()['error'].startswith('1 guest uses profile extra-nic:'), r.get_json()['error']
+    assert prf.confirm_refusal('p', 'default', 'default', 2, 'rename', 'q')['error'].startswith('2 guests use ')
 
 
 def test_a_delete_of_an_unused_profile_and_of_one_reached_through_tenant_a(app, seed):
@@ -881,3 +934,28 @@ def test_the_gate_walk_with_its_empty_bodies_writes_nothing_and_ends_in_no_500(a
         'incus_profiles.create_profile': 400, 'incus_profiles.update_profile': 428,
         'incus_profiles.rename_profile': 400, 'incus_profiles.delete_profile': 404}
     assert _writes(lab) == []
+
+
+def test_a_lost_create_changed_before_its_read_back_does_not_say_nothing_was_made(app, monkeypatch):
+    """Incus made the profile, the answer was lost and someone changed it before the read
+    back: 409 INCUS_PROFILE_EXISTS, which neither the answer nor the API reference may call a
+    create that made nothing."""
+    from pegaprox.api import incus_admin_openapi
+    _api, m, lab, admin = app
+    lab.fail('/1.0/profiles', kind='lost', method='POST', exact=True)
+    real, reads = m._prf_read, []
+
+    def changed_meanwhile(client, eff, name):
+        reads.append(name)
+        if len(reads) == 2:
+            with lab.lock:
+                lab.profiles[(eff, name)]['config']['limits.cpu'] = '8'
+        return real(client, eff, name)
+    monkeypatch.setattr(m, '_prf_read', changed_meanwhile)
+    r = admin.post(BASE, json={'name': 'web', 'config': {'limits.cpu': '2'}})
+    assert r.status_code == 409 and r.get_json()['code'] == prf.EXISTS, r.get_json()
+    assert len(lab.calls_to('/1.0/profiles', 'POST')) == 1
+    assert 'or changed the one this create made' in r.get_json()['error']
+    said = incus_admin_openapi.parts()[(incus_admin_openapi.PROFILES, 'post')]['responses']['409']
+    made = said.split('nothing was made')[0]
+    assert 'INCUS_PROFILE_EXISTS' not in made and 'may be the one this create made' in said

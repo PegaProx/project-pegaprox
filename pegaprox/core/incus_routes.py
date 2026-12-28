@@ -237,8 +237,10 @@ INCUS_ENDPOINTS = frozenset((
     'incus_projects.rename_project',            # only empty and ungranted, the operation waited for
     'incus_projects.delete_project',            # only empty and ungranted, never with force
     'incus_projects.set_project_limits',
-    # the certificate PegaProx signs in with, replaced (typed confirm), and one member's hardware
+    # the certificate PegaProx signs in with, replaced (typed confirm), an old one a rotation
+    # could not see removed taken off its list, and one member's hardware
     'incus_cluster.rotate_identity',
+    'incus_cluster.clear_old_certificate',
     'incus_cluster.member_hardware',
     # parity: each has an Incus arm after the route's own checks and reads one list of the
     # cluster (never one call per guest or member); an unread list is an error, not zeros

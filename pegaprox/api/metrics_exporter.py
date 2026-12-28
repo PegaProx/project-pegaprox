@@ -645,16 +645,31 @@ def _incus_apt_due(cid, mgr, members, now):
     if not picked:
         return
 
+    def read_one(m):
+        try:
+            got = mgr.get_node_apt_updates(m)
+            value = None if getattr(got, 'unavailable', False) else (1 if got else 0)
+        except Exception as e:
+            logging.debug(f"[metrics] {cid}/{m} apt update check failed: {e}")
+            value = None
+        with _incus_apt_lock:
+            _incus_apt.setdefault(cid, {})[m] = (time.time(), value)
+        return True
+
     def read():
-        for m in picked:
-            try:
-                got = mgr.get_node_apt_updates(m)
-                value = None if getattr(got, 'unavailable', False) else (1 if got else 0)
-            except Exception as e:
-                logging.debug(f"[metrics] {cid}/{m} apt update check failed: {e}")
-                value = None
-            with _incus_apt_lock:
-                _incus_apt.setdefault(cid, {})[m] = (time.time(), value)
+        # MK Dec 2026 - the members side by side: one SSH read each, and one that does not
+        # answer holds up none of the others (left unread, due again at the next scrape)
+        from pegaprox.core.incus_ssh import APT_PLAN_TIMEOUT
+        from pegaprox.utils.concurrent import run_concurrent
+        done = run_concurrent([lambda m=m: read_one(m) for m in picked], timeout=APT_PLAN_TIMEOUT + 30)
+        # one cut at the deadline is killed before it wrote anything: its old value is no
+        # current one (GreenletExit passes the except of read_one)
+        at = time.time()
+        with _incus_apt_lock:
+            held = _incus_apt.setdefault(cid, {})
+            for m, ok in zip(picked, done):
+                if ok is not True:
+                    held[m] = (at, None)
     _read_in_background('incus_apt', cid, read)
 
 
@@ -1005,7 +1020,10 @@ def prometheus_metrics():
             except Exception as e:
                 logging.debug(f"[metrics] {cid} storage failed: {e}")
                 srows = None
-            _put(fam, 'pegaprox_cluster_source_up', 0 if srows is None else 1, {**base, 'source': 'storage'})
+            # MK Dec 2026 - an Incus pool whose member figures were not read is a partial read
+            partial = ctype == 'incus' and any(r.get('active') is None for r in srows or ())
+            _put(fam, 'pegaprox_cluster_source_up', 0 if srows is None or partial else 1,
+                 {**base, 'source': 'storage'})
             _put_storage(fam, base, srows or ())
         last_backup = None
         if ctype == 'proxmox':
