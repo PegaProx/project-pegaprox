@@ -400,7 +400,10 @@ another guest.
   certificate may remove them, and so does the pending certificate of a rotation that did not
   finish (after a restricted swap it may be the one Incus trusts); the ones that may stay
   trusted are named in the answer (`incus_old_certificates_left`, the first 12 characters of
-  each) and in the audit row `cluster.deleted`, as their record goes with the cluster. A list
+  each) and in the audit row `cluster.deleted`, as their record goes with the cluster. One listed
+  under the server pinned before a re-configure with a trust token is in that server's trust store:
+  the answer names that server for it (`incus_old_certificates_elsewhere`, both cut to 12
+  characters), and so does the audit row. A list
   that could not be read is named neither: the answer says so (`incus_old_certificates_unread`)
   and `incus config trust list` on a member shows what is left. While a rotation runs, or its
   outcome is not known yet, a delete waits for it (`409 INCUS_ROTATE_BUSY`, nothing removed); it
@@ -1799,11 +1802,15 @@ and of the cluster's host; the next connection pins the new keys.
   read, nothing is dropped. A pin file that could not be read or rewritten (a `config/` directory
   PegaProx may not enter included) is a `500`, and no pin counts as dropped.
 - A member PegaProx does not dial (a link-local or metadata address) is listed as `skipped`.
-- A host another cluster dials too keeps its pin unless the caller reaches that cluster as well, as
-  on Proxmox VE, an IPv6 host the same with or without its brackets. Another Incus cluster whose
-  members are not read, or that is not connected, counts as one that may dial every host of this
-  cluster: its pins stay unless the caller reaches that cluster too. The audit row is
-  `cluster.ssh_host_keys_repinned`.
+- A host another cluster dials too keeps its pin unless the caller could re-pin that cluster as
+  well (it reaches it, and no pool or VM grant confines it there), as on Proxmox VE, an IPv6 host the
+  same with or without its brackets. Another Incus cluster whose members are not read, or that is
+  not connected, counts as one that may dial every host of this cluster: its pins stay unless the
+  caller could re-pin that cluster too.
+- Where a member is comes from Incus: a host it names that PegaProx dials over SSH as a backup
+  server, an ESXi server or a QNetd host keeps that server's pin, for every caller. While the QNetd
+  hosts cannot be read, nothing is dropped (`500`). A delete of the cluster keeps those pins as well.
+  `kept` counts every host that keeps its pin; the audit row is `cluster.ssh_host_keys_repinned`.
 - In the default mode the next connection learns the new key. With `PEGAPROX_SSH_STRICT_HOST_KEYS=1`
   (and on a standby) an unknown key is refused, so after the re-pin the member is not reached until
   its key is known: check the new key on the member (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`)
@@ -2297,7 +2304,7 @@ confirmed, or PegaProx stopped before it) stays on a list: the cluster list show
 `incus_old_certificates`, and so does the export of the cluster's settings. After a start PegaProx
 reads each one: one Incus shows gone leaves the list (`incus.identity.old_gone`), one an
 unrestricted certificate can remove is removed (`incus.identity.old_removed`), and one whose removal
-Incus refused is tried again at the next connect. An admin takes one off
+Incus refused is tried again at the next connect, as is one a later rotation lists. An admin takes one off
 the list with `DELETE /api/clusters/<id>/incus/identity/old-certificates/<fingerprint>`, which removes
 it from Incus first where it can (`incus.identity.old_cleared` when Incus may still trust it). A
 re-configure with a trust token that pins another server certificate (another Incus, or this one
@@ -2322,8 +2329,11 @@ list unseen: with 16 certificates on it a rotation is refused before anything is
 (`409 INCUS_OLD_CERTIFICATES_FULL`) until you remove some in Incus and take them off the list.
 
 A re-configure with a trust token does not wait for a rotation, it is the way back when one went
-wrong; it installs nothing while the cluster is being deleted (`409 CLUSTER_CHANGED`, its new
-certificate taken out again). A rotation stores its new certificate only while its manager is still the one in use, under
+wrong; it installs nothing while the cluster is being deleted (`409 CLUSTER_CHANGED`). Its new
+certificate is taken out again where Incus lets it: a restricted one cannot remove itself, so the
+refusal names it (`incus_certificate_left`, the whole fingerprint) for `incus config trust remove`
+on a member. A refused add or a re-configure with a token that could not connect names one the same
+way. A rotation stores its new certificate only while its manager is still the one in use, under
 the lock the re-configure swaps the manager under: after a re-configure with a token meanwhile it
 answers `409 CLUSTER_CHANGED`, nothing of it is stored and its new certificate is taken back or
 listed. The re-configure removes the certificate the old manager signed in with last, a rotation's
