@@ -609,9 +609,10 @@ def _load_baselines(cluster_id):
         c = get_db().conn.cursor()
         c.execute(
             "SELECT id, kind, scope, snapshot, created_at, created_by "
-            "FROM drift_baselines WHERE cluster_id = ?",
+            "FROM drift_baselines WHERE cluster_id = ? ORDER BY created_at",
             (cluster_id,)
         )
+        # where a scope has two rows, the newer one is its baseline
         out = {}
         for r in c.fetchall():
             try:
@@ -1875,26 +1876,28 @@ def reset_baseline(cluster_id):
     # what this fetch could not read keeps its baseline: a guest list that timed out
     # would otherwise drop every guest baseline without a word
     fresh = {(kind, scope) for kind, scope, _ in state}
+
+    def unseen(key):
+        return key not in fresh and _not_read(state, *key)
     baselines = _load_baselines(cluster_id)
-    keep = {key for key in baselines if key not in fresh and _not_read(state, *key)}
+    keep = {key for key in baselines if unseen(key)}
     try:
         c = get_db().conn.cursor()
         if keep:
-            c.executemany('DELETE FROM drift_baselines WHERE id=?',
-                          [(bk['id'],) for key, bk in baselines.items() if key not in keep])
+            # by scope, not by the ids read above: a baseline a scan seeded since then would stay
+            # beside the one written here, and a later scan compare against either
+            c.executemany('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
+                          [(cluster_id, kind, scope) for kind, scope in (set(baselines) | fresh) - keep])
         else:
             c.execute('DELETE FROM drift_baselines WHERE cluster_id=?', (cluster_id,))
         # policy violations and incidents do not depend on a baseline
-        if keep:
-            # MK Dec 2026 - and a deviation of an object this read did not see stays open: the
-            # reset did not look at it, and its baseline stays the one it was raised against
-            c.execute("SELECT id, kind, scope FROM drift_events WHERE cluster_id=? AND status='open' "
-                      "AND category=?", (cluster_id, CATEGORY_DEVIATION))
-            c.executemany("UPDATE drift_events SET status='superseded' WHERE id=?",
-                          [(r['id'],) for r in c.fetchall() if (r['kind'], r['scope']) not in keep])
-        else:
-            c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND status='open' "
-                      "AND category=?", (cluster_id, CATEGORY_DEVIATION))
+        # MK Dec 2026 - and a deviation of an object this read did not see stays open: the reset
+        # did not look at it. Also one whose baseline is gone already, a Promote of a later
+        # removal dropped it
+        c.execute("SELECT id, kind, scope FROM drift_events WHERE cluster_id=? AND status='open' "
+                  "AND category=?", (cluster_id, CATEGORY_DEVIATION))
+        c.executemany("UPDATE drift_events SET status='superseded' WHERE id=?",
+                      [(r['id'],) for r in c.fetchall() if not unseen((r['kind'], r['scope']))])
         for kind, scope, snap in state:
             c.execute('''
                 INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
