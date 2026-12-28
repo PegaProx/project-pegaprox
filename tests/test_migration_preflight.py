@@ -479,9 +479,11 @@ def test_a_scoped_caller_reads_no_other_guest_in_a_reason(api, seed, monkeypatch
     portal = api.as_user(seed.user('portal', role='user', tenant_id='acme'))
     r = portal.post(PF, json={'vms': [100], 'target': 'pve3'})
     assert r.status_code == 200
-    assert '555' not in r.get_data(as_text=True)
+    # 555 on its own, not inside a longer number: the answer's timestamp may end in it
+    alone = re.compile(r'(?<![0-9])555(?![0-9])')
+    assert not alone.search(r.get_data(as_text=True))
     admin = api.as_user(seed.user('root', role='admin'))
-    assert '555' in admin.post(PF, json={'vms': [100], 'target': 'pve3'}).get_data(as_text=True)
+    assert alone.search(admin.post(PF, json={'vms': [100], 'target': 'pve3'}).get_data(as_text=True))
 
 
 def test_a_scoped_caller_reads_no_node_figures(api, seed):
