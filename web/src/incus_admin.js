@@ -296,7 +296,7 @@
             const [projects, reloadProjects] = useIncusAdmProjects(cid);
             const [want, setWant] = useState('');
             const project = incusAdmPick(projects.rows, want);
-            const [read, setRead] = useState({ state: 'loading', body: null, why: '' });
+            const [got, setRead] = useState({ state: 'loading', body: null, why: '', project: '' });
             const [open, setOpen] = useState('');
             const [edit, setEdit] = useState(null);     // {name} of the one edited, {name: null} for a new one
             const [renaming, setRenaming] = useState(null);
@@ -306,16 +306,22 @@
             const load = useCallback(() => {
                 if (!project) return;
                 const my = ++tok.current;
-                setRead(r => ({ ...r, state: 'loading' }));
+                // LW Dec 2026 - a read is the one of the project it was made for: a refresh keeps its rows on screen,
+                // the read of another project starts without any
+                setRead(r => (r.project === project ? { ...r, state: 'loading' } : { state: 'loading', body: null, why: '', project }));
                 incusApi(getAuthHeaders, 'GET', `${incusAdmBase(cid)}/incus/profiles?project=${encodeURIComponent(project)}`).then(r => {
                     if (tok.current !== my) return;
                     const b = r.ok && r.data && typeof r.data === 'object' && Array.isArray(r.data.profiles) ? r.data : null;
-                    if (r.ok && !b) { setRead({ state: 'unread', body: null, why: t('incusNotRead') }); return; }
+                    if (r.ok && !b) { setRead({ state: 'unread', body: null, why: t('incusNotRead'), project }); return; }
                     const st = incusReadState(r, t, []);
-                    setRead({ state: st.state, body: b, why: st.why });
+                    setRead({ state: st.state, body: b, why: st.why, project });
                 });
             }, [cid, project]);
             useEffect(() => { load(); return () => { tok.current++; }; }, [load]);
+            // a row opened or a dialog on a profile of the project before: none of them is one of this project
+            useEffect(() => { setOpen(''); setEdit(null); setRenaming(null); setRemoving(null); }, [cid, project]);
+            // the rows and their buttons only from the read of the project picked, never from the one before it
+            const read = got.project === project ? got : { state: 'loading', body: null, why: '', project };
             const b = read.body;
             const may = !!b && b.may_edit === true && !haReadOnly;
             const lands = b && typeof b.profiles_project === 'string' && b.profiles_project !== project ? b.profiles_project : '';
@@ -712,7 +718,8 @@
             const [projects, reloadProjects] = useIncusAdmProjects(cid);
             const [want, setWant] = useState('');
             const project = incusAdmPick(projects.rows, want);
-            const [read, setRead] = useState({ state: 'loading', body: null, why: '' });
+            // gen: how many reads of the project came, so its editors start over from each one, an ETag they had included
+            const [got, setRead] = useState({ state: 'loading', body: null, why: '', project: '', gen: 0 });
             const [usage, setUsage] = useState(null);
             const [creating, setCreating] = useState(false);
             const [renaming, setRenaming] = useState(false);
@@ -722,17 +729,21 @@
             const load = useCallback(() => {
                 if (!project) return;
                 const my = ++tok.current;
-                setRead(r => ({ ...r, state: 'loading' }));
+                // the settings and limits on screen are those of the project they were read for; another project's read
+                // starts empty (a refusal of the admin stays, it is no project's)
+                setRead(r => (r.project === project ? { ...r, state: 'loading' }
+                    : { state: 'loading', body: null, why: '', project, gen: 0, refused: r.refused }));
                 // the usage of the project shown before is none of this one's
                 setUsage(null);
                 const base = `${incusAdmBase(cid)}/incus/projects/${encodeURIComponent(project)}`;
                 incusApi(getAuthHeaders, 'GET', base).then(r => {
                     if (tok.current !== my) return;
                     const b = r.ok && r.data && typeof r.data === 'object' && r.data.name === project ? r.data : null;
-                    if (r.ok && !b) { setRead({ state: 'unread', body: null, why: t('incusNotRead') }); return; }
+                    if (r.ok && !b) { setRead(x => ({ state: 'unread', body: null, why: t('incusNotRead'), project, gen: x.gen })); return; }
                     const st = incusReadState(r, t, []);
                     // LW Dec 2026 - a 403 without Incus' code is the server's: an admin limited to a tenant or to clusters (D14)
-                    setRead({ state: st.state, body: b, why: st.why, refused: r.status === 403 && r.code !== 'INCUS_RESTRICTED' });
+                    setRead(x => ({ state: st.state, body: b, why: st.why, refused: r.status === 403 && r.code !== 'INCUS_RESTRICTED',
+                                    project, gen: b ? x.gen + 1 : x.gen }));
                 });
                 // what the guests use of the limits (3b, read only); not read is no usage of 0
                 incusApi(getAuthHeaders, 'GET', `${base}/limits`).then(r => {
@@ -741,6 +752,9 @@
                 });
             }, [cid, project]);
             useEffect(() => { load(); return () => { tok.current++; }; }, [load]);
+            // a rename or a delete asked for the project before goes with it
+            useEffect(() => { setRenaming(false); setRemoving(false); }, [cid, project]);
+            const read = got.project === project ? got : { state: 'loading', body: null, why: '', project, gen: 0, refused: got.refused };
             const b = read.body;
             const def = project === 'default';
             const done = (o, words) => {
@@ -776,9 +790,11 @@
                             {busyWhy && <span className={sk.hint} data-incus-pja-why="">{busyWhy}</span>}
                         </div>
                     )}
-                    {!haReadOnly && <IncusProjectSettings key={`s-${b.name}-${b.etag || ''}`} cid={cid} row={b} onDone={(o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); }}
+                    {/* each read that came starts them over: a write whose answer was lost and that changed nothing
+                        keeps its ETag, and the reread is what is there now */}
+                    {!haReadOnly && <IncusProjectSettings key={`s-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} onDone={(o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); }}
                         onReread={load} onUnknown={unknown} />}
-                    <IncusLimitsEditor key={`l-${b.name}-${b.etag || ''}`} cid={cid} row={b} usage={usage} readOnly={haReadOnly}
+                    <IncusLimitsEditor key={`l-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} usage={usage} readOnly={haReadOnly}
                         onDone={(o) => { done(o, incusT(t, 'incusLimSaved', { name: project })); load(); }} onReread={load} onUnknown={unknown} />
                 </div>
             );
@@ -1132,6 +1148,12 @@
             if (unchecked) parts.push(incusCount(t, unchecked, 'incusCveCountUncheckedOne', 'incusCveCountUnchecked'));
             return parts.join(', ');
         }
+        // why the CVEs of a member were not checked: what debsecan said where it is installed and did not answer (cve_error,
+        // core/incus_hardening.py), the words of a member without debsecan (key) otherwise
+        function incusCveWhyUnchecked(row, t, key) {
+            const why = row && row.debsecan_installed !== false && typeof row.cve_error === 'string' ? row.cve_error.trim() : '';
+            return why || t(key);
+        }
 
         // ── the client certificate ─────────────────────────────────
 
@@ -1194,15 +1216,19 @@
         // the Connection check of an Incus cluster: a new client certificate for PegaProx (D23), behind the typed name
         // of the cluster. The answer says what Incus confirmed, the old certificate's removal included; no answer is
         // an unknown outcome, and nothing is offered again before the check has run once more
-        function IncusRotateIdentity({ cluster, check, onRotated }) {
+        function IncusRotateIdentity({ cluster, check, checkFrom, onRotated }) {
             const { t } = useTranslation();
             const { getAuthHeaders, isAdmin, haReadOnly } = useAuth();
             const [open, setOpen] = useState(false);
             const [typed, setTyped] = useState('');
             const [busy, setBusy] = useState(false);
             const [out, setOut] = useState(null);
-            // a check that ran after it tells which certificate Incus trusts
-            useEffect(() => { setOut(o => (o && o.kind === 'unknown' ? null : o)); }, [check]);
+            // a check that ran after it tells which certificate Incus trusts. LW Dec 2026 - after it: started once the
+            // outcome was unknown (checkFrom, the performance.now() of its start); one already under way when the answer
+            // was lost may have read the certificate from before
+            useEffect(() => {
+                setOut(o => (o && o.kind === 'unknown' && typeof checkFrom === 'number' && checkFrom > o.at ? null : o));
+            }, [check, checkFrom]);
             if (!isAdmin || haReadOnly || !incusCan(cluster, 'identity')) return null;
             const name = cluster.name || '';
             const stuck = !!out && out.kind === 'unknown';
@@ -1217,8 +1243,13 @@
                     if (onRotated) onRotated();
                     return;
                 }
-                if (!r.status || r.status === 504) { setOut({ kind: 'unknown', text: r.error || '' }); return; }
-                setOut({ kind: 'refused', body: r.data && typeof r.data === 'object' ? r.data : {}, text: PegaProxApiErrors.coded(r.data, t, `HTTP ${r.status}`) });
+                if (!r.status || r.status === 504) { setOut({ kind: 'unknown', text: r.error || '', at: performance.now() }); return; }
+                const body = r.data && typeof r.data === 'object' ? r.data : {};
+                const text = PegaProxApiErrors.coded(r.data, t, `HTTP ${r.status}`);
+                // not rotated, and whether the old certificate still signs in could not be read (signs_in null, a 502
+                // or 503 of api/incus_cluster_api.py): as unknown as a lost answer, the server keeps the rotation locked
+                if (body.rotated === false && body.signs_in === null) { setOut({ kind: 'unknown', said: true, text, at: performance.now() }); return; }
+                setOut({ kind: 'refused', body, text });
             };
             const b = out && out.body ? out.body : {};
             const fp = (s) => (typeof s === 'string' && s ? <span className="font-mono">{s.slice(0, 16)}</span> : '-');
@@ -1249,8 +1280,9 @@
                     )}
                     {out && out.kind === 'done' && (
                         <div className="mt-3 p-3 rounded-lg text-sm bg-green-500/10 border border-green-500/30 text-green-300" data-incus-rot-out="done">
-                            <div>{t('incusRotDone')} {fp(b.fingerprint)}</div>
-                            <div className="text-xs text-gray-300">{t('incusRotOld')}: {fp(b.old_fingerprint)}{b.not_after ? ` - ${t('validUntil')} ${new Date(b.not_after).toLocaleDateString()}` : ''}</div>
+                            {/* not_after is the new certificate's (the server reads it from the one it made) */}
+                            <div data-incus-rot-new="">{t('incusRotDone')} {fp(b.fingerprint)}{b.not_after ? ` - ${t('validUntil')} ${new Date(b.not_after).toLocaleDateString()}` : ''}</div>
+                            <div className="text-xs text-gray-300" data-incus-rot-was="">{t('incusRotOld')}: {fp(b.old_fingerprint)}</div>
                             {b.old_removed === true
                                 ? <div className="text-xs" data-incus-rot-old="removed">{t('incusRotOldRemoved')}</div>
                                 : <div className="text-xs text-yellow-300" data-incus-rot-old="kept">{t('incusRotOldMayStay')}</div>}
@@ -1272,7 +1304,12 @@
                     )}
                     {stuck && (
                         <div className="mt-3 p-3 rounded-lg text-sm bg-yellow-500/10 border border-yellow-500/30 text-yellow-300" data-incus-rot-out="unknown">
-                            {t('incusRotUnknown')}{out.text ? ` (${out.text})` : ''}
+                            {out.said ? (
+                                <>
+                                    <div>{out.text}</div>
+                                    <div className="text-xs" data-incus-rot-signs-in="null">{t('incusRotSignsUnknown')}</div>
+                                </>
+                            ) : <>{t('incusRotUnknown')}{out.text ? ` (${out.text})` : ''}</>}
                         </div>
                     )}
                 </div>

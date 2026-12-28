@@ -1504,7 +1504,8 @@
             };
         }
 
-        // the facts and lists of the inventory for both cards: [{id, label, value}] and [{id, title, rows, cut, cols}]
+        // the facts and lists of the inventory for both cards: [{id, label, value}] and [{id, title, rows, cut, cols}];
+        // the network cards with portsCut too, the ports the server left out of their port lists (cut.nic_ports)
         function incusHwParts(m, t) {
             const s = (v) => (v == null || v === '' ? '' : String(v));
             const join = (...xs) => xs.map(s).filter(Boolean).join(' ');
@@ -1541,7 +1542,7 @@
                     { k: 'pci', label: t('incusHwPciAddress'), mono: true, cell: r => s(r.pci_address) },
                     { k: 'numa', label: t('incusHwNuma'), cell: r => s(r.numa_node) },
                 ] },
-                { id: 'nics', title: t('incusHwNics'), rows: m.nics, cut: m.cut.nics, key: r => s(r.pci_address), cols: [
+                { id: 'nics', title: t('incusHwNics'), rows: m.nics, cut: m.cut.nics, portsCut: m.cut.nic_ports, key: r => s(r.pci_address), cols: [
                     { k: 'name', label: t('model'), cell: r => join(r.vendor, r.product) },
                     { k: 'driver', label: t('incusHwDriver'), cell: r => s(r.driver) },
                     { k: 'pci', label: t('incusHwPciAddress'), mono: true, cell: r => s(r.pci_address) },
@@ -1633,6 +1634,7 @@
                                 </table>
                             )}
                             {l.cut > 0 && <div className="text-xs text-yellow-400 mt-2" data-incus-hw-cut={l.cut}>{t('incusHwCut').replace('{n}', l.cut)}</div>}
+                            {l.portsCut > 0 && <div className="text-xs text-yellow-400 mt-2" data-incus-hw-ports-cut={l.portsCut}>{t('incusHwPortsCut').replace('{n}', l.portsCut)}</div>}
                         </div>
                     ))}
                     <p className="text-xs text-gray-500" data-incus-hw-note="">{t('incusHwNote')}</p>

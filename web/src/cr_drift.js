@@ -816,10 +816,10 @@
                 if (j && j.ok) {
                     // the answer says whether the baseline became the state now (rebased); one without it says nothing of it
                     const said = !promote ? t('crDriftAckedNote') : j.rebased === true || j.rebased === false
-                        ? driftPromotedText(j, removal, t) : t('crDriftPromotedNote');
+                        ? driftPromotedText(j, t) : t('crDriftPromotedNote');
                     setMsg({ id: ev.id, tone: promote && j.rebased === false ? 'warning' : 'success', text: said,
                              rebased: promote && typeof j.rebased === 'boolean' ? String(j.rebased) : undefined });
-                    addToast(promote ? driftPromotedText(j, removal, t) : t('driftAcknowledged'), 'success');
+                    addToast(promote ? driftPromotedText(j, t) : t('driftAcknowledged'), 'success');
                     await loadAll();
                 } else {
                     // a Promote that wrote nothing (500) or could not read the object (502), a finding no longer open

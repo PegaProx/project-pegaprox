@@ -98,8 +98,9 @@
         const CR_CVE_URG_TONE = { high: 'error', medium: 'warning', low: 'neutral', unimportant: 'neutral' };
         const CR_CVE_PKG_TONE = { critical: 'error', security: 'warning', normal: 'neutral' };
 
-        // the scan answer, counted: per node its state, and what the whole cluster comes to
-        function crCveModel(res, t) {
+        // the scan answer, counted: per node its state, and what the whole cluster comes to. incus: the members of an Incus
+        // cluster, where one whose CVEs debsecan did not give is unchecked (as the server counts it), never clean
+        function crCveModel(res, t, incus) {
             if (!res || !Array.isArray(res.nodes)) return null;
             const s = res.summary || {};
             const rows = res.nodes.filter(n => n && typeof n === 'object').map(n => {
@@ -110,6 +111,7 @@
                 // LW Dec 2026 - a member row with a code of its own (INCUS_APT_NO_LISTS) says its headline before the server's words
                 const error = failed && t ? PegaProxApiErrors.coded(n, t, String(n.error)) : n.error;
                 const state = failed ? 'failed'
+                    : incus && !n.debsecan_available ? 'unchecked'
                     : (n.cve_count || 0) > 0 && high > 0 ? 'vulnerable'
                     : (n.security_count || 0) > 0 || (n.cve_count || 0) > 0 ? 'security'
                     : (n.total_count || 0) > 0 ? 'updates' : 'clean';
@@ -133,7 +135,7 @@
         const crCvePkgSort = (list) => [...list].sort((a, b) => (({ critical: 0, security: 1 })[a.severity] ?? 2) - (({ critical: 0, security: 1 })[b.severity] ?? 2) || String(a.name).localeCompare(String(b.name)));
 
         function crCveStateBadge(r, t) {
-            const map = { failed: ['error', t('crCveStFailed')], vulnerable: ['error', t('crCveStVulnerable')],
+            const map = { failed: ['error', t('crCveStFailed')], unchecked: ['warning', t('incusCveNoneTitle')], vulnerable: ['error', t('crCveStVulnerable')],
                           security: ['warning', t('crCveStSecurity')], updates: ['info', t('crCveStUpdates')], clean: ['success', t('upToDate')] };
             const [tone, text] = map[r.state];
             return <span data-cr-cve-state={r.state}><CrBadge tone={tone}>{text}</CrBadge></span>;
@@ -162,7 +164,7 @@
                     )}
                     {!r.debsecan_available && (
                         <p className="cr-sb-fine" data-cr-cve-nodebsecan={r.node}>
-                            {incus && r.cve_error ? crDash(r.cve_error) : t(incus ? 'incusCveNodeNoDebsecan' : 'crCveNodeNoDebsecan')}
+                            {incus ? crDash(incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan')) : t('crCveNodeNoDebsecan')}
                         </p>
                     )}
                     {r.cves.length > 0 && (
@@ -235,7 +237,7 @@
             // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members with their Incus version. PegaProx installs no
             // debsecan on a member: one without it is said as not checked, never as free of CVEs
             const incus = clusterKind(cluster) === 'incus';
-            const m = useMemo(() => crCveModel(results, t), [results, t]);
+            const m = useMemo(() => crCveModel(results, t, incus), [results, t, incus]);
             const [open, setOpen] = useState({});
             const [exporting, setExporting] = useState(false);
             const rootRef = useRef(null);
@@ -246,10 +248,10 @@
             const columns = useMemo(() => [
                 { key: 'node', label: t('node'), flex: true, min: 120, sortValue: r => r.node,
                   render: r => <span className="cr-md-name" data-cr-cve-row={r.node}><CrMdNode cid={cid} name={r.node} nav={nav} /></span> },
-                { key: 'state', label: t('status'), width: 150, sortValue: r => ({ failed: 0, vulnerable: 1, security: 2, updates: 3, clean: 4 })[r.state],
+                { key: 'state', label: t('status'), width: 150, sortValue: r => ({ failed: 0, unchecked: 1, vulnerable: 2, security: 3, updates: 4, clean: 5 })[r.state],
                   render: r => crCveStateBadge(r, t) },
                 { key: 'cves', label: 'CVEs', width: 76, align: 'right', mono: true, sortValue: r => (r.failed || !r.debsecan_available ? null : r.cve_count || 0),
-                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={t('crCveNodeNoDebsecan')}>{none}</span>) },
+                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={incus ? incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan') : t('crCveNodeNoDebsecan')}>{none}</span>) },
                 { key: 'high', label: t('crCveHigh'), width: 64, align: 'right', mono: true, hidden: narrow, sortValue: r => (r.failed || !r.debsecan_available ? null : r.high),
                   render: r => (r.failed || !r.debsecan_available ? '-' : String(r.high)) },
                 { key: 'sec', label: t('securityUpdates'), width: 136, align: 'right', mono: true, sortValue: r => (r.failed ? null : r.security_count || 0),

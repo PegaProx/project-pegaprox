@@ -2065,6 +2065,9 @@
             const [withSsh, setWithSsh] = React.useState(true);
             const [running, setRunning] = React.useState(false);
             const [report, setReport] = React.useState(null);
+            // LW Dec 2026 - when the check of the report on screen started (performance.now()): a rotation whose outcome is
+            // unknown takes only a check that started after it (incus_admin.js IncusRotateIdentity)
+            const [reportFrom, setReportFrom] = React.useState(null);
             const [error, setError] = React.useState('');
             // LW Oct 2026 - what works with this connection, and the role that needs no more
             const [showCaps, setShowCaps] = React.useState(true);
@@ -2072,6 +2075,7 @@
 
             const run = async () => {
                 setRunning(true); setError('');
+                const from = performance.now();
                 try {
                     const res = incus
                         ? await authFetch(`${apiUrl}/clusters/${cluster.id}/incus/check`)
@@ -2080,7 +2084,7 @@
                             body: JSON.stringify({ ssh: withSsh }),
                         });
                     const body = res ? await res.json().catch(() => ({})) : {};
-                    if (res && res.ok) setReport(body);
+                    if (res && res.ok) { setReport(body); setReportFrom(from); }
                     else setError(body.error || t('connCheckFailed'));
                 } catch (e) {
                     setError(t('connCheckFailed'));
@@ -2296,7 +2300,7 @@
                             )}
                             {/* LW Dec 2026 - a new client certificate for PegaProx, behind the typed name (incus_admin.js, phase 4b) */}
                             {incus && <IncusOldCertificates cluster={cluster} />}
-                            {incus && <IncusRotateIdentity cluster={cluster} check={report} onRotated={run} />}
+                            {incus && <IncusRotateIdentity cluster={cluster} check={report} checkFrom={reportFrom} onRotated={run} />}
                             {/* what works with the credential and the PVE role: the routes behind both are PVE's */}
                             {!incus && (<>
                             <div className="mt-4 pt-4 border-t border-proxmox-border">
@@ -8687,9 +8691,11 @@
             const d = Array.isArray(ev && ev.diff) ? ev.diff : [];
             return d.some(x => x && x.path === '*' && x.op === 'removed');
         }
-        // what a Promote that went through says: the answer's rebased tells whether the baseline is the state now
-        function driftPromotedText(j, removal, t) {
-            if (j && j.rebased === true) return t(removal ? 'driftPromotedRemoval' : 'driftPromoted');
+        // what a Promote that went through says: the answer's rebased tells whether the baseline is the state now,
+        // not which state: the object of a removal found again meanwhile is its new baseline, so a removal promoted
+        // says no more than any other Promote
+        function driftPromotedText(j, t) {
+            if (j && j.rebased === true) return t('driftPromoted');
             if (j && j.rebased === false) return t('driftPromotedKept');
             return t('driftPromoted');
         }
@@ -8887,7 +8893,7 @@
                     });
                     if (r?.ok) {
                         const j = await r.json().catch(() => null);
-                        addToast(promote ? driftPromotedText(j, removal, t) : (t('driftAcknowledged') || 'Acknowledged'), 'success');
+                        addToast(promote ? driftPromotedText(j, t) : (t('driftAcknowledged') || 'Acknowledged'), 'success');
                         await refresh();
                     } else if (r) {
                         // refused, or not done (500, 502): the finding stays open, the toast says why
@@ -13444,7 +13450,9 @@
                 const now = new Date();
                 const isoTime = now.toISOString();
                 const reportingPeriod = `Snapshot at ${isoTime}`;
-                const profileLabel = customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD' : profile.toUpperCase();
+                // LW Dec 2026 - the members of an Incus cluster ran their own set whatever profile is picked: the page names it
+                const profileLabel = clusterKind(c) === 'incus' ? t('incusCisSet')
+                    : customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD' : profile.toUpperCase();
 
                 // ──────────────────────────────────────────────────────────
                 // 1. Cover page metadata
@@ -29830,9 +29838,9 @@
                                                                                     {node.reboot_required && (
                                                                                         <span className="text-xs bg-orange-500/20 text-orange-400 px-2 py-0.5 rounded">{t('rebootRequired') || 'reboot required'}</span>
                                                                                     )}
-                                                                                    {/* an Incus member without debsecan: not checked, never clean */}
+                                                                                    {/* an Incus member without debsecan: not checked, never clean. One whose debsecan did not answer says so */}
                                                                                     {clusterKind(selectedCluster) === 'incus' && !node.error && !node.debsecan_available && (
-                                                                                        <span className="text-xs bg-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded" data-incus-cve-unchecked={node.node}>{t('incusCveUnchecked')}</span>
+                                                                                        <span className="text-xs bg-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded" data-incus-cve-unchecked={node.node}>{incusCveWhyUnchecked(node, t, 'incusCveUnchecked')}</span>
                                                                                     )}
                                                                                 </div>
                                                                                 <div className="flex items-center gap-3">

@@ -2380,6 +2380,8 @@
                                 </table>
                             )}
                             {l.cut > 0 && <CrNcState id={`incus-hw-cut-${l.id}`} kind="warning" data-incus-hw-cut={l.cut}>{t('incusHwCut').replace('{n}', l.cut)}</CrNcState>}
+                            {/* LW Dec 2026 - the ports a card had beyond what the server keeps, apart from the cards left out */}
+                            {l.portsCut > 0 && <CrNcState id={`incus-hw-ports-cut-${l.id}`} kind="warning" data-incus-hw-ports-cut={l.portsCut}>{t('incusHwPortsCut').replace('{n}', l.portsCut)}</CrNcState>}
                         </CrNcSection>
                     ))}
                     <p className="cr-muted" data-incus-hw-note="">{t('incusHwNote')}</p>
