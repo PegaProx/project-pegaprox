@@ -6,6 +6,8 @@ failed write says (#542, phase 4b).
   a Proxmox VE cluster keeps its eight (counterproof).
 - A Promote of a finding whose object was read and is gone drops the baseline of the object (api/drift.py,
   acknowledge_event): the button is offered, says so, asks first, and the answer's rebased is what the page says.
+  rebased true does not tell a dropped baseline from one taken of the object found again meanwhile, so the page
+  says what it says for any Promote, never that the object is gone.
   A finding of a node that did not answer has no state to take: Promote stays off there (counterproof), and an
   answer with rebased false says the baseline stayed.
 - A Promote that could not write the new baseline (500) or not read the object (502), a reset that failed half way
@@ -82,6 +84,10 @@ def _toast(page, text, timeout=6000):
     return True
 
 
+def _toasts(page):
+    return [x.strip() for x in page.locator('.toast-enter span.text-sm').all_inner_texts()]
+
+
 # --- the kinds ---------------------------------------------------------------------------------------------------
 
 def test_runtime_modern_the_tiles_are_the_kinds_the_incus_scan_keeps(open_app):
@@ -118,7 +124,7 @@ def test_runtime_modern_a_proxmox_cluster_keeps_its_eight_tiles(open_app):
 
 # --- a Promote of a removal, and of what has no state -------------------------------------------------------------
 
-def test_runtime_modern_a_removal_is_promoted_after_the_question_and_says_its_baseline_went(open_app):
+def test_runtime_modern_a_removal_is_promoted_after_the_question_and_says_promoted_as_any_other(open_app):
     app = open_app(layout='modern', answers=EVENTS, extra={('POST', ACK.format(42)): (200, {'ok': True, 'rebased': True})})
     page = _modern_drift(app)
     asked = _asked(page)
@@ -131,7 +137,14 @@ def test_runtime_modern_a_removal_is_promoted_after_the_question_and_says_its_ba
     assert _wait(page, lambda: app.server.bodies.get(ACK.format(42)))
     assert asked == [_en('driftPromoteRemovalAsk')], asked
     assert app.server.bodies[ACK.format(42)] == [{'promote': True}]
-    assert _toast(page, _en('driftPromotedRemoval'))
+    # the object may be back by then, its state the new baseline: the toast does not say it is gone
+    said = []
+
+    def promoted():
+        said.extend(x for x in _toasts(page) if x not in said)
+        return _en('driftPromoted') in said
+    assert _wait(page, promoted), said
+    assert said == [_en('driftPromoted')], said
     _no_errors(app)
 
 
@@ -182,7 +195,7 @@ def _cr_promote(page, eid):
     return page.locator(f'[data-cr-table="drift-findings"] [data-cr-drift-promote="{eid}"]')
 
 
-def test_runtime_corporate_a_removal_is_promoted_and_the_answer_says_its_baseline_went(open_app):
+def test_runtime_corporate_a_removal_is_promoted_and_says_promoted_as_any_other(open_app):
     app = open_app(layout='corporate-redesigned', answers=EVENTS,
                    extra={('POST', ACK.format(42)): (200, {'ok': True, 'rebased': True})})
     page = _cr_drift(app)
@@ -196,7 +209,8 @@ def test_runtime_corporate_a_removal_is_promoted_and_the_answer_says_its_baselin
     msg.wait_for(timeout=6000)
     assert asked == [_en('driftPromoteRemovalAsk')], asked
     assert msg.get_attribute('data-cr-drift-rebased') == 'true'
-    assert _en('driftPromotedRemoval') in msg.inner_text(), msg.inner_text()
+    # after the number of the finding
+    assert msg.inner_text().strip().split(': ', 1)[-1] == _en('driftPromoted'), msg.inner_text()
     assert app.server.bodies[ACK.format(42)] == [{'promote': True}]
     _no_errors(app)
 
@@ -264,3 +278,13 @@ def test_the_promote_of_a_removal_is_what_the_server_does():
     assert "return jsonify({'ok': True, 'rebased': rebased})" in drift
     dash = _read('web', 'src', 'dashboard.js')
     assert re.search(r"x\.path === '\*' && x\.op === 'removed'", dash)
+
+
+def test_a_promote_says_no_more_than_rebased_tells():
+    """rebased true is also the answer when the object was found again before the Promote and its state became the
+    baseline (the snapshot branch above the DELETE): no word of any language, and no view, says the object is gone."""
+    drift = _read('pegaprox', 'api', 'drift.py')
+    promote = drift[drift.index('if snap is not None:'):drift.index("return jsonify({'ok': True, 'rebased': rebased})")]
+    assert promote.index('_set_baseline(') < promote.index('DELETE FROM drift_baselines') < promote.index('rebased = True')
+    for name in ('translations.js', 'dashboard.js', 'cr_drift.js'):
+        assert 'driftPromotedRemoval' not in _read('web', 'src', name), name

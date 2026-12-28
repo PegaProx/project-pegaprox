@@ -157,11 +157,20 @@ def cve(debsecan=(True, False), tracker_down=False):
         second.update(debsecan_installed=True, cve_error=CVE_ERROR)
     rows = [_cve_row('incus-1', debsecan[0]), second,
             {'node': 'incus-3', 'error': 'incus-3 did not answer on its SSH port', 'code': 'INCUS_NO_SSH'}]
-    ok = [r for r in rows if 'error' not in r]
-    return {'cluster_id': CID, 'cluster_name': 'Lab', 'scanned_at': _iso(NOW - 20), 'nodes': rows,
-            'summary': {'nodes_scanned': 3, 'nodes_ok': len(ok), 'total_cves': sum(r['cve_count'] for r in ok),
-                        'total_security': sum(r['security_count'] for r in ok),
-                        'total_updates': sum(r['total_count'] for r in ok), 'debsecan_available': any(debsecan)}}
+    return {'cluster_id': CID, 'cluster_name': 'Lab', 'scanned_at': _iso(NOW - 20), 'nodes': rows, 'summary': cve_summary(rows)}
+
+
+def cve_summary(rows):
+    """The summary of the member rows as api/reports.py counts them on Incus: ok only with its CVEs read and nothing
+    found, a member without a debsecan answer not checked; ok, with findings, failed and not checked add up."""
+    read = [r for r in rows if not r.get('error')]
+    checked = [r for r in read if r.get('debsecan_available')]
+    clean = sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0)
+    return {'nodes_scanned': len(rows), 'nodes_ok': clean, 'nodes_with_findings': len(checked) - clean,
+            'nodes_failed': len(rows) - len(read), 'nodes_not_checked': len(read) - len(checked),
+            'total_cves': sum(r.get('cve_count', 0) for r in checked),
+            'total_security': sum(r.get('security_count', 0) for r in read),
+            'total_updates': sum(r.get('total_count', 0) for r in read), 'debsecan_available': bool(checked)}
 
 
 # --- drift with the kinds of core/incus_drift.py

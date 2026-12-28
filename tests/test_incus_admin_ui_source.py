@@ -158,8 +158,18 @@ def test_the_views_ask_their_flags_by_name():
     assert set(FLAGS_4B) <= asked, sorted(set(FLAGS_4B) - asked)
 
 
-def _added(name):
-    run = subprocess.run(['git', 'diff', '--', f'web/src/{name}'], capture_output=True, text=True, cwd=_root())
+def _base():
+    """Where the branch left origin/Testing (git merge-base), None where git cannot say: a checkout without that
+    ref or without the history down to it (the shallow clone of CI's actions/checkout, fetch-depth 1)."""
+    run = subprocess.run(['git', 'merge-base', 'HEAD', 'origin/Testing'], capture_output=True, text=True, cwd=_root())
+    base = run.stdout.strip()
+    return base if run.returncode == 0 and re.fullmatch(r'[0-9a-f]{40,64}', base) else None
+
+
+def _added(name, base):
+    """The lines of web/src/<name> added since base, committed or not."""
+    run = subprocess.run(['git', 'diff', base, '--', f'web/src/{name}'], capture_output=True, text=True, cwd=_root())
+    assert run.returncode == 0, run.stderr
     return [line[1:] for line in run.stdout.splitlines() if line.startswith('+') and not line.startswith('+++')]
 
 
@@ -169,7 +179,11 @@ def _root():
 
 
 def test_the_house_rules_of_the_new_lines():
-    lines = _src(ADMIN).splitlines() + _added('dashboard.js') + _added('cloud.js')
+    base = _base()
+    if base is None:
+        pytest.skip('the merge base with origin/Testing is not in this checkout (a shallow clone): the lines this branch '
+                    'added to dashboard.js and cloud.js cannot be told from the rest')
+    lines = _src(ADMIN).splitlines() + _added('dashboard.js', base) + _added('cloud.js', base)
     other = 'V' + 'Mware', 'v' + 'Center'
     for line in lines:
         assert DASHES[0] not in line and DASHES[1] not in line, line

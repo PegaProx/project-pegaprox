@@ -22,7 +22,8 @@ import pytest
 
 from _incus_ui3a import say3a
 from _incus_ui4b import ParityServer, say4b
-from test_ha_ui import _App, browser  # noqa: F401
+from test_ha_ui import _App as _HaApp
+from test_ha_ui import browser  # noqa: F401
 from test_incus_cluster_views_ui import _modern_cluster, _wait
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,6 +63,20 @@ def statement(partial):
     if partial:
         out['complete'] = False
     return out
+
+
+class _App(_HaApp):
+    """The app of test_ha_ui, whose browser context goes again when the page does not come up: the fixture below
+    never gets that app, so it could not close the context itself."""
+
+    def __init__(self, browser, server):
+        try:
+            super().__init__(browser, server)
+        except BaseException:
+            ctx = getattr(self, 'ctx', None)
+            if ctx is not None:
+                ctx.close()
+            raise
 
 
 class Server(ParityServer):
