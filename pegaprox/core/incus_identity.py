@@ -60,7 +60,7 @@ class IncusEnrolError(IncusError):
 
 class RotationRefused(IncusEnrolError):
     """A rotation refused before anything was sent to Incus (409): INCUS_ROTATION_NOT_STORED,
-    INCUS_OLD_CERTIFICATES_FULL."""
+    INCUS_OLD_CERTIFICATES_FULL, INCUS_RESTRICTION_CHANGED."""
 
     def __init__(self, message, code):
         super().__init__(message, code, status=409)
@@ -452,7 +452,7 @@ def _trusted(client):
 
 
 def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, name=None,
-           stage: Optional[Callable[[ClientIdentity], None]] = None):
+           stage: Optional[Callable[[ClientIdentity], None]] = None, restricted: Optional[bool] = None):
     """A new key and certificate for the identity of `client`.
 
     Unrestricted: the new certificate is added with the old entry's name, checked, handed
@@ -462,12 +462,22 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
     on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
     error should Incus refuse that too). persist() only ever gets an identity Incus accepted.
     stage() gets the new pair before anything is written to Incus: a stop of PegaProx between
-    the swap and persist() leaves it stored (IncusCore.connect takes it then)."""
+    the swap and persist() leaves it stored (IncusCore.connect takes it then).
+    restricted: what the caller stored of the entry; one Incus shows otherwise now raises
+    RotationRefused, as the caller would track and recover the other kind of rotation."""
     old_fp = client.client_fingerprint
     entry = own_entry(client)
     if entry is None:
         raise IncusEnrolError('Incus does not show the PegaProx certificate, enrol again with a token',
                               'INCUS_UNTRUSTED')
+    if restricted is not None and bool(entry.get('restricted')) != bool(restricted):
+        # MK Dec 2026 - Incus picks add or replace by the entry as it is, the caller what to list
+        # and what to take back on a restart by what it stored: a stop half way would leave a
+        # second certificate trusted that it never lists
+        now = 'restricted to projects' if entry.get('restricted') else 'unrestricted'
+        raise RotationRefused(f'Incus shows the PegaProx certificate {now} now, which is not what PegaProx '
+                              'stored for it, so nothing was rotated: re-configure the cluster with a new trust '
+                              'token', 'INCUS_RESTRICTION_CHANGED')
     new = generate_identity(name or entry.get('name') or DEFAULT_NAME)
     # MK Dec 2026 - the client of the new pair before anything changes in Incus: one that
     # cannot be built leaves the trust store as it was. And the call that changes it is

@@ -788,7 +788,7 @@ class IncusCore:
                                              revoke=None if restricted else old_fp)
                 self._set_identity(dict(ident, client_cert_pem=new.cert_pem, client_key_pem=new.key_pem))
         try:
-            result = incus_identity.rotate(client, persist=persist, stage=stage)
+            result = incus_identity.rotate(client, persist=persist, stage=stage, restricted=restricted)
         except Exception:
             if staged:
                 self._after_failed_rotation(client, ident, staged[0], restricted, user)
