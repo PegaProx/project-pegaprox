@@ -537,6 +537,79 @@ def test_an_unrestricted_old_certificate_incus_keeps_is_tried_again_at_the_next_
     assert _clients(fake) == [mgr.client_fingerprint] and db.incus_revocations(PCID) == []
 
 
+def test_a_settlement_that_read_the_list_before_a_rotation_listed_one_keeps_no_result(app_lab, seed, db):
+    """A settlement started before a rotation and done after it: its True was about the list
+    before, the rotation's certificate is settled at the next try."""
+    api, mgr, fake = app_lab
+    real = mgr._settle_old_certificates
+
+    def while_a_rotation_lists_one():
+        done = real()
+        mgr._unsettle()
+        return done
+    mgr._unsettle()
+    mgr._settle_old_certificates = while_a_rotation_lists_one
+    try:
+        assert mgr._settle() is True and mgr._settled is False
+    finally:
+        mgr._settle_old_certificates = real
+    assert mgr._settle() is True and mgr._settled is True
+
+
+def test_the_loop_tries_a_refused_removal_again_without_a_reconnect(app_lab, seed, db, monkeypatch):
+    import gevent
+    from pegaprox.core import incus as incus_mod
+    api, mgr, fake = app_lab
+    _client, old_fp = _rotated_with_the_old_one_kept(api, seed, mgr, fake, times=None)
+    fake.clear_faults()
+    monkeypatch.setattr(incus_mod, 'SETTLE_EVERY', 0.0)
+    monkeypatch.setattr(incus_mod, 'LOOP_TICK', 0.05)
+    connects = []
+    monkeypatch.setattr(mgr, 'connect', lambda *a, **k: connects.append(1) or True)
+    mgr.start()
+    try:
+        for _ in range(100):
+            if old_fp not in fake.trusted:
+                break
+            gevent.sleep(0.05)
+    finally:
+        mgr.stop()
+    assert old_fp not in fake.trusted and db.incus_revocations(PCID) == [] and connects == []
+
+
+def test_a_token_re_configure_settles_the_pending_certificate_its_store_listed(app_lab, seed, db):
+    """The new manager connected before its store listed the pending certificate it overtook:
+    that one is settled by the new manager, not left to an admin."""
+    import pegaprox.globals as ppglobals
+    from test_ha_api import _admin
+    api, mgr, fake = app_lab
+    left_fp = _pending_in_incus(mgr, fake, db)
+    r = _admin(api, seed).post(f'/api/clusters/{PCID}/reconfigure', json=_token_body(fake))
+    assert r.status_code == 200, r.get_json()
+    now = ppglobals.cluster_managers[PCID]
+    try:
+        assert now.connect()
+        assert left_fp not in fake.trusted and db.incus_revocations(PCID) == []
+        assert _clients(fake) == [now.client_fingerprint]
+    finally:
+        now.stop()
+
+
+def test_a_delete_names_the_server_from_the_read_its_cleanup_went_by(app_lab, seed, db, monkeypatch):
+    """A second read of the servers that fails would leave the certificate named without one."""
+    api, mgr, fake = app_lab
+    other_fp, server = 'c' * 64, 'b' * 64
+    db.incus_drop_pending(PCID, revoke=other_fp, server=server)
+    real, reads = mgr.old_certificates_elsewhere, []
+
+    def once():
+        reads.append(1)
+        return real() if len(reads) == 1 else None
+    monkeypatch.setattr(mgr, 'old_certificates_elsewhere', once)
+    r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200 and r.get_json()['incus_old_certificates_elsewhere'] == {other_fp[:12]: server[:12]}
+
+
 def test_a_re_configure_refused_while_the_cluster_is_deleted_names_a_certificate_incus_keeps(app_lab, seed):
     """A restricted certificate cannot remove itself: the refusal names the one it left trusted,
     which no record here holds once the cluster is gone."""

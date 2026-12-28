@@ -24,7 +24,7 @@ def test_repin_admin_clears_pins_200(api, seed, monkeypatch):
 
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured['hosts'] = set(hosts)
         return 3
 
@@ -49,7 +49,7 @@ def _shared_host_setup(api, monkeypatch, reachable):
     api.set_manager('cluster_2', other)
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured['hosts'] = set(hosts)
         return 0
 
@@ -87,7 +87,7 @@ def test_repin_keeps_the_pin_of_a_backup_server_on_a_node_host(api, seed, monkey
     monkeypatch.setitem(ppglobals.pbs_managers, 'pbs1', types.SimpleNamespace(host='203.0.113.10'))
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured['hosts'] = set(hosts)
         return 0
     monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_keys', fake_remove)

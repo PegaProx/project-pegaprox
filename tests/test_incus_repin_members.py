@@ -46,7 +46,7 @@ def removed(monkeypatch):
         seen.append(set(pairs))
         return len(seen[-1])
 
-    def remove(hosts, ports=(), strict=False):
+    def remove(hosts, ports=(), strict=False, tokens_only=False):
         seen.append((set(hosts), sorted(ports)))
         return len(seen[-1][0])
     monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_key_pairs', remove_pairs)
@@ -313,6 +313,75 @@ def test_a_proxmox_cluster_keeps_its_host_set_and_its_answer(api, seed, removed)
     assert not pve.get_node_status.called and not pve.member_node_ip.called
 
 
+def _proxmox(api, host='198.51.100.10'):
+    pve = api.make_fake_manager(cluster_id='cluster_1', get_nodes=[])
+    pve.host = host
+    pve.config.ssh_port = 22
+    pve.config.node_endpoints = {}
+    api.set_manager('cluster_1', pve)
+    return pve
+
+
+def test_a_proxmox_re_pin_keeps_a_host_an_incus_cluster_dials_a_member_at(api, seed, removed, monkeypatch):
+    """The members of an Incus cluster are dialled at the addresses Incus names: one on the host
+    of a Proxmox VE cluster keeps its pin unless the caller could re-pin that Incus cluster too."""
+    from pegaprox.core.manager import UnreadDict
+    _proxmox(api)
+    other = _other_incus(members={'x1': {}}, at='198.51.100.10')
+    ppglobals.cluster_managers['inc0other'] = other
+    monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: ['cluster_1'])
+    r = admin(api, seed).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['kept'] == 1 and removed == [(set(), [22])]
+    # members not read: it may dial any of them
+    other.get_node_status = lambda: UnreadDict('the members were not read yet')
+    other.member_node_ip = lambda name: '192.0.2.99'
+    r = admin(api, seed).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert r.get_json()['kept'] == 1 and removed[-1] == (set(), [22])
+    monkeypatch.setattr('pegaprox.utils.rbac.get_user_clusters', lambda *a, **k: ['cluster_1', 'inc0other'])
+    r = admin(api, seed).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert r.get_json()['kept'] == 0 and removed[-1] == ({'198.51.100.10'}, [22])
+
+
+def test_a_delete_keeps_the_pin_of_a_host_another_incus_cluster_dials_a_member_at(ssh_app, seed, removed):
+    api, fake, ssh, mgr = ssh_app
+    ppglobals.cluster_managers['inc0other'] = _other_incus(members={'x1': {}}, at='127.0.0.1')
+    r = admin(api, seed).delete(f'/api/clusters/{CID}')
+    assert r.status_code == 200, r.get_json()
+    assert all('127.0.0.1' not in hosts for hosts, _ports in removed), removed
+
+
+def test_a_proxmox_re_pin_whose_pin_file_cannot_be_rewritten_is_a_500(api, seed, db, tmp_path, monkeypatch):
+    """Not a success with 0 dropped: the stale pin is still there and the next connection
+    still meets it."""
+    from pegaprox.utils import ssh_security
+    _proxmox(api)
+    path = tmp_path / 'known_hosts'
+    path.write_text(f'198.51.100.10 {_HOST_KEY}\n')
+    monkeypatch.setattr(ssh_security, '_KNOWN_HOSTS', str(path))
+
+    def full(write):
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(ssh_security, '_write_known_hosts', full)
+    r = admin(api, seed).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert r.status_code == 500 and 'success' not in r.get_json(), r.get_json()
+    assert path.read_text() == f'198.51.100.10 {_HOST_KEY}\n'
+    assert audit(db, 'cluster.ssh_host_keys_repinned') == []
+
+
+def test_a_proxmox_re_pin_keeps_another_name_on_the_line_of_its_host(api, seed, tmp_path, monkeypatch):
+    """A line pinned by hand for the node and a backup server on it (ssh-keyscan names both):
+    the re-pin takes the node's name off, the server keeps its pin."""
+    from pegaprox.utils import ssh_security
+    _proxmox(api)
+    path = tmp_path / 'known_hosts'
+    path.write_text(f'198.51.100.10,pbs.example {_HOST_KEY}\n')
+    monkeypatch.setattr(ssh_security, '_KNOWN_HOSTS', str(path))
+    r = admin(api, seed).post('/api/clusters/cluster_1/ssh/repin-host-keys', json={})
+    assert r.status_code == 200 and r.get_json()['removed'] == 1, r.get_json()
+    assert path.read_text() == f'pbs.example {_HOST_KEY}\n'
+
+
 def test_a_line_naming_another_endpoint_beside_a_pair_keeps_that_name(tmp_path, monkeypatch):
     """known_hosts may name several hosts on one line: the pair's name goes, the others keep
     the line with its key and comment; a line left with no name goes."""
@@ -330,7 +399,7 @@ def test_a_line_naming_another_endpoint_beside_a_pair_keeps_that_name(tmp_path, 
                                 f'node-c {_HOST_KEY}\n')
     keys = paramiko.hostkeys.HostKeys(str(path))
     assert keys.lookup('[198.51.100.9]:2222') and keys.lookup('node-b') and not keys.lookup('198.51.100.9')
-    # the Proxmox VE callers drop every line that names the host, as before
+    # without tokens_only every line that names the host goes, as before
     path.write_text(f'198.51.100.9,[198.51.100.9]:2222 {_HOST_KEY}\nnode-d {_HOST_KEY}\n')
     assert sec.remove_host_keys(['198.51.100.9']) == 1
     assert path.read_text() == f'node-d {_HOST_KEY}\n'

@@ -355,7 +355,7 @@ def test_a_repin_of_the_host_keys_takes_the_forward_and_its_ports(api, seed, mon
     api.set_manager('cluster_1', fake)
     captured = {}
 
-    def fake_remove(hosts, ports=()):
+    def fake_remove(hosts, ports=(), **kw):
         captured.update(hosts=set(hosts), ports=list(ports))
         return 2
     monkeypatch.setattr('pegaprox.utils.ssh_security.remove_host_keys', fake_remove)
