@@ -21,6 +21,7 @@ the routes of these flags are refused as the gate refuses a route it does not li
 new keys come from web/src/translations.js once they are merged; until then say3a() gives the key the
 page shows. LW Dec 2026
 """
+import ast
 import copy
 import json
 import os
@@ -55,6 +56,15 @@ _FLAG_ROUTES = {
     'topology': re.compile(r'/topology'),
     'hardware': re.compile(rf'/incus/members/{_SEG}/hardware'),
 }
+
+
+def say4b(key):
+    """What the page shows for a key in English: its text in single or double quotes (say3a reads the first kind
+    only), else the key, which the page echoes for a key it does not know."""
+    src = _read('web', 'src', 'translations.js')
+    en = src[src.index('            en: {'):src.index('            zh: {')]
+    m = re.search(r"^ {16}%s: ('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"),$" % re.escape(key), en, re.M)
+    return ast.literal_eval(m.group(1)) if m else key
 
 
 def incus_flag(name):
