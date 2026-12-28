@@ -2117,15 +2117,18 @@ five kinds of objects:
   projects one by one, and no networks and storage pools: Incus does not show their config to such a
   certificate. An object in a project the certificate does not have is never reported as removed, and
   a kind with a baseline in such a project shows as partial, not checked.
-- "Scan now" writes the audit row `drift.scanned`, a baseline reset `drift.baseline_reset`, an
-  acknowledgement `drift.acknowledged` and a Promote `drift.baseline_promoted`, each with the account
-  that asked and its address; the baselines a seeded scan makes name that account too. A seeding
-  writes only where a scope has no baseline yet, so a reset or a Promote that wrote one meanwhile
-  stays, and one whose write fails is rolled back whole, counts no baseline (`seeded_baselines` 0)
-  and says so (`seeding_failed: true`, and in the audit row). An event promoted to the baseline
-  (Promote) whose write fails is not acknowledged either (`500`), nor one whose object this read could
-  not see, a profile list that did not answer for example, or whose cluster is not loaded (`502`):
-  its baseline stays as it was. A baseline reset keeps the baseline and the open events of what it
+- Each drift action writes an audit row with the account that asked and its address: "Scan now"
+  `drift.scanned`, a baseline reset `drift.baseline_reset`, an acknowledgement `drift.acknowledged`
+  and a Promote that changed the baseline `drift.baseline_promoted`; the baselines a seeded scan
+  makes name that account too. A seeding writes only where a scope has no baseline yet, so a reset or
+  a Promote that wrote one meanwhile stays and is not counted as seeded, and one whose write fails is
+  rolled back whole, counts no baseline (`seeded_baselines` 0) and says so (`seeding_failed: true`,
+  and in the audit row). A Promote of an object that was read and is gone drops its baseline, so the
+  removal is not reported again. An event promoted to the baseline (Promote) whose write fails is not
+  acknowledged either (`500`), nor one whose object this read could not see, a profile list that did
+  not answer or a node that is offline now for example, or whose cluster is not loaded (`502`): its
+  baseline stays as it was. A presence-unknown event is acknowledged without a read and keeps its
+  baseline. A baseline reset keeps the baseline and the open events of what it
   could not read, and one that fails half way leaves the baselines and the events as they were. All
   of that holds on Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy

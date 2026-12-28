@@ -52566,7 +52566,7 @@
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
-        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Done, it writes the audit row drift.acknowledged,\nor drift.baseline_promoted when the baseline became the current state.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
         "parameters": [
           {
             "name": "eid",
