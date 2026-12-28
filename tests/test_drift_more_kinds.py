@@ -650,6 +650,50 @@ def test_a_reset_writes_one_baseline_for_a_scope_a_promote_rewrote_since_it_read
     assert len(rows) == 1 and json.loads(rows[0][0])['keyboard'] == 'de', [r[0] for r in rows]
 
 
+def test_a_reset_reads_the_baselines_under_the_write_lock(operator, pve, db, monkeypatch):
+    """A scan on another connection can seed no baseline between the read of the reset and its
+    deletes."""
+    from pegaprox.core.db import get_db
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'] = 500
+    read, held = drift._read_baselines, []
+
+    def watched(c, cid):
+        held.append(get_db().conn.in_transaction)
+        return read(c, cid)
+    monkeypatch.setattr(drift, '_read_baselines', watched)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200 and held == [True], (r.get_json(), held)
+
+
+def test_a_reset_whose_read_of_the_baselines_fails_drops_none(operator, pve, db, monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    before = {k: v['snapshot'] for k, v in _baselines().items()}
+    pve.routes['/cluster/backup'] = 500
+
+    def broken(c, cid):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(drift, '_read_baselines', broken)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    monkeypatch.undo()
+    assert r.status_code == 500, r.get_json()
+    db.conn.commit()
+    assert {k: v['snapshot'] for k, v in _baselines().items()} == before
+
+
+def test_a_promote_of_an_event_a_reset_superseded_leaves_the_new_baseline(operator, pve, db):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    assert operator.post(f'/api/clusters/{CL}/drift/baseline').status_code == 200
+    pve.routes['/cluster/backup'] = []
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 409 and r.get_json()['code'] == 'DRIFT_EVENT_NOT_OPEN', r.get_json()
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'weekly'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'superseded'
+
+
 def test_a_scope_with_two_baselines_compares_against_the_newer_one(db):
     for rid, at, schedule in (('newer', '2026-12-02T00:00:00', 'weekly'), ('older', '2026-12-01T00:00:00', 'daily')):
         db.conn.execute('INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by) '
@@ -657,6 +701,15 @@ def test_a_scope_with_two_baselines_compares_against_the_newer_one(db):
                         (rid, CL, 'backup_jobs', 'job1', json.dumps({'schedule': schedule}), at, 'x'))
     db.conn.commit()
     assert _baselines()[('backup_jobs', 'job1')]['id'] == 'newer'
+
+
+def test_of_two_baselines_written_in_the_same_instant_the_one_written_last_counts(db):
+    for rid, schedule in (('first', 'daily'), ('last', 'weekly')):
+        db.conn.execute('INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (rid, CL, 'backup_jobs', 'job1', json.dumps({'schedule': schedule}), '2026-12-01T00:00:00', 'x'))
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['id'] == 'last'
 
 
 def test_a_baseline_reset_that_fails_half_way_leaves_the_baselines_and_the_events(operator, pve, db,

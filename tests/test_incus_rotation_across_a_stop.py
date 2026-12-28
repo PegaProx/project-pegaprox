@@ -371,6 +371,24 @@ def test_a_new_certificate_incus_dropped_again_is_not_listed(app_lab, seed, db, 
     assert audit(db, 'incus.identity.new_listed') == []
 
 
+def test_a_rotation_is_refused_while_incus_shows_the_restriction_otherwise_than_stored(app_lab, seed, db):
+    """Incus would add a second certificate where PegaProx tracks a swap of the one entry: a stop
+    half way would leave it trusted and unlisted."""
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    assert db.incus_get_identity(PCID)['restricted'] is False
+    fake.trusted[mgr.client_fingerprint]['restricted'] = True
+    fake.clear_calls()
+    r = client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_RESTRICTION_CHANGED', r.get_json()
+    assert r.get_json()['rotated'] is False
+    assert [c for c in fake.calls if c.method != 'GET'] == []
+    assert 'pending_cert_pem' not in db.incus_get_identity(PCID)
+    # the claim went with the refusal
+    fake.trusted[mgr.client_fingerprint]['restricted'] = False
+    assert client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'}).status_code == 200
+
+
 def test_a_rotation_does_not_store_its_pair_over_a_re_enrolment_with_a_token(app_lab, seed, db, monkeypatch):
     """A re-configure with a token installs another manager while a rotation has its new pair
     trusted and not stored yet: the rotation's store is fenced, the re-enrolment's identity is
