@@ -987,30 +987,43 @@ class IncusCore:
         for fp in fps:
             if fp in elsewhere:
                 continue
-            state = self.old_certificate_state(fp)
-            if state == 'there' and not self.restricted and incus_identity.forget(self._client, fp):
-                state = 'removed'
+            state = self._remove_old_certificate(fp)
             if state is None:
                 read = False
             elif state != 'there':
                 self.drop_old_certificate(fp, state)
         return read
 
+    def _remove_old_certificate(self, fp):
+        """old_certificate_state of fp, 'removed' when an unrestricted certificate took it out
+        of the trust store just now."""
+        state = self.old_certificate_state(fp)
+        if state == 'there' and not self.restricted and incus_identity.forget(self._client, fp):
+            return 'removed'
+        return state
+
     def forget_old_certificates(self):
         """Best effort, for a cluster that is deleted, before its own certificate goes: each
         old certificate on the list leaves the trust store of Incus where this one may remove it
-        (unrestricted, the server it was listed under). The fingerprints that may stay trusted,
-        which the list no longer holds once the cluster is gone; None when the list could not
-        be read."""
+        (unrestricted, the server it was listed under), and so does the pending one of a rotation
+        that did not finish (unrestricted, Incus may hold it beside ours; restricted, it may be the
+        one a swap left trusted). The fingerprints that may stay trusted, which no record holds
+        once the cluster is gone; None when the list or the pending pair could not be read."""
+        from pegaprox.core.db import get_db
         fps, elsewhere = self.old_certificates(), self.old_certificates_elsewhere()
         if fps is None or elsewhere is None:
             return None
+        try:
+            pem = (get_db().incus_get_identity(self.id) or {}).get('pending_cert_pem')
+            pending = cert_fingerprint(pem) if pem else ''
+        except Exception:
+            return None
+        if pending and pending != self.client_fingerprint and pending not in fps:
+            fps = fps + [pending]
         left = []
         for fp in fps:
-            state = None if fp in elsewhere else self.old_certificate_state(fp)
-            if state == 'there' and not self.restricted and incus_identity.forget(self._client, fp):
-                state = 'gone'
-            if state != 'gone':
+            state = None if fp in elsewhere else self._remove_old_certificate(fp)
+            if state not in ('gone', 'removed'):
                 left.append(fp)
         return left
 

@@ -2753,6 +2753,23 @@ def delete_cluster(cluster_id):
         return _cerr
     
     mgr = cluster_managers[cluster_id]
+    if getattr(mgr, 'cluster_type', None) != 'incus':
+        return _delete_cluster(cluster_id, mgr)
+    # MK Dec 2026 - not while a rotation runs, nor while the outcome of the last one is not
+    # known: one that stores its pair after _delete_cluster read the list would leave a
+    # certificate trusted that no record names once the cluster is gone
+    from pegaprox.api.incus_cluster_api import ROTATE_CLAIM
+    from pegaprox.core import incus_storage
+    if not incus_storage.claim(cluster_id, ROTATE_CLAIM):
+        return jsonify({'error': 'A rotation of the certificate of this cluster is under way, or the outcome of '
+                                 'the last one is not known yet', 'code': 'INCUS_ROTATE_BUSY'}), 409
+    try:
+        return _delete_cluster(cluster_id, mgr)
+    finally:
+        incus_storage.release(cluster_id, ROTATE_CLAIM)
+
+
+def _delete_cluster(cluster_id, mgr):
     cluster_name = mgr.config.name
 
     # NS: revoke auto-created API token on PVE before removing cluster (#110)
