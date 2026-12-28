@@ -480,6 +480,61 @@ def test_a_delete_waits_for_a_rotation(app_lab, seed, db):
     assert client.delete(f'/api/clusters/{PCID}').status_code == 200
 
 
+def test_a_token_re_configure_installs_no_manager_while_the_cluster_is_deleted(app_lab, seed):
+    """The delete cleans up the manager it read: one installed meanwhile would leave its new
+    certificate trusted, and no record of it once the cluster is gone."""
+    import pegaprox.globals as ppglobals
+    from pegaprox.api import clusters as capi
+    from test_ha_api import _admin
+    api, mgr, fake = app_lab
+    with capi._adding:
+        capi._incus_deleting.add(PCID)
+    try:
+        r = _admin(api, seed).post(f'/api/clusters/{PCID}/reconfigure', json=_token_body(fake))
+        assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED', r.get_json()
+        assert ppglobals.cluster_managers[PCID] is mgr
+        # the new certificate was taken out again
+        assert _clients(fake) == [mgr.client_fingerprint]
+    finally:
+        with capi._adding:
+            capi._incus_deleting.discard(PCID)
+
+
+def test_a_delete_cleans_up_the_manager_installed_before_it_took_the_claim(app_lab, seed, db, monkeypatch):
+    import pegaprox.globals as ppglobals
+    api, mgr, fake = app_lab
+    second = manager_from_db(db, PCID)
+    stop = type(second).stop
+    try:
+        assert second.connect(), second.connection_error
+        claim = incus_storage.claim
+
+        def and_a_re_configure(cid, key):
+            got = claim(cid, key)
+            ppglobals.cluster_managers[PCID] = second
+            return got
+        monkeypatch.setattr(incus_storage, 'claim', and_a_re_configure)
+        stopped = []
+        for m in (mgr, second):
+            monkeypatch.setattr(m, 'stop', lambda m=m: stopped.append(m))
+        r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+        assert r.status_code == 200, r.get_json()
+        assert stopped == [second] and PCID not in ppglobals.cluster_managers
+    finally:
+        monkeypatch.undo()
+        stop(second)
+        stop(mgr)
+
+
+def test_an_unrestricted_old_certificate_incus_keeps_is_tried_again_at_the_next_connect(app_lab, seed, db):
+    api, mgr, fake = app_lab
+    _client, old_fp = _rotated_with_the_old_one_kept(api, seed, mgr, fake, times=None)
+    assert mgr._settle_old_certificates() is False and db.incus_revocations(PCID) == [old_fp]
+    fake.clear_faults()
+    assert mgr._settle_old_certificates() is True
+    assert _clients(fake) == [mgr.client_fingerprint] and db.incus_revocations(PCID) == []
+
+
 def test_a_rotation_does_not_store_its_pair_over_a_re_enrolment_with_a_token(app_lab, seed, db, monkeypatch):
     """A re-configure with a token installs another manager while a rotation has its new pair
     trusted and not stored yet: the rotation's store is fenced, the re-enrolment's identity is
@@ -934,6 +989,24 @@ def test_the_pending_pair_of_a_restricted_swap_is_named_while_incus_cannot_be_as
     try:
         left = idn.generate_identity('pegaprox')
         db.incus_stage_identity(CID, left.cert_pem, left.key_pem)
+        assert mgr.forget_old_certificates() == [left.fingerprint]
+    finally:
+        mgr.stop()
+
+
+def test_a_pending_certificate_whose_key_does_not_open_is_named_as_well(fake, db):
+    """The key is not needed to name it, and it may be trusted all the same."""
+    import base64
+    store(db, CID, fake, trusted_identity(fake))
+    mgr = manager_from_db(db, CID)
+    try:
+        left = idn.generate_identity('pegaprox')
+        db.incus_stage_identity(CID, left.cert_pem, left.key_pem)
+        # sealed under a key this database does not have
+        db.conn.execute("UPDATE incus_identities SET pending_key_encrypted = ? WHERE cluster_id = ?",
+                        ('aes256:' + base64.b64encode(b'\0' * 12 + b'not the key of this database').decode(), CID))
+        db.conn.commit()
+        assert 'pending_cert_pem' not in db.incus_get_identity(CID)
         assert mgr.forget_old_certificates() == [left.fingerprint]
     finally:
         mgr.stop()
