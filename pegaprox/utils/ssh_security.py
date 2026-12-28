@@ -462,7 +462,7 @@ def _hashed_token_matches(tok, names):
     return False
 
 
-def remove_host_keys(hostnames, ports=()):
+def remove_host_keys(hostnames, ports=(), strict=False):
     """Drop known_hosts entries for the given hosts/IPs.
 
     Hashed entries (``|1|salt|hash``) are matched too, for the bare host and for
@@ -473,12 +473,13 @@ def remove_host_keys(hostnames, ports=()):
     later works cleanly: if the box was reinstalled in the meantime it presents a
     new host key, and without this the stale pinned key would trip reject-on-change
     and block the reconnect. Text-based (handles ``host``, ``h1,h2`` and
-    ``[host]:port`` line forms); returns the number of lines removed.
+    ``[host]:port`` line forms); returns the number of lines removed. MK Dec 2026 - a
+    file that could not be read or replaced removed nothing: logged, 0, and with
+    strict the OSError is raised.
     """
     targets = set(str(h).strip() for h in (hostnames or []) if h and str(h).strip())
-    if not targets or not os.path.exists(_KNOWN_HOSTS):
+    if not targets:
         return 0
-    removed = 0
     _ports = {22}
     for p in (ports or ()):
         try:
@@ -489,38 +490,79 @@ def remove_host_keys(hostnames, ports=()):
     for t in targets:
         hashed_names.update('[%s]:%d' % (t, p) for p in _ports if p != 22)
     try:
-        with _persist_lock:
+        return _drop_known_hosts(lambda tok: _known_hosts_token_host(tok) in targets, hashed_names,
+                                 sorted(targets))
+    except Exception as e:
+        if strict:
+            raise
+        _log.error("known_hosts entries for %s not removed: %s", sorted(targets), e)
+        return 0
+
+
+def remove_host_key_pairs(pairs):
+    """Drop the known_hosts entries of exactly these (host, port) pairs: a plain entry
+    names a host on port 22 bare and on another port as ``[host]:port``, a hashed one is
+    the hash of that same name. An entry of the host on another port stays, and so does a
+    line that names other hosts beside the pair (``a,[a]:2222``): only the pair's name goes.
+    Returns the number of lines removed or cut; raises OSError when the file could not be
+    read or replaced (a missing file is 0)."""
+    names = set()
+    for host, port in (pairs or ()):
+        h = str(host or '').strip().strip('[]')
+        try:
+            p = int(port)
+        except (TypeError, ValueError):
+            continue
+        if h:
+            names.add(h if p == 22 else '[%s]:%d' % (h, p))
+    if not names:
+        return 0
+    return _drop_known_hosts(lambda tok: tok.strip() in names, names, sorted(names), tokens_only=True)
+
+
+def _drop_known_hosts(plain_match, hashed_names, label, tokens_only=False):
+    """Rewrite known_hosts without the lines plain_match(token) or a hash of hashed_names
+    names. tokens_only: a plain line keeps its other host names (and its key and comment),
+    it goes only when none is left. 0 for a file that is not there; raises when it could
+    not be read or replaced (a directory PegaProx may not enter is no missing file)."""
+    removed = 0
+    with _persist_lock:
+        try:
             with open(_KNOWN_HOSTS) as f:
                 lines = f.readlines()
-            kept = []
-            for ln in lines:
-                if not ln.strip():
-                    kept.append(ln)
-                    continue
-                first = ln.split(None, 1)[0]
-                if first.startswith('|1|'):
-                    if _hashed_token_matches(first, hashed_names):
-                        removed += 1
-                    else:
-                        kept.append(ln)
-                    continue
-                hosts_in_line = [_known_hosts_token_host(h) for h in first.split(',')]
-                if any(h in targets for h in hosts_in_line):
+        except FileNotFoundError:
+            return 0
+        kept = []
+        for ln in lines:
+            if not ln.strip():
+                kept.append(ln)
+                continue
+            first = ln.split(None, 1)[0]
+            if first.startswith('|1|'):
+                if _hashed_token_matches(first, hashed_names):
                     removed += 1
                 else:
                     kept.append(ln)
-            if removed:
-                def _kept(path):
-                    with open(path, 'w') as f:
-                        f.writelines(kept)
-                _write_known_hosts(_kept)
-                try:
-                    _log.info("removed %d known_hosts entr%s for %s",
-                              removed, 'y' if removed == 1 else 'ies', sorted(targets))
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                continue
+            names = first.split(',')
+            left = [h for h in names if not plain_match(h)]
+            if len(left) == len(names):
+                kept.append(ln)
+                continue
+            removed += 1
+            if tokens_only and left:
+                at = ln.index(first)
+                kept.append(ln[:at] + ','.join(left) + ln[at + len(first):])
+        if removed:
+            def _kept(path):
+                with open(path, 'w') as f:
+                    f.writelines(kept)
+            _write_known_hosts(_kept)
+            try:
+                _log.info("removed %d known_hosts entr%s for %s",
+                          removed, 'y' if removed == 1 else 'ies', label)
+            except Exception:
+                pass
     return removed
 
 

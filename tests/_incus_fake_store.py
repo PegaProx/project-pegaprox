@@ -9,6 +9,9 @@ Seeding (each returns the live dict):
   add_volume(pool, name, project, content_type, config, location)
   add_network(name, type, managed, config, status, members)
   add_disk(member, id, size, ...)    a disk of /1.0/resources?target=<member>
+  hardware(member)                   the rest of that document (cpu, memory, gpu, network, usb,
+                                     pci, system, load, serial), live; grow_hardware(member, ...)
+                                     adds rows (a member with many of each, long texts)
 Knobs: iso_max (bytes an ISO import takes), cut_upload_after(n), fail_pool_on(member, err),
 fail_network_on(member, err); records: uploads (one per ISO import).
 
@@ -49,7 +52,19 @@ Checked against lxc/incus main and probed on the lab (Incus 7.0.2, 23.12.2026), 
     currently in use"
   * /1.0/resources: storage.disks as Incus lists them (id, device, model, type, size,
     partitions, ...) and storage.total
+  * /1.0/resources (phase 4b, shared/api/resource.go and shared/resources of v7.0.2): the whole
+    api.Resources of the member asked (?target, forwarded): cpu {architecture, total, sockets
+    [{name, vendor, socket, cache, cores [{core, cluster, die, threads, frequency, flags}],
+    frequency, address_sizes}]}, memory {nodes, hugepages_*, used, total}, gpu, network, storage,
+    usb, pci {cards|devices, total}, system {uuid, vendor, product, family, version, sku, serial,
+    type, firmware, chassis, motherboard}, load (no JSON tags in Incus: Average1Min, Average5Min,
+    Average10Min, Processes) and serial; empty lists are [] (Incus makes them so). The default
+    is a lab member, a QEMU guest on Proxmox VE (i440FX, SeaBIOS, virtio NIC and SCSI, a USB
+    tablet, the std VGA), with the member's cpus and memory (fake: the CPU keeps the name
+    'Fake CPU'). A restricted certificate may read it (can_view_resources is server level);
+    an offline member 503 'Cluster member "m" is offline' (ResolveTarget)
 """
+import copy
 import hashlib
 import json
 import re
@@ -171,11 +186,19 @@ class StoreMixin:
             self.networks[name] = net
         return net
 
+    def _hw_holder(self, member, create=True):
+        """Where the hardware of `member` is kept: the member (KeyError for a name that is
+        none), or (None) the standalone server; create=False: None while that holds nothing."""
+        if member is not None:
+            return self.members[member]
+        return self.__dict__.setdefault('_standalone_hw', {}) if create else self.__dict__.get('_standalone_hw')
+
     def add_disk(self, member, id='sdb', size=10 * GIB, model='QEMU HARDDISK', type='scsi', partitions=(),
                  read_only=False, removable=False):
-        if '_disks' not in self.members[member]:
-            self.members[member]['_disks'] = self._root_disks()
-        n = len(self.members[member]['_disks'])
+        holder = self._hw_holder(member)
+        if '_disks' not in holder:
+            holder['_disks'] = self._root_disks()
+        n = len(holder['_disks'])
         disk = {'id': id, 'device': f'8:{16 * n}', 'model': model, 'type': type, 'read_only': read_only,
                 'size': int(size), 'removable': removable, 'numa_node': 0,
                 'device_path': f'pci-0000:00:05.0-scsi-0:0:{n}:0', 'block_size': 512,
@@ -183,7 +206,7 @@ class StoreMixin:
                 'device_id': f'scsi-0QEMU_QEMU_HARDDISK_drive-scsi{n}',
                 'partitions': [dict(p) for p in partitions]}
         with self.lock:
-            self.members[member]['_disks'].append(disk)
+            holder['_disks'].append(disk)
         return disk
 
     def cut_upload_after(self, n):
@@ -943,16 +966,56 @@ class StoreMixin:
         if self.clustered and m is None:
             raise _Reply(404, 'Cluster member not found')
         if self._is_down(m):
-            raise _Reply(500, f'Failed to connect to cluster member "{target}"')
-        cpus = m['_cpus'] if m else 8
-        mem = m['_memory'] if m else 32 * GIB
-        disks = [dict(d, partitions=[dict(p) for p in d['partitions']]) for d in (m.get('_disks') if m else None)
-                 or self._root_disks()]
-        return _sync({'cpu': {'architecture': 'x86_64', 'total': cpus, 'sockets': [{
-            'socket': 0, 'name': 'Fake CPU', 'vendor': 'GenuineIntel',
-            'cores': [{'core': c, 'threads': [{'id': c, 'thread': 0, 'online': True}]} for c in range(cpus)]}]},
-            'memory': {'total': mem, 'used': mem // 4, 'free': mem - mem // 4},
-            'storage': {'disks': disks, 'total': len(disks)}})
+            # MK Dec 2026 - ResolveTarget: a member past the offline threshold is not dialled
+            raise _Reply(503, f'Cluster member "{target}" is offline')
+        with self.lock:
+            hw = copy.deepcopy(self.hardware(target if m is not None else None))
+            held = ((m if m is not None else self._hw_holder(None, create=False)) or {}).get('_disks')
+            disks = [dict(d, partitions=[dict(p) for p in d['partitions']]) for d in held or self._root_disks()]
+        hw['storage'] = {'disks': disks, 'total': len(disks)}
+        for part, key in (('gpu', 'cards'), ('network', 'cards'), ('usb', 'devices'), ('pci', 'devices'),
+                          ('serial', 'devices')):
+            hw[part]['total'] = len(hw[part][key])
+        return _sync(hw)
+
+    def hardware(self, member=None):
+        """The /1.0/resources of `member` but its disks (add_disk), made once and kept: change
+        it and the next answer shows it."""
+        holder = self._hw_holder(member or None)
+        m = holder if member else None
+        if '_hw' not in holder:
+            holder['_hw'] = _default_hardware(m['_cpus'] if m else 8, m['_memory'] if m else 32 * GIB,
+                                              list(m['_load']) if m else [0.1, 0.2, 0.3], member or 'none')
+        return holder['_hw']
+
+    def grow_hardware(self, member=None, gpus=0, nics=0, ports=0, usb=0, pci=0, disks=0, text=None):
+        """A member with many devices: n more GPUs, NICs (each with `ports` ports more), USB and
+        PCI devices and disks; text: a string every new row carries as its product and model."""
+        hw = self.hardware(member)
+        name = text or 'Fake device'
+        with self.lock:
+            for i in range(gpus):
+                hw['gpu']['cards'].append({'driver': 'amdgpu', 'driver_version': KERNEL_VERSION, 'numa_node': 0,
+                                           'pci_address': f'0000:{0x40 + i // 32:02x}:{i % 32:02x}.0',
+                                           'vendor': 'Advanced Micro Devices, Inc. [AMD/ATI]', 'vendor_id': '1002',
+                                           'product': name, 'product_id': '73bf'})
+            for i in range(nics):
+                hw['network']['cards'].append({'driver': 'ixgbe', 'driver_version': KERNEL_VERSION, 'numa_node': 0,
+                                               'pci_address': f'0000:{0x60 + i // 32:02x}:{i % 32:02x}.0',
+                                               'vendor': 'Intel Corporation', 'vendor_id': '8086', 'product': name,
+                                               'product_id': '10fb', 'ports': [_port(f'enp{i}s0f{j}', j)
+                                                                               for j in range(1 + ports)]})
+            for card in hw['network']['cards'][:1] if ports and not nics else ():
+                card['ports'] += [_port(f'ens18p{j}', j + 1) for j in range(ports)]
+            for i in range(usb):
+                hw['usb']['devices'].append(_usb(2 + i // 127, 1 + i % 127, name))
+            for i in range(pci):
+                hw['pci']['devices'].append(_pci(f'0000:{0x80 + i // 32:02x}:{i % 32:02x}.0', '8086', '1234',
+                                                 'Intel Corporation', name, 'pcieport'))
+        if disks:
+            for i in range(disks):
+                self.add_disk(member, id=f'nvme{i}n1', size=GIB, model=name, type='nvme')
+        return hw
 
     def _root_disks(self):
         return [{'id': 'sda', 'device': '8:0', 'model': 'QEMU HARDDISK', 'type': 'scsi', 'read_only': False,
@@ -961,3 +1024,86 @@ class StoreMixin:
                  'device_id': 'scsi-0QEMU_QEMU_HARDDISK_drive-scsi0',
                  'partitions': [{'id': 'sda1', 'device': '8:1', 'read_only': False, 'size': 24 * GIB - (128 << 20),
                                  'partition': 1}]}]
+
+
+# -- the default resources of a member (MK Dec 2026 - phase 4b) ---------------------------------
+
+KERNEL_VERSION = '6.12.41+deb13-amd64'
+_CPU_FLAGS = ['fpu', 'vme', 'de', 'pse', 'tsc', 'msr', 'pae', 'mce', 'cx8', 'apic', 'sep', 'mtrr', 'pge', 'mca',
+              'cmov', 'pat', 'pse36', 'clflush', 'mmx', 'fxsr', 'sse', 'sse2', 'ht', 'syscall', 'nx', 'lm',
+              'rep_good', 'nopl', 'cpuid', 'pni', 'ssse3', 'fma', 'cx16', 'sse4_1', 'sse4_2', 'x2apic', 'movbe',
+              'popcnt', 'aes', 'xsave', 'avx', 'f16c', 'rdrand', 'hypervisor', 'svm', 'avx2', 'bmi1', 'bmi2']
+
+
+def _port(pid, n, mac=None):
+    return {'id': pid, 'address': mac or 'bc:24:11:%02x:%02x:%02x' % (n % 256, (n >> 8) % 256, 0x88), 'port': n,
+            'protocol': 'ethernet', 'auto_negotiation': False, 'link_detected': True}
+
+
+def _usb(bus, dev, product='QEMU USB Tablet'):
+    return {'bus_address': bus, 'device_address': dev, 'serial': '28754-0000:00:01.2-1',
+            'interfaces': [{'class': 'Human Interface Device', 'class_id': 3, 'driver': 'usbhid',
+                            'driver_version': KERNEL_VERSION, 'number': 0, 'subclass': 'No Subclass',
+                            'subclass_id': 0}],
+            'vendor': 'Adomax Technology Co., Ltd', 'vendor_id': '0627', 'product': product, 'product_id': '0001',
+            'speed': 12}
+
+
+def _pci(addr, vendor_id, product_id, vendor, product, driver):
+    return {'driver': driver, 'driver_version': KERNEL_VERSION if driver else '', 'numa_node': 0,
+            'pci_address': addr, 'vendor': vendor, 'vendor_id': vendor_id, 'product': product,
+            'product_id': product_id, 'iommu_group': 0, 'vpd': {}}
+
+
+def _default_hardware(cpus, memory, load, name):
+    """What a lab member (a QEMU guest on Proxmox VE, i440FX, SeaBIOS) answers but its disks."""
+    used = memory // 4
+    cores = [{'core': c, 'cluster': 0, 'die': 0, 'frequency': 2994, 'flags': list(_CPU_FLAGS),
+              'threads': [{'id': c, 'numa_node': 0, 'thread': 0, 'online': True, 'isolated': False}]}
+             for c in range(cpus)]
+    seed = hashlib.sha256(name.encode()).hexdigest()
+    return {
+        'cpu': {'architecture': 'x86_64', 'total': cpus, 'sockets': [{
+            'name': 'Fake CPU', 'vendor': 'AuthenticAMD', 'socket': 0,
+            'cache': [{'level': 1, 'type': 'Data', 'size': 65536}, {'level': 1, 'type': 'Instruction', 'size': 65536},
+                      {'level': 2, 'type': 'Unified', 'size': 524288}, {'level': 3, 'type': 'Unified',
+                                                                       'size': 16777216}],
+            'cores': cores, 'frequency': 2994, 'address_sizes': {'physical_bits': 40, 'virtual_bits': 48}}]},
+        'memory': {'nodes': [{'numa_node': 0, 'hugepages_used': 0, 'hugepages_total': 0, 'used': used,
+                              'total': memory}],
+                   'hugepages_total': 0, 'hugepages_used': 0, 'hugepages_size': 2097152, 'used': used,
+                   'total': memory},
+        'gpu': {'cards': [{'driver': 'bochs-drm', 'driver_version': KERNEL_VERSION,
+                           'drm': {'id': 0, 'card_name': 'card0', 'card_device': '226:0'}, 'numa_node': 0,
+                           'pci_address': '0000:00:02.0', 'vendor_id': '1234', 'product_id': '1111'}], 'total': 1},
+        'network': {'cards': [{'driver': 'virtio_net', 'driver_version': '1.0.0',
+                               'ports': [_port('ens18', 0, 'bc:24:11:%s:%s:%s' % (seed[0:2], seed[2:4], seed[4:6]))],
+                               'numa_node': 0, 'pci_address': '0000:00:12.0', 'vendor': 'Red Hat, Inc.',
+                               'vendor_id': '1af4', 'product': 'Virtio network device', 'product_id': '1000'}],
+                    'total': 1},
+        'usb': {'devices': [_usb(1, 2)], 'total': 1},
+        'pci': {'devices': [
+            _pci('0000:00:00.0', '8086', '1237', 'Intel Corporation', '440FX - 82441FX PMC [Natoma]', ''),
+            _pci('0000:00:01.0', '8086', '7000', 'Intel Corporation', '82371SB PIIX3 ISA [Natoma/Triton II]', ''),
+            _pci('0000:00:01.1', '8086', '7010', 'Intel Corporation', '82371SB PIIX3 IDE [Natoma/Triton II]',
+                 'ata_piix'),
+            _pci('0000:00:01.2', '8086', '7020', 'Intel Corporation', '82371SB PIIX3 USB [Natoma/Triton II]',
+                 'uhci_hcd'),
+            _pci('0000:00:01.3', '8086', '7113', 'Intel Corporation', '82371AB/EB/MB PIIX4 ACPI', 'piix4_smbus'),
+            _pci('0000:00:02.0', '1234', '1111', '', '', 'bochs-drm'),
+            _pci('0000:00:03.0', '1af4', '1002', 'Red Hat, Inc.', 'Virtio memory balloon', 'virtio-pci'),
+            _pci('0000:00:05.0', '1af4', '1004', 'Red Hat, Inc.', 'Virtio SCSI', 'virtio-pci'),
+            _pci('0000:00:12.0', '1af4', '1000', 'Red Hat, Inc.', 'Virtio network device', 'virtio-pci')],
+            'total': 9},
+        'system': {'uuid': '%s-%s-%s-%s-%s' % (seed[0:8], seed[8:12], seed[12:16], seed[16:20], seed[20:32]),
+                   'vendor': 'QEMU', 'product': 'Standard PC (i440FX + PIIX, 1996)', 'family': '',
+                   'version': 'pc-i440fx-9.2', 'sku': '', 'serial': '', 'type': 'virtual-machine',
+                   'firmware': {'vendor': 'SeaBIOS', 'date': '04/01/2014',
+                                'version': 'rel-1.16.3-0-ga6ed6b701f0a-prebuilt.qemu.org'},
+                   'chassis': {'vendor': 'QEMU', 'type': 'Other', 'serial': '', 'version': 'pc-i440fx-9.2'},
+                   'motherboard': {'vendor': '', 'product': '', 'serial': '', 'version': ''}},
+        'load': {'Average1Min': load[0], 'Average5Min': load[1], 'Average10Min': load[2], 'Processes': 180},
+        'serial': {'devices': [{'id': 'ttyS0', 'device': '4:64', 'device_id': '', 'device_path': 'pnp-00:04',
+                                'driver': 'serial', 'vendor': '', 'vendor_id': '', 'product': '', 'product_id': ''}],
+                   'total': 1},
+    }

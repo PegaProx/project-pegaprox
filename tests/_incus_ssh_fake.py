@@ -27,7 +27,8 @@ Seeding and knobs: set_updates(member, pkgs, refreshed=False), rotate_host_key(m
 changed host key), reboot(member) (from outside), sshd_off/sshd_on(member) (connections are
 reset), authorize(public, user, member), passwords={user: pw} (password logins, the node
 shell's), hold(pattern, seconds, member) (a command that takes long), down_for and
-reboot_delay (seconds), apt_error_mode ('persistent' as apt 3.0 default, 'any').
+reboot_delay (seconds), apt_error_mode ('persistent' as apt 3.0 default, 'any'), package_lists
+(False: no Packages file under /var/lib/apt/lists, as on a member apt-get update never reached).
 Records: runs (Run per command line, also each line typed into a shell), connections (one
 per TCP connection: member, auth attempts, user, authenticated, refused), journal per
 member.
@@ -38,6 +39,8 @@ and `bash -c '...'` / `sh -c '...'` are unwrapped (a script may chain with ; && 
 into head, tail, grep, wc; redirections 2>&1, >/dev/null, 2>/dev/null, &>/dev/null):
   id [-u|-un], whoami, hostname, uname [-r|-n|-m|-a], uptime [-s|-p], nproc, true, false, :,
   echo, printf (%s), exit N, sleep N, test/[ -f|-e FILE ], export
+  ls /var/lib/apt/lists             lock, partial and the Packages files where package_lists
+                                    (none until an apt-get update went through)
   cat /proc/sys/kernel/random/boot_id, /proc/uptime, /etc/os-release, /etc/hostname,
       /run/reboot-required[.pkgs] (and /var/run/...)
   command -v X, which X, type X     (apt-get, apt, dpkg only on an apt member)
@@ -59,10 +62,37 @@ into head, tail, grep, wc; redirections 2>&1, >/dev/null, 2>/dev/null, &>/dev/nu
              boot_id and uptime 0
   systemctl is-active UNIT, is-system-running, stop|start|restart incus[.service|.socket]
              (stopping it takes the instances of the member down: never do that)
+  debsecan [--suite S] [--only-fixed] [--format summary|packages|bugs]   where set_debsecan
+             installed it: its summary lines ("CVE-x pkg (fixed, high urgency)"); rc 1 without
+             the security tracker (no internet)
 Anything else is rc 127 "command not found"; a root command as a user without sudo fails as
 Debian fails it. Not here: ESXi or PVE nodes, scp/sftp, port forwards.
 
 MK Dec 2026 - Incus support, phase 3a.
+
+Phase 4b (MK Dec 2026): a command line with section markers (`echo '---<name>---'`, as the
+hardening checks and the CVE scan of Proxmox VE and XCP-ng send them) is a script the fake
+answers section by section, in the order of its markers, with what a member prints there; it
+does not run the shell of a section (its tools and files are not here):
+  * a control id (lower case): its marker, then OK or FAIL, or nothing at all (set_cis(member,
+    id=None): the check could not read, D21). A control in member.cis_needs_root (sshd -T, the
+    nft ruleset) prints nothing when the script runs without root; `<id>:EVIDENCE` prints the
+    evidence (set_cis_evidence). Not set: DEFAULT_CIS, then member.cis_default ('OK')
+  * OS (PRETTY_NAME and VERSION_ID), KERNEL (uname -r), PVE ("N/A": no pveversion), INCUS
+    (incus --version), REBOOT (yes or no), UPDATES (the Inst lines of apt-get -s
+    dist-upgrade), DEBSECAN (what the Proxmox VE block prints: NOT_INSTALLED, or SUITE=, MODE=
+    fixed|all, TOTAL=, TRUNCATED= past 4000 fixed or 500 all, the summary lines, NO_RESULTS),
+    DEBSECAN_RC (the exit code of that debsecan: 0, 1 when it failed, 127 when it is not
+    there), END; another upper case name prints nothing
+  * root: a sudo before the first marker wraps the whole script (refused as sudo refuses it:
+    rc 1, its text, no output), a sudo in a section is that section's (a sudo in command
+    position: the word in a string or an argument is none); `timeout N` before the
+    first marker against member.script_takes (seconds the script runs): past it rc 124 and
+    only the sections done by then
+Without the security tracker (no internet, or set_debsecan(fails=True)) debsecan prints
+nothing, so the Proxmox VE block says NO_RESULTS there: that is no "no CVEs" (DEBSECAN_RC 1).
+regenerate_host_keys(member, types) gives a member new host keys of every type, as ssh-keygen
+-A after the old ones were removed: a pin of an old one is refused until it goes.
 """
 import base64
 import collections
@@ -105,6 +135,23 @@ PROGRAMS = {'apt-get': '/usr/bin/apt-get', 'apt': '/usr/bin/apt', 'dpkg': '/usr/
             'sh': '/usr/bin/sh', 'id': '/usr/bin/id', 'uptime': '/usr/bin/uptime', 'uname': '/usr/bin/uname'}
 APT_ONLY = ('apt-get', 'apt', 'dpkg', 'dpkg-query')
 _NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+# MK Dec 2026 - phase 4b: the sections of a script (hardening checks, the CVE scan)
+_MARKER_RE = re.compile(r'---([A-Za-z][A-Za-z0-9_.:-]*?)---')
+# a sudo in command position only (the start, after ; & | ( { ! a newline, $( or a keyword of the
+# shell): the word in a string, a pattern or an argument elevates nothing
+_SUDO_RE = re.compile(r'(?:^|[;&|(){}!\n]|\$\(|\b(?:then|do|else|elif|if|while|until)[ \t])[ \t]*'
+                      r'(?P<cmd>sudo)(?![A-Za-z0-9_.-])(?P<flags>(?:\s+-[A-Za-z-]+)*)')
+_TIMEOUT_RE = re.compile(r'(?<![A-Za-z0-9_-])timeout\s+(?:-k\s+\S+\s+|--?[a-z-]+\s+)*(\d+(?:\.\d+)?)s?\b')
+# a genericcloud member before any hardening (fake: unprobed, set_cis changes it per member)
+DEFAULT_CIS = {'ssh_root_login': 'FAIL', 'ssh_password_auth': 'OK', 'core_dumps': 'FAIL', 'fs_modules': 'FAIL',
+               'sysctl_hardening': 'FAIL', 'apparmor': 'OK', 'auditd_service': 'FAIL', 'unattended_upgrades': 'OK',
+               'time_sync': 'OK', 'incus_dir_perms': 'OK', 'incus_admin_group': 'OK', 'incus_api_listen': 'OK',
+               'firewall_active': 'FAIL'}
+CIS_NEEDS_ROOT = ('ssh_root_login', 'ssh_password_auth', 'firewall_active')
+DEBSECAN_SUITE = 'trixie'
+DEBSECAN_CAPS = {'fixed': 4000, 'all': 500}      # the Proxmox VE scan block (core/manager.py)
+DEBSECAN_FAILED = ('debsecan: error: could not download the vulnerability data from '
+                   'https://security-tracker.debian.org/tracker/debsecan/release/1/trixie (fake)\n')
 
 
 def make_ssh_key(comment='pegaprox'):
@@ -144,6 +191,7 @@ class Run:
     sudo_n: bool = True                          # every sudo in it had -n
     shell: bool = False                          # typed into an interactive shell
     at: float = 0.0
+    sections: list = field(default_factory=list)  # the markers of a script, in order (phase 4b)
 
     def ran(self, *argv):
         """Whether a step starts with argv (program names compared without their path)."""
@@ -158,6 +206,8 @@ class SshMember:
     def __init__(self, name, clock, uptime=86400):
         self.name = name
         self.host_key = make_ssh_key('host').pkey
+        self.extra_host_keys = []   # keys of other types it offers too (regenerate_host_keys)
+        self.old_host_keys = []
         self.port = None
         self.sock = None
         self.boot_id = str(uuid.uuid4())
@@ -185,6 +235,16 @@ class SshMember:
         self.stderr_noise = 0       # bytes on stderr before the output of an upgrade
         self.stderr_late = None     # (seconds of stdout lines alone, then bytes on stderr) of an upgrade
         self.transports = set()
+        # phase 4b: the answers of a hardening check and of a CVE scan
+        self.cis = {}               # control id -> 'OK', 'FAIL' or None (no line)
+        self.cis_evidence = {}
+        self.cis_default = 'OK'
+        self.cis_needs_root = set(CIS_NEEDS_ROOT)
+        self.debsecan = None        # None: not installed; else [{cve, package, fixed, urgency, remote, obsolete}]
+        self.debsecan_fails = None  # None: it fails where the member has no internet
+        self.script_takes = 0.0     # seconds a script with sections runs
+        # the Packages files under /var/lib/apt/lists: none until an apt-get update went through
+        self.package_lists = True
 
 
 class _Ctx:
@@ -321,6 +381,11 @@ class IncusSshFake:
         m = self.members[member]
         return f'[127.0.0.1]:{m.port} {m.host_key.get_name()} {m.host_key.get_base64()}'
 
+    def known_hosts_lines(self, member):
+        """One known_hosts line per host key the member offers."""
+        m = self.members[member]
+        return [f'[127.0.0.1]:{m.port} {k.get_name()} {k.get_base64()}' for k in [m.host_key] + m.extra_host_keys]
+
     def host_fingerprint(self, member):
         return fingerprint(self.members[member].host_key)
 
@@ -380,6 +445,47 @@ class IncusSshFake:
         m.host_key = make_ssh_key('host').pkey
         return m.host_key
 
+    def regenerate_host_keys(self, member, types=('ssh-ed25519',)):
+        """Every host key of the member new from the next connection on (ssh-keygen -A after
+        the old keys were removed: a reinstall, `dpkg-reconfigure openssh-server`). A client
+        that pinned an old one is refused (BadHostKeyException) until its pin goes. Returns
+        the new keys, the first is host_key."""
+        keys = [_host_key(t) for t in types]
+        m = self.members[member]
+        with self.lock:
+            m.old_host_keys.extend([m.host_key] + m.extra_host_keys)
+            m.host_key, m.extra_host_keys = keys[0], keys[1:]
+        self._log(m, 'sshd', 812, 'Server listening on 0.0.0.0 port 22.')
+        return keys
+
+    def set_cis(self, member, **verdicts):
+        """What the hardening checks of member print: id='OK', 'FAIL' or None (no line)."""
+        for k, v in verdicts.items():
+            if v not in ('OK', 'FAIL', None):
+                raise ValueError(f'{k}: OK, FAIL or None')
+        self.members[member].cis.update(verdicts)
+
+    def set_cis_evidence(self, member, **texts):
+        self.members[member].cis_evidence.update(texts)
+
+    def set_debsecan(self, member, rows=(), installed=True, fails=None):
+        """debsecan on member: rows of (cve, package[, fixed[, urgency[, remote[, obsolete]]]])
+        or dicts; installed=False takes it away; fails=True: the security tracker does not
+        answer (None: when the member has no internet)."""
+        m = self.members[member]
+        if not installed:
+            m.debsecan = None
+            return
+        out = []
+        for r in rows:
+            if isinstance(r, dict):
+                out.append(dict({'fixed': False, 'urgency': '', 'remote': False, 'obsolete': False}, **r))
+                continue
+            r = tuple(r) + (False, '', False, False)[len(r) - 2:]
+            out.append({'cve': r[0], 'package': r[1], 'fixed': bool(r[2]), 'urgency': r[3], 'remote': bool(r[4]),
+                        'obsolete': bool(r[5])})
+        m.debsecan, m.debsecan_fails = out, fails
+
     def sshd_off(self, member):
         self.members[member].sshd = False
 
@@ -419,7 +525,8 @@ class IncusSshFake:
 
     def _serve(self, m, conn, rec):
         t = paramiko.Transport(conn)
-        t.add_server_key(m.host_key)
+        for k in [m.host_key] + m.extra_host_keys:
+            t.add_server_key(k)
         try:
             t.start_server(server=_Iface(self, m, rec))
         except (paramiko.SSHException, EOFError, OSError):
@@ -693,6 +800,8 @@ class IncusSshFake:
         root = self.uids.get(user, 1000) == 0
         ctx = _Ctx(m, user, root)
         self._held(m, command)
+        if _MARKER_RE.search(command):
+            return self._script(m, user, command, root, shell)
         try:
             seq = _parse(_lex(command))
             rc, out, err = self._eval(ctx, seq)
@@ -705,6 +814,152 @@ class IncusSshFake:
         with self.lock:
             self.runs.append(run)
         return rc, out, err, ctx.after
+
+    # -- a script with sections (MK Dec 2026, phase 4b) ------------------------------------
+
+    def _sudo_refusal(self, m, user, words):
+        """The text sudo answers a user it does not let in, None when it does."""
+        if m.sudo == 'none':
+            return f'{user} is not in the sudoers file.\n'
+        if m.sudo == 'password':
+            if '-n' in words.split() or '--non-interactive' in words:
+                return 'sudo: a password is required\n'
+            return ('sudo: a terminal is required to read the password; either use the -S option to read from '
+                    'standard input or configure an askpass helper\nsudo: a password is required\n')
+        return None
+
+    def _script(self, m, user, command, root, shell):
+        marks = list(_MARKER_RE.finditer(command))
+        prefix = command[:marks[0].start()]
+        sudos = list(_SUDO_RE.finditer(command))
+        run = Run(m.name, user, command, 0, '', '', sudo=bool(sudos),
+                  sudo_n=all('-n' in s.group('flags').split() or '--non-interactive' in s.group('flags')
+                             for s in sudos),
+                  shell=shell, at=self.clock(), sections=[mk.group(1) for mk in marks])
+        out, err = [], ''
+        wrap = next((s for s in sudos if s.start('cmd') < marks[0].start()), None)
+        if wrap is not None and not root:
+            refused = self._sudo_refusal(m, user, wrap.group('flags'))
+            if refused:
+                run.rc, run.err = 1, refused
+                with self.lock:
+                    self.runs.append(run)
+                return 1, '', refused, None
+            root = True
+        limit = _TIMEOUT_RE.search(prefix)
+        done, rc = len(marks), 0
+        if m.script_takes:
+            wait = m.script_takes
+            if limit and float(limit.group(1)) < m.script_takes:
+                wait = float(limit.group(1))
+                done, rc = int(len(marks) * wait / m.script_takes), 124
+            self._stop.wait(wait)
+        state = {}
+        for i, mk in enumerate(marks[:done]):
+            end = marks[i + 1].start() if i + 1 < len(marks) else len(command)
+            text = command[mk.end():end]
+            as_root = root
+            own = next((s for s in sudos if mk.end() <= s.start('cmd') < end), None)
+            if own is not None and not root:
+                refused = self._sudo_refusal(m, user, own.group('flags'))
+                if refused:
+                    out.append(f'---{mk.group(1)}---')
+                    err += refused
+                    continue
+                as_root = True
+            out.append(f'---{mk.group(1)}---')
+            out.extend(self._section(m, mk.group(1), as_root, state, text))
+        text_out = ''.join(line + '\n' for line in out)
+        run.rc, run.out, run.err = rc, text_out, err
+        with self.lock:
+            self.runs.append(run)
+        return rc, text_out, err, None
+
+    def _section(self, m, name, root, state, text):
+        """The lines a member prints in section `name` of a script."""
+        if name[0].islower():
+            base, _, sub = name.partition(':')
+            verdict = m.cis[base] if base in m.cis else DEFAULT_CIS.get(base, m.cis_default)
+            if verdict is None or (base in m.cis_needs_root and not root):
+                return []
+            if sub == 'EVIDENCE':
+                return [m.cis_evidence.get(base) or f'{base}: {verdict} (fake)']
+            return [verdict]
+        if name == 'OS':
+            return [ln for ln in OS_RELEASE.splitlines() if ln.startswith(('PRETTY_NAME=', 'VERSION_ID='))]
+        if name == 'KERNEL':
+            return [m.kernel]
+        if name == 'PVE':
+            return ['N/A']
+        if name in ('INCUS', 'INCUS_VERSION'):
+            return [INCUS_VERSION.split('-')[0]]
+        if name == 'REBOOT':
+            return ['yes' if m.reboot_required else 'no']
+        if name == 'UPDATES':
+            if not m.apt or not m.package_lists:
+                return []
+            return [f'Inst {r[0]} [{r[1]}] ({r[2]} Debian:13/{r[3]} [amd64])' for r in m.upgradable]
+        if name == 'DEBSECAN':
+            return self._debsecan_block(m, state)
+        if name == 'DEBSECAN_RC':
+            return [str(state.get('debsecan_rc', self._debsecan_rc(m)))]
+        # MK Dec 2026 - phase 4b: the exit code of the apt-get -s of an UPDATES section, as the
+        # Incus CVE scan prints it (a failed plan prints no Inst line); m.plan_rc sets it
+        if name == 'UPDATES_RC':
+            if m.apt and not m.package_lists:
+                return ['96']
+            return [str(getattr(m, 'plan_rc', 0 if m.apt else 127))]
+        return []
+
+    def _debsecan_rc(self, m):
+        if m.debsecan is None or not m.apt:
+            return 127
+        fails = (not m.internet) if m.debsecan_fails is None else m.debsecan_fails
+        return 1 if fails else 0
+
+    def _debsecan_block(self, m, state):
+        """What the DEBSECAN block of PegaProxManager.scan_node_packages prints."""
+        rc = state['debsecan_rc'] = self._debsecan_rc(m)
+        if rc == 127:
+            return ['NOT_INSTALLED']
+        lines = [f'SUITE={DEBSECAN_SUITE}']
+        rows = [] if rc else [r for r in m.debsecan if r['fixed']]
+        mode = 'fixed'
+        if not rows:
+            rows, mode = ([] if rc else list(m.debsecan)), 'all'
+        cap = DEBSECAN_CAPS[mode]
+        lines.append(f'MODE={mode}')
+        if not rows:
+            return lines + ['NO_RESULTS']
+        lines.append(f'TOTAL={len(rows)}')
+        if len(rows) > cap:
+            lines.append(f'TRUNCATED={cap}')
+        return lines + [_debsecan_line(r) for r in rows[:cap]]
+
+    def _cmd_debsecan(self, ctx, args, stdin):
+        m = ctx.m
+        rc = self._debsecan_rc(m)
+        if rc == 127:
+            return 127, '', 'bash: line 1: debsecan: command not found\n'
+        if rc:
+            return rc, '', DEBSECAN_FAILED
+        fixed = '--only-fixed' in args
+        fmt = 'summary'
+        for i, a in enumerate(args):
+            if a == '--format' and i + 1 < len(args):
+                fmt = args[i + 1]
+            elif a.startswith('--format='):
+                fmt = a.split('=', 1)[1]
+        rows = [r for r in m.debsecan if r['fixed'] or not fixed]
+        if fmt == 'packages':
+            lines = sorted({r['package'] for r in rows})
+        elif fmt == 'bugs':
+            lines = sorted({r['cve'] for r in rows})
+        elif fmt == 'summary':
+            lines = [_debsecan_line(r) for r in rows]
+        else:
+            return 1, '', f'debsecan: error: invalid format: {fmt} (fake: summary, packages, bugs)\n'
+        return 0, ''.join(ln + '\n' for ln in lines), ''
 
     def _eval(self, ctx, seq):
         rc, out, err = 0, '', ''
@@ -974,6 +1229,15 @@ class IncusSshFake:
                 out += text
         return rc, out, err
 
+    def _cmd_ls(self, ctx, args, stdin):
+        # MK Dec 2026 - only the package lists of apt, as get_node_apt_updates asks for them
+        if [a.rstrip('/') for a in args] != ['/var/lib/apt/lists']:
+            return 2, '', f"ls: cannot access '{' '.join(args)}': No such file or directory (fake)\n"
+        names = ['lock', 'partial']
+        if ctx.m.package_lists:
+            names += [f'deb.debian.org_debian_dists_trixie_{c}_binary-amd64_Packages' for c in ('main', 'contrib')]
+        return 0, ''.join(n + '\n' for n in sorted(names)), ''
+
     def _cmd_test(self, ctx, args, stdin):
         args = [a for a in args if a != ']']
         neg = args[:1] == ['!']
@@ -984,7 +1248,8 @@ class IncusSshFake:
         elif len(args) == 2 and args[0] in ('-n', '-z'):
             ok = bool(args[1]) == (args[0] == '-n')
         elif len(args) == 2 and args[0] == '-x':
-            ok = args[1] in PROGRAMS.values() and (args[1].rsplit('/', 1)[-1] not in APT_ONLY or ctx.m.apt)
+            ok = (args[1] in PROGRAMS.values() and (args[1].rsplit('/', 1)[-1] not in APT_ONLY or ctx.m.apt)) or (
+                args[1] == '/usr/bin/debsecan' and self._which(ctx, 'debsecan') is not None)
         else:
             return 2, '', 'test: the fake knows -f -e -r -s -x -n -z only\n'
         return (0 if ok != neg else 1), '', ''
@@ -992,6 +1257,8 @@ class IncusSshFake:
     def _which(self, ctx, name):
         if name in APT_ONLY and not ctx.m.apt:
             return None
+        if name == 'debsecan':
+            return '/usr/bin/debsecan' if ctx.m.debsecan is not None and ctx.m.apt else None
         return PROGRAMS.get(name)
 
     def _cmd_command(self, ctx, args, stdin):
@@ -1149,6 +1416,7 @@ class IncusSshFake:
                 for p in m.available:
                     m.upgradable = [u for u in m.upgradable if u[0] != p[0]] + [p]
                 m.available = []
+                m.package_lists = True
             return 0, ('Hit:1 http://deb.debian.org/debian trixie InRelease\n'
                        'Hit:2 http://deb.debian.org/debian trixie-updates InRelease\n'
                        'Hit:3 http://deb.debian.org/debian-security trixie-security InRelease\n'
@@ -1306,6 +1574,23 @@ def _parse(tokens):
     pipe.append((cur, redirs))
     seq.append((conn, pipe))
     return [(c, [(a, r) for a, r in p if a or r]) for c, p in seq if any(a for a, _ in p)]
+
+
+def _debsecan_line(r):
+    """debsecan's summary format: "CVE pkg (notes)", every note optional."""
+    notes = [n for n, on in (('fixed', r['fixed']), ('remotely exploitable', r['remote']),
+                             (f'{r["urgency"]} urgency', r['urgency']), ('obsolete', r['obsolete'])) if on]
+    return f'{r["cve"]} {r["package"]}' + (f' ({", ".join(notes)})' if notes else '')
+
+
+def _host_key(kind):
+    if kind in ('ssh-ed25519', 'ed25519'):
+        return make_ssh_key('host').pkey
+    if kind in ('ecdsa-sha2-nistp256', 'ecdsa'):
+        return paramiko.ECDSAKey.generate()
+    if kind in ('ssh-rsa', 'rsa'):
+        return paramiko.RSAKey.generate(2048)
+    raise ValueError(f'host key type {kind}')
 
 
 def _count(args, default):

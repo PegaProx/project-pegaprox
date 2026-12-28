@@ -140,7 +140,8 @@ MAX_END_CLUSTERS = 2048
 MAX_FINGERPRINTS = 4
 # the rows of one member the linked view shows
 MAX_VIEW_ROWS = 100
-CLUSTER_TYPES = ('proxmox', 'xcpng', 'esxi')
+# the types a linked view names; any other is 'other'. MK Dec 2026 - Incus (#542, phase 4b)
+CLUSTER_TYPES = ('proxmox', 'xcpng', 'esxi', 'incus')
 
 IDENTITY_KEY = 'federation_identity'
 LEASE_FILE = os.path.join(CONFIG_DIR, 'federation_leases.json')

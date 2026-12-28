@@ -41,7 +41,7 @@ from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
-from pegaprox.api.helpers import check_cluster_access, require_unconfined
+from pegaprox.api.helpers import check_cluster_access, is_incus as _is_incus, require_unconfined
 from pegaprox.core.db import get_db
 from pegaprox.core import dbcrypto, ha, changes
 from pegaprox.background import guest_index
@@ -130,13 +130,30 @@ def _not_read(state, kind, scope):
         return True
     if any(kind == k and scope.startswith(p) for k, p in getattr(state, 'unread_prefixes', ())):
         return True
+    # MK Dec 2026 - a state that knows more of what it did not see says so itself (an Incus one:
+    # a project its restricted certificate does not list)
+    hook = getattr(state, 'not_read', None)
+    if callable(hook) and hook(kind, scope):
+        return True
     return kind == 'network' and scope.split('/', 1)[0] in getattr(state, 'unread_nodes', ())
+
+
+def _kinds_of(mgr):
+    """The drift kinds of this cluster: Proxmox VE's, or those of an Incus cluster."""
+    if _is_incus(mgr):
+        from pegaprox.core.incus_drift import INCUS_KINDS
+        return INCUS_KINDS
+    return KINDS
 
 
 def _fetch_state(mgr, cluster_id):
     """Return list of (kind, scope, snapshot_dict). Robust to per-call fails;
     a single dead node shouldn't poison the whole snapshot. The list also
     records what did not answer (see _State)."""
+    # MK Dec 2026 - an Incus cluster has no Proxmox VE API: its lists, its kinds (#542)
+    if _is_incus(mgr):
+        from pegaprox.core import incus_drift
+        return incus_drift.fetch_state(mgr)
     out = _State()
     host, port = mgr.host, mgr.api_port
 
@@ -540,12 +557,35 @@ def _severity_for(kind, diffs, scope=''):
         return 'warning'
     if kind == 'backup_jobs':
         return 'warning' if paths & {'enabled', 'schedule', 'storage', 'vmid', 'all', 'pool'} else 'info'
+    if kind.startswith('incus_'):
+        return _incus_severity(kind, paths)
     if kind == 'vm_config' and (paths & sensitive_vm):
         return 'warning'
     if kind == 'storage' and (paths & sensitive_storage):
         return 'warning'
     if kind == 'network' and (paths & sensitive_network):
         return 'critical'
+    return 'info'
+
+
+# MK Dec 2026 - Incus (#542): who may do what in a project, how a guest is confined and what
+# reaches the host are the loud ones; a profile change applies to every guest using it
+_INCUS_LOUD = ('security.', 'raw.', 'device:', 'limits.')
+_INCUS_NET_LOUD = {'type', 'ipv4.address', 'ipv6.address', 'ipv4.nat', 'ipv6.nat', 'ipv4.firewall',
+                   'ipv6.firewall', 'security.acls', 'parent', 'network', 'bridge.external_interfaces'}
+
+
+def _incus_severity(kind, paths):
+    if kind == 'incus_project':
+        return 'critical' if any(p.startswith(('restricted', 'features.')) for p in paths) else 'warning'
+    if kind == 'incus_network':
+        return 'critical' if paths & _INCUS_NET_LOUD else 'warning'
+    if paths <= {'description'}:
+        return 'info'
+    if kind == 'incus_storage_pool':
+        return 'warning'
+    if paths & {'type', 'architecture', 'profiles'} or any(p.startswith(_INCUS_LOUD) for p in paths):
+        return 'warning'
     return 'info'
 
 
@@ -564,48 +604,106 @@ def _baseline_key(cluster_id, kind, scope):
     return f"{cluster_id}:{kind}:{scope}"
 
 
+def _read_baselines(c, cluster_id):
+    """The baselines of the cluster by (kind, scope), read with cursor c. Raises when the
+    read fails."""
+    c.execute(
+        "SELECT id, kind, scope, snapshot, created_at, created_by "
+        "FROM drift_baselines WHERE cluster_id = ? ORDER BY created_at, rowid",
+        (cluster_id,)
+    )
+    # where a scope has two rows, the one written last is its baseline
+    out = {}
+    for r in c.fetchall():
+        try:
+            snap = json.loads(r['snapshot'])
+        except Exception:
+            snap = {}
+        out[(r['kind'], r['scope'])] = {
+            'id': r['id'],
+            'snapshot': snap,
+            'created_at': r['created_at'],
+            'created_by': r['created_by'] or '',
+        }
+    return out
+
+
+def _baseline_scopes(c, cluster_id):
+    """The (kind, scope) of each baseline of the cluster, read with cursor c and no snapshot
+    parsed. Raises when the read fails."""
+    c.execute('SELECT DISTINCT kind, scope FROM drift_baselines WHERE cluster_id = ?', (cluster_id,))
+    return {(r['kind'], r['scope']) for r in c.fetchall()}
+
+
 def _load_baselines(cluster_id):
     try:
-        c = get_db().conn.cursor()
-        c.execute(
-            "SELECT id, kind, scope, snapshot, created_at, created_by "
-            "FROM drift_baselines WHERE cluster_id = ?",
-            (cluster_id,)
-        )
-        out = {}
-        for r in c.fetchall():
-            try:
-                snap = json.loads(r['snapshot'])
-            except Exception:
-                snap = {}
-            out[(r['kind'], r['scope'])] = {
-                'id': r['id'],
-                'snapshot': snap,
-                'created_at': r['created_at'],
-                'created_by': r['created_by'] or '',
-            }
-        return out
+        return _read_baselines(get_db().conn.cursor(), cluster_id)
     except Exception as e:
         logging.warning(f"[drift] baseline load failed: {e}")
         return {}
 
 
 def _set_baseline(cluster_id, kind, scope, snapshot, user):
+    return _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
+
+
+def _seed_baselines(cluster_id, rows, user):
+    """The seeding of a scan: each (kind, scope, snapshot) of rows as the baseline of its
+    scope where it has none, in one transaction (thousands at 10k guests), so a reset or a
+    promote that wrote one since the scan read the baselines stays. How many it wrote;
+    None when the write failed, rolled back like _set_baselines."""
+    if not rows:
+        return 0
     try:
         c = get_db().conn.cursor()
+        now = datetime.now().isoformat()
+        c.executemany('''
+            INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
+            SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?)
+        ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user,
+              cluster_id, kind, scope) for kind, scope, snap in rows])
+        written = max(c.rowcount, 0)
+        get_db().conn.commit()
+        return written
+    except Exception as e:
+        _rollback()
+        logging.warning(f"[drift] seeding the baselines failed: {e}")
+        return None
+
+
+def _set_baselines(cluster_id, rows, user):
+    """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction.
+    True when it was written; False when not, and the open transaction of the connection is
+    rolled back, a write of the caller in it too, so no later commit takes the deletes alone."""
+    if not rows:
+        return True
+    try:
+        c = get_db().conn.cursor()
+        now = datetime.now().isoformat()
         # one baseline per (cluster,kind,scope) — replace
-        c.execute(
-            "DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
-            (cluster_id, kind, scope)
-        )
-        c.execute('''
+        c.executemany("DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
+                      [(cluster_id, kind, scope) for kind, scope, _snap in rows])
+        c.executemany('''
             INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (uuid.uuid4().hex[:12], cluster_id, kind, scope,
-              json.dumps(snapshot), datetime.now().isoformat(), user))
+        ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user)
+              for kind, scope, snap in rows])
         get_db().conn.commit()
+        return True
     except Exception as e:
+        _rollback()
         logging.warning(f"[drift] set_baseline failed: {e}")
+        return False
+
+
+def _rollback():
+    """Roll back the open transaction of the connection, so no later commit takes a write
+    of a request that failed half way."""
+    try:
+        get_db().conn.rollback()
+    except Exception:
+        pass
 
 
 CATEGORY_DEVIATION = 'deviation'
@@ -636,6 +734,11 @@ def _record_event(cluster_id, kind, scope, diffs, severity, summary, category=CA
     except Exception as e:
         logging.warning(f"[drift] record_event failed: {e}")
         return None
+
+
+def _not_open(status):
+    return jsonify({'error': f"This event is {status}, so it was not promoted: promote an open event "
+                             'of the scope', 'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
 
 
 def _refuse_baseline_write(what='changing a drift baseline'):
@@ -827,9 +930,16 @@ def _kinds_state(state, baselines=None):
     bad_kinds = getattr(state, 'unread_kinds', set())
     unread = {k for k, _ in getattr(state, 'unread_scopes', set())} | \
              {k for k, _ in getattr(state, 'unread_prefixes', set())}
+    # MK Dec 2026 - a baseline of a scope only the state itself knows it did not see (an Incus
+    # project the restricted certificate does not list) leaves its kind partly read
+    hook = getattr(state, 'not_read', None)
+    if callable(hook) and isinstance(baselines, (set, frozenset, dict)):
+        seen = {(k, sc) for k, sc, _ in state}
+        unread |= {k for k, sc in baselines if (k, sc) not in seen and hook(k, sc)}
     cover = _baseline_coverage(state, baselines) if baselines is not None else {}
     out = {}
-    for kind in KINDS:
+    # an Incus state names its own kinds (core/incus_drift.py)
+    for kind in getattr(state, 'kinds', KINDS):
         if kind in bad_kinds or kind not in read:
             out[kind] = 'not_checked'
         elif kind in cover and cover[kind]['baselined'] == 0:
@@ -1000,10 +1110,10 @@ _scans_running = set()
 _scans_running_lock = threading.Lock()
 
 
-# MK Dec 2026 - _fetch_state reads the Proxmox VE API at mgr.api_port, which an Incus cluster, an
-# XCP-ng pool and an ESXi host have none of: each scan of one ended in an AttributeError, the
-# scheduled one logged at debug (#542)
-_NOT_SCANNED = {'incus': 'an Incus cluster', 'xcpng': 'an XCP-ng pool', 'esxi': 'an ESXi host'}
+# MK Dec 2026 - _fetch_state reads the Proxmox VE API at mgr.api_port, which an XCP-ng pool and an
+# ESXi host have none of: each scan of one ended in an AttributeError, the scheduled one logged
+# at debug (#542). An Incus cluster has a fetch of its own since phase 4b (core/incus_drift.py)
+_NOT_SCANNED = {'xcpng': 'an XCP-ng pool', 'esxi': 'an ESXi host'}
 
 
 def _not_scanned(mgr):
@@ -1012,23 +1122,23 @@ def _not_scanned(mgr):
     return f'drift detection is not available on {what}' if what else None
 
 
-def _scan_cluster(cluster_id, autobaseline=False):
+def _scan_cluster(cluster_id, autobaseline=False, by='system'):
     """Snapshot + diff for one cluster. Returns dict with counts/events.
     If autobaseline=True and no baseline exists yet, set one without firing
-    drift events (initial seeding behavior). One scan per cluster at a time, the
-    manual route and the scheduled scanner alike."""
+    drift events (initial seeding behavior), made by `by`. One scan per cluster at
+    a time, the manual route and the scheduled scanner alike."""
     with _scans_running_lock:
         if cluster_id in _scans_running:
             return {'error': SCAN_ALREADY_RUNNING, 'status': 'skipped'}
         _scans_running.add(cluster_id)
     try:
-        return _scan_cluster_once(cluster_id, autobaseline)
+        return _scan_cluster_once(cluster_id, autobaseline, by)
     finally:
         with _scans_running_lock:
             _scans_running.discard(cluster_id)
 
 
-def _scan_cluster_once(cluster_id, autobaseline):
+def _scan_cluster_once(cluster_id, autobaseline, by='system'):
     if cluster_id not in cluster_managers:
         return {'error': 'cluster not found'}
     mgr = cluster_managers[cluster_id]
@@ -1050,16 +1160,15 @@ def _scan_cluster_once(cluster_id, autobaseline):
     plans = changes.approved_in_window(cluster_id)
 
     new_events = []
-    seeded = 0
+    seeds = []
     seen_keys = set()
     for kind, scope, snap in state:
         seen_keys.add((kind, scope))
         bk = baselines.get((kind, scope))
         if not bk:
             if autobaseline:
-                _set_baseline(cluster_id, kind, scope, snap, 'system')
+                seeds.append((kind, scope, snap))
                 have_baseline.add((kind, scope))
-                seeded += 1
             continue
         diffs = _flat_diff(bk['snapshot'], snap)
         if not diffs: continue
@@ -1072,6 +1181,13 @@ def _scan_cluster_once(cluster_id, autobaseline):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
+    written = _seed_baselines(cluster_id, seeds, by)
+    seeding_failed = written is None
+    if seeding_failed:
+        # nothing was seeded: those scopes still have no baseline to compare with
+        have_baseline.difference_update((kind, scope) for kind, scope, _snap in seeds)
+    # a scope a reset wrote meanwhile has one, not of this scan
+    seeded = written or 0
 
     # detect deletions: baseline keys that are no longer in current state
     missing = [(key, bk) for key, bk in baselines.items() if key not in seen_keys]
@@ -1127,7 +1243,8 @@ def _scan_cluster_once(cluster_id, autobaseline):
             already_open += 1
             continue
         summary = f"{kind} {scope}: object removed"
-        sev = 'warning' if kind in ('vm_config', 'storage', 'firewall', 'access', 'backup_jobs') else 'info'
+        sev = 'warning' if kind in ('vm_config', 'storage', 'firewall', 'access', 'backup_jobs') \
+            or kind.startswith('incus_') else 'info'
         planned = changes.link_for(plans, kind, scope)
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
@@ -1137,15 +1254,23 @@ def _scan_cluster_once(cluster_id, autobaseline):
     # says per kind what was read: a kind that was not is "not checked", not "no drift"
     kinds = _kinds_state(state, have_baseline)
     coverage = _baseline_coverage(state, have_baseline)
-    results = _evaluate_policy(state, _policy_settings(cluster_id))
+    # MK Dec 2026 - no policy check judges an Incus cluster yet (D22): none runs, none closes
+    results = [] if _is_incus(mgr) else _evaluate_policy(state, _policy_settings(cluster_id))
     try:
-        new_events.extend(_apply_policy(cluster_id, results))
+        if results:
+            new_events.extend(_apply_policy(cluster_id, results))
     except Exception as e:
         logging.warning(f"[drift] policy events failed: {e}")
     _last_scan[cluster_id] = {'at': datetime.now().isoformat(), 'kinds': kinds,
                               'coverage': coverage, 'policy': results}
 
-    unread = sorted({kind for kind, _ in not_read})
+    unread = {kind for kind, _ in not_read}
+    if _is_incus(mgr):
+        # MK Dec 2026 - and what the Incus fetch says it did not read, which has no baseline
+        # yet (a first scan): unread names a kind, project or object that was not seen
+        unread |= set(unread_kinds) | {k for k, _ in getattr(state, 'unread_scopes', ())} \
+            | {k for k, _ in getattr(state, 'unread_prefixes', ())}
+    unread = sorted(unread)
     if not_read:
         logging.warning(f"[drift] {cluster_id}: {len(not_read)} object(s) not read this scan "
                         f"({', '.join(unread)}), their baselines are kept")
@@ -1195,11 +1320,12 @@ def _scan_cluster_once(cluster_id, autobaseline):
         except Exception:
             pass
 
-    return {
+    out = {
         'ok': True,
         'cluster_id': cluster_id,
         'events_count': len(new_events),
         'seeded_baselines': seeded,
+        'seeding_failed': seeding_failed,
         'removed': removed,
         'suppressed_offline': len(masked),
         'suppressed_unread': len(not_read),
@@ -1211,6 +1337,12 @@ def _scan_cluster_once(cluster_id, autobaseline):
         'policy_failed': [r['id'] for r in results if r['status'] == 'fail'],
         'events': new_events,
     }
+    # MK Dec 2026 - an Incus fetch says why a kind was not read (a list that failed, a
+    # restricted certificate); the other states have no such record
+    why = getattr(state, 'why', None)
+    if why:
+        out['unread_why'] = dict(why)
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1449,7 +1581,9 @@ def _no_such_cluster(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/drift/status', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def drift_status(cluster_id):
-    """Counts of open events grouped by kind + severity."""
+    """Counts of open events grouped by kind + severity. kinds says per kind what the last
+    scan could read; an Incus cluster has the kinds incus_instance, incus_profile,
+    incus_project, incus_network and incus_storage_pool."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # MK Sep 2026 - the four siblings in this file (events, scan, baseline, acknowledge)
@@ -1544,8 +1678,9 @@ def list_events(cluster_id):
     # empty list that reads as "nothing drifted"
     kind = request.args.get('kind', '')
     category = request.args.get('category', '')
-    if kind and kind not in KINDS:
-        return jsonify({'error': 'unknown kind', 'kinds': list(KINDS)}), 400
+    kinds = _kinds_of(cluster_managers.get(cluster_id))
+    if kind and kind not in kinds:
+        return jsonify({'error': 'unknown kind', 'kinds': list(kinds)}), 400
     if category and category not in CATEGORIES:
         return jsonify({'error': 'unknown category', 'categories': list(CATEGORIES)}), 400
     try:
@@ -1584,7 +1719,18 @@ def list_events(cluster_id):
 @require_auth(perms=['admin.audit'])
 def acknowledge_event(eid):
     """Mark event acknowledged. If body has promote=true, also rebase the
-    baseline so the same change won't trigger again next scan."""
+    baseline so the same change won't trigger again next scan.
+
+    A promote whose new baseline cannot be written answers 500, and one whose object this
+    read could not see, or whose cluster no manager here reads, answers 502; both leave the
+    baseline and the event as they were. Only an open deviation is promoted (a policy violation
+    has no baseline, 400): one a reset or a promote of another event of its scope superseded, or
+    that was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its
+    read. A promote supersedes the other open deviations of the scope found before its read,
+    raised against the baseline it replaces. A promote of an object that was read and is gone
+    drops its baseline. A presence-unknown event is acknowledged without a read and keeps
+    its baseline. Done, it answers rebased (whether the baseline became the current state)
+    and writes the audit row drift.baseline_promoted when it did, else drift.acknowledged."""
     body = request.get_json(silent=True) or {}
     promote = bool(body.get('promote', False))
     user = _current_user()
@@ -1623,11 +1769,18 @@ def acknowledge_event(eid):
             _werr = _refuse_baseline_write()
             if _werr:
                 return _werr
-        c.execute('''UPDATE drift_events SET status='acknowledged',
-                     acknowledged_at=?, acknowledged_by=? WHERE id=?''',
-                  (datetime.now().isoformat(), user, eid))
+            if ev['status'] != 'open':
+                # MK Dec 2026 - a reset superseded it, or it was acknowledged: the baseline may
+                # be a newer one than it was raised against, and a promote would rewrite or drop
+                # that one for an old change
+                return _not_open(ev['status'])
+        rebased = False
+        acked = (datetime.now().isoformat(), user, eid)
 
-        if promote:
+        if not promote:
+            c.execute('''UPDATE drift_events SET status='acknowledged',
+                         acknowledged_at=?, acknowledged_by=? WHERE id=?''', acked)
+        else:
             # re-fetch the live state for that scope and store as new baseline.
             # A presence-unknown row (#968) has no change to accept: rebaselining
             # it once the node is back would swallow whatever changed meanwhile.
@@ -1636,21 +1789,67 @@ def acknowledge_event(eid):
                 unknown = _is_presence_unknown(json.loads(ev['diff'] or '[]'))
             except Exception:
                 unknown = False
-            cid = ev['cluster_id']
+            cid, kind, scope = ev['cluster_id'], ev['kind'], ev['scope']
             mgr = cluster_managers.get(cid)
-            if mgr and not unknown:
-                if ev['kind'] == 'firewall' and ev['scope'].startswith('guest/'):
+            if not mgr and not unknown:
+                # MK Dec 2026 - nothing reads it here: acknowledged alone, the next scan that
+                # does raises the same deviation again
+                return jsonify({'error': 'The cluster of this event is not loaded, so its current state '
+                                         'could not be read: the event was not acknowledged'}), 502
+            rebase = bool(mgr) and not unknown
+            snap = None
+            read_at = datetime.now().isoformat()
+            if rebase:
+                if kind == 'firewall' and scope.startswith('guest/'):
                     # the baseline must be what the guest has now, not a read from earlier
                     with _fw_cache_lock:
-                        _fw_guest_cache.pop((cid, ev['scope'].split('/', 1)[1]), None)
+                        _fw_guest_cache.pop((cid, scope.split('/', 1)[1]), None)
+                # read before the write lock is taken, which a slow cluster would hold up
                 state = _fetch_state(mgr, cid)
-                for kind, scope, snap in state:
-                    if kind == ev['kind'] and scope == ev['scope']:
-                        _set_baseline(cid, kind, scope, snap, user)
-                        break
+                snap = next((s for k, sc, s in state if k == kind and sc == scope), None)
+                # MK Dec 2026 - not read this time is not "gone": the baseline stays, and so
+                # does the event, or the next scan that reads it raises the same deviation
+                # (a guest listed on a node that is offline is one whose read failed)
+                if snap is None and _not_read(state, kind, scope):
+                    return jsonify({'error': 'The current state of this object could not be read, the '
+                                             'event was not acknowledged'}), 502
+            conn = get_db().conn
+            # MK Dec 2026 - still open is decided under the write lock, with the writes: a reset, or
+            # a Promote of another event of the scope, that closed it during the read above wrote
+            # the newer baseline
+            if not conn.in_transaction:
+                conn.execute('BEGIN IMMEDIATE')
+            c = conn.cursor()
+            c.execute("UPDATE drift_events SET status='acknowledged', acknowledged_at=?, acknowledged_by=? "
+                      "WHERE id=? AND status='open'", acked)
+            if c.rowcount != 1:
+                _rollback()
+                row = c.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()
+                return _not_open(row['status'] if row else 'gone')
+            if rebase:
+                # the other open deviations of the scope were raised against the baseline this one
+                # replaces: promoted later, one would rewrite or drop the new baseline for an old
+                # change. One found after this read began may hold a change it did not see
+                c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND kind=? "
+                          "AND scope=? AND status='open' AND category=? AND id<>? AND detected_at<?",
+                          (cid, kind, scope, CATEGORY_DEVIATION, eid, read_at))
+                if snap is not None:
+                    # its rollback takes the acknowledgement above with it
+                    if not _set_baseline(cid, kind, scope, snap, user):
+                        return jsonify({'error': 'The new baseline could not be written, the event was '
+                                                 'not acknowledged'}), 500
+                else:
+                    # read and gone: the removal is the state now, and its baseline goes with it
+                    c.execute('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
+                              (cid, kind, scope))
+                rebased = True
         get_db().conn.commit()
-        return jsonify({'ok': True})
+        _audit_drift(user, 'drift.baseline_promoted' if rebased else 'drift.acknowledged', ev['cluster_id'],
+                     f"Drift event {eid} acknowledged ({ev['kind']} {ev['scope']})"
+                     + (', its baseline is the current state' if rebased else ''))
+        return jsonify({'ok': True, 'rebased': rebased})
     except Exception as e:
+        _rollback()
         logging.exception('handler error in drift.py'); return jsonify({'error': 'internal error'}), 500
 
 
@@ -1658,7 +1857,14 @@ def acknowledge_event(eid):
 @require_auth(perms=['admin.audit'])
 def manual_scan(cluster_id):
     """Trigger immediate scan. Body: {seed: bool} — if true and no baseline
-    exists, write current state as baseline silently (initial setup)."""
+    exists, write current state as baseline silently (initial setup).
+
+    On an Incus cluster the scan reads one list per kind; a kind, project or object that
+    did not answer keeps its baseline and is named in unread (unread_why says why), also
+    on a first scan that has no baseline of it yet. A scan that ran writes the audit row
+    drift.scanned with the request user, who is also the one a seeded baseline names.
+    seeding_failed is true when the baselines it read could not be written; none is
+    seeded then and a later scan with seed seeds them."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1673,14 +1879,31 @@ def manual_scan(cluster_id):
     _gone = _no_such_cluster(cluster_id)
     if _gone:
         return _gone
-    return jsonify(_scan_cluster(cluster_id, autobaseline=seed))
+    user = _current_user()
+    res = _scan_cluster(cluster_id, autobaseline=seed, by=user)
+    if res.get('ok'):
+        _audit_drift(user, 'drift.scanned', cluster_id,
+                     f"Drift scan: {res.get('events_count', 0)} event(s), {res.get('seeded_baselines', 0)} "
+                     f"baseline(s) seeded" + (', the seeding could not be written' if res.get('seeding_failed') else '')
+                     + (f", not read: {', '.join(res['unread'])}" if res.get('unread') else ''))
+    return jsonify(res)
+
+
+def _audit_drift(user, action, cluster_id, text):
+    from pegaprox.utils.audit import get_client_ip, log_audit
+    mgr = cluster_managers.get(cluster_id)
+    name = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+    log_audit(user, action, text, ip_address=get_client_ip(), cluster=name, cluster_id=cluster_id)
 
 
 @bp.route('/api/clusters/<cluster_id>/drift/baseline', methods=['POST'])
 @require_auth(perms=['admin.audit'])
 def reset_baseline(cluster_id):
     """Reset all baselines for the cluster from current state. Drops outstanding
-    open events implicitly (they reference old baselines)."""
+    open events implicitly (they reference old baselines); an object this read could not
+    see keeps its baseline and its open events. The audit row drift.baseline_reset names
+    the request user. A reset that fails half way (500) leaves the baselines and the
+    events as they were."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1700,18 +1923,34 @@ def reset_baseline(cluster_id):
     # what this fetch could not read keeps its baseline: a guest list that timed out
     # would otherwise drop every guest baseline without a word
     fresh = {(kind, scope) for kind, scope, _ in state}
-    baselines = _load_baselines(cluster_id)
-    keep = {key for key in baselines if key not in fresh and _not_read(state, *key)}
+
+    def unseen(key):
+        return key not in fresh and _not_read(state, *key)
     try:
-        c = get_db().conn.cursor()
+        conn = get_db().conn
+        # MK Dec 2026 - the baselines are read under the write lock: one a scan seeds for a
+        # scope this read did not see, between that read and the deletes, would go with them
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+        c = conn.cursor()
+        # a read that fails is no empty store: it would drop every baseline kept below
+        baselines = _baseline_scopes(c, cluster_id)
+        keep = {key for key in baselines if unseen(key)}
         if keep:
-            c.executemany('DELETE FROM drift_baselines WHERE id=?',
-                          [(bk['id'],) for key, bk in baselines.items() if key not in keep])
+            # by scope, not by the ids read above: a baseline a scan seeded since then would stay
+            # beside the one written here, and a later scan compare against either
+            c.executemany('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
+                          [(cluster_id, kind, scope) for kind, scope in (baselines | fresh) - keep])
         else:
             c.execute('DELETE FROM drift_baselines WHERE cluster_id=?', (cluster_id,))
         # policy violations and incidents do not depend on a baseline
-        c.execute("UPDATE drift_events SET status='superseded' WHERE cluster_id=? AND status='open' "
+        # MK Dec 2026 - and a deviation of an object this read did not see stays open: the reset
+        # did not look at it. Also one whose baseline is gone already, a Promote of a later
+        # removal dropped it
+        c.execute("SELECT id, kind, scope FROM drift_events WHERE cluster_id=? AND status='open' "
                   "AND category=?", (cluster_id, CATEGORY_DEVIATION))
+        c.executemany("UPDATE drift_events SET status='superseded' WHERE id=?",
+                      [(r['id'],) for r in c.fetchall() if not unseen((r['kind'], r['scope']))])
         for kind, scope, snap in state:
             c.execute('''
                 INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
@@ -1720,9 +1959,14 @@ def reset_baseline(cluster_id):
                   json.dumps(snap), datetime.now().isoformat(), user))
         get_db().conn.commit()
         _refresh_last_scan(cluster_id, state, {(k, sc) for k, sc, _ in state} | keep)
+        _audit_drift(user, 'drift.baseline_reset', cluster_id,
+                     f"Drift baselines reset: {len(state)} from the current state"
+                     + (f", {len(keep)} not read kept" if keep else ''))
         return jsonify({'ok': True, 'baselines': len(state), 'kept_unread': len(keep),
                         'unread': sorted({kind for kind, _ in keep})})
     except Exception as e:
+        # the deletes and the superseded events go with the failed insert
+        _rollback()
         logging.exception('handler error in drift.py'); return jsonify({'error': 'internal error'}), 500
 
 
@@ -1796,12 +2040,19 @@ def _policy_view(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/drift/policy', methods=['GET'])
 @require_auth(perms=['admin.audit'])
 def get_policy(cluster_id):
+    """The policy checks with the admin's choices and the result of the last scan. An
+    Incus cluster has none yet: checks is empty and kinds names its drift kinds."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
     if _cerr: return _cerr
     _gone = _no_such_cluster(cluster_id)
     if _gone: return _gone
+    mgr = cluster_managers.get(cluster_id)
+    if _is_incus(mgr):
+        # MK Dec 2026 - none of the checks reads an Incus kind, so none is offered (D22)
+        return jsonify({'checks': [], 'last_scan_at': (_last_scan.get(cluster_id) or {}).get('at'),
+                        'kinds': list(_kinds_of(mgr))})
     checks, at = _policy_view(cluster_id)
     return jsonify({'checks': checks, 'last_scan_at': at})
 
@@ -1811,7 +2062,8 @@ def get_policy(cluster_id):
 def set_policy(cluster_id):
     """Body {checks: {<id>: {enabled: bool, allow: [str]}}}. Switching a check on or
     changing what it allows is a change to the cluster's rules, so it needs cluster.config
-    like rewriting a baseline."""
+    like rewriting a baseline. An Incus cluster has no policy checks yet: 400
+    INCUS_NO_POLICY, nothing is written."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1820,6 +2072,8 @@ def set_policy(cluster_id):
     if _werr: return _werr
     _gone = _no_such_cluster(cluster_id)
     if _gone: return _gone
+    if _is_incus(cluster_managers.get(cluster_id)):
+        return jsonify({'error': 'An Incus cluster has no drift policy checks yet', 'code': 'INCUS_NO_POLICY'}), 400
     body = request.get_json(silent=True)
     checks = body.get('checks') if isinstance(body, dict) else None
     if not isinstance(checks, dict) or not checks:

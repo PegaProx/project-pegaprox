@@ -108,7 +108,11 @@ _SKIP_RULE = re.compile(r'^/(static|images|favicon|assets)\b|websocket|/ws/')
 _HAND_WRITTEN = ('pegaprox.api.ocfs2_openapi', 'pegaprox.api.create_openapi',
                  'pegaprox.api.multi_sdn_adopt_openapi', 'pegaprox.api.cetrafs_openapi',
                  # MK Dec 2026 - phase 3a: the raw tarball of the Incus backup import
-                 'pegaprox.api.incus_backups_openapi')
+                 'pegaprox.api.incus_backups_openapi',
+                 # phase 4b: the 201 of a profile and of a project made
+                 'pegaprox.api.incus_admin_openapi',
+                 # what an acknowledgement and a baseline reset of drift answer besides
+                 'pegaprox.api.drift_openapi')
 _PART_KEYS = {'query': list, 'requestBody': dict, 'responses': dict, 'description': str}
 _QUERY_KEYS = frozenset(('name', 'required', 'schema', 'description'))
 _METHODS = frozenset(('get', 'post', 'put', 'patch', 'delete'))

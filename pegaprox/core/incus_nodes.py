@@ -18,9 +18,13 @@ A standalone server has no members API: it is one member, named as GET /1.0 call
 (the host name), while Incus itself calls it "none" in an instance's location and in the
 member path. Incus has no CPU figure of a host: the CPU of a member is what its guests
 use of its cores (cpu_basis 'guests'), and so are its network rates.
+
+MK Dec 2026 - phase 4b: the hardware of one member on demand (get_member_hardware, not in
+the 60 s cache: the whole /1.0/resources of 200 members is too much to keep), and the pools
+as storage overview rows that tell figures nobody read from an empty pool (get_storage_rows).
 """
 
-
+import threading
 from urllib.parse import unquote
 
 from pegaprox.core.incus_client import (
@@ -41,6 +45,20 @@ _ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64', 'i686': 'i386', 'armv7l': 'armhf
          's390x': 's390x', 'riscv64': 'riscv64'}
 # drivers whose pool is one for all members, when the server does not say
 _REMOTE_DRIVERS = frozenset(('ceph', 'cephfs', 'cephobject', 'lvmcluster', 'linstor', 'truenas'))
+
+# the hardware view of one member (get_member_hardware): one read per click, kept a little
+# for a second tab, and cut to what a page can show
+HW_TTL = 30.0
+HW_MAX_BYTES = 4 << 20
+HW_WAIT = 60.0              # a second caller waits this long for the read under way
+HW_TEXT = 128
+CPU_SOCKETS_MAX = 64
+GPUS_MAX = 32
+NICS_MAX = 64
+PORTS_MAX = 16
+DISKS_MAX = 256
+USB_MAX = 128
+PCI_MAX = 256
 
 
 def _num(value, default=0):
@@ -448,8 +466,7 @@ class IncusNodesMixin:
         out = []
         for p in self._cache.get('pools') or ():
             shared = p['driver'] in remote
-            where = [m['name'] for m in self._cache.get('members') or ()
-                     if not p['locations'] or m['api'] in p['locations'] or m['name'] in p['locations']]
+            where = [m['name'] for m in _pool_members(p, self._cache.get('members') or ())]
             if node is not None:
                 where = [n for n in where if n == node]
             if shared and where:
@@ -467,6 +484,78 @@ class IncusNodesMixin:
                             'shared': shared, 'content': 'images,rootdir,iso', 'pool_status': p['status'],
                             'description': p['description']})
         return out
+
+    def get_storage_rows(self):
+        """The pools as rows of the storage overview (api/clusters.py) and the exporter:
+        node, storage, type, content, shared, used, total, percent, active, nodes and
+        inactive_on, one per member for a local pool, one for a pool all members share.
+        active is False where Incus says the pool or the member is not up, None where the
+        figures of that member were not read (its state did not come, or is too old): not
+        known, which is no inactive pool. An UnreadList while the members or the pools were
+        not read, or the pool list is no longer live. From the cache, one snapshot of it."""
+        from pegaprox.core.manager import UnreadList
+        if not self.is_connected:
+            return UnreadList('the cluster is not connected', offline=True)
+        unread = self._members_unread(UnreadList)
+        if unread is not None:
+            return unread
+        why = self._step_errors.get('storage')
+        if 'storage' not in self._step_ok:
+            return UnreadList(f'the storage pools were not read yet: {why}' if why
+                              else 'the storage pools were not read yet')
+        stale = self.step_stale('storage')
+        if stale is not None:
+            return UnreadList(f'the storage pools were not read for {int(stale)} s: {why or "no answer"}')
+        now = self._mono()
+        with self._cache_lock:
+            members = list(self._cache.get('members') or ())
+            pools = list(self._cache.get('pools') or ())
+            states = dict(self._cache.get('member_state') or {})
+            errors = dict(self._cache.get('member_errors') or {})
+        remote = self._remote_drivers()
+
+        def figures(name, pool):
+            # a state kept from before a read that failed stands for nothing now
+            st = states.get(name)
+            if st is None or name in errors or now - st.get('at', now) > STATE_MAX_AGE:
+                return None
+            return (st.get('pools') or {}).get(pool)
+
+        def put(row, got):
+            used, total = got
+            row.update(active=True, used=used, total=total,
+                       percent=round(used * 100.0 / total, 1) if total > 0 else None)
+
+        rows = []
+        for p in pools:
+            shared = p['driver'] in remote
+            where = _pool_members(p, members)
+            created = p['status'] == 'Created'
+            if shared:
+                row = _pool_row(p, '', True)
+                up = [m['name'] for m in where if m['status'] != 'Offline']
+                row['nodes'] = len(where)
+                row['inactive_on'] = sorted(m['name'] for m in where if m['status'] == 'Offline')
+                got = next((f for f in (figures(n, p['name']) for n in up) if f is not None), None)
+                if created and up:
+                    if got is None:
+                        row['active'] = None
+                    else:
+                        put(row, got)
+                rows.append(row)
+                continue
+            for m in where:
+                row = _pool_row(p, m['name'], False)
+                row['nodes'] = 1
+                if created and m['status'] != 'Offline':
+                    got = figures(m['name'], p['name'])
+                    if got is None:
+                        row['active'] = None
+                    else:
+                        put(row, got)
+                rows.append(row)
+        rows.sort(key=lambda r: (not r['shared'], r['node'], r['storage']))
+        return rows
 
     def _remote_drivers(self):
         drivers = self._environment().get('storage_supported_drivers')
@@ -575,6 +664,89 @@ class IncusNodesMixin:
         self._summary_env[node] = (now, env)
         return env
 
+    # -- the hardware of one member, on demand (phase 4b) ---------------------------------
+
+    def get_member_hardware(self, member):
+        """CPU, memory, GPUs, NICs, disks, USB and PCI devices and the system of one member,
+        as GET /1.0/resources?target=<member> has them, cut to the HW_* bounds (`cut` says
+        how many rows of each list were left out). Asked when a caller opens the view, not
+        by the refresh; an answer is kept HW_TTL seconds, and a second caller while the read
+        runs waits for it rather than asking again. No BMC, no sensors, no serial or UUID
+        of the system.
+
+        An UnreadDict while the cluster is not connected, the members were not read, or the
+        read did not answer; a failure dict for a name that is no member (404), a member
+        that is offline (503), a certificate Incus refuses it (403) and an answer that is
+        too large or no document (502)."""
+        from pegaprox.core.manager import UnreadDict
+        if not self.is_connected:
+            return UnreadDict('the cluster is not connected', offline=True)
+        unread = self._members_unread(UnreadDict)
+        if unread is not None:
+            return unread
+        m = next((x for x in self._cache.get('members') or () if x['name'] == member), None)
+        if m is None:
+            return _hw_failure(f'{_text(member, 64)} is not a member of this cluster', 'INCUS_NOT_A_MEMBER', 404)
+        if m['status'] == 'Offline':
+            return _hw_failure(f'{member} is offline', 'INCUS_MEMBER_OFFLINE', 503)
+        lock = self.__dict__.setdefault('_hw_lock', threading.Lock())
+        held = self.__dict__.setdefault('_hw_held', {})
+        flights = self.__dict__.setdefault('_hw_flights', {})
+        now = self._mono()
+        with lock:
+            for name in [n for n, (at, _doc) in held.items() if now - at >= HW_TTL]:
+                del held[name]
+            if member in held:
+                return _hw_copy(held[member][1])
+            flight = flights.get(member)
+            mine = flight is None
+            if mine:
+                flight = flights[member] = _HwFlight()
+        if not mine:
+            if not flight.done.wait(HW_WAIT):
+                return UnreadDict(f'the hardware of {member} is still being read', timed_out=True)
+            got = flight.result
+            return _hw_copy(got) if isinstance(got, dict) and got.get('success') else got
+        try:
+            got = self._hw_read(m)
+            flight.result = got
+            if isinstance(got, dict) and got.get('success'):
+                with lock:
+                    held[member] = (self._mono(), got)
+                got = _hw_copy(got)
+            return got
+        finally:
+            flight.done.set()
+            with lock:
+                if flights.get(member) is flight:
+                    del flights[member]
+
+    def _hw_read(self, m):
+        from pegaprox.core.manager import UnreadDict
+        from pegaprox.core.incus_storage import unread_of
+        client = self._client
+        if client is None:
+            return UnreadDict('the cluster is not connected', offline=True)
+        name = m['name']
+        try:
+            res = client.get(api_path('resources'), target=self._target(m['api']), max_bytes=HW_MAX_BYTES)
+        except IncusError as e:
+            if e.status == 503 and 'offline' in (e.message or '').lower():
+                return _hw_failure(f'{name} is offline: {e.message}', 'INCUS_MEMBER_OFFLINE', 503)
+            if e.status == 403:
+                return _hw_failure(f'Incus does not show the hardware of {name} to this certificate: {e.message}',
+                                   'INCUS_RESTRICTED', 403)
+            if e.code == 'INCUS_TOO_LARGE':
+                return _hw_failure(f'The hardware list of {name} is larger than PegaProx reads '
+                                   f'({HW_MAX_BYTES >> 20} MiB)', 'INCUS_TOO_LARGE', 502)
+            return unread_of(UnreadDict, e, f'the hardware of {name}')
+        if not isinstance(res, dict):
+            return _hw_failure(f'Incus answered the hardware of {name} with something else',
+                               'INCUS_BAD_RESPONSE', 502)
+        out = _hw_doc(res)
+        out.update(success=True, member=name, read_at=int(self._wall()))
+        return out
+
 
 def _member_state(st):
     if not isinstance(st, dict):
@@ -609,3 +781,124 @@ def _resources(res):
     return {'cpus': int(_num(cpu.get('total'))) or cores, 'cores': cores, 'sockets': len(sockets),
             'model': _text(model, 120), 'mem_total': total,
             'mem_used': int(used) if isinstance(used, (int, float)) and not isinstance(used, bool) else None}
+
+
+def _pool_members(pool, members):
+    """The members a pool has: those its locations name (by API address or name), every
+    member for a pool that names none."""
+    locs = pool['locations']
+    return [m for m in members if not locs or m['api'] in locs or m['name'] in locs]
+
+
+def _pool_row(p, node, shared):
+    """One storage overview row of pool `p` with no figures yet (get_storage_rows)."""
+    return {'node': node, 'storage': p['name'], 'type': p['driver'], 'content': 'images,rootdir,iso',
+            'shared': shared, 'used': None, 'total': None, 'percent': None, 'active': False,
+            'nodes': 0, 'inactive_on': []}
+
+
+# -- the hardware of a member (get_member_hardware) ---------------------------------------
+
+class _HwFlight:
+    """The read of one member's hardware under way; a second caller waits on done."""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
+
+
+def _hw_failure(text, code, status):
+    return {'success': False, 'error': text, 'code': code, 'http_status': status}
+
+
+def _hw_copy(doc):
+    import copy
+    return copy.deepcopy(doc)
+
+
+def _hw_text(value):
+    return _text(value, HW_TEXT)
+
+
+def _hw_int(value):
+    return int(_num(value))
+
+
+def _hw_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _hw_list(doc, key, limit, cut, name):
+    """The dicts of doc[key], at most `limit`; how many more there were is added to cut[name]."""
+    items = doc.get(key)
+    rows = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    if len(rows) > limit:
+        cut[name] = cut.get(name, 0) + len(rows) - limit
+    return rows[:limit]
+
+
+def _hw_doc(res):
+    """The view of a /1.0/resources document (shared/api/resource.go of Incus 7.0), bounded."""
+    cut = {}
+    cpu, mem = _hw_dict(res.get('cpu')), _hw_dict(res.get('memory'))
+    sockets = []
+    for s in _hw_list(cpu, 'sockets', CPU_SOCKETS_MAX, cut, 'cpu_sockets'):
+        cores = _hw_list(s, 'cores', 1 << 16, {}, 'cores')
+        threads = sum(len(c['threads']) for c in cores if isinstance(c.get('threads'), list))
+        sockets.append({'socket': _hw_int(s.get('socket')), 'vendor': _hw_text(s.get('vendor')),
+                        'name': _hw_text(s.get('name')), 'cores': len(cores), 'threads': threads,
+                        'frequency': _hw_int(s.get('frequency')), 'frequency_turbo': _hw_int(s.get('frequency_turbo'))})
+    nodes = mem.get('nodes')
+    gpus = [{'vendor': _hw_text(g.get('vendor')), 'product': _hw_text(g.get('product')),
+             'driver': _hw_text(g.get('driver')), 'driver_version': _hw_text(g.get('driver_version')),
+             'pci_address': _hw_text(g.get('pci_address')), 'numa_node': _hw_int(g.get('numa_node'))}
+            for g in _hw_list(_hw_dict(res.get('gpu')), 'cards', GPUS_MAX, cut, 'gpus')]
+    nics = []
+    for n in _hw_list(_hw_dict(res.get('network')), 'cards', NICS_MAX, cut, 'nics'):
+        ports = _hw_list(n, 'ports', PORTS_MAX, cut, 'nic_ports')
+        nics.append({'vendor': _hw_text(n.get('vendor')), 'product': _hw_text(n.get('product')),
+                     'driver': _hw_text(n.get('driver')), 'pci_address': _hw_text(n.get('pci_address')),
+                     'ports': [{'id': _hw_text(p.get('id')), 'address': _hw_text(p.get('address')),
+                                'link_detected': p.get('link_detected') is True,
+                                'link_speed': _hw_int(p.get('link_speed')),
+                                'link_duplex': _hw_text(p.get('link_duplex')),
+                                'protocol': _hw_text(p.get('protocol'))} for p in ports]})
+    disks = [{'id': _hw_text(d.get('id')), 'model': _hw_text(d.get('model')), 'serial': _hw_text(d.get('serial')),
+              'size': _hw_int(d.get('size')), 'type': _hw_text(d.get('type')), 'rpm': _hw_int(d.get('rpm')),
+              'removable': d.get('removable') is True, 'read_only': d.get('read_only') is True,
+              'wwn': _hw_text(d.get('wwn'))}
+             for d in _hw_list(_hw_dict(res.get('storage')), 'disks', DISKS_MAX, cut, 'disks')]
+    usb = []
+    for u in _hw_list(_hw_dict(res.get('usb')), 'devices', USB_MAX, cut, 'usb'):
+        ifaces = _hw_list(u, 'interfaces', 32, {}, 'interfaces')
+        speed = u.get('speed')
+        usb.append({'vendor': _hw_text(u.get('vendor')), 'product': _hw_text(u.get('product')),
+                    'vendor_id': _hw_text(u.get('vendor_id')), 'product_id': _hw_text(u.get('product_id')),
+                    'bus_address': _hw_int(u.get('bus_address')), 'device_address': _hw_int(u.get('device_address')),
+                    'speed': round(float(speed), 1) if isinstance(speed, (int, float)) and not isinstance(speed, bool)
+                    and speed == speed else 0,
+                    'driver': next((_hw_text(i.get('driver')) for i in ifaces if i.get('driver')), '')})
+    pci = [{'vendor': _hw_text(d.get('vendor')), 'product': _hw_text(d.get('product')),
+            'vendor_id': _hw_text(d.get('vendor_id')), 'product_id': _hw_text(d.get('product_id')),
+            'pci_address': _hw_text(d.get('pci_address')), 'driver': _hw_text(d.get('driver')),
+            'iommu_group': _hw_int(d.get('iommu_group')), 'numa_node': _hw_int(d.get('numa_node'))}
+           for d in _hw_list(_hw_dict(res.get('pci')), 'devices', PCI_MAX, cut, 'pci')]
+    sysinfo = _hw_dict(res.get('system'))
+    fw, board, chassis = (_hw_dict(sysinfo.get(k)) for k in ('firmware', 'motherboard', 'chassis'))
+    # no uuid, sku and serials of the system: they name the box, not what it holds
+    system = {'vendor': _hw_text(sysinfo.get('vendor')), 'product': _hw_text(sysinfo.get('product')),
+              'family': _hw_text(sysinfo.get('family')), 'version': _hw_text(sysinfo.get('version')),
+              'type': _hw_text(sysinfo.get('type')),
+              'firmware': {'vendor': _hw_text(fw.get('vendor')), 'version': _hw_text(fw.get('version')),
+                           'date': _hw_text(fw.get('date'))},
+              'motherboard': {'vendor': _hw_text(board.get('vendor')), 'product': _hw_text(board.get('product')),
+                              'version': _hw_text(board.get('version'))},
+              'chassis': {'vendor': _hw_text(chassis.get('vendor')), 'type': _hw_text(chassis.get('type')),
+                          'version': _hw_text(chassis.get('version'))}}
+    return {'cpu': {'architecture': _hw_text(cpu.get('architecture')), 'total': _hw_int(cpu.get('total')),
+                    'sockets': sockets},
+            'memory': {'total': _hw_int(mem.get('total')), 'used': _hw_int(mem.get('used')),
+                       'hugepages_total': _hw_int(mem.get('hugepages_total')),
+                       'hugepages_used': _hw_int(mem.get('hugepages_used')),
+                       'numa_nodes': len(nodes) if isinstance(nodes, list) else 0},
+            'gpus': gpus, 'nics': nics, 'disks': disks, 'usb': usb, 'pci': pci, 'system': system, 'cut': cut}

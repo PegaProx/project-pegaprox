@@ -449,6 +449,372 @@ def test_promote_rebaselines_a_new_kind(operator, pve, db):
     assert drift._scan_cluster(CL)['events_count'] == 0
 
 
+def _no_new_ids(monkeypatch):
+    """The INSERT of a baseline write fails after its DELETE ran."""
+    import types
+
+    def broken():
+        raise RuntimeError('disk I/O error')
+    monkeypatch.setattr(drift, 'uuid', types.SimpleNamespace(uuid4=broken))
+
+
+def test_a_promote_whose_baseline_is_not_written_acknowledges_nothing(operator, pve, db, monkeypatch):
+    """The delete of the old baseline is rolled back with the failed insert, so no later commit
+    on the connection takes it alone, and the caller hears of it."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    _no_new_ids(monkeypatch)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 500 and 'not acknowledged' in r.get_json()['error'], r.get_json()
+    # an unrelated commit on the same connection later
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+    import uuid
+    monkeypatch.setattr(drift, 'uuid', uuid)
+    assert drift._set_baselines(CL, [('backup_jobs', 'job1', {'schedule': 'weekly'})], 'root') is True
+    assert drift._set_baselines(CL, [], 'root') is True
+
+
+def test_a_scan_whose_seeding_is_not_written_seeds_nothing(pve, db, monkeypatch):
+    _no_new_ids(monkeypatch)
+    res = drift._scan_cluster(CL, autobaseline=True)
+    db.conn.commit()
+    assert res['seeded_baselines'] == 0 and _baselines() == {}
+    # and says so, not only through the counts
+    assert res['ok'] is True and res['seeding_failed'] is True
+    # and no kind it read counts as compared
+    assert res['coverage'] and all(c['baselined'] == 0 for c in res['coverage'].values()), res['coverage']
+    assert res['kinds']['backup_jobs'] == res['kinds']['firewall'] == 'no_baseline', res['kinds']
+
+
+def test_a_seeding_that_is_not_written_is_named_in_the_answer_and_the_audit_row(operator, pve, db, monkeypatch):
+    _no_new_ids(monkeypatch)
+    j = operator.post(f'/api/clusters/{CL}/drift/scan', json={'seed': True}).get_json()
+    assert j['seeding_failed'] is True and j['seeded_baselines'] == 0, j
+    (row,) = [r for r in db.get_audit_log(limit=50) if r.get('action') == 'drift.scanned']
+    assert 'the seeding could not be written' in row['details']
+    import uuid
+    monkeypatch.setattr(drift, 'uuid', uuid)
+    j = operator.post(f'/api/clusters/{CL}/drift/scan', json={'seed': True}).get_json()
+    assert j['seeding_failed'] is False and j['seeded_baselines'] > 0, j
+
+
+def test_a_promote_of_an_object_this_read_did_not_see_acknowledges_nothing(operator, pve, db):
+    """Not read is not gone: the baseline stays and so does the event, also after a later
+    commit on the connection, or the next scan that reads it raises the same deviation."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    pve.routes['/cluster/backup'] = 500
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 502 and 'not acknowledged' in r.get_json()['error'], r.get_json()
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+    # a plain acknowledge needs no read
+    assert operator.post(f'/api/drift/events/{eid}/acknowledge', json={}).status_code == 200
+
+
+def test_a_promote_of_an_event_whose_cluster_is_not_loaded_acknowledges_nothing(operator, pve, db, monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    # restored before the pve fixture takes the manager out again
+    with monkeypatch.context() as m:
+        m.delitem(ppglobals.cluster_managers, CL)
+        r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 502 and 'not acknowledged' in r.get_json()['error'], r.get_json()
+    db.conn.commit()
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+
+
+def test_an_acknowledgement_and_a_promote_write_their_audit_rows(operator, pve, db):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    pve.routes['/cluster/options']['keyboard'] = 'de'
+    events = {e['kind']: e['id'] for e in drift._scan_cluster(CL)['events']}
+    assert operator.post(f"/api/drift/events/{events['cluster_options']}/acknowledge", json={}).status_code == 200
+    assert operator.post(f"/api/drift/events/{events['backup_jobs']}/acknowledge",
+                         json={'promote': True}).status_code == 200
+    rows = {r['action']: r for r in db.get_audit_log(limit=50)
+            if r.get('action') in ('drift.acknowledged', 'drift.baseline_promoted')}
+    assert set(rows) == {'drift.acknowledged', 'drift.baseline_promoted'}, rows
+    assert f"Drift event {events['cluster_options']} acknowledged" in rows['drift.acknowledged']['details']
+    assert 'its baseline is the current state' in rows['drift.baseline_promoted']['details']
+    assert all(r['user'] == rows['drift.acknowledged']['user'] and r.get('ip_address') for r in rows.values())
+
+
+def _removal(pve):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.guests = [g for g in pve.guests if g['vmid'] != 102]
+    pve.routes.pop('/nodes/n1/qemu/102/config')
+    (ev,) = [e for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'qemu/102']
+    return ev['id']
+
+
+def test_a_promote_of_an_object_that_is_gone_drops_its_baseline(operator, pve, db):
+    """Accepting a removal: the baseline goes, the audit row says the baseline changed, and the
+    next scan does not report the same removal again."""
+    eid = _removal(pve)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 200, r.get_json()
+    assert ('vm_config', 'qemu/102') not in _baselines()
+    assert not [e for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'qemu/102']
+    assert r.get_json()['rebased'] is True
+    (row,) = [x for x in db.get_audit_log(limit=50) if x.get('action') == 'drift.baseline_promoted']
+    assert f'Drift event {eid} acknowledged (vm_config qemu/102)' in row['details']
+
+
+def test_a_promote_of_a_removal_on_a_node_that_is_offline_now_keeps_its_baseline(operator, pve, db):
+    """The guest is listed again, on a node that does not answer: its read failed, which is not
+    gone, so the promote does not drop its baseline."""
+    eid = _removal(pve)
+    pve.guests.append({'vmid': 102, 'node': 'n1', 'type': 'qemu'})
+    pve.get_node_status = lambda: {'n1': {'status': 'offline'}}
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 502, r.get_json()
+    db.conn.commit()
+    assert ('vm_config', 'qemu/102') in _baselines()
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+
+
+def test_the_seeding_of_a_scan_leaves_a_baseline_written_since_it_read_them(operator, pve, db, monkeypatch):
+    """A reset that commits between the read of the baselines of a scan and its seeding is not
+    written over by that older observation."""
+    assert operator.post(f'/api/clusters/{CL}/drift/baseline').status_code == 200
+    reset = _baselines()
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    monkeypatch.setattr(drift, '_load_baselines', lambda cid: {})
+    res = drift._scan_cluster(CL, autobaseline=True)
+    monkeypatch.undo()
+    # and does not count them as its own
+    assert res['ok'] and res['seeding_failed'] is False and res['seeded_baselines'] == 0, res
+    now = _baselines()
+    assert now[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+    assert {k: (v['created_by'], v['snapshot']) for k, v in now.items()} == \
+        {k: (v['created_by'], v['snapshot']) for k, v in reset.items()}
+
+
+def test_a_reset_keeps_the_open_deviations_of_what_it_could_not_read(operator, pve, db):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    pve.routes['/cluster/options']['keyboard'] = 'de'
+    events = {e['kind']: e['id'] for e in drift._scan_cluster(CL)['events']}
+    pve.routes['/cluster/backup'] = 500
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200 and r.get_json()['kept_unread'] >= 1, r.get_json()
+
+    def status(eid):
+        return db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0]
+    assert status(events['backup_jobs']) == 'open' and status(events['cluster_options']) == 'superseded'
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+
+
+def test_a_reset_keeps_an_unread_deviation_whose_baseline_is_gone(operator, pve, db):
+    """One a scan found while a Promote of a removal read the cluster outlives that Promote,
+    which dropped its baseline: a reset that does not read the scope leaves it open."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    (changed,) = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1']
+    db.conn.execute("DELETE FROM drift_baselines WHERE cluster_id=? AND kind='backup_jobs' AND scope='job1'",
+                    (CL,))
+    db.conn.commit()
+    pve.routes['/cluster/backup'] = 500
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200, r.get_json()
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (changed,)).fetchone()[0] == 'open'
+
+
+def _write_lock_elsewhere():
+    """What a writer on another connection gets when it asks for the write lock of the
+    database now, without waiting: 'taken', or the error."""
+    import gevent
+    from pegaprox.core.db import get_db
+
+    def other():
+        conn = get_db().conn
+        try:
+            conn.execute('PRAGMA busy_timeout = 0')
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+            except Exception as e:
+                return str(e)
+            conn.rollback()
+            return 'taken'
+        finally:
+            get_db().release_connection()
+    return gevent.spawn(other).get(timeout=10)
+
+
+def test_a_reset_reads_the_baselines_under_the_write_lock(operator, pve, db, monkeypatch):
+    """From the read of its baselines to its commit no other connection writes: a scan seeds
+    no baseline and a Promote rewrites none in between, and the reset leaves one per scope."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/options']['keyboard'] = 'de'
+    pve.routes['/cluster/backup'] = 500
+    read, got = drift._baseline_scopes, []
+
+    def then_another_writer(c, cid):
+        scopes = read(c, cid)
+        got.append(_write_lock_elsewhere())
+        return scopes
+    monkeypatch.setattr(drift, '_baseline_scopes', then_another_writer)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200 and r.get_json()['kept_unread'] >= 1, r.get_json()
+    assert len(got) == 1 and 'locked' in got[0], got
+    # the commit gives it back
+    assert _write_lock_elsewhere() == 'taken'
+    rows = db.conn.execute("SELECT snapshot FROM drift_baselines WHERE cluster_id=? AND kind='cluster_options'",
+                           (CL,)).fetchall()
+    assert len(rows) == 1 and json.loads(rows[0][0])['keyboard'] == 'de', [r[0] for r in rows]
+
+
+def test_a_reset_whose_read_of_the_baselines_fails_drops_none(operator, pve, db, monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    before = {k: v['snapshot'] for k, v in _baselines().items()}
+    pve.routes['/cluster/backup'] = 500
+
+    def broken(c, cid):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(drift, '_baseline_scopes', broken)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    monkeypatch.undo()
+    assert r.status_code == 500, r.get_json()
+    db.conn.commit()
+    assert {k: v['snapshot'] for k, v in _baselines().items()} == before
+
+
+def test_a_promote_of_an_event_a_reset_superseded_leaves_the_new_baseline(operator, pve, db):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    assert operator.post(f'/api/clusters/{CL}/drift/baseline').status_code == 200
+    pve.routes['/cluster/backup'] = []
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 409 and r.get_json()['code'] == 'DRIFT_EVENT_NOT_OPEN', r.get_json()
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'weekly'
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'superseded'
+
+
+def _status(db, eid):
+    return db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0]
+
+
+def test_a_promote_whose_event_a_reset_closed_while_it_read_leaves_the_new_baseline(operator, pve, db,
+                                                                                    monkeypatch):
+    """Open when the promote looked, superseded by a reset that committed during its read of the
+    cluster: the reset's baseline stays."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    (eid,) = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1']
+    fetch = drift._fetch_state
+
+    def and_a_reset(mgr, cid):
+        state = fetch(mgr, cid)
+        db.conn.execute("UPDATE drift_events SET status='superseded' WHERE id=?", (eid,))
+        assert drift._set_baseline(cid, 'backup_jobs', 'job1', {'schedule': 'monthly'}, 'reset')
+        return state
+    monkeypatch.setattr(drift, '_fetch_state', and_a_reset)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    monkeypatch.undo()
+    assert r.status_code == 409 and r.get_json()['code'] == 'DRIFT_EVENT_NOT_OPEN', r.get_json()
+    assert 'superseded' in r.get_json()['error']
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot'] == {'schedule': 'monthly'}
+    assert _status(db, eid) == 'superseded'
+
+
+def test_a_promote_closes_the_other_open_deviations_of_its_scope(operator, pve, db):
+    """They were raised against the baseline it replaced: promoted later, the older one would
+    drop the new baseline for a removal it read since."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    (older,) = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1']
+    pve.routes['/cluster/backup'][0]['schedule'] = 'monthly'
+    pve.routes['/cluster/options']['keyboard'] = 'de'
+    events = drift._scan_cluster(CL)['events']
+    (newer,) = [e['id'] for e in events if e['scope'] == 'job1']
+    (elsewhere,) = [e['id'] for e in events if e['kind'] == 'cluster_options']
+    r = operator.post(f'/api/drift/events/{newer}/acknowledge', json={'promote': True})
+    assert r.status_code == 200 and r.get_json()['rebased'] is True, r.get_json()
+    assert _status(db, older) == 'superseded' and _status(db, newer) == 'acknowledged'
+    # another scope keeps its event
+    assert _status(db, elsewhere) == 'open'
+    pve.routes['/cluster/backup'] = []
+    r = operator.post(f'/api/drift/events/{older}/acknowledge', json={'promote': True})
+    assert r.status_code == 409 and r.get_json()['code'] == 'DRIFT_EVENT_NOT_OPEN', r.get_json()
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'monthly'
+
+
+def test_an_event_of_the_scope_found_while_a_promote_read_stays_open(operator, pve, db, monkeypatch):
+    """A scan that records one during the read of the promote may have seen a change that read
+    did not: it stays open."""
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    (eid,) = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1']
+    fetch, late = drift._fetch_state, []
+
+    def and_a_scan_records_one(mgr, cid):
+        state = fetch(mgr, cid)
+        late.append(drift._record_event(cid, 'backup_jobs', 'job1', [{'path': 'schedule', 'op': 'changed',
+                                                                      'before': 'daily', 'after': 'hourly'}],
+                                        'warning', 'backup_jobs job1: schedule'))
+        return state
+    monkeypatch.setattr(drift, '_fetch_state', and_a_scan_records_one)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    monkeypatch.undo()
+    assert r.status_code == 200 and late[0], (r.get_json(), late)
+    assert _status(db, late[0]) == 'open' and _status(db, eid) == 'acknowledged'
+
+
+def test_the_api_description_names_what_an_acknowledgement_and_a_reset_answer():
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'docs', 'openapi.json'), encoding='utf-8') as f:
+        paths = json.load(f)['paths']
+    ack = paths['/api/drift/events/{eid}/acknowledge']['post']['responses']
+    assert {'400', '404', '409', '500', '502'} <= set(ack) and 'DRIFT_EVENT_NOT_OPEN' in ack['409']['description']
+    assert '500' in paths['/api/clusters/{cluster_id}/drift/baseline']['post']['responses']
+
+
+def test_a_scope_with_two_baselines_compares_against_the_newer_one(db):
+    for rid, at, schedule in (('newer', '2026-12-02T00:00:00', 'weekly'), ('older', '2026-12-01T00:00:00', 'daily')):
+        db.conn.execute('INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (rid, CL, 'backup_jobs', 'job1', json.dumps({'schedule': schedule}), at, 'x'))
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['id'] == 'newer'
+
+
+def test_of_two_baselines_written_in_the_same_instant_the_one_written_last_counts(db):
+    for rid, schedule in (('first', 'daily'), ('last', 'weekly')):
+        db.conn.execute('INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (rid, CL, 'backup_jobs', 'job1', json.dumps({'schedule': schedule}), '2026-12-01T00:00:00', 'x'))
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['id'] == 'last'
+
+
+def test_a_baseline_reset_that_fails_half_way_leaves_the_baselines_and_the_events(operator, pve, db,
+                                                                                   monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    before = {k: v['snapshot'] for k, v in _baselines().items()}
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    eid = drift._scan_cluster(CL)['events'][0]['id']
+    _no_new_ids(monkeypatch)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 500, r.get_json()
+    # an unrelated commit on the same connection later
+    db.conn.commit()
+    assert {k: v['snapshot'] for k, v in _baselines().items()} == before
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+
+
 def test_the_policy_is_read_and_set(admin, operator, auditor, db):
     url = f'/api/clusters/{CL}/drift/policy'
     j = auditor.get(url).get_json()

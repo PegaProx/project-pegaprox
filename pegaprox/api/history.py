@@ -20,6 +20,7 @@ from pegaprox.background.scheduler import (load_scheduled_tasks, save_scheduled_
                                             task_refusal)
 from pegaprox.utils.sanitization import validate_storage_name, validate_hostname, not_one_path_segment
 from pegaprox.api.helpers import bounded_limit, get_connected_manager, check_cluster_access, incus_side_refusal
+from pegaprox.api.helpers import is_incus
 
 bp = Blueprint('history', __name__)
 
@@ -212,19 +213,7 @@ def load_migration_history():
         
         migrations = []
         for row in cursor.fetchall():
-            migrations.append({
-                'id': row['id'],
-                'cluster_id': row['cluster_id'],
-                'vmid': row['vmid'],
-                'vm_name': row['vm_name'],
-                'source_node': row['source_node'],
-                'target_node': row['target_node'],
-                'reason': row['reason'],
-                'status': row['status'],
-                'duration': row['duration_seconds'],
-                'timestamp': row['timestamp'],
-                'trigger': row['trigger_kind'] if 'trigger_kind' in row.keys() else None,
-            })
+            migrations.append(_migration_row(row))
         
         return {'migrations': migrations}
     except Exception as e:
@@ -237,6 +226,32 @@ def load_migration_history():
             except:
                 pass
     return {'migrations': []}
+
+
+def _migration_row(row):
+    """One row of migration_history as the history routes answer it."""
+    return {
+        'id': row['id'],
+        'cluster_id': row['cluster_id'],
+        'vmid': row['vmid'],
+        'vm_name': row['vm_name'],
+        'source_node': row['source_node'],
+        'target_node': row['target_node'],
+        'reason': row['reason'],
+        'status': row['status'],
+        'duration': row['duration_seconds'],
+        'timestamp': row['timestamp'],
+        'trigger': row['trigger_kind'] if 'trigger_kind' in row.keys() else None,
+    }
+
+
+def _guest_migration_rows(cluster_id, vmid):
+    """The moves of one guest of a cluster, newest first, as load_migration_history has
+    them (the table keeps MIGRATION_HISTORY_KEEP rows per cluster). Raises when the table
+    cannot be read: no rows read is no guest that never moved. MK Dec 2026 - phase 4b"""
+    rows = get_db().query('SELECT * FROM migration_history WHERE cluster_id = ? AND vmid = ? '
+                          'ORDER BY timestamp DESC LIMIT 1000', (cluster_id, int(vmid)))
+    return [_migration_row(r) for r in rows]
 
 
 def save_migration_history(config):
@@ -325,7 +340,10 @@ def get_migration_history():
 @bp.route('/api/clusters/<cluster_id>/vms/<int:vmid>/migration-history', methods=['GET'])
 @require_auth(perms=['vm.view'])
 def get_vm_migration_history(cluster_id, vmid):
-    """Get migration history for a specific VM"""
+    """Get migration history for a specific VM
+
+    On an Incus cluster: the moves its balancer recorded for this guest, and 503
+    HISTORY_UNREAD when the history could not be read."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
 
@@ -339,6 +357,18 @@ def get_vm_migration_history(cluster_id, vmid):
     _u = build_authz_user(request.session.get('user', ''), request.session)
     if not user_can_access_vm(_u, cluster_id, vmid, 'vm.view'):
         return jsonify({'error': 'Permission denied'}), 403
+
+    # MK Dec 2026 - phase 4b: the moves of an Incus guest (its balancer writes them, as
+    # record_balance_move does for Proxmox VE) from one read of its own rows, and a table that
+    # could not be read is a 503, never "it never moved"
+    if is_incus(cluster_managers.get(cluster_id)):
+        try:
+            rows = _guest_migration_rows(cluster_id, vmid)
+        except Exception as e:
+            logging.error(f"[history] migration history of {cluster_id}/{vmid} not read: {e}")
+            return jsonify({'error': 'The migration history could not be read - check the server logs',
+                            'code': 'HISTORY_UNREAD'}), 503
+        return jsonify(_balancer_rows_without_why(rows, _u))
 
     config = load_migration_history()
     

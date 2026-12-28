@@ -1330,6 +1330,69 @@
         "x-pegaprox-permissions": [
           "vm.create"
         ]
+      },
+      "post": {
+        "operationId": "incus_projects.create_project_post",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "201": {
+            "description": "Made: the project as the editor reads it, with action created, its etag and grants 0"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "INCUS_PROJECT_EXISTS, INCUS_PROJECT_GRANTED (a grant names a project of that name already) or INCUS_PROJECT_BUSY; nothing was made"
+          },
+          "504": {
+            "description": "INCUS_PROJECT_UNKNOWN: Incus did not answer and the project could not be read back"
+          }
+        },
+        "summary": "Create a project on an Incus cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body: name,\ndescription. The project takes the images, profiles and networks of the default project\nand has storage volumes and buckets of its own (features.images, features.profiles and\nfeatures.networks false, features.storage.volumes and features.storage.buckets true), so\na guest made there by a tenant with a grant on it takes the profile default. Grant it to\nusers and groups under its pool permissions. 201 with the project as get_project answers\nit. 400 INCUS_BAD_REQUEST for a name Incus takes not, 409 INCUS_PROJECT_EXISTS, 409\nINCUS_PROJECT_GRANTED while a grant names a project of that name already (the new one\nwould take it), 409 INCUS_PROJECT_BUSY, 504 INCUS_PROJECT_UNKNOWN when Incus did not\nanswer and the project could not be read back.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
       }
     },
     "/api/clusters/{cluster_id}/incus/projects/{project}/limits": {
@@ -1353,7 +1416,7 @@
           }
         },
         "summary": "The limits of an Incus project and what its guests use of them, read only",
-        "description": "Answers project, limits ({resource: number, null for no limit}) and usage ({resource:\nnumber}), as Incus counts them: cpu, memory and disk in bytes, processes, instances,\ncontainers, virtual-machines, networks and disk.<pool>. A caller confined to part of the\ncluster reads the projects it holds a grant on only (403 otherwise). 404 for a project\nthe cluster has not, 403 for one its certificate may not read, 502 when Incus did not\nanswer. Editing a limit is not in this release.",
+        "description": "Answers project, limits ({resource: number, null for no limit}) and usage ({resource:\nnumber}), as Incus counts them: cpu, memory and disk in bytes, processes, instances,\ncontainers, virtual-machines, networks and disk.<pool>. A caller confined to part of the\ncluster reads the projects it holds a grant on only (403 otherwise). 404 for a project\nthe cluster has not, 403 for one its certificate may not read, 502 when Incus did not\nanswer. An admin changes them with a PUT to the same address.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -1383,6 +1446,300 @@
         ],
         "x-pegaprox-permissions": [
           "cluster.view"
+        ]
+      },
+      "put": {
+        "operationId": "incus_projects.set_project_limits_put",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Change the limits and restrictions of a project of an Incus cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body: etag\n(from get_project), limits ({key: text, or null to take it away}: limits.instances,\nlimits.containers, limits.virtual-machines, limits.memory, limits.processes, limits.cpu,\nlimits.disk, limits.disk.pool.<pool>, limits.networks, restricted and restricted.<k>),\nconfirm_restricted (true, needed for any restricted key). Sent with If-Match of etag as\nthe whole project. Incus checks a limit against what the guests are configured with and\nchanges no guest. 200 with changed ({key: [old, new]}) and the new etag. 428\nINCUS_ETAG_REQUIRED, 409 INCUS_CHANGED, 409 INCUS_LIMIT_CONFIRM, 409 INCUS_PROJECT_LIMIT:\nmissing names the guests that lack a key Incus sums (limits.cpu, limits.memory,\nlimits.processes, limits.disk), else what Incus said (a limit under what the project\nholds, restricted on a project without profiles of its own), 504 INCUS_PROJECT_UNKNOWN.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/projects/{project}": {
+      "get": {
+        "operationId": "incus_projects.get_project_get",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "One project of an Incus cluster, for its editor",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Answers name,\ndescription, config (user.* values and secrets masked), features ({features.<k>: bool}),\nlimits ({limits.<k>: text}), restricted ({restricted and restricted.<k>: text}), used_by\n(how many guests, images, volumes and profiles use it), empty (nothing but its own\ndefault profile does), grants (how many grants of users and groups name it, null when\nthey could not be read) and etag, which is also the ETag header: a change of the\nproject or of its limits goes with it. 404 INCUS_NO_PROJECT, 403 INCUS_RESTRICTED for a\nproject the cluster's certificate may not read, 502 to 504 when Incus did not answer.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      },
+      "put": {
+        "operationId": "incus_projects.update_project_put",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Change the description and the features of a project of an Incus cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body: etag\n(from get_project), description, features ({features.<k>: true or false}). Sent with\nIf-Match of etag as the whole project, never merged into what Incus has meanwhile. 200\nwith changed ({key: [old, new]}) and the project as read after it. 428\nINCUS_ETAG_REQUIRED without etag, 409 INCUS_CHANGED when the project changed since, 403\nINCUS_PROJECT_DEFAULT for a feature of the default project, 400 INCUS_FEATURE_REFUSED\nwith what Incus said (a feature of a project that is not empty), 409 INCUS_PROJECT_BUSY,\n504 INCUS_PROJECT_UNKNOWN when Incus did not answer and it could not be read back.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "incus_projects.delete_project_delete",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Delete a project of an Incus cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Only an\nempty project (nothing in it but its own default profile), and only while no grant\nnames it: remove those first. PegaProx never asks Incus to delete a project with what\nis in it. 200 {success, project, deleted: true}. 403 INCUS_PROJECT_DEFAULT, 409\nINCUS_PROJECT_NOT_EMPTY, INCUS_PROJECT_GRANTED, INCUS_PROJECT_BUSY, 504\nINCUS_PROJECT_UNKNOWN when Incus did not answer and it could not be read back.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/projects/{project}/rename": {
+      "post": {
+        "operationId": "incus_projects.rename_project_post",
+        "tags": [
+          "incus_projects"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Rename a project of an Incus cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\nnew_name. Only an empty project (nothing in it but its own default profile), and only\nwhile no grant names the project or the new name: remove those first. 200 with the\nproject under its new name. 403 INCUS_PROJECT_DEFAULT, 409 INCUS_PROJECT_NOT_EMPTY,\nINCUS_PROJECT_GRANTED (grants: how many), INCUS_PROJECT_EXISTS, INCUS_PROJECT_BUSY, 504\nINCUS_PROJECT_UNKNOWN when Incus did not answer and neither name could tell.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
         ]
       }
     },
@@ -1445,6 +1802,170 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/incus/identity/rotate": {
+      "post": {
+        "operationId": "incus_cluster.rotate_identity_post",
+        "tags": [
+          "incus_cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Rotate the client certificate PegaProx signs in to an Incus cluster with",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. Body:\n{\"confirm\": \"<the cluster's name as PegaProx shows it>\"}. A new key and certificate\nare made and stored as pending, then added to the trust store of Incus under the name\nof the old one, checked to sign in and stored; only then is the old certificate\nremoved. A certificate restricted to projects replaces itself instead, checked the\nsame way; should PegaProx stop after Incus took it, the next connect signs in with the\npending one and stores it. When Incus does not confirm the removal, the old certificate\nis read back: old_removed is true only when Incus said or showed it gone, false means\nit may still be trusted, the warnings name its fingerprint and the cluster list shows\nit under incus_old_certificates until it is seen gone or an admin clears it\n(DELETE .../incus/identity/old-certificates/<fingerprint>). The server certificate of\nIncus is not changed.\n\n400 INCUS_CONFIRM_MISMATCH when confirm is not the cluster's name, 409\nINCUS_ROTATE_BUSY while another rotation or a re-configure without a token of this\ncluster runs, or the outcome of a rotation is not known yet, 409 before anything is\nsent to Incus: INCUS_OLD_CERTIFICATES_FULL while 16 old certificates are listed,\nINCUS_ROTATION_NOT_STORED while PegaProx signs in with the pending certificate of a\nrotation that did not finish and could not store it yet, or while a pending one an\nearlier rotation left beside the stored one could not be settled (unrestricted it goes\non incus_old_certificates unless Incus shows it gone, restricted it is dropped while\nthe stored one signs in); 409 CLUSTER_CHANGED when the cluster was re-configured with\na token meanwhile (the new certificate is not stored),\n503 while the cluster is not connected or Incus does not answer, 502 with the code of\na refusal (INCUS_UNTRUSTED: Incus did not take the new certificate), 500\nINCUS_ROTATE_FAILED when PegaProx could not finish it itself. A rotation that failed\nleaves the old certificate in use and says whether PegaProx still signs in with it\n(signs_in); where that is not known the audit row incus.identity.rotate_unknown says\nso and the claim stays until a read tells. A new certificate Incus took and is not\nseen to have dropped again goes on incus_old_certificates (audit row\nincus.identity.new_listed).",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/identity/old-certificates/{fingerprint}": {
+      "delete": {
+        "operationId": "incus_cluster.clear_old_certificate_delete",
+        "tags": [
+          "incus_cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Take an old certificate of a rotation off the list of the cluster",
+        "description": "Admin only, for an account that is not limited to a tenant or to clusters. For a\nfingerprint the cluster list shows under incus_old_certificates: an old client\ncertificate of PegaProx that a rotation left in the trust store of Incus without\nseeing it removed. While the cluster is connected it is read first, and an\nunrestricted certificate removes it from the trust store; the mark goes in any case.\nOne listed under the server pinned before a re-configure with a token pinned another\n(incus_old_certificates_elsewhere names that server) is not read: the server pinned\nnow cannot say it is gone from the other trust store. 200 {success, fingerprint,\nstate}: gone (Incus shows none), removed (PegaProx removed it now) or cleared (Incus\nmay still trust it; the audit row says so). 404 INCUS_NO_OLD_CERTIFICATE for one that\nis not on the list, 409 INCUS_ROTATE_BUSY while a rotation runs.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/members/{member}/hardware": {
+      "get": {
+        "operationId": "incus_cluster.member_hardware_get",
+        "tags": [
+          "incus_cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The hardware of one member of an Incus cluster",
+        "description": "What GET /1.0/resources of Incus says of the member: CPU sockets, memory and NUMA\nnodes, GPUs, network cards with their ports, disks, USB and PCI devices, and the\nsystem, firmware, board and chassis (no serial or UUID of the system). Read when it\nis asked, kept 30 s; lists are cut (32 GPUs, 64 cards of 16 ports, 256 disks, 128\nUSB, 256 PCI devices, texts of 128 characters) and `cut` says how many rows each lost.\nNo BMC and no sensors. node.view, and not for a caller confined to some guests.\n\n404 INCUS_NOT_A_MEMBER for a name that is no member, 503 while the cluster is not\nconnected, its members were not read or the member is offline (INCUS_MEMBER_OFFLINE),\n403 INCUS_RESTRICTED when Incus refuses the certificate the read, 502 or 504 when\nIncus did not answer it.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "member",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.view"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/incus/vms/{vmid}/spice-session": {
       "post": {
         "operationId": "incus_spice.open_session_post",
@@ -1500,6 +2021,347 @@
           {
             "sessionId": []
           }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/profiles": {
+      "get": {
+        "operationId": "incus_profiles.list_profiles_get",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The profiles an Incus project uses",
+        "description": "?project= (default: default). A project without profiles of its own (features.profiles\nfalse) uses those of the default project: profiles_project names where they live and\nshared says so. Each profile: name, description, config and devices masked as the\nconfig of a guest is (cloud-init, user and environment keys and secrets as ***, the\nhost side of a device), used_by (how many guests use it), used_by_names (project/name,\nat most 200) and vmids. may_edit is true for an admin limited to no tenant and to no\nclusters. A caller confined to part of the cluster reads only projects it holds a grant\non (403 otherwise, 503 when its grants cannot be read) and counts and sees named only\nthe guests it may view. 404 INCUS_NO_PROJECT for a project the cluster has not, 503\nor 502 while Incus does not answer (never an empty list).",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
+        ]
+      },
+      "post": {
+        "operationId": "incus_profiles.create_profile_post",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "201": {
+            "description": "Made: {success, name, project (where it was made), asked, action created, etag, used_by, applied_to_all, warnings, message}"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "INCUS_PROFILE_CONFIRM (with confirm {used_by, lands_in}) or INCUS_PROFILE_BUSY: nothing was made. INCUS_PROFILE_EXISTS: the project has a profile of that name that is not as this create asked for it; after an answer of Incus that was lost it may be the one this create made and someone changed since, so read it before it is used"
+          },
+          "504": {
+            "description": "INCUS_PROFILE_UNKNOWN: Incus did not answer and the profile could not be read back"
+          }
+        },
+        "summary": "Make a profile in an Incus project",
+        "description": "Admin only, for an account limited to no tenant and to no clusters. Body: {\"project\":\n\"default\", \"name\", \"description\", \"config\": {key: text}, \"devices\": {name: {field:\ntext}}, \"confirm_used\": false}. raw.* and volatile.* keys are refused for everyone. A\nproject without profiles of its own makes it among the profiles of the default\nproject: that is answered 409 INCUS_PROFILE_CONFIRM with confirm {used_by, lands_in}\nand nothing is made until the request comes again with confirm_used true. 201 with\nname, project (where it was made), asked, action, etag, used_by, applied_to_all,\nwarnings and message. 409 INCUS_PROFILE_EXISTS for a name that is taken, 409\nINCUS_PROFILE_BUSY while another write of it runs, 504 INCUS_PROFILE_UNKNOWN when\nIncus did not answer and the profile could not be read back: it is not sent again.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/profiles/{name}": {
+      "get": {
+        "operationId": "incus_profiles.get_profile_get",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "One profile of an Incus project, for the editor",
+        "description": "?project= as the list. The row of the list plus project, profiles_project, shared and\netag, which is also sent as the ETag header: a change sends it back, and is refused\nwhen the profile is not what was shown any more. 404 INCUS_NO_PROFILE for no profile\nof that name.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
+        ]
+      },
+      "put": {
+        "operationId": "incus_profiles.update_profile_put",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Change a profile of an Incus project",
+        "description": "Admin only, for an account limited to no tenant and to no clusters. Body: {\"project\",\n\"etag\" (of the GET the editor showed), \"description\", \"config\": {key: text, \"\" removes\nit}, \"delete\": [key], \"devices\": {name: the whole device}, \"delete_devices\": [name],\n\"confirm_used\"}. A diff against the profile as Incus has it now: a key or a device the\nbody does not name stays as it is, and a masked value (***) is never taken back. Sent\nas a PUT with If-Match. 428 INCUS_ETAG_REQUIRED without an etag, 409 INCUS_CHANGED when\nthe profile changed since it was loaded. A profile guests use, whose change reaches\nthe running ones at once, and one of the default project reached through a project\nwithout profiles of its own, answer 409 INCUS_PROFILE_CONFIRM {used_by, lands_in}\nuntil confirm_used is true. A change Incus saved but could not apply to every guest\nanswers 200 with applied_to_all false and Incus' text in warnings; one whose answer was\nlost and that reads back as saved, while guests use the profile, with applied_to_all\nnull (whether every guest took it is not known). A change that changes nothing sends\nnothing and answers changed false, with applied_to_all null while guests use the\nprofile: PegaProx does not read whether each has it. The answer names changed_keys,\nchanged_devices and description_changed. 504 INCUS_PROFILE_UNKNOWN when Incus did not\nanswer and the profile could not be read back.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "incus_profiles.delete_profile_delete",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Delete a profile of an Incus project",
+        "description": "Admin only, for an account limited to no tenant and to no clusters. ?project= and\n?confirm_used=1. The default profile is never deleted (403 INCUS_PROFILE_DEFAULT), a\nprofile guests use neither (409 INCUS_PROFILE_IN_USE, no confirm helps). One of the\ndefault project reached through a project without profiles of its own answers 409\nINCUS_PROFILE_CONFIRM until confirm_used=1. 504 INCUS_PROFILE_UNKNOWN when Incus did not\nanswer and the profile could not be read back.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/incus/profiles/{name}/rename": {
+      "post": {
+        "operationId": "incus_profiles.rename_profile_post",
+        "tags": [
+          "incus_profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Rename a profile of an Incus project",
+        "description": "Admin only, for an account limited to no tenant and to no clusters. Body: {\"project\",\n\"new_name\", \"confirm_used\"}. The default profile is never renamed (403\nINCUS_PROFILE_DEFAULT). The guests that use the profile name it by its new name after\nit: a used profile, and one of the default project reached through a project without\nprofiles of its own, answer 409 INCUS_PROFILE_CONFIRM until confirm_used is true. 409\nINCUS_PROFILE_EXISTS for a new name that is taken. A lost answer is read back by both\nnames, never sent again (504 INCUS_PROFILE_UNKNOWN when neither read tells).",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
         ]
       }
     },
@@ -4728,7 +5590,7 @@
           }
         },
         "summary": "Drop the pinned SSH host keys for this cluster's hosts so the next connection re-learns them via TOFU.",
-        "description": "#717: after CIS hardening or a reinstall a node regenerates its SSH host key; the\npinned key then trips reject-on-change and every SSH feature fails — and it reads\nlike an auth error, not a host-key one. Deleting + re-adding the cluster already\nclears the pins on the way out; this exposes that same cleanup on its own so an\noperator doesn't have to tear the cluster down to recover. The next SSH connect\npins the new key.",
+        "description": "#717: after CIS hardening or a reinstall a node regenerates its SSH host key; the\npinned key then trips reject-on-change and every SSH feature fails - and it reads\nlike an auth error, not a host-key one. Deleting + re-adding the cluster already\nclears the pins on the way out; this exposes that same cleanup on its own so an\noperator doesn't have to tear the cluster down to recover. The next SSH connect\npins the new key.\n\nOn an Incus cluster the hosts are the addresses PegaProx dials its members at over\nSSH, each on its own SSH port, read from one list of the members (an error while that\nwas not read, and nothing is dropped: never a part of them), and the cluster's host;\n`skipped` names the members PegaProx does not dial. Another Incus cluster whose members\nwere not read counts as one that dials every one of these hosts.\n\nA host another cluster dials as well keeps its pin unless the caller could re-pin that\ncluster too (one of its clusters, no pool or VM grant confining it there). A host\nPegaProx dials as a backup server, an ESXi server or a QNetd host always keeps it; the\nQNetd hosts not read is a 500 and nothing is dropped. `kept` counts both.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -38440,6 +39302,7 @@
           }
         },
         "summary": "Scan all nodes in a cluster for package vulnerabilities",
+        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its\nmembers runs; a scan that ran writes the audit row cluster.cve_scanned. A member that\ndid not answer is a row with error and code, never one of 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked) and\nsummary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security\nupdate), nodes_with_findings, nodes_failed and nodes_not_checked add up to\nnodes_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -38495,6 +39358,7 @@
           }
         },
         "summary": "Scan a single node for package vulnerabilities",
+        "description": "On an Incus cluster a name that is no member is a 404 and reaches nothing, 409\nINCUS_SCAN_RUNNING while a scan of the cluster or of one of its members runs; a scan\nthat did not come back whole answers {node, error, code} with the status of that\nattempt. Each scan that ran writes the audit row node.cve_scanned.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -38794,6 +39658,7 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The hardening controls of a node: controls {id: true | false | null} (verbose=1: {id: {status, evidence, command}}), null where the output of a control could not be read, never a failure then; summary counts passed, failed and not_checked apart. profile: one of the built-in profiles or custom:<id>; profile in the answer names the set that ran. On an Incus cluster the member's own read-only set runs (incus-debian-cis, verbose adds title); a member PegaProx cannot read over SSH answers the code of that attempt, never failed controls.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -43978,6 +44843,7 @@
           }
         },
         "summary": "Get migration history for a specific VM",
+        "description": "On an Incus cluster: the moves its balancer recorded for this guest, and 503\nHISTORY_UNREAD when the history could not be read.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51475,7 +52341,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Summary tiles + per-VM cost breakdown for a cluster. Query: ?days=30 (default 30, max 30 because that's our retention).",
+        "summary": "Summary tiles + per-VM cost breakdown for a cluster. Query: ?days=30 (default 30, max 30 because that's our retention). On an Incus cluster a guest list that did not answer is a 503, not rows without disks.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51520,7 +52386,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Full per-VM cost table — paginate-friendly enough for now (sorted by total desc).",
+        "summary": "Full per-VM cost table - paginate-friendly enough for now (sorted by total desc). On an Incus cluster a guest list that did not answer is a 503, not rows without disks.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51565,7 +52431,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "#502 — per-tenant cost rollup (chargeback/showback). Aggregates per-VM costs across the tenant's clusters into a statement: per-cluster subtotals + a per-VM breakdown + a monthly extrapolation. On-demand (no persistence). Query: ?days=1..30 (default 30), ?format=csv for a CSV download.",
+        "summary": "#502 - per-tenant cost rollup (chargeback/showback). Aggregates per-VM costs across the tenant's clusters into a statement: per-cluster subtotals + a per-VM breakdown + a monthly extrapolation. On-demand (no persistence). Query: ?days=1..30 (default 30), ?format=csv for a CSV download. An Incus cluster whose guest list did not answer is a by_cluster line with unread true and error, none of its guests in the rows, and the statement says complete false. The CSV of such a statement ends in a line that names each of those clusters, and carries the X-Unread-Clusters header (a JSON list of their ids); the header is absent when every cluster was read.",
         "parameters": [
           {
             "name": "tenant_id",
@@ -51610,7 +52476,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Counts of open events grouped by kind + severity.",
+        "summary": "Counts of open events grouped by kind + severity. kinds says per kind what the last scan could read; an Incus cluster has the kinds incus_instance, incus_profile, incus_project, incus_network and incus_storage_pool.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51687,19 +52553,32 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Acknowledged: {ok, rebased}, rebased when a Promote made the current state the baseline"
           },
           "400": {
-            "description": "Bad request"
+            "description": "A Promote of a policy violation, which has no baseline"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such event, or one on a cluster the caller does not reach"
+          },
+          "409": {
+            "description": "DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its scope superseded, or that was acknowledged; the baseline stays as it is"
+          },
+          "500": {
+            "description": "The new baseline of a Promote could not be written; the event was not acknowledged"
+          },
+          "502": {
+            "description": "A Promote whose object could not be read, or whose cluster is not loaded here; the event was not acknowledged"
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open deviation is promoted (a policy violation\nhas no baseline, 400): one a reset or a promote of another event of its scope superseded, or\nthat was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its\nread. A promote supersedes the other open deviations of the scope found before its read,\nraised against the baseline it replaces. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
         "parameters": [
           {
             "name": "eid",
@@ -51755,6 +52634,7 @@
           }
         },
         "summary": "Trigger immediate scan. Body: {seed: bool} — if true and no baseline exists, write current state as baseline silently (initial setup).",
+        "description": "On an Incus cluster the scan reads one list per kind; a kind, project or object that\ndid not answer keeps its baseline and is named in unread (unread_why says why), also\non a first scan that has no baseline of it yet. A scan that ran writes the audit row\ndrift.scanned with the request user, who is also the one a seeded baseline names.\nseeding_failed is true when the baselines it read could not be written; none is\nseeded then and a later scan with seed seeds them.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51797,19 +52677,25 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Reset: {ok, baselines, kept_unread, unread}, the kinds of what this read could not see keep their baselines"
           },
           "400": {
-            "description": "Bad request"
+            "description": "The cluster cannot be scanned now (the reason is the error)"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such cluster"
+          },
+          "500": {
+            "description": "The reset failed half way, its read of the baselines too; the baselines and the events are as they were"
           }
         },
-        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines).",
+        "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines); an object this read could not see keeps its baseline and its open events. The audit row drift.baseline_reset names the request user. A reset that fails half way (500) leaves the baselines and the events as they were.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51919,6 +52805,7 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The policy checks with the admin's choices and the result of the last scan. An Incus cluster has none yet: checks is empty and kinds names its drift kinds.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -51961,7 +52848,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Body {checks: {<id>: {enabled: bool, allow: [str]}}}. Switching a check on or changing what it allows is a change to the cluster's rules, so it needs cluster.config like rewriting a baseline.",
+        "summary": "Body {checks: {<id>: {enabled: bool, allow: [str]}}}. Switching a check on or changing what it allows is a change to the cluster's rules, so it needs cluster.config like rewriting a baseline. An Incus cluster has no policy checks yet: 400 INCUS_NO_POLICY, nothing is written.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -52668,6 +53555,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The network topology of a cluster as one graph",
+        "description": "Nodes, their bridges and bonds, the SDN vnets and the guests attached to each, for\nthe view that draws them. A confined caller gets the nodes its own guests run on and\nthose guests only. On an Incus cluster: the members, each network on each member it is\non (an OVN network as a vnet) and the guests Incus lists as using it, for a confined\ncaller only the networks one of its guests is on; counts.networks is how many networks\nthe graph shows, and a read that did not answer (the members, the networks, the guests)\nis its 503 or 504.",
         "parameters": [
           {
             "name": "cluster_id",

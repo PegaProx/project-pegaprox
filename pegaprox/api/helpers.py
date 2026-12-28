@@ -1715,6 +1715,35 @@ def incus_missing():
     return jsonify(dict(NOT_ON_INCUS)), 400
 
 
+ONLY_ON_INCUS = {'error': 'Only available on an Incus cluster', 'code': 'ONLY_ON_INCUS'}
+
+
+def incus_gate(cluster_id):
+    """(manager, None) of an Incus cluster the caller reaches, else (None, the response):
+    the access check first, then the cluster, then its type. MK Dec 2026 - the order the
+    Incus administration routes share (api/incus_profiles_api.py, incus_projects_api.py)."""
+    from flask import jsonify
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return None, err
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is None:
+        return None, (jsonify({'error': 'Cluster not found'}), 404)
+    if not is_incus(mgr):
+        return None, (jsonify(ONLY_ON_INCUS), 400)
+    return mgr, None
+
+
+def incus_admin_gate(cluster_id, what):
+    """incus_gate of an admin's write, after the bar of the whole installation
+    (refuse_confined): nothing of the cluster is looked at for a caller limited to a
+    tenant or to clusters. The role is require_auth's, asked before."""
+    refused = refuse_confined(what)
+    if refused:
+        return None, refused
+    return incus_gate(cluster_id)
+
+
 def incus_side_refusal(cluster_ids, error=None):
     """400 NOT_ON_INCUS when one of `cluster_ids` is an Incus cluster, None otherwise. MK Dec
     2026 - for the routes outside /api/clusters/<id>, which the gate of core/incus_routes.py

@@ -122,10 +122,10 @@ its own; a tenant's users get the grant.
   Resources list in Modern and Corporate Redesigned, the VM and container lists in Cloud),
   with a filter for one project where the list holds guests of more than one. The grant tab
   names the projects, and shows a project whose guests could not be read as not read.
-- **Projects are made in Incus.** Creating, renaming and removing a project are not in this
-  release, nor is the pool manager of Proxmox VE (create, edit, delete, add guests), which an
-  Incus cluster does not offer (`400 NOT_ON_INCUS`). Create the projects on the cluster
-  (`incus project create`); PegaProx lists them within a minute.
+- **Projects are made by an admin.** An admin makes, renames and removes a project in PegaProx
+  ([Managing projects](#managing-projects)); one made on the cluster (`incus project create`)
+  shows up within a minute. The pool manager of Proxmox VE (create, edit, delete, add guests) is
+  not offered on an Incus cluster (`400 NOT_ON_INCUS`).
 
 ### Where a guest is made
 
@@ -182,14 +182,192 @@ read, never as "no limits".
 
 A write that goes past a limit (a create, a clone, a change of the config, a new volume) is
 refused by Incus, and PegaProx answers it with `403 INCUS_PROJECT_LIMIT` and what Incus said,
-for example `Reached maximum number of instances in project "tenant-a"`. Setting or changing
-a limit is not in this release: `incus project set tenant-a limits.instances=5`.
+for example `Reached maximum number of instances in project "tenant-a"`. An admin sets and
+changes the limits ([Changing the limits](#changing-the-limits)).
+
+### Managing projects
+
+An admin manages the projects of an Incus cluster: an account with the admin role that is not
+limited to a tenant or to clusters. A tenant admin, or a custom role with the same rights inside
+one tenant, gets `403`: a project and its limits change what every tenant on the cluster sees. A
+certificate restricted to projects cannot manage projects at all (`403 INCUS_RESTRICTED`, as
+Incus refuses it).
+
+- **Create** (`POST /api/clusters/<id>/incus/projects`, body `name`, `description`). A new
+  project takes the images, profiles and networks of the default project and has storage volumes
+  and buckets of its own: `features.images=false`, `features.profiles=false`,
+  `features.networks=false`, `features.storage.volumes=true`, `features.storage.buckets=true`,
+  and no other key. A tenant with a grant on it (`vm.create` or `pool.admin`) creates guests there
+  with the images and the `default` profile of the default project. The create is refused with
+  `409 INCUS_PROJECT_GRANTED` while a grant already names a project of that name, for example one
+  left after a project was removed with the Incus CLI: the new project would take that grant.
+  Remove it under Pool Permissions first.
+- **Read** (`GET .../incus/projects/<project>`). The answer has the features, the limits, the
+  restrictions, how many things use the project (`used_by`), whether it is empty, how many grants
+  name it (`grants`, `null` when they could not be read) and its `etag`, also sent as the `ETag`
+  header. `user.*` values are masked as in a guest config.
+- **Description and features** (`PUT .../incus/projects/<project>`, body `etag`, `description`,
+  `features` `{features.<k>: true|false}`). The features of `default` cannot be changed
+  (`403 INCUS_PROJECT_DEFAULT`). Incus refuses to switch a feature on a project that holds
+  anything: `400 INCUS_FEATURE_REFUSED` with what Incus said, for example
+  `Project feature "features.images" cannot be enabled on non-empty projects`.
+- **Rename** (`POST .../incus/projects/<project>/rename`, body `new_name`) and **delete**
+  (`DELETE .../incus/projects/<project>`) work only on an empty project, one that holds nothing
+  but its own default profile (`409 INCUS_PROJECT_NOT_EMPTY`). Both are refused while a grant
+  names the project, or for a rename the new name: `409 INCUS_PROJECT_GRANTED` with `grants`.
+  Remove the grants first. `default` is never renamed or deleted (`403 INCUS_PROJECT_DEFAULT`).
+  PegaProx never deletes a project with `?force`, which would stop and delete every guest,
+  image, volume and profile in it. Empty a project before you delete it.
+- While one of these writes runs on a project, or its outcome is not known yet, Pool Permissions
+  gives no grant on that project and another write of it waits: `409 INCUS_PROJECT_BUSY`. A grant
+  goes only on a project Incus has at that moment; if that cannot be read, the grant route
+  answers `503`. A rename PegaProx sent before it stopped holds no claim after a start, and Incus
+  names no project on a rename operation: while Incus runs a rename of any project of the cluster,
+  no grant goes on (`409 INCUS_PROJECT_BUSY`; a certificate restricted to projects renames none and
+  is not asked). That is asked before whether the project is there, so a rename that ends between
+  the two reads leaves no grant on the old name, and a read that fails lets go of the project.
+
+### Changing the limits
+
+`PUT /api/clusters/<id>/incus/projects/<project>/limits`, an admin's as above. Body: `etag` from
+the project read, `limits` `{key: value, or null to take it away}` and `confirm_restricted`. The
+keys are `limits.instances`, `limits.containers`, `limits.virtual-machines`, `limits.memory`,
+`limits.processes`, `limits.cpu`, `limits.disk`, `limits.disk.pool.<pool>`, `limits.networks`,
+`restricted` and `restricted.*`.
+
+- Incus checks a new limit against what the guests of the project are configured with. It
+  changes no guest: a running guest keeps running. A limit under what the project holds is
+  refused with `409 INCUS_PROJECT_LIMIT` and the text of Incus, for example
+  `"limits.memory" is too low: current total is "2.5GiB"`. Incus does not check
+  `limits.disk.pool.<pool>` against what the pool holds.
+- Incus sums `limits.cpu`, `limits.memory`, `limits.processes` (containers only) and
+  `limits.disk` over the guests: every guest of the project has to carry the key, directly or by
+  a profile (for `limits.disk`, a size on the root disk). This also applies when such a limit is
+  taken away. Before anything is sent, PegaProx lists the guests that lack the key:
+  `409 INCUS_PROJECT_LIMIT` with `missing` `[{name, key}]` (at most 200, `missing_cut` says how
+  many more). If the guest list cannot be read, the answer is an error, never "none lacks it".
+- Any `restricted*` key needs `confirm_restricted: true` (`409 INCUS_LIMIT_CONFIRM` names the
+  keys). `restricted=true` needs a project with profiles of its own (`features.profiles=true`),
+  else PegaProx refuses it (`409 INCUS_PROJECT_LIMIT`): a restriction there would bind the
+  profiles of the default project. A guest or profile that breaks a restriction is refused by
+  Incus: `Conflict detected when changing "restricted..." ...`.
+- The tenant of a project reads its limits as before and changes none (`403`).
+
+**How a change is sent.** A change of a project or its limits is a `PUT` of the whole project as
+PegaProx read it, with the keys changed and `If-Match` of the ETag the editor showed. A project
+that changed since it was shown answers `409 INCUS_CHANGED` and nothing is sent; without `etag`
+the answer is `428 INCUS_ETAG_REQUIRED`, and a read of Incus that came without an ETag sends no
+change (`502 INCUS_BAD_RESPONSE`), since Incus checks no write without `If-Match`. PegaProx does
+not use `PATCH`: in Incus 7.0.2 a `PATCH` with a config keeps only the keys of its body, so every
+feature it leaves out would flip. An answer of Incus that did not arrive is read back, never sent
+again. If the project reads as asked, the answer says so (`read_back: true`); if it reads as
+before, nothing was changed. If it cannot be read either, the answer is
+`504 INCUS_PROJECT_UNKNOWN`, and the project stays held (`409 INCUS_PROJECT_BUSY`, no grant on
+it) for up to five minutes, or until a read shows what became of it. A rename is an operation of
+Incus: PegaProx waits up to a minute, and if the wait gets no answer it reads both names back.
+
+**Audit.** `incus.project.created`, `incus.project.updated`, `incus.project.renamed`,
+`incus.project.deleted` and `incus.project.limits_changed` (each key as `old -> new`) name the
+request user. A write whose outcome Incus left unknown writes `incus.project.create_unknown`,
+`update_unknown`, `rename_unknown`, `delete_unknown` or `limits_change_unknown`: what was sent,
+never that it happened. A refusal writes no row. No description or `user.*` value goes into a
+row.
 
 ### The tenant quota
 
 The disk of an Incus guest in the tenant quota is its root volume and every custom volume it
 uses or owns (`user.pegaprox.owner`), ISOs left out, read from one volume list per pool every
 five minutes. A pool whose list did not answer leaves the lower bound of the others.
+
+## Profiles
+
+A profile holds config keys and devices that every guest using it takes.
+`GET /api/clusters/<id>/incus/profiles?project=<p>` lists the profiles a project uses, with their
+keys, their devices and the guests that use them; `GET .../incus/profiles/<name>?project=<p>` reads
+one with its `etag` (also the `ETag` header).
+
+- **Which profiles a project uses.** A project without profiles of its own (`features.profiles`
+  false, as a project made in PegaProx) uses the profiles of the `default` project: Incus reads and
+  writes those there, whatever project the request names. The answer says so (`shared: true`,
+  `profiles_project: default`).
+- **What is shown.** Profiles are masked as the config of a guest is: the values of `cloud-init.*`,
+  `user.*` and `environment.*` keys, of `systemd.credential.*`, `systemd.credential-binary.*` and
+  `smbios11.*` (Incus hands them to the guest as systemd credentials), and of any key named like a
+  password, secret, token, credential, passphrase, key or private key, show as `***`, and so does the host side of a device (the source path
+  of a host disk or a `unix-*` device, the addresses of a proxy). A field of a device is masked by
+  the same rule as a config key: a device's `user.*` metadata shows as `***` too, in a profile and
+  in the config of a guest. A profile says how many guests use it and names up to 200 of them.
+- **Who reads them.** Everyone who can read the cluster (`cluster.view`). A user limited to some
+  projects reads only the projects they hold a grant on, and counts and sees named only their own
+  guests: the profiles of `default` their project uses are shared with other tenants, whose guests
+  are not shown.
+- **Who changes them.** Only an admin makes, changes, renames or deletes a profile, and only an admin
+  who is limited to no tenant and to no clusters. A tenant admin, or a custom role with the same
+  rights, does not: a profile of `default` is what every project without profiles of its own uses.
+  A certificate restricted to some projects makes and changes no profile of another project
+  (`403 INCUS_RESTRICTED`, before anything is sent), also not one of `default` that a create through
+  its own project would land in.
+
+**Changing a profile** (`PUT .../incus/profiles/<name>`, body `project`, `etag`, `description`,
+`config`, `delete`, `devices`, `delete_devices`, `confirm_used`):
+- The change is a diff against the profile as Incus holds it now, sent as one `PUT`. A key or a
+  device it does not name stays as it is. A masked value (`***`) is never written back: send a new
+  value, or leave the key out to keep it (sending `***` is a `400`).
+- Each change goes with the ETag of the profile as the editor loaded it (`If-Match`). If someone
+  changed the profile since, the answer is `409 INCUS_CHANGED` ("changed since it was loaded") and
+  nothing is sent: load it again. A change without an ETag is `428 INCUS_ETAG_REQUIRED`.
+- `raw.*` and `volatile.*` keys are not written through PegaProx, not even by an admin. A profile
+  made with the CLI may hold a `raw.*` key; changing its other keys leaves that key as it is.
+- A profile guests use asks first, because Incus applies a change to the running guests at once.
+  Without `confirm_used: true` the answer is `409 INCUS_PROFILE_CONFIRM` with the number of guests,
+  and nothing is sent.
+- A change through a project without profiles of its own changes the profile of `default`. It asks
+  the same way and names `default` (`lands_in`); the write then names `default` itself.
+- If Incus saves the change but cannot apply it to every guest, the answer says the change is saved,
+  that not every guest took it (`applied_to_all: false`), and what Incus said. A change whose answer
+  was lost and that reads back as saved, while guests use the profile, answers `applied_to_all: null`:
+  whether every guest took it is not known, and the message and the audit row say so.
+- A change that changes nothing sends nothing (`changed: false`). While guests use the profile its
+  `applied_to_all` is `null`: the saved profile does not say whether a guest that did not take an
+  earlier change has it now, and PegaProx does not read each guest to find out.
+
+**Making, renaming and deleting** (`POST .../incus/profiles`, `POST .../incus/profiles/<name>/rename`,
+`DELETE .../incus/profiles/<name>?project=<p>`):
+- A new profile in a project without profiles of its own is made among the profiles of `default`,
+  after the same confirm.
+- The profile `default` is never renamed or deleted (`403 INCUS_PROFILE_DEFAULT`).
+- A profile guests use is never deleted (`409 INCUS_PROFILE_IN_USE`).
+- Renaming a used profile asks first: the guests' profile lists follow the new name.
+
+**When Incus does not answer.** PegaProx does not send the write again. It reads the profile back:
+one that reads as the write made it is the write done; one that reads as before is a write that did
+not happen (`504 INCUS_PROFILE_LOST`, try once more). If the read fails too, the answer is
+`504 INCUS_PROFILE_UNKNOWN`: the outcome is not known. A second write of that profile then waits
+(`409 INCUS_PROFILE_BUSY`) until a read of it answers again, at most 5 minutes. A create whose
+profile reads back as not what it asked for answers `409 INCUS_PROFILE_EXISTS`: someone else made
+that profile, or changed the one this create made before the read; look at it before it is used.
+
+**Audit.** `incus.profile.created`, `incus.profile.updated`, `incus.profile.renamed` and
+`incus.profile.deleted` name the account that asked, the profile, its project, the names of the
+keys and devices that changed and "description changed" when the description did (the answer says
+`description_changed`). A write whose outcome is not known is logged as
+`incus.profile.<verb>_unknown`. No value of a key is logged, and a refusal writes no row.
+
+### Profiles and projects in the web UI
+
+An Incus cluster has a tab **Profiles & projects** in Modern and Corporate Redesigned, next to
+Datastore; in Cloud the pages **Profiles** and **Projects** under Infrastructure. Profiles are listed
+for the picked project as the server shows them (a user limited to some projects picks only those);
+the Projects page and the buttons that change a profile show only for an admin limited to no tenant
+and to no clusters. The editors follow the rules above: a profile change sends only what you changed
+(an emptied key is taken away, a masked value stays unless you type a new one, a device holding a
+masked value can only be removed), a used profile and a write landing in `default` ask first, a
+rename or delete of a project is offered only for an empty project no grant names (delete asks for
+its name), and the limits editor lists `limits.cpu`, `limits.memory`, `limits.processes` and
+`limits.disk` first, with what the guests use now beside each limit and the guests that lack a key
+when the server names them. A change of something that changed since it was loaded saves nothing
+and says so. When an answer does not come, the page says the outcome is not known, reads the list
+again and does not offer the same change a second time.
 
 ## Guest IDs
 
@@ -218,7 +396,19 @@ another guest.
   store where Incus still answers; otherwise the log says so, and `incus config trust list`
   shows the one to remove. Incus 7.0 does not let a restricted certificate remove itself:
   the delete then names the certificate left and the `incus config trust remove` to run on a
-  member.
+  member. The old certificates of rotations still on the list go first, where PegaProx's own
+  certificate may remove them, and so does the pending certificate of a rotation that did not
+  finish (after a restricted swap it may be the one Incus trusts); the ones that may stay
+  trusted are named in the answer (`incus_old_certificates_left`, the first 12 characters of
+  each) and in the audit row `cluster.deleted`, as their record goes with the cluster. One listed
+  under the server pinned before a re-configure with a trust token is in that server's trust store:
+  the answer names that server for it (`incus_old_certificates_elsewhere`, both cut to 12
+  characters), and so does the audit row. A list
+  that could not be read is named neither: the answer says so (`incus_old_certificates_unread`)
+  and `incus config trust list` on a member shows what is left. While a rotation runs, or its
+  outcome is not known yet, a delete waits for it (`409 INCUS_ROTATE_BUSY`, nothing removed); it
+  cleans up the manager in use once it holds the claim, and names a pending certificate whose key
+  does not open as well.
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
   each member. Their addresses become fallback hosts of the cluster: a trust token names
   only the member it was made on, and with that member down PegaProx connects through
@@ -228,8 +418,10 @@ another guest.
 - VMs and containers of every project in one list, with CPU, memory, disk and network
   from Incus' metrics, sampled every 15 seconds. Charts of the last hour and day come from
   that sampling, longer ones from PegaProx's 5-minute history.
-- A guest's configuration (what holds code or a secret, like cloud-init, `environment.*`
-  and every `user.*` value, is masked when it is read, the key names stay) and what the
+- A guest's configuration (what holds code or a secret, like cloud-init, `environment.*`,
+  the systemd credentials, every `user.*` value and a key named like a password, secret,
+  token or key, is masked when it is read, the key names stay; a field of a device by the
+  same rule) and what the
   guest reports: host name, OS and addresses. A VM reports them only while the
   `incus-agent` runs in it. The configuration, the disks, the CD-ROM and the NICs are
   changed through the guest's dialogs ([Changing a guest](#changing-a-guest)).
@@ -269,6 +461,12 @@ another guest.
 - Moving a guest to another cluster with Hypervisor Migration, cold and an admin's: VMs and
   containers from Proxmox VE to Incus and back, and between two Incus clusters; the root disk of
   a guest and a custom volume to another pool. Each has a section below.
+- Profiles, projects and their limits made and changed by an admin; event alerts and the
+  warnings of Incus; costs, the migration history of a guest, the topology and the timeline's
+  tasks; the storage pools in the storage overview and the Prometheus exporter; drift detection,
+  the read-only hardening check and the CVE scan of the members; the rotation of PegaProx's
+  client certificate, the re-pin of the members' SSH host keys and the hardware of a member.
+  Each has a section below.
 
 Not in this release:
 - a restore of a backup over its guest, a file restore from a backup, backups to another
@@ -282,13 +480,21 @@ Not in this release:
 - `targetstorage` (a guest always moves with its storage), a live move of a container, the
   migration preflight of Proxmox VE, the evacuation mode `refresh-migrate` and cancelling an
   evacuation under way;
-- members without apt, and the DNS, hosts and time settings of a member;
-- making, renaming or removing a project, setting or changing its limits, and profile
-  management (making, changing or removing a profile);
+- members without apt (dnf, zypper and others), and the DNS, hosts and time settings of a member;
+- changing a project's `backups.*` and `images.*` keys; an import or export of profiles, and
+  profiles compared across clusters;
 - the HA of Proxmox VE (fencing, HA groups, the recovery worker), `cluster.offline_threshold`
   and `cluster.evacuate` of a guest; balancing containers, the predictive balancer, affinity
-  rules and the cross-cluster balancer; cross-cluster replication, site recovery plans and
-  drift detection;
+  rules and the cross-cluster balancer; cross-cluster replication and site recovery plans;
+- drift policy checks on the Incus kinds; applying or rolling back hardening controls on a member,
+  custom hardening profiles for Incus, compensating controls, and installing `debsecan` from
+  PegaProx;
+- acknowledging, resetting or deleting an Incus warning from PegaProx; the clock drift rule for an
+  Incus member and the event rules of Ceph, replication, ZFS, QDevice, QNetd, OCFS2, restore tests
+  and site recovery;
+- replacing the server certificate of the cluster; BMC data, sensors and the temperature history of
+  a member; network ACLs and the files of a guest; a view of a guest's migration history (the route
+  answers);
 - a graphical console of a container, and clipboard, file transfer, USB redirection, shared
   folders and audio input in the graphical console;
 - a button in the storage views for the move of a custom volume (the route is there), a profile
@@ -301,8 +507,8 @@ body or query (`/api/xhm/*` with XCP-ng or ESXi on the other side, `/api/cross-c
 `/api/affinity-rules`): an Incus cluster on either side is refused after the access checks. A
 replication job or a recovery plan stored with an Incus cluster before is not run: the
 replication scheduler skips the job and says why in its status, the auto-failover leaves the plan
-alone. The cross-cluster balancer and the drift scanner leave an Incus cluster out (the drift
-scan an XCP-ng pool and an ESXi host as well). The updates overview of all
+alone. The cross-cluster balancer leaves an Incus cluster out, the drift scanner an XCP-ng pool and
+an ESXi host. The updates overview of all
 clusters does not list Incus clusters in this release; each Incus cluster has its own
 update manager (below).
 
@@ -1585,6 +1791,32 @@ when none is set):
   With `PEGAPROX_SSH_STRICT_HOST_KEYS=1`, and on a standby, an unknown key is refused too. SSH
   switched off for the cluster, or a paused cluster, dials nothing.
 
+**Re-pin SSH host keys** (the cluster menu; `POST /api/clusters/<id>/ssh/repin-host-keys`,
+`cluster.config`, not for a confined user) is for a member whose host key changed (a reinstall, CIS
+hardening). It drops the pins of the addresses PegaProx dials the members at, each on its SSH port,
+and of the cluster's host; the next connection pins the new keys.
+- Only the pin of each address on the port a member is dialled at goes: a pin of the same host on
+  another port, plain or hashed, stays. A line of the pin file that names other hosts beside it
+  (`198.51.100.9,[198.51.100.9]:2222 ...`) keeps them with its key; only that name leaves it.
+- The addresses come from Incus' member list, never from the request. While the members are not
+  read, nothing is dropped. A pin file that could not be read or rewritten (a `config/` directory
+  PegaProx may not enter included) is a `500`, and no pin counts as dropped.
+- A member PegaProx does not dial (a link-local or metadata address) is listed as `skipped`.
+- A host another cluster dials too keeps its pin unless the caller could re-pin that cluster as
+  well (it reaches it, and no pool or VM grant confines it there), as on Proxmox VE, an IPv6 host the
+  same with or without its brackets. Another Incus cluster whose members are not read, or that is
+  not connected, counts as one that may dial every host of this cluster: its pins stay unless the
+  caller could re-pin that cluster too.
+- Where a member is comes from Incus: a host it names that PegaProx dials over SSH as a backup
+  server, an ESXi server or a QNetd host keeps that server's pin, for every caller. While the QNetd
+  hosts cannot be read, nothing is dropped (`500`). A delete of the cluster keeps those pins as well.
+  `kept` counts every host that keeps its pin; the audit row is `cluster.ssh_host_keys_repinned`.
+- In the default mode the next connection learns the new key. With `PEGAPROX_SSH_STRICT_HOST_KEYS=1`
+  (and on a standby) an unknown key is refused, so after the re-pin the member is not reached until
+  its key is known: check the new key on the member (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`)
+  and add its line to `config/.ssh_known_hosts` (`ssh-keyscan -p <port> <address>`, compared with that
+  fingerprint before it goes in).
+
 ## Updates of members
 
 The update manager of an Incus cluster is in its Settings (Modern), its Updates tab
@@ -1754,6 +1986,259 @@ checked again at run time; a snapshot task of Settings (made by an admin only) r
 admin. A backup task of Settings runs as the scheduler too, and its backup expires after 3
 days ([Backups](#backups)).
 
+## Alerts and the warnings of Incus
+
+Threshold alerts and node down work as described above. Of the event rules (one alert when a
+condition starts, one all-clear when it ends) these work on an Incus cluster:
+
+- **Failed tasks** (`task_failed`) and **restart loops** (`restart_loop`) read the operations of
+  Incus as PegaProx holds them: the ones PegaProx started (kept 30 minutes after they ended) and the
+  cluster's others as PegaProx last listed them (every 8 seconds). A backup is `vzdump`, a start
+  `qmstart` or `vzstart`, a restart `qmreboot` or `vzreboot`, as on Proxmox VE, and the alert shows
+  the error Incus gave.
+  - Incus keeps no task log: an operation started elsewhere (the CLI, a script) that ended between
+    two listings is not seen, nor a restart Incus makes itself (`boot.autorestart`), which is no
+    operation.
+  - While PegaProx could not list the operations, or the last listing is old, these rules change
+    nothing: no alert, and no all-clear for a guest that only looks quiet.
+- **Old snapshots** (`snapshot_age`) read the snapshot list of each guest once, at most 300 guests
+  per minute. After that a guest is read again when a snapshot task of it shows up, and every 6
+  hours, because a snapshot Incus deletes itself (`snapshots.expiry`) or one deleted with the CLI
+  may leave no task to see.
+- **Guests without a backup job** (`backup_coverage`): Incus has no backup schedule of its own, so a
+  backup job is a scheduled backup task of PegaProx. A disabled task covers no guest, nor does a task
+  of another kind, nor one that names the guest with the other type (a container as a VM): the
+  scheduler reads a task the same way and Incus would refuse that backup. The tasks are read from the
+  database every 5 minutes; if they cannot be read, the rule changes nothing.
+- The guests of a project Incus refuses a restricted certificate (`403`, a grant taken away) are not
+  read, never gone: their open incidents of every rule stay as they are until the project is read
+  again.
+- **Incus warnings** (`incus_warning`, a rule for Incus clusters only): what Incus warns about itself
+  (`GET /1.0/warnings`), one list for the whole cluster, read together with the members. One alert
+  per warning Incus lists as new or acknowledged, an all-clear once it does not. The threshold is the
+  lowest severity to alert on (0 low and up, the default; 1 moderate and up; 2 high only); Incus'
+  high (a network or a storage pool unavailable) is critical, the rest a warning. A warning about a
+  guest is about that guest, any other about the member that reported it.
+  - A failed heartbeat (Incus' "Offline cluster member", severity low) is one alert about the member
+    that does not answer, before Incus marks it offline. Incus names that member by its address only;
+    an address no member or two members have gives an alert about the reporter. Only the reporter
+    resolves such a warning, so PegaProx counts it only while its count still goes up (within 90 s)
+    or the member list says the member is offline.
+  - PegaProx only reads the warnings: it acknowledges, resets and deletes nothing in Incus, and the
+    alert strip says so. A certificate restricted to projects gets `403`: the list counts as not read,
+    never as empty (no alert opens or clears); it is asked again every 10 minutes, and at once after
+    the certificate changed.
+  - PegaProx keeps at most 2000 warnings, the high ones first. While more are open, a rule whose
+    threshold reaches down to the ones cut off resolves nothing: a warning cut off is not a warning
+    gone. The status of the rule says how many were not kept.
+- **Every other event rule** (Ceph, replication, ZFS, clock drift, QDevice, OSD latency, the RPO of
+  PegaProx's own replication jobs, restore tests, QNetd, OCFS2, site recovery) records "not available
+  on an Incus cluster" in the alert diagnostics. While the cluster is not connected, the rules it
+  serves record "not connected".
+
+The node-down alert follows the member list of Incus as before; the heartbeat warning is the earlier
+sign, as an alert of its own.
+
+## Reports, costs and topology
+
+These views are on an Incus cluster: Reports > Summary, CVE Scanner, Costs and Topology (Modern and
+Corporate Redesigned), and in Cloud the pages Topology, Costs and CVE Scanner. Each shows only while
+the server lists its routes for Incus.
+
+- **Summary.** An Incus member reports no root file system, so the summary says that instead of a
+  table of dashes.
+- **Costs** (the cost tiles and the per-guest table) work as on Proxmox VE. Guests are named, placed
+  and sized from the guest list PegaProx holds; if that list could not be read, the page shows an
+  error instead of rows with no disk. A user limited to some projects sees the costs of their own
+  guests only. In the chargeback of a tenant (`GET /api/tenants/<id>/chargeback`) an Incus cluster
+  whose guest list did not answer is one `by_cluster` line with `unread: true` and `error`, none of
+  its guests are rows, and the statement says `complete: false`; a statement without such a line has
+  no `complete` key, as before. The CSV download of such a statement (`?format=csv`) is marked too: a
+  last line names each cluster that was not read ("incomplete: the guests of ... could not be read"),
+  and the `X-Unread-Clusters` header lists their ids, so a file passed on says what it leaves out.
+- **Migration history of a guest** (`GET .../vms/<vmid>/migration-history`) lists the moves the
+  balancer recorded for it. A user limited to some projects sees the history of their own guests
+  only, without the balancer's reason. If the history cannot be read, the answer is
+  `503 HISTORY_UNREAD`, never "never moved". No view shows it yet.
+- **Topology** shows the members, each network on each member it is on, and the guests linked to the
+  networks Incus lists them on, a NIC a guest gets from a profile included. An OVN network is drawn as
+  one network of the whole cluster. PegaProx reads the members, the networks (cached 30 s) and the
+  guests: no call per guest or per member. A user limited to some projects sees the members their
+  guests run on (taken from the same read of the guests as the graph: a guest that moved shows on its
+  new member), their own guests, and a network, of a member or an OVN one, only once one of their
+  guests is on it: another network on the same member is not theirs to see (on Proxmox VE the graph
+  shows such a user every bridge of their nodes, as before). The topology offers no affinity rules on Incus (they belong to the
+  balancer of Proxmox VE) and says so.
+- **Network map** (Corporate Redesigned) shows per member the networks Incus has there (bridge,
+  macvlan, sriov, physical) and the cluster's OVN networks, whether Incus manages and NATs each, and
+  the guests on each. There are no bonds, ports or VLAN columns: Incus does not report them.
+- **Timeline.** The operations of Incus are its tasks, and a backup counts as a backup. While PegaProx
+  has not read the operation list of the cluster, or the last read is old, the tasks source says "not
+  read": an empty list then does not mean nothing ran.
+
+## Storage overview and the Prometheus exporter
+
+- The storage overview (`/api/storage-overview`) lists the storage pools of an Incus cluster: one row
+  per member for a local pool, one row for a pool all members share. A pool on an offline member is
+  inactive. When the last state read of a member failed, or is older than two minutes, its row has no
+  figures and its state is unknown, not inactive.
+- `/api/metrics` exports the same storage rows (`pegaprox_storage_*`). A row whose figures were not
+  read has no sample. Pools that were not read set `pegaprox_cluster_source_up{source="storage"}` to
+  0, and so does a read in which the figures of one member were not read (the known pools still have
+  their samples). Members that were not read give no node series for that scrape, never "0 online".
+- `pegaprox_node_apt_updates_available` of an Incus member comes from `apt-get -s dist-upgrade` over
+  SSH. These reads run beside the scrape, never in it: each scrape starts at most 8 new reads per
+  cluster (members never read first, then those read longest ago); a result is kept 15 minutes and
+  shown up to 30 minutes; a read that failed is retried after 5 minutes; a standby starts no read.
+  The members of one scrape are read side by side; a read still running when the reads of a scrape
+  end (after 150 s) is cut and that member is unknown from then on, not its value of before. A member
+  that could not be read, is offline, or
+  has no package lists (no `*_Packages` file under `/var/lib/apt/lists`: `apt-get update` never went
+  through there, and its plan says "0 upgraded" without knowing) has no sample: unknown is not "no
+  updates".
+
+## Drift detection
+
+Drift detection works on an Incus cluster (Compliance > drift, and Config Drift in Cloud). It tracks
+five kinds of objects:
+
+- instances (`incus_instance`, scope `<project>/<name>`): type, architecture, profiles, description,
+  ephemeral, the instance's own config and devices;
+- profiles (`incus_profile`, `<project>/<name>`): description, config, devices;
+- projects (`incus_project`, `<name>`): description and config, features, limits and `restricted*`
+  included;
+- managed networks (`incus_network`, `<project>/<name>`): type, description, config;
+- storage pools (`incus_storage_pool`, `<name>`): driver, description, config.
+
+- A scan reads one list per kind, with all projects at once: five calls, however many guests there
+  are. The scheduled scan runs every six hours as on Proxmox VE; "Scan now", the baseline and
+  promoting an event work the same way. A diff names the config key or the device (`device:<name>`)
+  that changed. A finding about an instance leads to the guest of its own project (two projects can
+  each have a `web1`); profiles, projects, networks and pools are named.
+- Not tracked: `volatile.*` and `image.*` keys (Incus keeps its own state there), `used_by`, status
+  and locations.
+- Never stored in clear: what a guest read masks, by the same rule (the values of `cloud-init.*`,
+  `user.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*` and `smbios11.*`,
+  of any key whose name contains password, secret, token, key, credential, passphrase or private, a
+  device's own `user.*` fields among them), the host path of a disk and the addresses of a proxy device. They go into the baseline and the events as a digest
+  (`<redacted:...>`), so a change is still reported but the value is not, and the page shows them as
+  hidden. A value over 4096 characters goes in as its length and digest.
+- What a scan could not read is never reported as removed: a list that failed (the whole kind shows as
+  not checked), and an instance on an offline member, which Incus lists without its config (it shows
+  as partial and keeps its baseline). An object with more than 2000 config keys or 500 devices, or a
+  kind past its bound (50000 instances, 2000 profiles, 1000 projects, 2000 networks, 500 pools), is not
+  read either. The scan result names each kind it could not read in `unread`, also on a first scan
+  that has no baseline of it yet, with the reason (`unread_why`).
+- With a restricted certificate PegaProx reads the instances and profiles of the certificate's
+  projects one by one, and no networks and storage pools: Incus does not show their config to such a
+  certificate. An object in a project the certificate does not have is never reported as removed, and
+  a kind with a baseline in such a project shows as partial, not checked.
+- Each drift action writes an audit row with the account that asked and its address: "Scan now"
+  `drift.scanned`, a baseline reset `drift.baseline_reset`, an acknowledgement `drift.acknowledged`
+  and a Promote that changed the baseline `drift.baseline_promoted`; the baselines a seeded scan
+  makes name that account too. A seeding writes only where a scope has no baseline yet, so a reset or
+  a Promote that wrote one meanwhile stays and is not counted as seeded, and one whose write fails is
+  rolled back whole, counts no baseline (`seeded_baselines` 0) and says so (`seeding_failed: true`,
+  and in the audit row). A Promote of an object that was read and is gone drops its baseline, so the
+  removal is not reported again. An event promoted to the baseline (Promote) whose write fails is not
+  acknowledged either (`500`), nor one whose object this read could not see, a profile list that did
+  not answer or a node that is offline now for example, or whose cluster is not loaded (`502`): its
+  baseline stays as it was. A presence-unknown event is acknowledged without a read and keeps its
+  baseline. A baseline reset keeps the baseline and the open events of what it
+  could not read, also an open event whose baseline a Promote of a later removal dropped; it leaves
+  one baseline per scope it read, also where a scan or a Promote wrote one while it ran, reads the
+  baselines under the write lock of the database, so a scan seeds none between that read and its
+  writes, and one that fails half way, its read of the baselines too, leaves the baselines and the
+  events as they were. Only an open deviation is promoted: one a reset or a Promote of another
+  event of its scope superseded, or that was acknowledged, answers `409 DRIFT_EVENT_NOT_OPEN` and
+  leaves the baseline as it is, also when that happened while the Promote read the cluster; a
+  Promote of a policy violation answers `400`. A Promote supersedes the other open deviations of
+  its scope, which were raised against the baseline it replaces; one a scan found while the
+  Promote read stays open. All of that holds on Proxmox VE too.
+- There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
+  answers `400 INCUS_NO_POLICY`.
+
+## Compliance: the hardening check and the CVE scan
+
+**The hardening check** of an Incus member (Compliance > the check, Automation > hardening in
+Corporate Redesigned, Compliance in Cloud) runs the control set `incus-debian-cis`, read only, 13
+checks of a Debian member: `ssh_root_login`, `ssh_password_auth`, `core_dumps`, `fs_modules`,
+`sysctl_hardening`, `apparmor`, `auditd_service`, `unattended_upgrades`, `time_sync`,
+`incus_dir_perms`, `incus_admin_group`, `incus_api_listen`, `firewall_active`. It is PegaProx's own
+set, not a published benchmark. The sysctl check leaves out `send_redirects` and `ip_forward`, because
+a member routes for its bridges.
+
+- `ssh_root_login` and `ssh_password_auth` read `sshd -T`, which shows no `Match` block. With a
+  `Match` block in `sshd_config` or `sshd_config.d/*.conf` a connection may get other settings than
+  the global ones, so a control the global settings would pass is "not checked" with that reason (the
+  evidence lists the `Match` lines); a global setting that fails is failed. Only those files are
+  searched: an `Include` of anything other than `sshd_config.d/*.conf` may hold a `Match` block too,
+  so with one the two controls are "not checked" as well (the evidence lists the `Include` lines).
+  `incus_admin_group`
+  counts an account whose primary group is `incus-admin` as well as the members the group names.
+- It runs as one SSH command per member, as root. A login other than root uses `sudo -n`, and that
+  sudo must not ask for a password, else the check answers `409 INCUS_SSH_SUDO`. Every check only
+  reads.
+- A control passes or fails only from what the member printed. A control that could not read what it
+  checks (no permission, a missing tool, the check cut off by its 50 s limit) is "not checked" with the
+  reason, never failed. A member PegaProx cannot reach over SSH answers with the code of that attempt,
+  not with failed controls.
+- The page has no profile picker for an Incus member (a profile picked for a Proxmox VE node is not
+  sent), and no Apply, Rollback or profile buttons. A custom hardening profile picks Proxmox VE
+  controls and is refused on Incus (`400`). Compliance counts the members' controls by the same set,
+  and a framework card counts the controls of that set it names. Compensating controls are not
+  available on an Incus cluster, and the page says so.
+
+**The CVE scan** of an Incus member returns its pending updates (`apt-get -s dist-upgrade`) and,
+where `debsecan` is installed, its CVEs in the shape of the Proxmox VE scan, plus the Incus version.
+
+- PegaProx installs nothing on an Incus member, so there is no Install button: install `debsecan`
+  yourself (`apt install debsecan`). A member without debsecan shows its CVEs as not checked, and so
+  does a member whose debsecan could not reach the Debian security tracker, for example one without
+  internet (that row has `cve_error`). Neither counts as "no CVEs".
+- A plan of apt-get that failed is an error (`INCUS_APT_FAILED`), not a member without updates, and
+  so is a member without package lists (`409 INCUS_APT_NO_LISTS`: `apt-get update` never went through
+  there, so its plan knows nothing; Refresh on its updates page, or `apt-get update`, fixes it). A
+  member whose last refresh failed while its old lists are still there is not scanned until a
+  refresh goes through (`502 INCUS_APT_FAILED`, as its package list says). PegaProx keeps that mark
+  in memory: after a restart, a re-configure or a hand-over to another instance a scan reads the
+  lists as they are until the next refresh. A
+  scan that did not finish within 120 s, or answered more than 2 MiB, shows nothing of itself
+  (`INCUS_SCAN_INCOMPLETE`). It runs as the login, without sudo.
+- Bounds: 4000 CVEs with a fix, or 500 of the full list when none has a fix (the caps of the Proxmox
+  VE scan), and 2000 pending updates. A list past its bound is marked as truncated, and PegaProx then
+  marks no CVE as resolved.
+- The CVE history keeps when each CVE was first and last seen. A CVE is marked resolved only after a
+  read of every finding (debsecan's full list, which it gives when none has a fix): the list of the
+  fixed ones leaves out what has no fix yet. A CVE seen again is not resolved any more.
+- The cluster scan reads at most eight members at a time and starts none after 15 minutes; one scan
+  of a cluster runs at a time, of the whole cluster or of one member (`409 INCUS_SCAN_RUNNING` for a
+  second one): an older scan cannot mark resolved what a newer one found. Each scan that ran writes
+  an audit row with the user and the address (`node.cve_scanned`, `cluster.cve_scanned`) with what
+  it found. An offline member, or one
+  that did not answer, is a row with an error, never one with 0 CVEs. The summary counts the members
+  whose CVEs were read and found nothing, with no security update due (`nodes_ok`, as on Proxmox VE),
+  those whose CVEs were read with findings (`nodes_with_findings`), those that failed and those not
+  checked: the four add up to `nodes_scanned`.
+
+## Hardware of a member
+
+The **Hardware** tab of an Incus member (Modern and Corporate Redesigned) shows what `/1.0/resources`
+of Incus says of the member: CPU sockets, memory, hugepages and NUMA nodes, GPUs, network cards with
+their ports and link, disks, USB and PCI devices, and system, firmware, board and chassis
+(`GET /api/clusters/<id>/incus/members/<member>/hardware`).
+
+- It is read when the tab opens and on Refresh, never on a timer. Each read asks the member once; the
+  result is kept 30 s, and a second request in that time reads nothing.
+- Lists are cut at 32 GPUs, 64 cards with 16 ports each, 256 disks, 128 USB and 256 PCI devices, and
+  texts at 128 characters; the answer and the tab say how many rows were left out. A list Incus
+  reports empty says none. An offline member says so (`503 INCUS_MEMBER_OFFLINE`).
+- The UUID, SKU and serial numbers of the system, chassis and board are left out; disk serials are
+  shown.
+- There are no sensors and no BMC readings: Incus has neither, and PegaProx reads neither on an Incus
+  member. The 5-minute collector does not probe an Incus member for temperatures.
+- Reading needs `node.view`, and a user limited to some projects cannot read it.
+
 ## Connection check
 
 *Check connection* on an Incus cluster reads, and changes nothing:
@@ -1769,6 +2254,95 @@ days ([Backups](#backups)).
 
 One check per cluster runs at a time (`409 INCUS_CHECK_RUNNING`). A paused cluster is not
 checked.
+
+### Rotating PegaProx's client certificate
+
+The Connection check of an Incus cluster has **Rotate the certificate**, for an admin on the active
+instance who is limited to no tenant and to no clusters
+(`POST /api/clusters/<id>/incus/identity/rotate`, body `confirm`). You type the cluster's name as it
+was added, which can differ from the name shown after a rename. PegaProx then:
+
+1. reads its own entry in the trust store, makes a new key and certificate, and stores them as
+   pending (the key sealed like the current one), synced to disk, before anything is written to
+   Incus; a sync that fails ends the rotation there (`500 INCUS_ROTATE_FAILED`, the old certificate
+   in use);
+2. adds the certificate to the trust store of Incus under the name of the old one;
+3. checks that it signs in with it, and stores it as the certificate it signs in with;
+4. only then removes the old one.
+
+A certificate restricted to projects replaces itself instead. Should PegaProx stop between the swap
+in Incus and step 3, the next connect finds the stored certificate refused, signs in with the pending
+one and stores it (audit row `incus.identity.rotation_completed`); that is so when the host does not
+answer and a fallback host refuses the stored certificate, too; an Incus that is too old or no Incus
+at all does not make it try the pending one. A pending one that never reached
+Incus is dropped then, and an unrestricted one that may have reached it is removed again. While the
+pending certificate signs in but could not be stored yet, a rotation stores it first and is refused
+while that fails (`409 INCUS_ROTATION_NOT_STORED`), so no new pending one takes its place. A pending
+one left beside the stored certificate that signs in (its drop could not be stored) is settled first
+as well: unrestricted, it goes on the list of old certificates below unless Incus shows it gone
+(`incus.identity.new_listed`); restricted, it is dropped once the stored one is seen to sign in. While
+that cannot be done, the rotation is refused the same way. Finish or settle a rotation that stopped
+half way on this version before a downgrade or a hand-over to an older standby: an older PegaProx
+does not read the pending certificate, which after a restricted swap is the only one Incus takes.
+Otherwise re-configure the cluster there with a new trust token. The answer and the page give the new
+fingerprint and whether Incus confirmed that the old certificate left its trust store. If Incus did
+not confirm it, PegaProx reads it back; if the read does not tell either, the page says the old
+certificate may still be trusted and names its fingerprint for `incus config trust remove`, and a
+second rotation waits up to 5 minutes, until a read shows what became of it. If the rotation fails,
+PegaProx keeps the old certificate and says whether it still signs in with it. If no answer came, the
+outcome is unknown: the button stays off until you run the check again, which shows the certificate
+Incus trusts. One rotation per cluster runs at a time (`409 INCUS_ROTATE_BUSY`). A certificate Incus shows
+restricted while PegaProx stored it unrestricted, or the other way round, is not rotated
+(`409 INCUS_RESTRICTION_CHANGED`, nothing written to Incus or to PegaProx's database, also where
+a pending certificate waits to be settled): Incus would swap where PegaProx tracks a second
+certificate, or add a second one where it tracks a swap. Re-configure the cluster with a new trust
+token. The audit log has
+`incus.identity.rotated` with the first 12 characters of both fingerprints.
+
+An old certificate PegaProx did not see leave the trust store (the removal was refused or not
+confirmed, or PegaProx stopped before it) stays on a list: the cluster list shows it under
+`incus_old_certificates`, and so does the export of the cluster's settings. After a start PegaProx
+reads each one: one Incus shows gone leaves the list (`incus.identity.old_gone`), one an
+unrestricted certificate can remove is removed (`incus.identity.old_removed`), and one whose removal
+Incus refused is tried again at the next connect, as is one a later rotation lists. An admin takes one off
+the list with `DELETE /api/clusters/<id>/incus/identity/old-certificates/<fingerprint>`, which removes
+it from Incus first where it can (`incus.identity.old_cleared` when Incus may still trust it). A
+re-configure with a trust token that pins another server certificate (another Incus, or this one
+after its certificate changed) leaves the certificates listed until then to the server they were
+listed under: the new server cannot say they are gone from the other trust store, so none is read or
+removed there and each stays until an admin clears it (`state: cleared`). The cluster list names
+that server for each under `incus_old_certificates_elsewhere`. So does a certificate a rotation of
+the manager before lists after that re-configure (its store was fenced, or it failed): it is listed
+under the server that rotation spoke to, and a pending certificate the new manager staged meanwhile
+is not touched by it. The re-configure lists such a pending certificate itself when it stores its
+own, under the server pinned before, so a stop of PegaProx before the rotation gets to it leaves
+no certificate Incus may hold without a record; and a rotation stages nothing once its cluster was
+re-configured (`409 CLUSTER_CHANGED`, nothing written to Incus). A
+re-configure without a trust token waits for a rotation and a rotation for it
+(`409 INCUS_ROTATE_BUSY`): it takes the certificate in use into the new manager. A rotation that failed
+while PegaProx could not tell whether the old certificate still signs in writes
+`incus.identity.rotate_unknown` (the first 12 characters of the old fingerprint) and keeps the claim.
+A failure of PegaProx itself (the new identity could not be stored) answers `500 INCUS_ROTATE_FAILED`:
+the new certificate is taken out of Incus again and the old one stays in use. Where Incus is not
+seen to drop the new one, it goes on the same list (`incus.identity.new_listed`). Nothing leaves the
+list unseen: with 16 certificates on it a rotation is refused before anything is written to Incus
+(`409 INCUS_OLD_CERTIFICATES_FULL`) until you remove some in Incus and take them off the list.
+
+A re-configure with a trust token does not wait for a rotation, it is the way back when one went
+wrong; it installs nothing while the cluster is being deleted (`409 CLUSTER_CHANGED`). Its new
+certificate is taken out again where Incus lets it: a restricted one cannot remove itself, so the
+refusal names it (`incus_certificate_left`, the whole fingerprint) for `incus config trust remove`
+on a member. A refused add or a re-configure with a token that could not connect names one the same
+way. A rotation stores its new certificate only while its manager is still the one in use, under
+the lock the re-configure swaps the manager under: after a re-configure with a token meanwhile it
+answers `409 CLUSTER_CHANGED`, nothing of it is stored and its new certificate is taken back or
+listed. The re-configure removes the certificate the old manager signed in with last, a rotation's
+new one included. A re-configure with a token whose settings cannot be stored rolls back and leaves
+the stored certificate as it was, one a rotation stored meanwhile and a pending one included; it
+writes the old one back only where the rollback did not take its own.
+
+Replacing the cluster's own server certificate is not in this release
+([When the certificate of the cluster changes](#when-the-certificate-of-the-cluster-changes)).
 
 ## Permissions
 
@@ -1811,6 +2385,21 @@ checked.
 | Hypervisor Migration with an Incus side (plan, start, record, cancel) | admin, with `vm.migrate` on the source (`vm.delete` with `remove_source`) |
 | Move Disk of an Incus guest | `vm.config` on the guest (`vm.stop` with restart; with `drop_backups` also `vm.backup` and `backup.delete` of the role unless a grant carries `vm.backup`), not for a confined user |
 | Move a custom volume to another pool | `storage.config`, not for a confined user; `vm.config` on every guest that uses it; one a profile uses is an admin's |
+| List the profiles of a project, read one | `cluster.view`; a confined user for the projects of their grants |
+| Make, change, rename or delete a profile | admin, not limited to a tenant or to clusters |
+| Read a project for editing, make, change, rename or delete it, set its limits | admin, not limited to a tenant or to clusters |
+| Rotate PegaProx's client certificate, take an old one off its list | admin, not limited to a tenant or to clusters |
+| Re-pin SSH host keys | `cluster.config`, not for a confined user |
+| Hardware of a member | `node.view`, not for a confined user |
+| Costs | `cluster.view`; a confined user sees their own guests |
+| Migration history of a guest | `vm.view` on the guest |
+| Topology | `cluster.view`; a confined user sees the members and networks of their guests |
+| Drift status | `cluster.view`, not for a confined user |
+| Drift events, scan, policy (read) | `admin.audit`, not for a confined user |
+| Drift baseline, policy (set) | `admin.audit` and `cluster.config`, not for a confined user |
+| Hardening check of a member | `node.maintenance`, not for a confined user |
+| CVE scan | `node.view`, not for a confined user |
+| An alert rule with `incus_warning` | `cluster.config` (or `alert.manage` on `/api/alerts`), not for a caller limited to some guests |
 
 `vm.exec` opens a root shell inside the guest without its password. Admins have it; it is in
 no other built-in role and no role template, a VM permission row that inherits the role never
@@ -1833,13 +2422,26 @@ names. See [SECURITY.md](SECURITY.md#9-incus-clusters-the-client-key-and-the-pin
 ## With PegaProx HA
 
 The identity and the guest IDs are synced to a standby, which builds its own manager of
-the cluster and reads from it; actions go through the active instance. A standby hands out
+the cluster and reads from it; actions go through the active instance. A rotation does not wait
+for the standby: one that takes over right after a restricted certificate swapped itself in Incus,
+before it received the new pair, has only the old certificate, which Incus refuses. Re-configure
+the cluster on the new active instance with a new trust token: the old active one, started again as
+a standby, signs in with the pending pair but neither stores it nor hands it on. The new active
+instance never had that pair, so its re-configure neither removes it nor lists it, and Incus trusts it
+for the projects of the old certificate until an Incus admin removes it. Do that before you add the
+token: `incus config trust list` on a member shows PegaProx's entry, `incus config trust remove
+<fingerprint>` takes it out (a restricted certificate cannot remove itself). A standby hands out
 no new guest IDs. A standby that serves no users refuses the console, the shell, the
 graphical console, the member shell and the download of a backup before it calls Incus. One
 that serves users opens them itself: the session of a graphical console is made there and its
 channels come back to that instance, but a request with an API token gets the standby answer
 for that session as for any change. The balancer runs on the active instance only; a standby
 moves nothing.
+
+A linked site of the federation lists an Incus cluster of another site with its type Incus. Another
+site relays the reads of the profiles and of a member's hardware like any other cluster read; the
+profile, project and limit writes and the certificate rotation are an admin's and are not relayed,
+nor is the re-pin (the record of the cluster stays at the site that leads it).
 
 After *Force leader*, the new active switches autostart (`boot.autostart`) off on the VMs
 an admin named for the members it cut out, on an Incus cluster as on Proxmox VE. It writes

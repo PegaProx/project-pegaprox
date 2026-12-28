@@ -220,6 +220,49 @@ INCUS_ENDPOINTS = frozenset((
     'vms.move_disk_api',
     # a custom volume to another pool, refused while a running guest uses it
     'incus_infra.move_volume',
+
+    # MK Dec 2026 - phase 4b. Administration: profiles, projects and their limits are an
+    # admin's who is limited to no tenant (refuse_confined), each change sent with If-Match of
+    # the ETag the editor showed and a lost answer read back, never sent again. A tenant reads
+    # the profiles and limits of its granted projects and changes none of them.
+    'incus_profiles.list_profiles',
+    'incus_profiles.get_profile',
+    'incus_profiles.create_profile',
+    'incus_profiles.update_profile',
+    'incus_profiles.rename_profile',
+    'incus_profiles.delete_profile',
+    'incus_projects.get_project',               # the editor's read, with the ETag a change goes with
+    'incus_projects.create_project',
+    'incus_projects.update_project',            # a PUT of the whole project: 7.0.2's PATCH drops what it is not sent
+    'incus_projects.rename_project',            # only empty and ungranted, the operation waited for
+    'incus_projects.delete_project',            # only empty and ungranted, never with force
+    'incus_projects.set_project_limits',
+    # the certificate PegaProx signs in with, replaced (typed confirm), an old one a rotation
+    # could not see removed taken off its list, and one member's hardware
+    'incus_cluster.rotate_identity',
+    'incus_cluster.clear_old_certificate',
+    'incus_cluster.member_hardware',
+    # parity: each has an Incus arm after the route's own checks and reads one list of the
+    # cluster (never one call per guest or member); an unread list is an error, not zeros
+    'costs.cluster_summary',
+    'costs.per_vm',
+    'history.get_vm_migration_history',         # rows of our own database, an unread table is a 503
+    'topology.topology',
+    'clusters.repin_cluster_host_keys',         # the hosts and ports PegaProx dials the members at
+    # drift: one list per kind (core/incus_drift.py), a kind not read keeps its baseline; no policy checks yet
+    'drift.drift_status',
+    'drift.list_events',
+    'drift.manual_scan',
+    'drift.reset_baseline',
+    'drift.get_policy',
+    'drift.set_policy',                         # 400 INCUS_NO_POLICY, nothing written
+    # compliance, read only: the check of a member over SSH (not checked is None, never FAIL) and
+    # the CVE scan where debsecan is installed. Apply, rollback, the debsecan install and the
+    # compensations stay out
+    'reports.check_hardening',                  # GET only; apply and rollback are endpoints of their own
+    'reports.scan_single_node_cves',
+    'reports.scan_all_nodes_cves',
+    'reports.get_cluster_report_summary',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

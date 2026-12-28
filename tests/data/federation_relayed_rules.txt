@@ -170,6 +170,9 @@ GET /incus/catalog
 POST /incus/catalog/pull
 GET /incus/catalog/pulls
 GET /incus/catalog/remotes
+GET /incus/members/<member>/hardware
+GET /incus/profiles
+GET /incus/profiles/<name>
 GET /incus/projects
 GET /incus/projects/<project>/limits
 POST /incus/networks

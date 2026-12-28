@@ -47,9 +47,26 @@ Nothing here asks a cluster per guest on every tick. Only the active instance ru
 of it (alerts.alert_check_loop, #625); active_alerts is a table of its own, so after a
 takeover a condition that still holds is said once more by the new active.
 MK Oct 2026
+
+MK Dec 2026 - an Incus cluster (#542, phase 4b) serves INCUS_METRICS, read by _read_incus:
+  - the task list is what the manager holds of the operations (core/incus_tasks.py): its
+    own for DONE_KEPT_S, the cluster's as the last listing had them. Incus keeps no task log,
+    so an operation started outside PegaProx that ended between two listings is not seen.
+    While that listing was not read, or is old, no task rule changes anything
+  - the snapshot list of each guest as above, one call each, and again every
+    SNAPSHOT_INCUS_REREAD: a snapshot Incus deletes on its own (snapshots.expiry) or one
+    deleted with the CLI leaves no task to see
+  - a backup job is a scheduled backup task of PegaProx (scheduled_tasks, one query every
+    BACKUP_EVERY): Incus has no backup schedule of its own
+  - incus_warning: what Incus warns about itself (core/incus_warnings.py, read with the
+    members), one incident per warning, the heartbeat warnings of one member as one (about
+    that member, the early sign of a member that goes down). A list a restricted
+    certificate may not read is unread, not one without warnings
+Every other metric on an Incus cluster records that it is not available there.
 """
 
 import html as html_lib
+import json
 import logging
 import re
 import threading
@@ -72,7 +89,10 @@ except ImportError:  # python < 3.11
 
 EVENT_METRICS = ('task_failed', 'ceph_health', 'replication', 'snapshot_age', 'backup_coverage',
                  'zfs_health', 'clock_drift', 'restart_loop', 'qdevice', 'ceph_osd_latency',
-                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health', 'site_recovery')
+                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health', 'site_recovery',
+                 'incus_warning')
+# MK Dec 2026 - what an Incus cluster serves of them (module docstring, #542)
+INCUS_METRICS = ('task_failed', 'restart_loop', 'snapshot_age', 'backup_coverage', 'incus_warning')
 # the rules that leave out the guests tagged like this
 TAGGED_OUT = ('backup_coverage', 'restore_test_age')
 # the rules that have no number to set; a threshold sent along is ignored
@@ -131,6 +151,8 @@ OSD_STREAK = 3                # reads in a row above the limit before a slow OSD
 OSD_SERVE_MAX = 300           # an OSD read older than this says nothing about now
 OSD_BUDGET = 30               # seconds to find a node that lists the OSDs
 OSD_CRITICAL = 10             # times the limit from which a slow OSD is critical
+SNAPSHOT_INCUS_REREAD = 6 * 3600   # an Incus guest's snapshot list is read again this often
+WARNING_RANK = {'low': 0, 'moderate': 1, 'high': 2}
 
 _THRESHOLDS = {
     # metric: (default, lowest, highest)
@@ -149,6 +171,7 @@ _THRESHOLDS = {
     'qnetd': (0, 0, 0),                 # nothing to set: reachable and running or not
     'ocfs2_health': (0, 0, 1),          # 0: critical and warnings, 1: critical only
     'site_recovery': (1, 0, 60),        # minutes a copy may wait for its fence while its cluster answers
+    'incus_warning': (0, 0, 2),         # the lowest severity: 0 low and up, 1 moderate and up, 2 high only
 }
 _SNAPSHOT_TASKS = frozenset(('qmsnapshot', 'qmdelsnapshot', 'qmrollback',
                              'vzsnapshot', 'vzdelsnapshot', 'vzrollback'))
@@ -317,6 +340,11 @@ def normalize_rule(rule, data, prev_metric=None):
         for k in ('task_type', 'task_status', 'task_warnings', 'snapshot_ignore_policy'):
             rule.pop(k, None)
         return None
+    if metric == 'incus_warning':
+        # MK Dec 2026 (#542) - saved on another cluster it would look set up and watch nothing
+        mgr = cluster_managers.get(rule.get('cluster_id'))
+        if mgr is not None and getattr(mgr, 'cluster_type', None) != 'incus':
+            return 'an Incus warning rule watches an Incus cluster'
 
     rule['operator'] = 'event'
     rule.setdefault('notify_resolved', True)
@@ -524,7 +552,8 @@ def prune_mutes(now=None):
 
 def object_vmid(object_key):
     """The guest an object key is about, or None: vm:101, replication:101-0, task:pve1:vzdump:101,
-    xcrepl:101:<job> (a replication job of PegaProx's own)."""
+    xcrepl:101:<job> (a replication job of PegaProx's own), incus_warning:vm:101:<uuid> (what
+    Incus warns about a guest)."""
     key = str(object_key or '')
     if key.startswith('vm:'):
         tail = key[3:]
@@ -534,6 +563,8 @@ def object_vmid(object_key):
         tail = key.split(':', 2)[1]
     elif key.startswith('task:'):
         tail = key.rsplit(':', 1)[-1]
+    elif key.startswith('incus_warning:vm:'):
+        tail = key.split(':', 3)[2]
     else:
         return None
     return int(tail) if tail.isdigit() else None
@@ -1009,15 +1040,62 @@ def _read_coverage(cid, mgr, now):
         why = 'the API user needs Sys.Audit on /' if status == 403 else f'HTTP {status}'
         _note(cid, 'backup', False, f'not-backed-up list unreadable ({why})')
         return None
+    return _uncovered_since(cid, st, {r['vmid']: r for r in rows}, now, 'in no backup job')
+
+
+def _uncovered_since(cid, st, uncovered, now, said):
+    """The bookkeeping of a coverage read that answered: when the next is due, since when each
+    guest is uncovered (one covered again starts over), the note. Returns uncovered."""
     st['next_at'] = now + BACKUP_EVERY
-    uncovered = {r['vmid']: r for r in rows}
     since = st['since']
     for vmid in [v for v in since if v not in uncovered]:
         since.pop(vmid)
     for vmid in uncovered:
         since.setdefault(vmid, now)
-    _note(cid, 'backup', True, f'{len(uncovered)} guest(s) in no backup job')
+    _note(cid, 'backup', True, f'{len(uncovered)} guest(s) {said}')
     return uncovered
+
+
+def incus_not_backed_up(cid, guests):
+    """MK Dec 2026 (#542) - ({vmid: row}, '') of the guests of an Incus cluster that no
+    enabled scheduled backup task of PegaProx covers, or (None, why) when the guest list or
+    the tasks could not be read. A row is read by the scheduler's own reading
+    (background/scheduler.task_of_row), and a task covers a guest only where its backup runs:
+    its target type is the guest's, or none ('' or 'vm', which Incus' backup_vm takes for
+    either type)."""
+    from pegaprox.background.scheduler import task_of_row
+    if not guests:
+        return None, 'the guest list was not read'
+    try:
+        rows = get_db().conn.execute('SELECT * FROM scheduled_tasks WHERE cluster_id = ?', (cid,)).fetchall()
+        tasks = [task_of_row(r) for r in rows]
+    except Exception as e:
+        return None, f'scheduled tasks unreadable ({type(e).__name__})'
+    covered = {}
+    for t in tasks:
+        target = str(t['target_id'])
+        if t['enabled'] and t['action'] == 'backup' and target.isdigit():
+            covered.setdefault(int(target), set()).add(str(t['target_type'] or ''))
+
+    def runs_for(vmid, row):
+        types = covered.get(vmid, ())
+        return bool({'', 'vm', str(row.get('type') or '')} & set(types))
+    return {v: {'vmid': v, 'type': str(r.get('type') or ''), 'name': str(r.get('name') or '')}
+            for v, r in guests.items() if not runs_for(v, r)}, ''
+
+
+def _read_incus_coverage(cid, guests, now):
+    """_read_coverage of an Incus cluster: {vmid: row} of the guests in no scheduled backup
+    task, or None when not due or not read."""
+    st = _backup.setdefault(cid, {'since': {}})
+    if now < st.get('next_at', 0):
+        return None
+    uncovered, why = incus_not_backed_up(cid, guests)
+    if uncovered is None:
+        st['next_at'] = now + 60
+        _note(cid, 'backup', False, f'guests in no scheduled backup unknown: {why}')
+        return None
+    return _uncovered_since(cid, st, uncovered, now, 'in no scheduled backup task of PegaProx')
 
 
 def _plan_zfs(cid, mgr, now):
@@ -1218,9 +1296,10 @@ def _guests(resources):
     return out
 
 
-def _plan_snapshot_reads(cid, guests, fresh, now):
+def _plan_snapshot_reads(cid, guests, fresh, now, reread=None):
     """The guests whose snapshot list to read this tick: those a snapshot task touched
-    first, then the ones never read, up to SNAPSHOT_READS_PER_TICK."""
+    first, then the ones never read, up to SNAPSHOT_READS_PER_TICK. reread (Incus): then
+    the ones whose list is older than that many seconds, the oldest first."""
     st = _snaps.setdefault(cid, {'guests': {}, 'tried': {}, 'dirty': set(), 'next_eval': 0})
     for t in fresh:
         if t.get('type') in _SNAPSHOT_TASKS and str(t.get('id') or '').isdigit():
@@ -1242,6 +1321,13 @@ def _plan_snapshot_reads(cid, guests, fresh, now):
         if now - st['tried'].get(vmid, 0) < SNAPSHOT_RETRY:
             continue
         plan.append(vmid)
+    if reread is not None and len(plan) < SNAPSHOT_READS_PER_TICK:
+        # MK Dec 2026 (#542) - Incus keeps no task log: what deleted a snapshot may have
+        # left no task this tick saw
+        planned = set(plan)
+        old = sorted((st['tried'].get(v, 0), v) for v in st['guests']
+                     if v in guests and v not in planned and now - st['tried'].get(v, 0) >= reread)
+        plan += [v for _at, v in old[:SNAPSHOT_READS_PER_TICK - len(plan)]]
     plan = plan[:SNAPSHOT_READS_PER_TICK]
     return [(vmid, guests[vmid].get('type'), guests[vmid].get('node')) for vmid in plan]
 
@@ -1250,6 +1336,10 @@ def _read_snapshots(mgr, node, vtype, vmid):
     """[(name, snaptime)] of one guest, or None when it could not be read."""
     if vtype not in ('qemu', 'lxc') or not node:
         return None
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        # MK Dec 2026 (#542) - one call by the instance's name and project (incus_warnings)
+        times = getattr(mgr, 'snapshot_times', None)
+        return times(int(vmid)) if times is not None else None
     status, data = _get(mgr, f"/nodes/{quote(str(node), safe='')}/{vtype}/{int(vmid)}/snapshot")
     if status != 200 or not isinstance(data, list):
         return None
@@ -1318,6 +1408,99 @@ def _read_cluster(cid, mgr, kinds, now):
     return seen
 
 
+def _incus_tasks(mgr):
+    """(rows, '') of the tasks of an Incus manager (incus_tasks.get_tasks, from memory), the
+    exit text as their status as Proxmox VE has it; (None, why) while the listing of the
+    cluster's operations was not read or is old: then what ran is not known."""
+    from pegaprox.core.incus_tasks import LISTED_MAX, TASKS_KEPT
+    if 'operations' not in (getattr(mgr, '_step_ok', None) or {}):
+        return None, 'the operations were not listed yet'
+    stale = mgr.step_stale('operations')
+    if stale is not None:
+        return None, f'the operations were not listed for {int(stale)} s'
+    try:
+        rows = mgr.get_tasks(limit=TASKS_KEPT + LISTED_MAX)
+    except Exception as e:
+        return None, f'task list unreadable ({type(e).__name__})'
+    if not isinstance(rows, list):
+        return None, 'task list unreadable'
+    out = []
+    for t in rows:
+        if not isinstance(t, dict):
+            continue
+        if t.get('endtime') and t.get('status') == 'failed':
+            t = dict(t, status=str(t.get('exitstatus') or 'failed')[:SUBJECT_MAX])
+        out.append(t)
+    return out, ''
+
+
+def _read_incus_warnings(cid, mgr):
+    """The warning rows of an Incus manager (incus_warnings.get_warnings), None when they
+    were not read: a 403 of a certificate restricted to projects included."""
+    get = getattr(mgr, 'get_warnings', None)
+    try:
+        rows = get() if get is not None else None
+    except Exception as e:
+        _note(cid, 'incus_warnings', False, f'warnings unreadable ({type(e).__name__})')
+        return None
+    if rows is None or getattr(rows, 'unavailable', False) or not isinstance(rows, list):
+        why = getattr(rows, 'text', '') or 'not read'
+        if getattr(rows, 'status', 0) == 403:
+            why = ('Incus shows its warnings to a certificate that is not restricted to projects only'
+                   if getattr(mgr, 'restricted', False) else 'Incus refused the list (HTTP 403)')
+        _note(cid, 'incus_warnings', False, f'warnings unread: {why}'[:300])
+        return None
+    high = sum(1 for w in rows if w.get('severity') == 'high')
+    cut = getattr(rows, 'cut', 0)
+    _note(cid, 'incus_warnings', True, f'{len(rows)} warning(s) new or acknowledged, {high} high'
+                                       + (f', {cut} more not kept (the list holds the first {len(rows)})' if cut else ''))
+    return rows
+
+
+def _incus_unread_vmids(cid, mgr):
+    """The vmids of the guests of the projects Incus refused the last instance pass (a
+    restricted certificate that lost a grant): unread, never gone. None when the map of
+    the vmids could not be read, and then no guest of the cluster is gone."""
+    refused = mgr.__dict__.get('_projects_refused') or frozenset()
+    if not refused:
+        return frozenset()
+    try:
+        return frozenset(r['vmid'] for r in get_db().incus_vmid_rows(cid) if r['project'] in refused)
+    except Exception:
+        return None
+
+
+def _read_incus(cid, mgr, kinds, now):
+    """_read_cluster of an Incus cluster (module docstring): the rules of INCUS_METRICS."""
+    seen = {}
+    if kinds & {'task_failed', 'snapshot_age', 'restart_loop'}:
+        tasks, why = _incus_tasks(mgr)
+        if tasks is None:
+            _note(cid, 'tasks', False, f'operations unread: {why}')
+        else:
+            seen['tasks'], seen['fresh'] = _task_window(cid, tasks, now)
+            _record_starts(cid, seen['fresh'], now)
+            _note(cid, 'tasks', True, f"{len(tasks)} operation(s) known, {len(seen['tasks'])} in the window "
+                                      f"(Incus keeps no task log)")
+    if kinds & {'task_failed', 'snapshot_age', 'backup_coverage', 'restart_loop'}:
+        try:
+            seen['resources'] = mgr.get_vm_resources(max_age=60) or []
+        except Exception:
+            seen['resources'] = []
+        # an UnreadList is empty too: no guests then is no guest gone
+        seen['guests'] = _guests(seen['resources'])
+        seen['unread_vmids'] = _incus_unread_vmids(cid, mgr)
+    if 'snapshot_age' in kinds:
+        seen['snapshot_plan'] = _plan_snapshot_reads(cid, seen.get('guests') or {}, seen.get('fresh') or [], now,
+                                                     reread=SNAPSHOT_INCUS_REREAD)
+    if 'backup_coverage' in kinds:
+        seen['backup'] = _read_incus_coverage(cid, seen.get('guests'), now)
+        seen['backup_jobs'] = 'pegaprox'
+    if 'incus_warning' in kinds:
+        seen['incus_warnings'] = _read_incus_warnings(cid, mgr)
+    return seen
+
+
 def _run_snapshot_reads(plans, now):
     """Read the planned snapshot lists: every cluster at once, SNAPSHOT_PARALLEL at a time
     against any one of them (pveproxy runs few workers)."""
@@ -1358,6 +1541,8 @@ class _Pass:
         self.known = None
         # an empty guest list may be a read that failed: then nothing counts as gone
         self.vmids = set(guests) if guests else None
+        # guests that were not read (a project Incus refused): None for every guest
+        self.unread = frozenset()
 
 
 def _guest_label(guests, vmid):
@@ -1548,6 +1733,8 @@ def _eval_backup(rule, seen, cname, cid, now):
     tags = seen.get('tags') or {}
     since = (_backup.get(cid) or {}).get('since') or {}
     p = _Pass(guests)
+    # MK Dec 2026 (#542) - on Incus the job is a scheduled backup task of PegaProx
+    scheduled = seen.get('backup_jobs') == 'pegaprox'
     # what the rule watches; an open incident of a guest outside it (a template now, tagged
     # to be left out, on another node) closes without a word
     p.known = set()
@@ -1558,7 +1745,9 @@ def _eval_backup(rule, seen, cname, cid, now):
         p.known.add(obj)
         who = _guest_label(guests, vmid)
         if vmid not in uncovered:
-            p.fine[obj] = (f"Resolved: {who} has a backup job", f"A backup job of {cname} covers {who} now.")
+            p.fine[obj] = ((f"Resolved: {who} has a scheduled backup",
+                            f"A scheduled backup task of PegaProx covers {who} on {cname} now.") if scheduled else
+                           (f"Resolved: {who} has a backup job", f"A backup job of {cname} covers {who} now."))
             continue
         if now - since.get(vmid, now) < grace:
             continue                      # new to the list: a job may still be on its way
@@ -1570,6 +1759,95 @@ def _eval_backup(rule, seen, cname, cid, now):
             'value': 1.0, 'display': 'no backup job', 'severity': 'warning',
             'details': [('Node', node), ('Status', state)],
         }
+        if scheduled:
+            p.firing[obj].update(name=f"No scheduled backup covers {who}",
+                                 message=f"{who} on member {node} ({state}) is in no scheduled backup task of "
+                                         f"PegaProx on {cname}",
+                                 display='no scheduled backup', details=[('Member', node), ('Status', state)])
+    return p
+
+
+def _warning_object(w):
+    """(object key, node, vmid) of an Incus warning row: the heartbeat warnings of one member
+    are one object about that member, a warning of a known guest is about the guest, any
+    other about the member that reported it."""
+    if w.get('offline_member'):
+        return f"incus_warning:node:{w['offline_member']}:offline", w['offline_member'], None
+    if w.get('vmid') is not None:
+        return f"incus_warning:vm:{w['vmid']}:{w['uuid']}", w.get('member') or '', w['vmid']
+    return f"incus_warning:node:{w.get('member') or ''}:{w['uuid']}", w.get('member') or '', None
+
+
+def _eval_incus_warnings(rule, seen, cname, cid):
+    """MK Dec 2026 (#542, D19) - one incident per warning Incus lists as new or acknowledged
+    at the rule's severity or above; Incus' high is critical, the rest a warning. A member's
+    heartbeat warnings count while they still count up (incus_warnings: live). An open
+    incident Incus no longer lists so is resolved where the list was kept whole: one cut at
+    the rule's severity or above (incus_warnings.WarningRows) resolves nothing it cannot
+    see. PegaProx acknowledges nothing in Incus."""
+    rows = seen.get('incus_warnings')
+    if rows is None:
+        return None                       # not read (a restricted certificate's 403 too): no change
+    floor = _int_in(rule.get('threshold'), 0, 2) or 0
+    cut_rank = getattr(rows, 'cut_rank', None) if getattr(rows, 'cut', 0) else None
+    whole = cut_rank is None or cut_rank < floor
+    groups = {}
+    for w in rows:
+        if WARNING_RANK.get(w.get('severity'), 0) < floor or not w.get('live', True):
+            continue
+        obj, node, vmid = _warning_object(w)
+        if _target_ok(rule, node, '' if vmid is None else vmid):
+            groups.setdefault(obj, []).append(w)
+    p = _Pass()
+    for obj, ws in groups.items():
+        w = max(ws, key=lambda r: (r.get('last_seen') or 0, r['uuid']))
+        count = sum(int(r.get('count') or 0) for r in ws)
+        high = any(r.get('severity') == 'high' for r in ws)
+        acked = all(r.get('status') == 'acknowledged' for r in ws)
+        node = w.get('member') or ''
+        if w.get('offline_member'):
+            m = w['offline_member']
+            target = ('node', m, m, f"node:{m}")
+            name = f"Cluster member {m} does not answer the heartbeat"
+            text = f"Incus reports {count} failed heartbeat(s) of cluster member {m}"
+            display = f"{count} failed heartbeat(s)"
+        elif w.get('vmid') is not None:
+            who = f"{w['instance']} ({w['vmid']})" if w.get('instance') else f"VM {w['vmid']}"
+            target = ('vm', str(w['vmid']), who, f"vm:{w['vmid']}")
+            name = f"Incus warns about {who}: {w['type']}"
+            text = f"{w['type']} on {who}" + (f" (member {node})" if node else '')
+            display = f"seen {count} time(s)"
+        else:
+            target = ('node', node, node or cname, f"node:{node}" if node else '')
+            name = f"Incus warning on {node or cname}: {w['type']}"
+            text = f"{w['type']} on {node or cname}"
+            display = f"seen {count} time(s)"
+        if w.get('message'):
+            text += f": {w['message']}"
+        if acked:
+            text += ' (acknowledged in Incus)'
+        last = datetime.fromtimestamp(w['last_seen']).strftime('%Y-%m-%d %H:%M:%S') if w.get('last_seen') else '-'
+        p.firing[obj] = {
+            'object': obj, 'target_type': target[0], 'target_id': target[1], 'target_name': target[2],
+            'target_key': target[3], 'name': name[:SUBJECT_MAX], 'message': text,
+            'value': float(count), 'display': display, 'severity': 'critical' if high else 'warning',
+            'details': [('Warning', w['type']), ('Severity in Incus', w.get('severity') or 'low'),
+                        ('Reported by', node or '-'), ('Project', w.get('project') or '-'),
+                        ('Status in Incus', w.get('status') or '-'), ('Last seen', last)],
+        }
+    rid = rule.get('id', '')
+    held = get_db().conn.execute(
+        "SELECT object_key, target_name FROM active_alerts WHERE cluster_id = ? AND alert_id = ? AND metric = ? "
+        "AND resolved_at IS NULL", (cid, rid, 'incus_warning')).fetchall()
+    for obj, tname in held:
+        if not obj or obj in p.firing or not whole:
+            continue
+        if obj.endswith(':offline'):
+            p.fine[obj] = (f"Resolved: heartbeat of {tname}",
+                           f"Incus reports no failed heartbeat of cluster member {tname} any more.")
+        else:
+            p.fine[obj] = (f"Resolved: Incus warning on {tname}",
+                           f"Incus lists this warning on {tname} as new or acknowledged no more.")
     return p
 
 
@@ -2199,6 +2477,8 @@ def _apply(rule, cid, p, mutes, now):
         # the job left the cluster's list, the guest left the cluster: nothing to clear
         # any more, so the incident closes without a word
         vmid = object_vmid(obj)
+        if vmid is not None and (p.unread is None or vmid in p.unread):
+            continue
         if (p.known is not None and obj not in p.known) or \
                 (p.vmids is not None and vmid is not None and vmid not in p.vmids):
             cur.execute("UPDATE active_alerts SET resolved_at=?, resolved_by='gone' WHERE id=?",
@@ -2213,6 +2493,8 @@ def _target_key_of(obj):
         return f"vm:{vmid}"
     if obj.startswith(('task:', 'zfs:', 'clock:', 'qdevice:', 'osd:')):
         return f"node:{obj.split(':')[1]}"
+    if obj.startswith('incus_warning:node:') and obj.split(':')[2]:
+        return f"node:{obj.split(':')[2]}"
     return ''
 
 
@@ -2360,6 +2642,8 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
             p = _eval_own_replication(rule, seen, cname, now)
         elif metric == 'restore_test_age':
             p = _eval_restore_tests(rule, seen, cname, now)
+        elif metric == 'incus_warning':
+            p = _eval_incus_warnings(rule, seen, cname, cid)
         else:
             p = _eval_snapshots(rule, seen, cname, cid, now)
     except ValueError as e:
@@ -2367,6 +2651,8 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
         return
     if p is None:
         return                            # nothing read for it this tick: no change either way
+    if 'unread_vmids' in seen:
+        p.unread = seen['unread_vmids']
     notices, muted = _apply(rule, cid, p, mutes, now)
     sent = _send(rule, cid, notices, settings)
     A._record_eval(rule.get('id'), cluster_id=cid, metric=metric, firing=len(p.firing),
@@ -2410,6 +2696,32 @@ def check_event_alerts(now=None):
                 A._record_eval(r.get('id'), reason=f"cluster '{cid}' is paused",
                                cluster_id=cid, metric=r.get('metric'))
             continue
+        if getattr(mgr, 'cluster_type', None) == 'incus':
+            # MK Dec 2026 (#542, D20) - the rules an Incus cluster serves; the others say so
+            # rather than that the cluster is not connected
+            served = []
+            for r in crules:
+                if r.get('metric') not in INCUS_METRICS:
+                    A._record_eval(r.get('id'), reason=f"'{r.get('metric')}' is not available on an Incus cluster",
+                                   cluster_id=cid, metric=r.get('metric'))
+                elif not getattr(mgr, 'is_connected', False):
+                    A._record_eval(r.get('id'), reason=f"cluster '{cid}' not connected",
+                                   cluster_id=cid, metric=r.get('metric'))
+                else:
+                    served.append(r)
+            if served:
+                order.append((cid, mgr, served))
+                jobs.append(lambda c=cid, m=mgr, k=frozenset(r.get('metric') for r in served): _read_incus(c, m, k, now))
+            continue
+        if mgr is not None and any(r.get('metric') == 'incus_warning' for r in crules):
+            # one saved through POST /api/alerts, which takes any metric
+            for r in crules:
+                if r.get('metric') == 'incus_warning':
+                    A._record_eval(r.get('id'), reason='Incus warnings are read on an Incus cluster only',
+                                   cluster_id=cid, metric='incus_warning')
+            crules = [r for r in crules if r.get('metric') != 'incus_warning']
+            if not crules:
+                continue
         if not (pve and getattr(mgr, 'is_connected', False)):
             # PegaProx's own replication jobs need nothing of the cluster, and a source
             # cluster out of reach is just when they fall behind

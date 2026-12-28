@@ -418,6 +418,12 @@ def _tasks(ask):
         tasks = None
     if not isinstance(tasks, list):
         return [], _note(True, 'unread')
+    # MK Dec 2026 - Incus (#542, phase 4b): get_tasks answers from memory, our own operations
+    # and the last listing of the cluster's; while that listing was not read, or is old, the
+    # rows are no picture of what ran
+    if getattr(mgr, 'cluster_type', None) == 'incus' and (
+            'operations' not in getattr(mgr, '_step_ok', {}) or mgr.step_stale('operations') is not None):
+        return [], _note(True, 'unread')
     out = {'task': [], 'backup': []}
     for t in tasks:
         if not isinstance(t, dict):

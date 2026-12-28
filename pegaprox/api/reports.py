@@ -25,6 +25,8 @@ from pegaprox.models.permissions import *
 from pegaprox.utils.auth import require_auth, load_users
 from pegaprox.utils.rbac import get_user_clusters
 from pegaprox.api.helpers import bounded_limit, check_cluster_access, load_server_settings, scope_vm_rows, require_unconfined
+from pegaprox.api.helpers import incus_failed, incus_member_refusal, is_incus, unread_failure
+from pegaprox.core.incus_hardening import INCUS_PROFILE
 from pegaprox.background.metrics import (load_metrics_history, start_metrics_collector,
                                          history_range, load_metrics_range)
 from pegaprox.background.syslog_server import DB_FILE, SEVERITY_MAP
@@ -751,7 +753,16 @@ threading.Thread(target=lambda: (time.sleep(10), start_metrics_collector()), dae
 @bp.route('/api/clusters/<cluster_id>/reports/cve-scan', methods=['POST'])
 @require_auth(perms=['node.view'])
 def scan_all_nodes_cves(cluster_id):
-    """Scan all nodes in a cluster for package vulnerabilities"""
+    """Scan all nodes in a cluster for package vulnerabilities
+
+    On an Incus cluster: one SSH read per member, eight at a time, 503 while the members
+    are not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its
+    members runs; a scan that ran writes the audit row cluster.cve_scanned. A member that
+    did not answer is a row with error and code, never one of 0 CVEs; where debsecan is
+    missing or did not answer, debsecan_available is false (not checked) and
+    summary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security
+    update), nodes_with_findings, nodes_failed and nodes_not_checked add up to
+    nodes_scanned."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -771,6 +782,8 @@ def scan_all_nodes_cves(cluster_id):
     mgr = cluster_managers[cluster_id]
     if not mgr.is_connected:
         return jsonify({'error': 'Cluster not connected'}), 503
+    if is_incus(mgr):
+        return _incus_cve_scan_all(cluster_id, mgr)
 
     try:
         node_status = mgr.get_node_status()
@@ -817,7 +830,12 @@ def scan_all_nodes_cves(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/cve-scan', methods=['POST'])
 @require_auth(perms=['node.view'])
 def scan_single_node_cves(cluster_id, node):
-    """Scan a single node for package vulnerabilities"""
+    """Scan a single node for package vulnerabilities
+
+    On an Incus cluster a name that is no member is a 404 and reaches nothing, 409
+    INCUS_SCAN_RUNNING while a scan of the cluster or of one of its members runs; a scan
+    that did not come back whole answers {node, error, code} with the status of that
+    attempt. Each scan that ran writes the audit row node.cve_scanned."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -837,11 +855,156 @@ def scan_single_node_cves(cluster_id, node):
     mgr = cluster_managers[cluster_id]
     if not mgr.is_connected:
         return jsonify({'error': 'Cluster not connected'}), 503
+    if is_incus(mgr):
+        return _incus_cve_scan_one(cluster_id, mgr, node)
 
     result = mgr.scan_node_packages(node)
     if isinstance(result, dict) and result.get('timestamp'):
         result['timestamp'] = _with_offset(result['timestamp'])
     return jsonify(result)
+
+
+# MK Dec 2026 - the CVE scan of an Incus cluster (#542, phase 4b): its members over SSH, at
+# most SCAN_PARALLEL at a time, none started once SCAN_BUDGET seconds have gone. A member that
+# did not answer is a row with an error and a code, never one of 0 CVEs; one whose debsecan
+# did not answer has debsecan_available false (not checked) and cve_error. One scan per cluster
+# at a time, of the cluster or of a member: an older one could resolve what a newer one found
+SCAN_PARALLEL = 8
+SCAN_BUDGET = 900
+CVE_SCAN_CLAIM = 'cve_scan'
+
+
+def _incus_scan_row(mgr, node):
+    """The scan of one member as a row: its result, or {'node', 'error', 'code'}. A refusal
+    of the lease comes back to be raised in the request."""
+    from pegaprox.core import ha
+    from pegaprox.core.federation import LeaseRefused
+    try:
+        got = mgr.scan_node_packages(node)
+    except (ha.NoLease, LeaseRefused) as e:
+        return {'_raise': e}
+    except Exception as e:
+        logging.warning(f"[cve-scan] member {node} scan failed: {e}")
+        return {'node': node, 'error': 'package scan failed', 'code': 'INCUS_SCAN_INCOMPLETE'}
+    if not isinstance(got, dict):
+        return {'node': node, 'error': 'package scan failed', 'code': 'INCUS_SCAN_INCOMPLETE'}
+    got.pop('http_status', None)
+    if got.get('timestamp'):
+        got['timestamp'] = _with_offset(got['timestamp'])
+    return got
+
+
+def _incus_scan_busy():
+    return jsonify({'error': 'A CVE scan of this cluster runs already: wait for its answer',
+                    'code': 'INCUS_SCAN_RUNNING'}), 409
+
+
+def _incus_scan_audit(action, cluster_id, name, text):
+    """The audit row of a CVE scan that ran: it writes the CVE history of the members."""
+    from pegaprox.utils.audit import get_client_ip, log_audit
+    log_audit(request.session.get('user', ''), action, f'CVE scan of {text}', ip_address=get_client_ip(),
+              cluster=name, cluster_id=cluster_id)
+
+
+def _incus_cve_scan_all(cluster_id, mgr):
+    """The cluster scan of an Incus cluster, one at a time per cluster: a second one while it
+    or a member's runs is a 409 and dials nothing."""
+    from pegaprox.core import incus_storage
+    if not incus_storage.claim(cluster_id, CVE_SCAN_CLAIM):
+        return _incus_scan_busy()
+    try:
+        answer = _incus_cve_scan_members(cluster_id, mgr)
+    finally:
+        incus_storage.release(cluster_id, CVE_SCAN_CLAIM)
+    sums = answer.get_json().get('summary') if not isinstance(answer, tuple) else None
+    if sums:
+        name = getattr(mgr.config, 'name', None) or cluster_id
+        _incus_scan_audit('cluster.cve_scanned', cluster_id, name,
+                          f"{name}: {sums['nodes_scanned']} member(s), {sums['nodes_ok']} clean, "
+                          f"{sums['nodes_with_findings']} with findings, {sums['nodes_failed']} failed, "
+                          f"{sums['nodes_not_checked']} not checked, {sums['total_cves']} CVE(s)")
+    return answer
+
+
+def _incus_cve_scan_members(cluster_id, mgr):
+    from pegaprox.utils.concurrent import run_concurrent
+    from pegaprox.core.incus_hardening import SCAN_TIMEOUT
+    members = mgr.get_node_status()
+    bad = unread_failure(members, 'the members of this cluster')
+    if bad:
+        return bad
+    names = sorted(n for n in (members or {}) if isinstance(n, str))
+    rows, todo = {}, []
+    for name in names:
+        if (members.get(name) or {}).get('incus_status') == 'Offline':
+            rows[name] = {'node': name, 'error': f'{name} is offline', 'code': 'INCUS_MEMBER_OFFLINE'}
+        else:
+            todo.append(name)
+    stop_at = time.monotonic() + SCAN_BUDGET
+    for at in range(0, len(todo), SCAN_PARALLEL):
+        batch = todo[at:at + SCAN_PARALLEL]
+        if time.monotonic() > stop_at:
+            for name in batch:
+                rows[name] = {'node': name, 'code': 'INCUS_SCAN_INCOMPLETE',
+                              'error': f'not scanned: the scan of the cluster ran past {SCAN_BUDGET}s'}
+            continue
+        got = run_concurrent([lambda n=name: _incus_scan_row(mgr, n) for name in batch], timeout=SCAN_TIMEOUT + 30)
+        for name, row in zip(batch, got):
+            if isinstance(row, dict) and '_raise' in row:
+                raise row['_raise']
+            rows[name] = row if isinstance(row, dict) else {
+                'node': name, 'error': 'the package scan did not answer', 'code': 'INCUS_SCAN_INCOMPLETE'}
+    results = [rows[n] for n in names]
+    read = [r for r in results if not r.get('error')]
+    checked = [r for r in read if r.get('debsecan_available')]
+    clean = sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0)
+    return jsonify({
+        'cluster_id': cluster_id,
+        'cluster_name': getattr(mgr.config, 'name', cluster_id),
+        'scanned_at': datetime.now().astimezone().isoformat(),
+        'nodes': results,
+        'summary': {
+            'nodes_scanned': len(results),
+            # ok only with its CVEs read and nothing found, as on Proxmox VE: a member without
+            # debsecan is not checked; ok, with findings, failed and not checked add up
+            'nodes_ok': clean,
+            'nodes_with_findings': len(checked) - clean,
+            'nodes_failed': len(results) - len(read),
+            'nodes_not_checked': len(read) - len(checked),
+            'total_cves': sum(r.get('cve_count', 0) for r in checked),
+            'total_security': sum(r.get('security_count', 0) for r in read),
+            'total_updates': sum(r.get('total_count', 0) for r in read),
+            'debsecan_available': bool(checked),
+        }
+    })
+
+
+def _incus_cve_scan_one(cluster_id, mgr, node):
+    from pegaprox.core import incus_storage
+    refused = incus_member_refusal(mgr, node)
+    if refused:
+        return refused
+    # the claim of the cluster scan: two scans of one member could cross in the CVE history
+    if not incus_storage.claim(cluster_id, CVE_SCAN_CLAIM):
+        return _incus_scan_busy()
+    try:
+        got = mgr.scan_node_packages(node)
+    finally:
+        incus_storage.release(cluster_id, CVE_SCAN_CLAIM)
+    if not isinstance(got, dict):
+        got = {'node': node, 'error': 'package scan failed', 'code': 'INCUS_SCAN_INCOMPLETE'}
+    status = got.pop('http_status', None)
+    name = getattr(mgr.config, 'name', None) or cluster_id
+    if got.get('error'):
+        _incus_scan_audit('node.cve_scanned', cluster_id, name, f"member {node} of {name} failed ({got.get('code')})")
+        return jsonify(got), status if isinstance(status, int) and 400 <= status <= 599 else 502
+    _incus_scan_audit('node.cve_scanned', cluster_id, name,
+                      f"member {node} of {name}: {got.get('cve_count', 0)} CVE(s), "
+                      f"{got.get('security_count', 0)} security update(s)"
+                      + ('' if got.get('debsecan_available') else ', CVEs not checked'))
+    if got.get('timestamp'):
+        got['timestamp'] = _with_offset(got['timestamp'])
+    return jsonify(got)
 
 
 @bp.route('/api/clusters/<cluster_id>/reports/install-debsecan', methods=['POST'])
@@ -1423,9 +1586,20 @@ def delete_hardening_profile(profile_id):
     return jsonify({'success': True, 'id': profile_id})
 
 
+_CHECK_PROFILES = frozenset({'cis-l1', 'cis-l2', 'vs-nfd', 'bsi', 'iso', 'nis2',
+                             'cmmc1', 'cmmc2', 'nist53', 'stig', 'dr', 'rgs'})
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/hardening', methods=['GET'])
 @require_auth(perms=['node.maintenance'])
 def check_hardening(cluster_id, node):
+    """The hardening controls of a node: controls {id: true | false | null} (verbose=1:
+    {id: {status, evidence, command}}), null where the output of a control could not be
+    read, never a failure then; summary counts passed, failed and not_checked apart.
+    profile: one of the built-in profiles or custom:<id>; profile in the answer names the
+    set that ran. On an Incus cluster the member's own read-only set runs
+    (incus-debian-cis, verbose adds title); a member PegaProx cannot read over SSH answers
+    the code of that attempt, never failed controls."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -1460,8 +1634,19 @@ def check_hardening(cluster_id, node):
             return jsonify({'error': 'None of the controls of this profile exist in this version',
                             'dropped_controls': custom['dropped_controls']}), 400
         result = mgr.check_node_hardening(node, verbose=verbose, controls=custom['controls'])
-    elif profile and profile not in {'cis-l1', 'cis-l2', 'vs-nfd', 'bsi', 'iso', 'nis2',
-                                     'cmmc1', 'cmmc2', 'nist53', 'stig', 'dr', 'rgs'}:
+    elif is_incus(mgr):
+        # MK Dec 2026 - an Incus member has one control set, read only (D21, #542): a profile of
+        # the list names nothing else there, and the answer names the set that ran
+        if profile and profile not in _CHECK_PROFILES | {INCUS_PROFILE}:
+            return jsonify({'error': f'unknown profile: {profile}'}), 400
+        refused = incus_member_refusal(mgr, node)
+        if refused:
+            return refused
+        result = mgr.check_node_hardening(node, verbose=verbose, profile=profile)
+        if isinstance(result, dict) and result.get('success') is False:
+            # the SSH attempt of the check itself: no second probe
+            return incus_failed(result)
+    elif profile and profile not in _CHECK_PROFILES:
         return jsonify({'error': f'unknown profile: {profile}'}), 400
     else:
         result = mgr.check_node_hardening(node, verbose=verbose, profile=profile)

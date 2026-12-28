@@ -215,6 +215,15 @@ index.yaml in _incus_fake_tar.py). Here: POST /1.0/instances/<n> with a pool, or
 migration and no target, and POST /1.0/instances with source.type migration go there;
 backups.compression_algorithm is a server key. Every fake is a peer for another one's pull:
 a target dials the source's operation with the secrets and the certificate it was given.
+
+Phase 4b (MK Dec 2026, read in lxc/incus v7.0.2): profiles with their ETag and their rules,
+projects with features, limits, rename and delete (force recorded), and /1.0/warnings are in
+_incus_fake_admin.py; the full /1.0/resources in _incus_fake_store.py; the CIS checks, debsecan
+and regenerated host keys in _incus_ssh_fake.py. Here: a project without features.profiles has
+no profiles of its own (add_project makes default only where it is true, add_profile into it
+lands in default, as `incus profile create --project` does), a guest expands the profiles of
+the project its project uses, and member_down/member_up write and resolve the heartbeat's
+"Offline cluster member" warning.
 """
 import base64
 import datetime
@@ -240,6 +249,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import SSL
 
+from _incus_fake_admin import AdminMixin, go_json as _go_json
 from _incus_fake_ops import MAINTENANCE, OpsMixin, is_true
 from _incus_fake_store import REMOTE_DRIVERS, StoreMixin
 from _incus_fake_ws import (GIB, WsMixin, _async, _body, _byte_size, _bytes, _error, _inst_url, _int,
@@ -260,6 +270,12 @@ API_EXTENSIONS = [
     'migration_vm_live', 'clustering_evacuation_stop_options', 'direct_backup', 'cluster_evacuating_restoring',
     # phase 4a (the lab, 7.0.2)
     'backup_compression_algorithm', 'storage_api_local_volume_handling', 'storage_live_migration',
+    # phase 4b (v7.0.2 internal/version/api.go)
+    'profile_usedby', 'projects', 'projects_limits', 'projects_restrictions', 'projects_limits_disk',
+    'projects_limits_instances', 'project_usage', 'profiles_all_projects', 'resources', 'resources_v2',
+    'resources_gpu', 'resources_system', 'resources_usb_pci', 'resources_pci_iommu', 'resources_load',
+    'resources_cpu_flags', 'resources_cpu_address_sizes', 'resources_serial', 'resources_network_firmware',
+    'resources_disk_address',
 ]
 STATUS_CODES = {'Running': 103, 'Stopped': 102, 'Frozen': 110, 'Error': 112, 'Ready': 113}
 BODY_MAX = 8 << 20
@@ -736,7 +752,7 @@ class _Server(ThreadingHTTPServer):
 # the fake
 # ---------------------------------------------------------------------------
 
-class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
+class IncusFake(AdminMixin, XhmMixin, StoreMixin, WsMixin, OpsMixin):
     def __init__(self, server_name='incus1', clustered=True, version='7.0.1', cert=None,
                  api_extensions=None, expired_cert=False, without_extensions=()):
         self.server_name = server_name
@@ -780,6 +796,7 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
         self._ws_init()
         self._ops_init()
         self._xhm_init()
+        self._admin_init()
         self._stop = threading.Event()
         self._conns = set()
         self._server = None
@@ -1029,10 +1046,15 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
                  'features.networks': 'false', 'features.networks.zones': 'false'})}
         with self.lock:
             self.projects[name] = p
-            self.add_profile('default', project=name)
+            # MK Dec 2026 - phase 4b: a project without features.profiles has no profile of its own
+            if self._profile_project(name) == name:
+                self.add_profile('default', project=name)
         return p
 
     def add_profile(self, name, project='default', config=None, devices=None, description=''):
+        """A profile as `incus profile create` makes it: in a project without features.profiles
+        it lands in default."""
+        project = self._profile_project(project) if project in self.projects else project
         prof = {'name': name, 'project': project, 'description': description or 'Default Incus profile',
                 'config': dict(config or {}),
                 'devices': dict(devices if devices is not None else {
@@ -1323,10 +1345,11 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
         if head == 'events' and len(rest) == 1:
             # gorilla answers a GET without upgrade itself, in plain text
             return 400, {'Content-Type': 'text/plain; charset=utf-8'}, b'Bad Request\n'
-        handler = {'projects': self._projects, 'cluster': self._cluster, 'instances': self._instances,
+        handler = {'projects': self._projects_api, 'cluster': self._cluster, 'instances': self._instances,
                    'operations': self._operations, 'metrics': self._metrics, 'resources': self._resources,
                    'storage-pools': self._pools, 'networks': self._networks,
-                   'profiles': self._profiles, 'images': self._images}.get(head)
+                   'profiles': self._profiles_api, 'images': self._images,
+                   'warnings': self._warnings_api}.get(head)
         if handler is None:
             raise _Reply(404, 'not found')
         return handler(call, caller, rest[1:])
@@ -1591,45 +1614,7 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
                    type=new.get('type') or 'client')
         return _sync(None)
 
-    # projects, cluster ---------------------------------------------------------
-
-    def _projects(self, call, caller, rest):
-        if call.method != 'GET':
-            if caller['restricted']:
-                raise _Reply(403, 'Certificate is restricted')
-            raise _Reply(405, 'the fake does not speak project writes (phase 4)')
-        with self.lock:
-            names = [p for p in self.projects if not caller['restricted'] or p in caller['projects']]
-            if rest:
-                if rest[0] not in names:
-                    raise _Reply(404 if rest[0] not in self.projects else 403,
-                                 'Project not found' if rest[0] not in self.projects
-                                 else f'User does not have permission for project "{rest[0]}"')
-                if rest[1:] == ['state']:
-                    try:
-                        state = self.project_state(rest[0])
-                        if not self.project_state_tagged:
-                            state = {k: {'Limit': v['limit'], 'Usage': v['usage']} for k, v in state.items()}
-                        return _sync({'resources': state})
-                    except ValueError as e:
-                        raise _Reply(500, str(e))
-                if len(rest) > 1:
-                    raise _Reply(404, 'not found')
-                return _sync(self._project_json(rest[0]))
-            if _recursion(call) == 0:
-                return _sync([f'/1.0/projects/{quote(p, safe="")}' for p in names])
-            return _sync([self._project_json(p) for p in names])
-
-    def _project_json(self, name):
-        p = dict(self.projects[name])
-        q = '' if name == 'default' else f'?project={quote(name, safe="")}'
-        used = [_inst_url(i) for i in self.instances.values() if i['project'] == name]
-        used += [f'/1.0/images/{fp}{q}' for (proj, fp) in self.images if proj == name]
-        used += [f'/1.0/storage-pools/{v["_pool"]}/volumes/custom/{quote(v["name"], safe="")}{q}'
-                 for v in self.volumes.values() if v['project'] == name]
-        used += [f'/1.0/profiles/{quote(pn, safe="")}{q}' for (proj, pn) in self.profiles if proj == name]
-        p['used_by'] = used
-        return p
+    # projects (the routes are in _incus_fake_admin), cluster -------------------------------
 
     # -- project limits (MK Dec 2026 - phase 3b; project/permissions.go and state.go) ---------
 
@@ -2209,8 +2194,10 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
         return _async(op)
 
     def _profile_project(self, project):
+        """ProfileProjectFromRecord: the project itself when features.profiles is true, else
+        default (a key that is not set is not true)."""
         p = self.projects.get(project) or {}
-        return project if (p.get('config') or {}).get('features.profiles', 'true') == 'true' else 'default'
+        return project if is_true((p.get('config') or {}).get('features.profiles')) else 'default'
 
     # devices ----------------------------------------------------------------------
 
@@ -2479,8 +2466,9 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
 
     def _expanded(self, inst):
         cfg, devs = {}, {}
+        own = self._profile_project(inst['project'])
         for pname in inst['profiles']:
-            prof = self.profiles.get((inst['project'], pname)) or self.profiles.get(('default', pname))
+            prof = self.profiles.get((own, pname)) or self.profiles.get(('default', pname))
             if prof:
                 cfg.update(prof['config'])
                 devs.update(prof['devices'])
@@ -2665,27 +2653,6 @@ class IncusFake(XhmMixin, StoreMixin, WsMixin, OpsMixin):
                   '# TYPE incus_warnings_total counter', 'incus_warnings_total 0']
         return '\n'.join(lines) + '\n'
 
-    def _profiles(self, call, caller, rest):
-        if call.method != 'GET':
-            raise _Reply(405, 'method not allowed')
-        if not rest:
-            asked, seen = self._list_scope(call, caller, inherit=True)
-            if not seen:
-                return _sync([])
-            project = None if asked is None and caller['restricted'] else (asked or 'default')
-        else:
-            project = self._project(call, caller) or 'default'
-        with self.lock:
-            rows = [p for (pr, _), p in self.profiles.items() if (pr == project if project else pr in seen)]
-            if not rest:
-                if _recursion(call) == 0:
-                    return _sync([f'/1.0/profiles/{quote(p["name"], safe="")}' for p in rows])
-                return _sync([dict(p) for p in rows])
-            for p in rows:
-                if p['name'] == rest[0] and len(rest) == 1:
-                    return _sync(dict(p))
-        raise _Reply(404, 'Profile not found')
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -2816,13 +2783,6 @@ def _value_problem(spec, value):
     if kind == 'bool' and value.lower() not in BOOLEANS:
         return 'invalid boolean'
     return check(value) if check else None
-
-
-def _go_json(doc):
-    # encoding/json of a map[string]string: sorted keys, no spaces, <>& escaped
-    text = json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    return text.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026') \
-        .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
 
 
 def _norm_pem(pem):

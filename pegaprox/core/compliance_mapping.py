@@ -225,6 +225,29 @@ CMMC_L2_NIST_171 = {
     'postfix_banner': [
         {'ref': 'SC.L2-3.13.13', 'family': 'SC', 'title': 'Control and monitor the use of mobile code'},
     ],
+    # MK Dec 2026 - the read-only checks of an Incus member (incus-debian-cis, #542) that
+    # the Proxmox VE set has no id for. Only refs whose wording matches what the check reads
+    'ssh_root_login': [
+        {'ref': 'AC.L2-3.1.5', 'family': 'AC', 'title': 'Employ the principle of least privilege'},
+    ],
+    'unattended_upgrades': [
+        {'ref': 'SI.L2-3.14.1', 'family': 'SI', 'title': 'Identify, report, and correct system flaws in a timely manner'},
+    ],
+    'time_sync': [
+        {'ref': 'AU.L2-3.3.7', 'family': 'AU', 'title': 'Provide a system capability that compares and synchronizes internal system clocks with an authoritative source to generate time stamps for audit records'},
+    ],
+    'incus_dir_perms': [
+        {'ref': 'AC.L2-3.1.5', 'family': 'AC', 'title': 'Employ the principle of least privilege'},
+    ],
+    'incus_admin_group': [
+        {'ref': 'AC.L2-3.1.5', 'family': 'AC', 'title': 'Employ the principle of least privilege'},
+    ],
+    'incus_api_listen': [
+        {'ref': 'CM.L2-3.4.7', 'family': 'CM', 'title': 'Restrict, disable, prevent the use of nonessential programs, functions, ports, protocols and services'},
+    ],
+    'firewall_active': [
+        {'ref': 'SC.L2-3.13.6', 'family': 'SC', 'title': 'Deny network communications by default; allow by exception'},
+    ],
 }
 
 
@@ -272,6 +295,22 @@ CMMC_L1 = {
     ],
     'sysctl_hardening': [
         {'ref': 'SC.L1-3.13.5', 'family': 'SC', 'title': 'Implement subnetworks for publicly accessible system components'},
+    ],
+    # the Incus member checks (incus-debian-cis)
+    'ssh_root_login': [
+        {'ref': 'AC.L1-3.1.1', 'family': 'AC', 'title': 'Limit system access to authorized users'},
+    ],
+    'ssh_password_auth': [
+        {'ref': 'IA.L1-3.5.2', 'family': 'IA', 'title': 'Authenticate identities of users, processes, devices'},
+    ],
+    'unattended_upgrades': [
+        {'ref': 'SI.L1-3.14.1', 'family': 'SI', 'title': 'Identify, report, and correct system flaws'},
+    ],
+    'incus_dir_perms': [
+        {'ref': 'AC.L1-3.1.1', 'family': 'AC', 'title': 'Limit system access to authorized users'},
+    ],
+    'incus_admin_group': [
+        {'ref': 'AC.L1-3.1.1', 'family': 'AC', 'title': 'Limit system access to authorized users'},
     ],
 }
 
@@ -409,6 +448,35 @@ NIST_800_53 = {
     ],
     'restrict_compilers': [
         {'ref': 'CM-7', 'family': 'CM', 'title': 'Least Functionality'},
+    ],
+    # Incus members, see CMMC_L2_NIST_171
+    'ssh_root_login': [
+        {'ref': 'AC-6', 'family': 'AC', 'title': 'Least Privilege'},
+        {'ref': 'AC-17', 'family': 'AC', 'title': 'Remote Access'},
+    ],
+    'ssh_password_auth': [
+        {'ref': 'IA-2', 'family': 'IA', 'title': 'Identification and Authentication (Organizational Users)'},
+        {'ref': 'AC-17', 'family': 'AC', 'title': 'Remote Access'},
+    ],
+    'unattended_upgrades': [
+        {'ref': 'SI-2', 'family': 'SI', 'title': 'Flaw Remediation'},
+    ],
+    'time_sync': [
+        {'ref': 'AU-8', 'family': 'AU', 'title': 'Time Stamps'},
+    ],
+    'incus_dir_perms': [
+        {'ref': 'AC-3', 'family': 'AC', 'title': 'Access Enforcement'},
+        {'ref': 'AC-6', 'family': 'AC', 'title': 'Least Privilege'},
+    ],
+    'incus_admin_group': [
+        {'ref': 'AC-6', 'family': 'AC', 'title': 'Least Privilege'},
+    ],
+    'incus_api_listen': [
+        {'ref': 'CM-7', 'family': 'CM', 'title': 'Least Functionality'},
+        {'ref': 'SC-7', 'family': 'SC', 'title': 'Boundary Protection'},
+    ],
+    'firewall_active': [
+        {'ref': 'SC-7', 'family': 'SC', 'title': 'Boundary Protection'},
     ],
 }
 
@@ -643,6 +711,32 @@ ISO_27001 = {
     'restrict_compilers': [
         {'ref': 'A.8.19', 'family': 'A.8', 'title': 'Installation of software on operational systems'},
     ],
+    # incus-debian-cis
+    'ssh_root_login': [
+        {'ref': 'A.8.2', 'family': 'A.8', 'title': 'Privileged access rights'},
+        {'ref': 'A.8.5', 'family': 'A.8', 'title': 'Secure authentication'},
+    ],
+    'ssh_password_auth': [
+        {'ref': 'A.8.5', 'family': 'A.8', 'title': 'Secure authentication'},
+    ],
+    'unattended_upgrades': [
+        {'ref': 'A.8.8', 'family': 'A.8', 'title': 'Management of technical vulnerabilities'},
+    ],
+    'time_sync': [
+        {'ref': 'A.8.17', 'family': 'A.8', 'title': 'Clock synchronization'},
+    ],
+    'incus_dir_perms': [
+        {'ref': 'A.8.3', 'family': 'A.8', 'title': 'Information access restriction'},
+    ],
+    'incus_admin_group': [
+        {'ref': 'A.8.2', 'family': 'A.8', 'title': 'Privileged access rights'},
+    ],
+    'incus_api_listen': [
+        {'ref': 'A.8.20', 'family': 'A.8', 'title': 'Networks security'},
+    ],
+    'firewall_active': [
+        {'ref': 'A.8.20', 'family': 'A.8', 'title': 'Networks security'},
+    ],
 }
 
 
@@ -782,6 +876,19 @@ BSI_GRUNDSCHUTZ = {
     # unmapped (no defensible Grundschutz server requirement): cron_hardening, session_limit,
     # shell_timeout (idle-lock is client req SYS.2.1), login_banners (no banner req in GS),
     # pam_tmpdir, apt_show_versions (patch-mgmt = OPS.1.1.3, A-number unconfirmed).
+    # Incus members: only the two SSH checks and the access rights have a requirement here
+    'ssh_root_login': [
+        {'ref': 'SYS.1.3.A8', 'family': 'SYS', 'title': 'Verschlüsselter Zugriff über Secure Shell'},
+    ],
+    'ssh_password_auth': [
+        {'ref': 'SYS.1.3.A8', 'family': 'SYS', 'title': 'Verschlüsselter Zugriff über Secure Shell'},
+    ],
+    'incus_dir_perms': [
+        {'ref': 'ORP.4.A7', 'family': 'ORP', 'title': 'Vergabe von Zugriffsrechten'},
+    ],
+    'incus_admin_group': [
+        {'ref': 'ORP.4.A7', 'family': 'ORP', 'title': 'Vergabe von Zugriffsrechten'},
+    ],
 }
 
 
@@ -1120,6 +1227,39 @@ REMEDIATION = {
         'summary': 'Minimum password length 12 (BSI-conformant).',
         'how_to_fix': 'Set minlen=12 in /etc/security/pwquality.conf (PegaProx CIS profile uses minlen=14 by default which already satisfies this).',
     },
+    # the checks of an Incus member: PegaProx applies none of them, each is a step on the member
+    'ssh_root_login': {
+        'summary': 'Root cannot log in over SSH with a password.',
+        'how_to_fix': 'Set PermitRootLogin no (or prohibit-password where PegaProx logs in as root with a key) in /etc/ssh/sshd_config, check it with sshd -t and restart ssh. PegaProx changes nothing on an Incus member.',
+    },
+    'ssh_password_auth': {
+        'summary': 'SSH logins take a key, never a password.',
+        'how_to_fix': 'Set PasswordAuthentication no and KbdInteractiveAuthentication no in /etc/ssh/sshd_config after a key login works, check it with sshd -t and restart ssh.',
+    },
+    'unattended_upgrades': {
+        'summary': 'Security updates are installed automatically.',
+        'how_to_fix': 'apt-get install unattended-upgrades, then dpkg-reconfigure -plow unattended-upgrades (APT::Periodic::Unattended-Upgrade "1") and keep apt-daily-upgrade.timer enabled. Updates that need a reboot still go through the rolling update.',
+    },
+    'time_sync': {
+        'summary': 'The clock of the member follows a time source.',
+        'how_to_fix': 'Enable one time service: systemctl enable --now systemd-timesyncd (or install chrony). A member without internet needs an NTP server it can reach.',
+    },
+    'incus_dir_perms': {
+        'summary': 'Only root may change /var/lib/incus and read the keys of the server and the cluster.',
+        'how_to_fix': 'chown root:root /var/lib/incus, chmod go-w /var/lib/incus, chmod 600 /var/lib/incus/server.key /var/lib/incus/cluster.key.',
+    },
+    'incus_admin_group': {
+        'summary': 'No account holds incus-admin, which is root on the member through the local socket of Incus.',
+        'how_to_fix': 'Remove the accounts from the group (gpasswd -d <user> incus-admin) and give a user who needs the CLI a restricted project through the incus group or a certificate.',
+    },
+    'incus_api_listen': {
+        'summary': 'The Incus API listens on the address the cluster uses, not on every address (guest bridges included).',
+        'how_to_fix': 'incus config set core.https_address <member address>:8443 on the member (the address of cluster.https_address).',
+    },
+    'firewall_active': {
+        'summary': 'A host firewall drops incoming traffic it does not allow.',
+        'how_to_fix': 'Add an nftables table with an input chain of policy drop that allows SSH, the Incus API and cluster port (8443) and what the bridges of Incus need (DHCP and DNS on incusbr0), or run firewalld. Incus keeps its own table next to it.',
+    },
 }
 
 
@@ -1188,6 +1328,15 @@ SEVERITY = {
     'vsnfd_secure_boot':      'informational',
     'vsnfd_kernel_lockdown':  'informational',
     'vsnfd_password_min_12':  'informational',
+    # Incus members (incus-debian-cis)
+    'ssh_root_login':      'high',
+    'ssh_password_auth':   'high',
+    'incus_admin_group':   'high',
+    'incus_dir_perms':     'high',
+    'firewall_active':     'high',
+    'incus_api_listen':    'medium',
+    'unattended_upgrades': 'medium',
+    'time_sync':           'medium',
 }
 
 
