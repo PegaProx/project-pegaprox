@@ -2129,7 +2129,9 @@ five kinds of objects:
   not answer or a node that is offline now for example, or whose cluster is not loaded (`502`): its
   baseline stays as it was. A presence-unknown event is acknowledged without a read and keeps its
   baseline. A baseline reset keeps the baseline and the open events of what it
-  could not read, and one that fails half way leaves the baselines and the events as they were. All
+  could not read, also an open event whose baseline a Promote of a later removal dropped; it leaves
+  one baseline per scope it read, also where a scan or a Promote wrote one while it ran, and one that
+  fails half way leaves the baselines and the events as they were. All
   of that holds on Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
@@ -2392,7 +2394,11 @@ the cluster and reads from it; actions go through the active instance. A rotatio
 for the standby: one that takes over right after a restricted certificate swapped itself in Incus,
 before it received the new pair, has only the old certificate, which Incus refuses. Re-configure
 the cluster on the new active instance with a new trust token: the old active one, started again as
-a standby, signs in with the pending pair but neither stores it nor hands it on. A standby hands out
+a standby, signs in with the pending pair but neither stores it nor hands it on. The new active
+instance never had that pair, so its re-configure neither removes it nor lists it, and Incus trusts it
+for the projects of the old certificate until an Incus admin removes it. Do that before you add the
+token: `incus config trust list` on a member shows PegaProx's entry, `incus config trust remove
+<fingerprint>` takes it out (a restricted certificate cannot remove itself). A standby hands out
 no new guest IDs. A standby that serves no users refuses the console, the shell, the
 graphical console, the member shell and the download of a backup before it calls Incus. One
 that serves users opens them itself: the session of a graphical console is made there and its

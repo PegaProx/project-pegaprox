@@ -1283,7 +1283,10 @@ re-enrolment with a token (`409 CLUSTER_CHANGED`); that re-enrolment stays free 
 claim, it is the way back. Its failure path reads the identity to restore under that lock and
 writes it back only where its own rollback did not take the new one, so it never writes a pair a
 rotation retired over the rotation's commit, nor clears a pending pair. A standby tries a pending
-pair to sign in and writes nothing.
+pair to sign in and writes nothing. A hand-over in the middle of a restricted swap leaves the pair the
+swap put in Incus trusted for its projects until an Incus admin removes it: the new active instance
+never received it, and its re-configure with a token removes only the certificate it knows
+([incus.md](incus.md#with-pegaprox-ha)).
 `incus.identity.rotated` names the request user and the first 12 characters of both fingerprints,
 never a key or a PEM; a rotation that failed writes no row while the old certificate still signs
 in; where that cannot be told, `incus.identity.rotate_unknown` names the request user and the first
