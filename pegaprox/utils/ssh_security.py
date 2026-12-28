@@ -462,7 +462,7 @@ def _hashed_token_matches(tok, names):
     return False
 
 
-def remove_host_keys(hostnames, ports=(), strict=False):
+def remove_host_keys(hostnames, ports=(), strict=False, tokens_only=False):
     """Drop known_hosts entries for the given hosts/IPs.
 
     Hashed entries (``|1|salt|hash``) are matched too, for the bare host and for
@@ -475,7 +475,8 @@ def remove_host_keys(hostnames, ports=(), strict=False):
     and block the reconnect. Text-based (handles ``host``, ``h1,h2`` and
     ``[host]:port`` line forms); returns the number of lines removed. MK Dec 2026 - a
     file that could not be read or replaced removed nothing: logged, 0, and with
-    strict the OSError is raised.
+    strict the OSError is raised. tokens_only: a line naming other hosts beside these
+    keeps them with its key (``a,pbs.example``: only ``a`` goes), as remove_host_key_pairs.
     """
     targets = set(str(h).strip() for h in (hostnames or []) if h and str(h).strip())
     if not targets:
@@ -491,7 +492,7 @@ def remove_host_keys(hostnames, ports=(), strict=False):
         hashed_names.update('[%s]:%d' % (t, p) for p in _ports if p != 22)
     try:
         return _drop_known_hosts(lambda tok: _known_hosts_token_host(tok) in targets, hashed_names,
-                                 sorted(targets))
+                                 sorted(targets), tokens_only=tokens_only)
     except Exception as e:
         if strict:
             raise

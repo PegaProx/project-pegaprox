@@ -81,6 +81,7 @@ STALE_INTERVALS = 3             # a list not read for this many of its intervals
 STALE_MIN = 30.0
 REFRESH_NOW_WAIT = 10.0         # what refresh_now waits for a pass of the loop to end
 TICK_LOG_EVERY = 300.0          # a round hook that keeps failing alike is logged this often
+SETTLE_EVERY = 300.0            # the old certificates of rotations left unsettled are tried again this often
 
 
 def _check_interval(config):
@@ -173,6 +174,9 @@ class IncusCore:
         self._last_reconnect_attempt = 0
         self._session_lock = threading.Lock()
         self._settled = False               # the old certificates of rotations read since a start or a rotation
+        self._settle_gen = 0                # counts what listed a certificate since (_unsettle)
+        self._settle_lock = threading.Lock()
+        self._settle_tried = None           # _mono() of the last try, for the loop
 
         # the cache the refresh steps fill and the read methods answer from
         self._cache_lock = threading.Lock()
@@ -364,12 +368,44 @@ class IncusCore:
         env = info.get('environment') or {}
         self.logger.info(f"Connected to Incus {env.get('server_version', '?')} at {client.base_url} "
                          f"({'cluster' if env.get('server_clustered') else 'standalone'})")
-        if not self._settled:
-            try:
-                self._settled = self._settle_old_certificates()
-            except Exception as e:
-                self.logger.error(f'The old certificates of a rotation could not be read: {type(e).__name__}')
+        self._settle()
         return True
+
+    def _unsettle(self):
+        """A rotation or a re-configure listed an old certificate: it is settled at the next
+        connect or round of the loop (SETTLE_EVERY), and a settlement that read the list
+        before keeps no result."""
+        with self._settle_lock:
+            self._settle_gen += 1
+            self._settled = False
+
+    def _settle(self):
+        """_settle_old_certificates once the list is not settled. Its result is kept only when
+        nothing listed a certificate while it ran (_unsettle): a settlement that read the
+        list before a rotation listed one leaves it unsettled."""
+        with self._settle_lock:
+            if self._settled:
+                return True
+            gen = self._settle_gen
+        self._settle_tried = self._mono()
+        try:
+            done = self._settle_old_certificates()
+        except Exception as e:
+            self.logger.error(f'The old certificates of a rotation could not be read: {type(e).__name__}')
+            done = False
+        with self._settle_lock:
+            if gen == self._settle_gen:
+                self._settled = done
+        return done
+
+    def _settle_tick(self):
+        """The loop's round: an unsettled list is tried again every SETTLE_EVERY seconds, so a
+        refused removal does not wait for a reconnect."""
+        if self._settled:
+            return
+        tried = self._settle_tried
+        if tried is None or self._mono() - tried >= SETTLE_EVERY:
+            self._settle()
 
     def _dial(self, ident, candidates):
         """(problem, None, refused) or (None, (client, GET /1.0, host), refused) of the first
@@ -516,6 +552,8 @@ class IncusCore:
             # check is due
             if self.is_connected and not self.stop_event.is_set() and ha.is_active():
                 self._run_tick('_balance_tick')
+                # MK Dec 2026 - and the old certificates of rotations still on the list
+                self._run_tick('_settle_tick')
             self.stop_event.wait(min(_check_interval(self.config), LOOP_TICK))
 
     # -- the cache ---------------------------------------------------------------------
@@ -794,14 +832,15 @@ class IncusCore:
         except Exception:
             if staged:
                 self._after_failed_rotation(client, ident, staged[0], restricted, user)
-                self._settled = False
+                self._unsettle()
             raise
         if result.old_removed and not restricted:
             self.drop_old_certificate(old_fp, audit=False)
         self.connect()
         # MK Dec 2026 - what a rotation put on the list of old certificates is settled at the
-        # next connect, also where the list was settled since the start
-        self._settled = False
+        # next connect or round of the loop, also where the list was settled since the start;
+        # after the connect, so the answer says what this rotation saw
+        self._unsettle()
         return result
 
     def _rotation_refusal(self, user='system'):
@@ -1011,13 +1050,15 @@ class IncusCore:
             return 'removed'
         return state
 
-    def forget_old_certificates(self):
+    def forget_old_certificates(self, servers=None):
         """Best effort, for a cluster that is deleted, before its own certificate goes: each
         old certificate on the list leaves the trust store of Incus where this one may remove it
         (unrestricted, the server it was listed under), and so does the pending one of a rotation
         that did not finish (unrestricted, Incus may hold it beside ours; restricted, it may be the
         one a swap left trusted). The fingerprints that may stay trusted, which no record holds
-        once the cluster is gone; None when the list or the pending pair could not be read."""
+        once the cluster is gone; None when the list or the pending pair could not be read.
+        servers: a dict that gets {fingerprint: server fingerprint} of the ones left that are
+        listed under another server, from the read this cleanup went by."""
         from pegaprox.core.db import get_db
         fps, elsewhere = self.old_certificates(), self.old_certificates_elsewhere()
         if fps is None or elsewhere is None:
@@ -1035,6 +1076,8 @@ class IncusCore:
             state = None if fp in elsewhere else self._remove_old_certificate(fp)
             if state not in ('gone', 'removed'):
                 left.append(fp)
+        if servers is not None:
+            servers.update({fp: elsewhere[fp] for fp in left if fp in elsewhere})
         return left
 
 
