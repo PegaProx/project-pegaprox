@@ -2130,8 +2130,11 @@ five kinds of objects:
   baseline stays as it was. A presence-unknown event is acknowledged without a read and keeps its
   baseline. A baseline reset keeps the baseline and the open events of what it
   could not read, also an open event whose baseline a Promote of a later removal dropped; it leaves
-  one baseline per scope it read, also where a scan or a Promote wrote one while it ran, and one that
-  fails half way leaves the baselines and the events as they were. All
+  one baseline per scope it read, also where a scan or a Promote wrote one while it ran, reads the
+  baselines under the write lock of the database, so a scan seeds none between that read and its
+  writes, and one that fails half way, its read of the baselines too, leaves the baselines and the
+  events as they were. Only an open event is promoted: one a reset superseded or that was
+  acknowledged answers `409 DRIFT_EVENT_NOT_OPEN` and leaves the baseline as it is. All
   of that holds on Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
@@ -2269,7 +2272,11 @@ certificate may still be trusted and names its fingerprint for `incus config tru
 second rotation waits up to 5 minutes, until a read shows what became of it. If the rotation fails,
 PegaProx keeps the old certificate and says whether it still signs in with it. If no answer came, the
 outcome is unknown: the button stays off until you run the check again, which shows the certificate
-Incus trusts. One rotation per cluster runs at a time (`409 INCUS_ROTATE_BUSY`). The audit log has
+Incus trusts. One rotation per cluster runs at a time (`409 INCUS_ROTATE_BUSY`). A certificate Incus shows
+restricted while PegaProx stored it unrestricted, or the other way round, is not rotated
+(`409 INCUS_RESTRICTION_CHANGED`, nothing written to Incus): Incus would add a second certificate
+where PegaProx tracks a swap, or swap where it tracks a second one. Re-configure the cluster with a
+new trust token. The audit log has
 `incus.identity.rotated` with the first 12 characters of both fingerprints.
 
 An old certificate PegaProx did not see leave the trust store (the removal was refused or not
