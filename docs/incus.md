@@ -403,7 +403,9 @@ another guest.
   each) and in the audit row `cluster.deleted`, as their record goes with the cluster. A list
   that could not be read is named neither: the answer says so (`incus_old_certificates_unread`)
   and `incus config trust list` on a member shows what is left. While a rotation runs, or its
-  outcome is not known yet, a delete waits for it (`409 INCUS_ROTATE_BUSY`, nothing removed).
+  outcome is not known yet, a delete waits for it (`409 INCUS_ROTATE_BUSY`, nothing removed); it
+  cleans up the manager in use once it holds the claim, and names a pending certificate whose key
+  does not open as well.
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
   each member. Their addresses become fallback hosts of the cluster: a trust token names
   only the member it was made on, and with that member down PegaProx connects through
@@ -2293,8 +2295,9 @@ token. The audit log has
 An old certificate PegaProx did not see leave the trust store (the removal was refused or not
 confirmed, or PegaProx stopped before it) stays on a list: the cluster list shows it under
 `incus_old_certificates`, and so does the export of the cluster's settings. After a start PegaProx
-reads each one once: one Incus shows gone leaves the list (`incus.identity.old_gone`), one an
-unrestricted certificate can remove is removed (`incus.identity.old_removed`). An admin takes one off
+reads each one: one Incus shows gone leaves the list (`incus.identity.old_gone`), one an
+unrestricted certificate can remove is removed (`incus.identity.old_removed`), and one whose removal
+Incus refused is tried again at the next connect. An admin takes one off
 the list with `DELETE /api/clusters/<id>/incus/identity/old-certificates/<fingerprint>`, which removes
 it from Incus first where it can (`incus.identity.old_cleared` when Incus may still trust it). A
 re-configure with a trust token that pins another server certificate (another Incus, or this one
@@ -2319,7 +2322,8 @@ list unseen: with 16 certificates on it a rotation is refused before anything is
 (`409 INCUS_OLD_CERTIFICATES_FULL`) until you remove some in Incus and take them off the list.
 
 A re-configure with a trust token does not wait for a rotation, it is the way back when one went
-wrong. A rotation stores its new certificate only while its manager is still the one in use, under
+wrong; it installs nothing while the cluster is being deleted (`409 CLUSTER_CHANGED`, its new
+certificate taken out again). A rotation stores its new certificate only while its manager is still the one in use, under
 the lock the re-configure swaps the manager under: after a re-configure with a token meanwhile it
 answers `409 CLUSTER_CHANGED`, nothing of it is stored and its new certificate is taken back or
 listed. The re-configure removes the certificate the old manager signed in with last, a rotation's
