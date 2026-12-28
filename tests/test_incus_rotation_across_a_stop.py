@@ -432,6 +432,54 @@ def test_a_delete_whose_list_of_old_certificates_cannot_be_read_says_so(app_lab,
     assert 'could not be read' in row[1]
 
 
+def _pending_in_incus(mgr, fake, db):
+    """A pair a rotation staged and Incus took beside ours, which no list names: its fingerprint."""
+    from pegaprox.core.incus_client import api_path
+    left = idn.generate_identity('pegaprox')
+    mgr._client.post(api_path('certificates'), {'type': 'client', 'name': 'pegaprox', 'certificate': left.cert_pem,
+                                                'restricted': False, 'projects': []})
+    db.incus_stage_identity(PCID, left.cert_pem, left.key_pem)
+    assert left.fingerprint in fake.trusted and db.incus_revocations(PCID) == []
+    return left.fingerprint
+
+
+def test_a_delete_removes_a_pending_certificate_incus_holds(app_lab, seed, db):
+    api, mgr, fake = app_lab
+    _pending_in_incus(mgr, fake, db)
+    r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200 and 'incus_old_certificates_left' not in r.get_json(), r.get_json()
+    assert _clients(fake) == []
+
+
+def test_a_delete_names_a_pending_certificate_incus_keeps(app_lab, seed, db):
+    api, mgr, fake = app_lab
+    left_fp = _pending_in_incus(mgr, fake, db)
+    fake.fail(f'/1.0/certificates/{left_fp}', kind='status', status=500, message='Database is locked',
+              method='DELETE', exact=True, times=None)
+    r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200 and r.get_json()['incus_old_certificates_left'] == [left_fp[:12]], r.get_json()
+    assert _clients(fake) == [left_fp]
+    (row,) = audit(db, 'cluster.deleted')
+    assert f'{left_fp[:12]}...' in row[1]
+
+
+def test_a_delete_waits_for_a_rotation(app_lab, seed, db):
+    """One that stores its pair after the delete read the list would leave a certificate no record names."""
+    import pegaprox.globals as ppglobals
+    from pegaprox.api.incus_cluster_api import ROTATE_CLAIM
+    api, mgr, fake = app_lab
+    client = admin(api, seed)
+    assert incus_storage.claim(PCID, ROTATE_CLAIM)
+    try:
+        fake.clear_calls()
+        r = client.delete(f'/api/clusters/{PCID}')
+        assert r.status_code == 409 and r.get_json()['code'] == 'INCUS_ROTATE_BUSY', r.get_json()
+        assert [c for c in fake.calls if c.method != 'GET'] == [] and PCID in ppglobals.cluster_managers
+    finally:
+        incus_storage.release(PCID, ROTATE_CLAIM)
+    assert client.delete(f'/api/clusters/{PCID}').status_code == 200
+
+
 def test_a_rotation_does_not_store_its_pair_over_a_re_enrolment_with_a_token(app_lab, seed, db, monkeypatch):
     """A re-configure with a token installs another manager while a rotation has its new pair
     trusted and not stored yet: the rotation's store is fenced, the re-enrolment's identity is
@@ -876,6 +924,19 @@ def test_a_pending_pair_that_cannot_be_settled_refuses_the_rotation(fake, db, mo
         assert sorted(_clients(fake)) == sorted([old_fp, left_fp])
     finally:
         again.stop()
+
+
+def test_the_pending_pair_of_a_restricted_swap_is_named_while_incus_cannot_be_asked(fake, db):
+    """A swap Incus made before PegaProx stored the new pair: the pending one may be the one it
+    trusts, and the delete of a cluster that cannot reach Incus names it."""
+    store(db, CID, fake, trusted_identity(fake, restricted=True, projects=['tenant-a']))
+    mgr = manager_from_db(db, CID)
+    try:
+        left = idn.generate_identity('pegaprox')
+        db.incus_stage_identity(CID, left.cert_pem, left.key_pem)
+        assert mgr.forget_old_certificates() == [left.fingerprint]
+    finally:
+        mgr.stop()
 
 
 def test_a_changed_restriction_refuses_the_rotation_before_a_pending_pair_is_settled(fake, db, monkeypatch):
