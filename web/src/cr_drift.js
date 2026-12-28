@@ -398,7 +398,10 @@
             const whole = crDriftWhole(ev);
             const ackable = ev.status === 'open' && can.ack && (ev.category !== 'policy_violation' || can.config);
             const promotable = ev.status === 'open' && can.baseline && ev.category !== 'policy_violation' && ev.category !== 'incident';
-            const promoteWhy = whole ? t(whole.op === 'unknown' ? 'crDriftPromoteUnknown' : 'crDriftPromoteRemoved') : '';
+            // LW Dec 2026 (#542) - a removal is promoted too: the server drops the baseline of the object then. Only a
+            // finding of a node that did not answer has no state to take
+            const promoteWhy = whole ? t(whole.op === 'unknown' ? 'crDriftPromoteUnknown' : 'driftPromoteRemovalHint') : '';
+            const promoteOff = !!whole && whole.op === 'unknown';
             const pending = !!(busy[`ack:${ev.id}`] || busy[`inc:${ev.id}`]);
             const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
             const cls = compact ? 'cr-btn cr-btn-xs' : 'cr-btn';
@@ -410,8 +413,8 @@
                         </button>
                     )}
                     {promotable && (
-                        <button type="button" className={cls} disabled={pending || !!whole} title={promoteWhy || t('crDriftPromoteHint')}
-                            onClick={stop(() => onAck(ev, true))} data-cr-drift-promote={ev.id}>
+                        <button type="button" className={cls} disabled={pending || promoteOff} title={promoteWhy || t('crDriftPromoteHint')}
+                            onClick={stop(() => onAck(ev, true))} data-cr-drift-promote={ev.id} data-cr-drift-promote-removal={whole && !promoteOff ? '' : undefined}>
                             {compact ? t('driftPromote') : t('crDriftPromoteLong')}
                         </button>
                     )}
@@ -497,7 +500,7 @@
                     <CrDriftCompare ev={ev} t={t} />
                     <p className="cr-drift-foot-note">{t('crDriftCompareFoot')}</p>
                     {msg && msg.id === ev.id && (
-                        <div className={`cr-callout cr-callout-${msg.tone}`} role={msg.tone === 'error' ? 'alert' : 'status'} data-cr-drift-msg={msg.tone}>
+                        <div className={`cr-callout cr-callout-${msg.tone}`} role={msg.tone === 'error' ? 'alert' : 'status'} data-cr-drift-msg={msg.tone} data-cr-drift-rebased={msg.rebased}>
                             <p>{msg.text}</p>
                         </div>
                     )}
@@ -638,6 +641,8 @@
             const parts = [crFill(t('crDriftScanNew'), { n: j.events_count || 0 })];
             if (j.already_open) parts.push(crFill(t('crDriftScanAlready'), { n: j.already_open }));
             if (j.seeded_baselines) parts.push(crFill(t('crDriftScanSeeded'), { n: j.seeded_baselines }));
+            // LW Dec 2026 - the first baselines could not be written: none was stored, a later scan stores them
+            if (j.seeding_failed === true) parts.push(t('driftSeedingFailed'));
             if (Array.isArray(j.unread) && j.unread.length) {
                 parts.push(crFill(t('crDriftScanUnread'), { kinds: j.unread.map(kindLabel).join(', '), n: j.suppressed_unread || 0 }));
             }
@@ -801,16 +806,26 @@
 
             const ack = (ev, promote) => run(`ack:${ev.id}`, async () => {
                 const cid = clusterId;
+                // a removal promoted drops the baseline of the object: said and asked first
+                const removal = promote && driftIsRemoval(ev);
+                if (removal && !confirm(t('driftPromoteRemovalAsk'))) return;
                 setMsg(null);
                 const r = await post(`${API_URL}/drift/events/${ev.id}/acknowledge`, { promote });
                 const j = r && r.ok ? await r.clone().json().catch(() => null) : null;
                 if (cid !== cidRef.current) return;
                 if (j && j.ok) {
-                    setMsg({ id: ev.id, tone: 'success', text: t(promote ? 'crDriftPromotedNote' : 'crDriftAckedNote') });
-                    addToast(promote ? t('driftPromoted') : t('driftAcknowledged'), 'success');
+                    // the answer says whether the baseline became the state now (rebased); one without it says nothing of it
+                    const said = !promote ? t('crDriftAckedNote') : j.rebased === true || j.rebased === false
+                        ? driftPromotedText(j, removal, t) : t('crDriftPromotedNote');
+                    setMsg({ id: ev.id, tone: promote && j.rebased === false ? 'warning' : 'success', text: said,
+                             rebased: promote && typeof j.rebased === 'boolean' ? String(j.rebased) : undefined });
+                    addToast(promote ? driftPromotedText(j, removal, t) : t('driftAcknowledged'), 'success');
                     await loadAll();
                 } else {
-                    setMsg({ id: ev.id, tone: 'error', text: crFill(t('crDriftRefused'), { reason: await refusal(r, t('crDriftActionFailed')) }) });
+                    // a Promote that wrote nothing (500) or could not read the object (502), a finding no longer open
+                    const why = r ? driftRefusal(promote ? 'promote' : 'ack', r.status, await r.clone().json().catch(() => null), t) : null;
+                    setMsg({ id: ev.id, tone: 'error', text: why && why.head ? why.text
+                        : crFill(t('crDriftRefused'), { reason: await refusal(r, t('crDriftActionFailed')) }) });
                 }
             });
             const incident = (ev, flag) => run(`inc:${ev.id}`, async () => {
@@ -869,7 +884,10 @@
                     setPageMsg({ tone: kept ? 'warning' : 'success', kind: 'baseline', text: crFill(t('crDriftBaselineNote'), { n: j.baselines || 0 }) + kept });
                     addToast(t('driftBaselineDone'), 'success');
                 } else {
-                    setPageMsg({ tone: 'error', text: crFill(t('crDriftRefused'), { reason: await refusal(r, t('driftBaselineFailed')) }) });
+                    // a reset that failed half way (500) left the baselines and the findings as they were
+                    const why = r ? driftRefusal('reset', r.status, await r.clone().json().catch(() => null), t) : null;
+                    setPageMsg({ tone: 'error', kind: why && why.head ? 'reset-failed' : undefined, text: why && why.head ? why.text
+                        : crFill(t('crDriftRefused'), { reason: await refusal(r, t('driftBaselineFailed')) }) });
                 }
                 await loadAll();
             });
@@ -937,8 +955,9 @@
                 );
             }
             // the kinds of this cluster: Proxmox VE's, or what the Incus scan keeps
+            const polKinds = reads.policy.state === 'ok' && Array.isArray(reads.policy.body.kinds) ? reads.policy.body.kinds.filter(k => typeof k === 'string' && k) : [];
             const kinds = !incus ? DRIFT_KINDS
-                : (s && s.kinds && Object.keys(s.kinds).length ? Object.keys(s.kinds) : CR_DRIFT_INCUS_KINDS);
+                : (s && s.kinds && Object.keys(s.kinds).length ? Object.keys(s.kinds) : polKinds.length ? polKinds : CR_DRIFT_INCUS_KINDS);
 
             const all3 = [reads.status, reads.events, reads.policy];
             const whole = all3.some(r => r.state === 'away') ? 'away'
@@ -1077,7 +1096,7 @@
                             </div>
                         )}
                         {msg && !openRow && (
-                            <div className={`cr-callout cr-callout-${msg.tone}`} role={msg.tone === 'error' ? 'alert' : 'status'} data-cr-drift-msg={msg.tone}>
+                            <div className={`cr-callout cr-callout-${msg.tone}`} role={msg.tone === 'error' ? 'alert' : 'status'} data-cr-drift-msg={msg.tone} data-cr-drift-rebased={msg.rebased}>
                                 <p>{crFill(t('crDriftFindingN'), { id: msg.id })}: {msg.text}</p>
                             </div>
                         )}

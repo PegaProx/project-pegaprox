@@ -2377,8 +2377,11 @@
         function incusErrorText(t, body) {
             const b = body || {};
             const key = INCUS_ERROR_KEYS[b.code];
-            if (!key) return b.error || t('connectionFailed');
-            return b.error ? `${t(key)} (${b.error})` : t(key);
+            // LW Dec 2026 - a code with a headline of its own (CLUSTER_CHANGED, INCUS_ROTATE_BUSY) has it, and a refusal that
+            // may have left the certificate it made trusted in Incus names it for the CLI (incus_certificate_left)
+            const said = !key ? PegaProxApiErrors.coded(b, t, t('connectionFailed')) : b.error ? `${t(key)} (${b.error})` : t(key);
+            const left = typeof b.incus_certificate_left === 'string' && b.incus_certificate_left ? b.incus_certificate_left : '';
+            return left ? `${said} ${incusT(t, 'incusCertLeft', { fingerprint: left })}` : said;
         }
         // the body of the add or re-configure; null while the manual way is not confirmed or no token is there
         function incusClusterBody(cfg, probe, reconfigure) {

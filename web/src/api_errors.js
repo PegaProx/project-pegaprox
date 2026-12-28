@@ -27,6 +27,18 @@
                 OCFS2_REBOOT_HELD: 'apiErrOcfs2RebootHeld',
                 OCFS2_REJOIN_STARTED: 'apiErrOcfs2RejoinStarted',
                 OCFS2_REJOIN_FAILED: 'apiErrOcfs2RejoinFailed',
+                // LW Dec 2026 (#542) - Incus: the CVE scan, the client certificate, a project, a drift finding
+                INCUS_SCAN_RUNNING: 'apiErrIncusScanRunning',
+                INCUS_APT_NO_LISTS: 'apiErrIncusAptNoLists',
+                INCUS_APT_FAILED: 'apiErrIncusAptFailed',
+                INCUS_ROTATE_BUSY: 'apiErrIncusRotateBusy',
+                INCUS_ROTATION_NOT_STORED: 'apiErrIncusRotationNotStored',
+                INCUS_OLD_CERTIFICATES_FULL: 'apiErrIncusOldCertsFull',
+                INCUS_RESTRICTION_CHANGED: 'apiErrIncusRestrictionChanged',
+                INCUS_ROTATE_FAILED: 'apiErrIncusRotateFailed',
+                CLUSTER_CHANGED: 'apiErrClusterChanged',
+                INCUS_PROJECT_BUSY: 'apiErrIncusProjectBusy',
+                DRIFT_EVENT_NOT_OPEN: 'apiErrDriftEventNotOpen',
             },
             coded(body, t, fallback) {
                 const code = body && typeof body.code === 'string' ? body.code : '';

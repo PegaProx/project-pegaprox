@@ -2295,6 +2295,7 @@
                                 </div>
                             )}
                             {/* LW Dec 2026 - a new client certificate for PegaProx, behind the typed name (incus_admin.js, phase 4b) */}
+                            {incus && <IncusOldCertificates cluster={cluster} />}
                             {incus && <IncusRotateIdentity cluster={cluster} check={report} onRotated={run} />}
                             {/* what works with the credential and the PVE role: the routes behind both are PVE's */}
                             {!incus && (<>
@@ -8663,6 +8664,35 @@
         // firewall, ha_rules, backup_jobs, access).
         // Admin can rescan, set baseline, acknowledge/promote events.
         const DRIFT_KINDS = ['vm_config', 'storage', 'network', 'cluster_options', 'firewall', 'ha_rules', 'backup_jobs', 'access'];
+        // the frame of each kind tile; a kind without one (the Incus kinds) takes them in turn
+        const DRIFT_TILE_BORDER = { vm_config: 'border-blue-500/30', storage: 'border-purple-500/30', network: 'border-red-500/30',
+                                    cluster_options: 'border-orange-500/30', firewall: 'border-red-500/30', ha_rules: 'border-blue-500/30',
+                                    backup_jobs: 'border-purple-500/30', access: 'border-orange-500/30' };
+        const DRIFT_TILE_TURN = ['border-blue-500/30', 'border-purple-500/30', 'border-red-500/30', 'border-orange-500/30'];
+        // LW Dec 2026 (#542) - what a refused acknowledge, Promote or baseline reset says. A Promote that could not write
+        // the new baseline (500) or not read the object (502) and a reset that failed half way (500) changed nothing:
+        // the headline says so in the UI's language, the server's own sentence follows it. A code with a headline of
+        // its own (DRIFT_EVENT_NOT_OPEN) gets that one. {head, said, text}
+        function driftRefusal(kind, status, body, t) {
+            const said = PegaProxApiErrors.said(body, '');
+            const code = body && typeof body.code === 'string' && Object.prototype.hasOwnProperty.call(PegaProxApiErrors.CODES, body.code) ? body.code : '';
+            const head = code ? t(PegaProxApiErrors.CODES[code])
+                : kind === 'promote' && status === 500 ? t('driftPromoteNotWritten')
+                : kind === 'promote' && status === 502 ? t('driftPromoteNotRead')
+                : kind === 'reset' && status === 500 ? t('driftResetNotDone') : '';
+            return { head, said, text: head ? (said ? `${head}: ${said}` : head) : said };
+        }
+        // a finding about an object that was read and is gone: a Promote of it drops the baseline of its scope
+        function driftIsRemoval(ev) {
+            const d = Array.isArray(ev && ev.diff) ? ev.diff : [];
+            return d.some(x => x && x.path === '*' && x.op === 'removed');
+        }
+        // what a Promote that went through says: the answer's rebased tells whether the baseline is the state now
+        function driftPromotedText(j, removal, t) {
+            if (j && j.rebased === true) return t(removal ? 'driftPromotedRemoval' : 'driftPromoted');
+            if (j && j.rebased === false) return t('driftPromotedKept');
+            return t('driftPromoted');
+        }
         function DriftTab({ clusterId, clusterName, authFetch, addToast, t, isAdmin, crNav, crFocus, onCrFocus, incus }) {
             // the admin buttons here change things: a standby hands them to the active (#625)
             const { haReadOnly } = useAuth();
@@ -8683,6 +8713,8 @@
             const [catFilter, setCatFilter] = React.useState('');
             const [policy, setPolicy] = React.useState([]);
             const [allowDraft, setAllowDraft] = React.useState({});
+            // LW Dec 2026 - the kinds the policy read names (an Incus cluster: core/incus_drift.py INCUS_KINDS)
+            const [policyKinds, setPolicyKinds] = React.useState([]);
             // NS Nov 2026 - how the last read of status and findings went: null before the first
             // answer, then { ok, error }. A read that failed is no empty list
             const [readState, setReadState] = React.useState(null);
@@ -8701,7 +8733,7 @@
                 if (shownFor.current === clusterId) return;
                 shownFor.current = clusterId;
                 readSeq.current++;
-                setStatus(null); setEvents([]); setPolicy([]); setPolicyRead(null);
+                setStatus(null); setEvents([]); setPolicy([]); setPolicyRead(null); setPolicyKinds([]);
                 setReadState(null); setExpanded({}); setAllowDraft({}); setBusy(false);
             }, [clusterId]);
 
@@ -8736,6 +8768,7 @@
                     setEvents(eventsOk ? e.events : []);
                     setReadState({ ok: statusOk && eventsOk, error: (!eventsOk && why(e)) || (!statusOk && why(s)) || '' });
                     setPolicy(policyOk ? pj.checks : []);
+                    setPolicyKinds(policyOk && Array.isArray(pj.kinds) ? pj.kinds.filter(k => typeof k === 'string' && k) : []);
                     setPolicyRead({ ok: policyOk, error: policyOk ? '' : why(pj) });
                     if (policyOk) {
                         setAllowDraft(d => {
@@ -8812,7 +8845,9 @@
                         const m = j.seeded_baselines > 0
                             ? `${t('driftSeeded') || 'baseline seeded'}: ${j.seeded_baselines}`
                             : `${j.events_count || 0} ${t('driftEvents') || 'events'}`;
-                        addToast(`${t('driftScanned') || 'Scan complete'} — ${m}`, 'success');
+                        addToast(`${t('driftScanned') || 'Scan complete'} - ${m}`, 'success');
+                        // LW Dec 2026 - the first baselines it read could not be written: none was stored
+                        if (j.seeding_failed === true) addToast(t('driftSeedingFailed'), 'warning');
                         // LW Oct 2026 - a read that failed kept its baselines, so "0 events"
                         // is not all clear for it: say which kinds
                         if (Array.isArray(j.unread) && j.unread.length) {
@@ -8834,12 +8869,16 @@
                         addToast(t('driftBaselineDone') || 'Baseline reset', 'success');
                         await refresh();
                     } else {
-                        addToast(t('driftBaselineFailed') || 'Baseline failed', 'error');
+                        const why = driftRefusal('reset', r ? r.status : 0, r ? await r.json().catch(() => null) : null, t);
+                        addToast(why.head ? why.text : (why.said ? `${t('driftBaselineFailed')}: ${why.said}` : t('driftBaselineFailed')), 'error');
                     }
                 } finally { setBusy(false); }
             };
 
             const ack = async (eid, promote = false) => {
+                // LW Dec 2026 - a Promote of a removal drops the baseline of the object: asked first
+                const removal = promote && driftIsRemoval(events.find(e => e.id === eid));
+                if (removal && !confirm(t('driftPromoteRemovalAsk'))) return;
                 try {
                     const r = await authFetch(`${API_URL}/drift/events/${eid}/acknowledge`, {
                         method: 'POST',
@@ -8847,7 +8886,13 @@
                         body: JSON.stringify({ promote }),
                     });
                     if (r?.ok) {
-                        addToast(promote ? (t('driftPromoted') || 'Promoted to baseline') : (t('driftAcknowledged') || 'Acknowledged'), 'success');
+                        const j = await r.json().catch(() => null);
+                        addToast(promote ? driftPromotedText(j, removal, t) : (t('driftAcknowledged') || 'Acknowledged'), 'success');
+                        await refresh();
+                    } else if (r) {
+                        // refused, or not done (500, 502): the finding stays open, the toast says why
+                        const why = driftRefusal(promote ? 'promote' : 'ack', r.status, await r.json().catch(() => null), t);
+                        addToast(why.head ? why.text : why.said ? `${t('crDriftActionFailed')}: ${why.said}` : t('crDriftActionFailed'), 'error');
                         await refresh();
                     }
                 } catch (e) { /* ignore */ }
@@ -8872,7 +8917,7 @@
             // LW Dec 2026 - an Incus cluster (#542, phase 4b): the kinds its scan keeps, as its status names them
             const statusKinds = Object.keys((status && status.kinds) || {});
             const driftKinds = !(incus === true || statusKinds.some(k => k.startsWith('incus_'))) ? DRIFT_KINDS
-                : (statusKinds.length ? statusKinds : CR_DRIFT_INCUS_KINDS);
+                : (statusKinds.length ? statusKinds : policyKinds.length ? policyKinds : CR_DRIFT_INCUS_KINDS);
 
             const catLabel = (c) => ({
                 'deviation': t('driftCatDeviation') || 'Deviation',
@@ -8980,16 +9025,8 @@
 
                     {status && (
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                            {[
-                                { k: 'vm_config', l: kindLabel('vm_config'), c: 'border-blue-500/30' },
-                                { k: 'storage', l: kindLabel('storage'), c: 'border-purple-500/30' },
-                                { k: 'network', l: kindLabel('network'), c: 'border-red-500/30' },
-                                { k: 'cluster_options', l: kindLabel('cluster_options'), c: 'border-orange-500/30' },
-                                { k: 'firewall', l: kindLabel('firewall'), c: 'border-red-500/30' },
-                                { k: 'ha_rules', l: kindLabel('ha_rules'), c: 'border-blue-500/30' },
-                                { k: 'backup_jobs', l: kindLabel('backup_jobs'), c: 'border-purple-500/30' },
-                                { k: 'access', l: kindLabel('access'), c: 'border-orange-500/30' },
-                            ].map(it => {
+                            {/* LW Dec 2026 - the kinds of this cluster: Proxmox VE's eight, or those the scan of an Incus cluster keeps */}
+                            {driftKinds.map((k, i) => ({ k, l: kindLabel(k), c: DRIFT_TILE_BORDER[k] || DRIFT_TILE_TURN[i % DRIFT_TILE_TURN.length] })).map(it => {
                                 const counts = (status.by_kind || {})[it.k] || {};
                                 const total = (counts.critical || 0) + (counts.warning || 0) + (counts.info || 0);
                                 // LW Oct 2026 - a kind the last scan could not read is not "0 drift",
@@ -9141,7 +9178,8 @@
                                                             {t('driftAck') || 'Ack'}
                                                         </button>
                                                         {ev.category !== 'policy_violation' && ev.category !== 'incident' && (
-                                                            <button onClick={e => { e.stopPropagation(); ack(ev.id, true); }}
+                                                            <button onClick={e => { e.stopPropagation(); ack(ev.id, true); }} data-drift-promote={ev.id}
+                                                                title={driftIsRemoval(ev) ? t('driftPromoteRemovalHint') : undefined}
                                                                 className="text-[11px] px-2 py-0.5 bg-orange-500/80 hover:bg-orange-600 rounded text-white">
                                                                 {t('driftPromote') || 'Promote'}
                                                             </button>
@@ -17382,6 +17420,8 @@
             EVENT_ALERT_METRICS.push('qnetd');
             // LW Dec 2026 (#806) - the copies a failover left on the cluster that are not fenced
             EVENT_ALERT_METRICS.push('site_recovery');
+            // LW Dec 2026 (#542) - what Incus warns about itself, a rule of an Incus cluster only (the server refuses it elsewhere)
+            EVENT_ALERT_METRICS.push('incus_warning');
             const [sessionExpired, setSessionExpired] = useState(false);  // our own 401 -> clear "session expired" overlay instead of silent failure
             const [clusterAffinityRules, setClusterAffinityRules] = useState([]);
             const [showAffinityModal, setShowAffinityModal] = useState(false);
@@ -19611,6 +19651,9 @@
                 if (alert.metric === 'qdevice') return t('qdeviceAlertSummary');
                 if (alert.metric === 'qnetd') return t('qnetdAlertSummary');
                 if (alert.metric === 'site_recovery') return t('srAlertSummary').replace('{n}', n);
+                if (alert.metric === 'incus_warning') {
+                    return `${t('incusWarningTitle')}: ${t(Number(n) >= 2 ? 'incusWarningHigh' : Number(n) === 1 ? 'incusWarningModerate' : 'incusWarningLow')}`;
+                }
                 if (alert.metric === 'ceph_osd_latency') return t('cephOsdLatencySummary').replace('{n}', n);
                 if (alert.metric === 'replication_rpo') return Number(n) > 0 ? t('replicationRpoSummary').replace('{n}', n) : t('replicationRpoSummaryAuto');
                 if (alert.metric === 'restore_test_age') {
@@ -19793,7 +19836,8 @@
                     } else {
                         // authFetch answers null for a lost or aborted connection: no status to name
                         const errData = response ? await response.json().catch(() => null) : null;
-                        const reason = errData?.error || errData?.message || (response ? `HTTP ${response.status}` : t('cveScanNoAnswer'));
+                        // LW Dec 2026 - a code with a headline of its own (INCUS_SCAN_RUNNING) has it before the server's sentence
+                        const reason = PegaProxApiErrors.coded(errData, t, errData?.message || (response ? `HTTP ${response.status}` : t('cveScanNoAnswer')));
                         setCveError({ code: response ? response.status : 0, reason });
                         addToast((t('cveScanFailed') || 'CVE scan failed') + ': ' + reason, 'error');
                     }
@@ -23414,14 +23458,17 @@
                         if (selectedCluster?.id === clusterId) setSelectedCluster(null);
                         addToast(t('clusterDeleted') || 'Cluster deleted');
                         // LW Dec 2026 - what the delete could not clean up on the cluster itself was
-                        // only in the server log: a certificate Incus keeps, the claim of PegaProx HA
-                        const left = done && done.incus_trust_left;
-                        if (left) {
-                            addToast(t('incusTrustLeft').replace('{name}', left.cert_name || '')
-                                .replace('{fingerprint}', left.fingerprint || ''), { type: 'warning', sticky: true });
-                        } else if (done && typeof done.warning === 'string' && done.warning) {
+                        // only in the server log: a certificate Incus keeps, the old ones of a rotation,
+                        // the claim of PegaProx HA
+                        const left = incusDeleteLeft(done, t);
+                        left.forEach(text => addToast(text, { type: 'warning', sticky: true }));
+                        if (!left.length && done && typeof done.warning === 'string' && done.warning) {
                             addToast(done.warning, { type: 'warning', sticky: true });
                         }
+                    } else if (response) {
+                        // LW Dec 2026 - refused (a rotation of an Incus cluster runs, INCUS_ROTATE_BUSY): nothing was deleted
+                        const err = await response.json().catch(() => ({}));
+                        addToast(PegaProxApiErrors.coded(err, t, t('deleteError') || 'Delete error'), 'error');
                     }
                 } catch (error) {
                     addToast(t('deleteError') || 'Delete error', 'error');
@@ -29753,6 +29800,10 @@
                                                                             </div>
                                                                         )}
                                                                         <div className={lblCls}>{t('nodesClean') || 'Nodes Clean'}</div>
+                                                                        {/* LW Dec 2026 - an Incus scan counts those with findings and those whose CVEs were not read (#542) */}
+                                                                        {clusterKind(selectedCluster) === 'incus' && !allFailed && incusCveCounts(cveResults.summary, t) && (
+                                                                            <div className="text-[11px] text-gray-400 mt-1" data-incus-cve-counts="">{incusCveCounts(cveResults.summary, t)}</div>
+                                                                        )}
                                                                     </div>
                                                                 </div>
                                                                 );
@@ -29786,7 +29837,7 @@
                                                                                 </div>
                                                                                 <div className="flex items-center gap-3">
                                                                                     {node.error ? (
-                                                                                        <span className="text-sm text-red-400">{node.error}</span>
+                                                                                        <span className="text-sm text-red-400" data-cve-node-error={node.node}>{PegaProxApiErrors.coded(node, t, node.error)}</span>
                                                                                     ) : (
                                                                                         <>
                                                                                             {(node.cve_count || 0) > 0 && (
@@ -36904,6 +36955,7 @@
                                                 {/* LW Oct 2026 - an administrator's rule, like the QNetd hosts it watches */}
                                                 {(isAdmin || alertMetricSel === 'qnetd') && <option value="qnetd">{t('qnetdAlertTitle')}</option>}
                                                 <option value="site_recovery">{t('srAlertTitle')}</option>
+                                                {(clusterKind(selectedCluster) === 'incus' || alertMetricSel === 'incus_warning') && <option value="incus_warning">{t('incusWarningTitle')}</option>}
                                             </select>
                                         </div>
                                         {alertMetricSel === 'rolling_update' ? (
@@ -36925,6 +36977,7 @@
                                                     : alertMetricSel === 'restore_test_age' ? t('restoreTestAgeHelp')
                                                     : alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`
                                                     : alertMetricSel === 'site_recovery' ? t('srAlertHelp')
+                                                    : alertMetricSel === 'incus_warning' ? t('incusWarningHelp')
                                                     : t('alertSnapHelp')}
                                             </div>
                                         ) : <>
@@ -37074,6 +37127,17 @@
                                                         </div>
                                                     </div>
                                                     <p className="text-xs text-gray-500">{t('backupCoverageTagsHint')}</p>
+                                                </div>
+                                            )}
+                                            {/* the lowest severity Incus gives a warning that still alerts (0 low and up, 2 high only) */}
+                                            {alertMetricSel === 'incus_warning' && (
+                                                <div data-event-fields="incus_warning">
+                                                    <label className="block text-sm text-gray-400 mb-1">{t('incusWarningFloor')}</label>
+                                                    <select name="threshold" defaultValue={saved ? String(saved.threshold) : '0'} className={field}>
+                                                        <option value="0">{t('incusWarningLow')}</option>
+                                                        <option value="1">{t('incusWarningModerate')}</option>
+                                                        <option value="2">{t('incusWarningHigh')}</option>
+                                                    </select>
                                                 </div>
                                             )}
                                             {alertMetricSel !== 'rolling_update' && (
@@ -37857,7 +37921,7 @@
                     
                     {/* Rename Cluster Modal — NS Mar 2026 */}
                     {connCheckCluster && (
-                        <ConnectionCheckModal cluster={connCheckCluster} onClose={() => setConnCheckCluster(null)}
+                        <ConnectionCheckModal cluster={allClusters.find(c => c && c.id === connCheckCluster.id) || connCheckCluster} onClose={() => setConnCheckCluster(null)}
                             authFetch={authFetch} apiUrl={API_URL} t={t} />
                     )}
 

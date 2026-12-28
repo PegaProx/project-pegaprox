@@ -99,7 +99,7 @@
         const CR_CVE_PKG_TONE = { critical: 'error', security: 'warning', normal: 'neutral' };
 
         // the scan answer, counted: per node its state, and what the whole cluster comes to
-        function crCveModel(res) {
+        function crCveModel(res, t) {
             if (!res || !Array.isArray(res.nodes)) return null;
             const s = res.summary || {};
             const rows = res.nodes.filter(n => n && typeof n === 'object').map(n => {
@@ -107,11 +107,13 @@
                 const pkgs = Array.isArray(n.packages) ? n.packages : [];
                 const high = cves.filter(c => c.urgency === 'high').length;
                 const failed = !!n.error;
+                // LW Dec 2026 - a member row with a code of its own (INCUS_APT_NO_LISTS) says its headline before the server's words
+                const error = failed && t ? PegaProxApiErrors.coded(n, t, String(n.error)) : n.error;
                 const state = failed ? 'failed'
                     : (n.cve_count || 0) > 0 && high > 0 ? 'vulnerable'
                     : (n.security_count || 0) > 0 || (n.cve_count || 0) > 0 ? 'security'
                     : (n.total_count || 0) > 0 ? 'updates' : 'clean';
-                return { ...n, cves, pkgs, high, failed, state };
+                return { ...n, error, cves, pkgs, high, failed, state };
             });
             const ok = rows.filter(r => !r.failed);
             const withDebsecan = ok.filter(r => r.debsecan_available).length;
@@ -233,7 +235,7 @@
             // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members with their Incus version. PegaProx installs no
             // debsecan on a member: one without it is said as not checked, never as free of CVEs
             const incus = clusterKind(cluster) === 'incus';
-            const m = useMemo(() => crCveModel(results), [results]);
+            const m = useMemo(() => crCveModel(results, t), [results, t]);
             const [open, setOpen] = useState({});
             const [exporting, setExporting] = useState(false);
             const rootRef = useRef(null);
@@ -349,7 +351,10 @@
                                 <CrRpStat id="security" label={t('securityUpdates')} value={dash(String(m.security))}
                                     tone={!allFailed && m.security > 0 ? 'warning' : undefined} />
                                 <CrRpStat id="updates" label={t('totalUpdates')} value={dash(String(m.updates))} />
-                                <CrRpStat id="clean" label={t('nodesClean')} value={dash(`${m.clean}/${m.ok}`)} />
+                                {/* LW Dec 2026 - on Incus the server's count: a member whose CVEs were not read is not clean (#542) */}
+                                <CrRpStat id="clean" label={t('nodesClean')}
+                                    value={dash(`${incus && results && results.summary && typeof results.summary.nodes_ok === 'number' ? results.summary.nodes_ok : m.clean}/${m.ok}`)}
+                                    sub={incus && !allFailed ? incusCveCounts(results && results.summary, t) || undefined : undefined} />
                                 <CrRpStat id="reboot" label={t('crCveReboot')} value={dash(String(m.reboot))} tone={!allFailed && m.reboot > 0 ? 'warning' : undefined}
                                     sub={t('crCveRebootSub')} />
                             </section>

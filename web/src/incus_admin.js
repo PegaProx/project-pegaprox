@@ -23,6 +23,47 @@
         const INCUS_PJA_PRESET = [['features.images', false], ['features.profiles', false], ['features.storage.volumes', true],
                                   ['features.storage.buckets', true], ['features.networks', false]];
         const incusLimRestricted = (k) => k === 'restricted' || String(k).startsWith('restricted.');
+        // LW Dec 2026 - the limits that are a size: shown in MiB or GiB, never in bytes, and typed as a number with its unit.
+        // Incus takes such a value with its unit (4GiB) and counts the usage in bytes (the read of 3b)
+        const INCUS_LIM_SIZE = ['limits.memory', 'limits.disk'];
+        const INCUS_LIM_UNITS = { MiB: 1024 ** 2, GiB: 1024 ** 3 };
+        const INCUS_LIM_FACTOR = { '': 1, B: 1, kB: 1e3, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15, EB: 1e18,
+                                   KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4, PiB: 1024 ** 5, EiB: 1024 ** 6 };
+        // the bytes of a size as Incus writes it (512MiB, 4GB, 1073741824), null for anything else (a percentage)
+        function incusLimBytes(v) {
+            const m = /^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$/.exec(String(v == null ? '' : v));
+            if (!m || !Object.prototype.hasOwnProperty.call(INCUS_LIM_FACTOR, m[2])) return null;
+            const n = Number(m[1]) * INCUS_LIM_FACTOR[m[2]];
+            return Number.isFinite(n) ? n : null;
+        }
+        // a size to read: whole GiB or MiB where it is one, else with a decimal (incusLimitText of the read of 3b)
+        function incusLimSize(v) {
+            const b = typeof v === 'number' ? v : incusLimBytes(v);
+            if (b == null) return v == null ? '' : String(v);
+            for (const u of ['GiB', 'MiB']) if (b >= INCUS_LIM_UNITS[u] && b % INCUS_LIM_UNITS[u] === 0) return `${b / INCUS_LIM_UNITS[u]} ${u}`;
+            return incusLimitText(b, true);
+        }
+        // what the editor shows of a set size: {num, unit}; null for a value that is no size (it is typed as text)
+        function incusLimSizeDraft(v) {
+            if (v == null || v === '') return { num: '', unit: 'GiB' };
+            const b = incusLimBytes(v);
+            if (b == null) return null;
+            if (b % INCUS_LIM_UNITS.GiB === 0) return { num: String(b / INCUS_LIM_UNITS.GiB), unit: 'GiB' };
+            return { num: String(Math.round(b / INCUS_LIM_UNITS.MiB * 100) / 100), unit: 'MiB' };
+        }
+        // and what goes to the server: a whole number with its unit (1.5 GiB as 1536MiB), '' to take it away, null when
+        // the number is none
+        function incusLimSizeValue(d) {
+            const num = String((d && d.num) || '').trim();
+            if (!num) return '';
+            if (!/^\d+(\.\d+)?$/.test(num) || !INCUS_LIM_UNITS[d.unit]) return null;
+            const bytes = Number(num) * INCUS_LIM_UNITS[d.unit];
+            if (Number.isInteger(Number(num))) return `${Number(num)}${d.unit}`;
+            const mib = bytes / INCUS_LIM_UNITS.MiB;
+            return Number.isInteger(mib) ? `${mib}MiB` : null;
+        }
+        // LW Dec 2026 - a count in words: one guest, two guests. one: the key of a count of 1, many: the key with {n}
+        const incusCount = (t, n, one, many, args) => incusT(t, Number(n) === 1 ? one : many, { ...(args || {}), n });
         const incusAdmBase = (cid) => `/clusters/${encodeURIComponent(cid)}`;
         const incusAdmSort = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
         const incusAdmOwn = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
@@ -131,6 +172,9 @@
                 const was = incusAdmOwn(shown, k) && shown[k] != null ? String(shown[k]) : null;
                 const v = String(draft[k] == null ? '' : draft[k]).trim();
                 const now = v === '' ? null : v;
+                // 4096MiB typed for the 4GiB shown is the same size
+                if (now !== null && was !== null && INCUS_LIM_SIZE.includes(k) && incusLimBytes(now) !== null
+                    && incusLimBytes(now) === incusLimBytes(was)) return;
                 if (now !== was) out[k] = now;
             });
             return out;
@@ -279,8 +323,12 @@
             const done = (o, words) => {
                 const w = Array.isArray(o.warnings) ? o.warnings.filter(x => typeof x === 'string') : [];
                 const partly = o.applied_to_all === false;
-                setNote({ tone: partly || w.length ? 'warning' : 'success', text: (typeof o.message === 'string' && o.message) || words,
-                          warnings: w, partly });
+                // LW Dec 2026 - null: some guests or projects were not read, so whether every guest took it is not known (not "no")
+                const unknownApplied = Object.prototype.hasOwnProperty.call(o, 'applied_to_all') && o.applied_to_all === null;
+                const names = (x) => (Array.isArray(x) ? x.filter(v => typeof v === 'string' && v) : []);
+                const changed = { keys: names(o.changed_keys), devices: names(o.changed_devices), description: o.description_changed === true };
+                setNote({ tone: partly || unknownApplied || w.length ? 'warning' : 'success', text: (typeof o.message === 'string' && o.message) || words,
+                          warnings: w, partly, unknownApplied, changed });
                 if (addToast) addToast((typeof o.message === 'string' && o.message) || words);
                 load();
             };
@@ -293,7 +341,7 @@
                     {p.name !== 'default' && <button type="button" className={btn} onClick={() => setRenaming(p)} data-incus-prf-rename={p.name}>{t('rename')}</button>}
                     {p.name !== 'default' && (
                         <button type="button" className={sk.cr ? 'cr-btn cr-btn-xs cr-btn-danger' : 'px-2 py-1 text-xs rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 disabled:opacity-50'}
-                            disabled={used(p) > 0} title={used(p) > 0 ? incusT(t, 'incusPrfInUse', { n: used(p) }) : undefined}
+                            disabled={used(p) > 0} title={used(p) > 0 ? incusCount(t, used(p), 'incusPrfInUseOne', 'incusPrfInUse') : undefined}
                             onClick={() => setRemoving(p)} data-incus-prf-delete={p.name}>{t('delete')}</button>
                     )}
                 </span>
@@ -367,6 +415,14 @@
                         <IncusNote tone={note.tone} hook={{ 'data-incus-prf-note': note.tone }}>
                             <div>{note.text}</div>
                             {note.partly && <div data-incus-prf-partly="">{t('incusPrfPartly')}</div>}
+                            {note.unknownApplied && <div data-incus-prf-applied-unknown="">{t('incusPrfAppliedUnknown')}</div>}
+                            {note.changed && (note.changed.keys.length > 0 || note.changed.devices.length > 0 || note.changed.description) && (
+                                <div className="text-xs" data-incus-prf-changed="">
+                                    {note.changed.keys.length > 0 && <div data-incus-prf-changed-keys="">{incusT(t, 'incusPrfChangedKeys', { keys: note.changed.keys.join(', ') })}</div>}
+                                    {note.changed.devices.length > 0 && <div data-incus-prf-changed-devices="">{incusT(t, 'incusPrfChangedDevices', { devices: note.changed.devices.join(', ') })}</div>}
+                                    {note.changed.description && <div data-incus-prf-changed-desc="">{t('incusPrfChangedDesc')}</div>}
+                                </div>
+                            )}
                             {note.warnings.map((w, i) => <div key={i} className="text-xs" data-incus-prf-warning="">{w}</div>)}
                         </IncusNote>
                     )}
@@ -395,7 +451,7 @@
             const sk = useIncusSkin();
             return (
                 <IncusNote tone="warning" hook={{ 'data-incus-prf-ask': '' }}>
-                    {ask.used_by > 0 && <div data-incus-prf-ask-used={ask.used_by}>{incusT(t, 'incusPrfAskUsed', { n: ask.used_by })}</div>}
+                    {ask.used_by > 0 && <div data-incus-prf-ask-used={ask.used_by}>{incusCount(t, ask.used_by, 'incusPrfAskUsedOne', 'incusPrfAskUsed')}</div>}
                     {ask.lands_in && <div data-incus-prf-ask-lands={ask.lands_in}>{incusT(t, 'incusPrfAskLands', { project, lands: ask.lands_in })}</div>}
                     <div className="flex gap-2 mt-2">
                         <button type="button" className={sk.btn} onClick={onBack} disabled={busy} data-incus-prf-ask-back="">{t('cancel')}</button>
@@ -697,8 +753,8 @@
                 <div className={sk.cr ? undefined : 'text-sm'} data-incus-pja-fact={k}><span className={sk.muted}>{label}: </span><span>{v}</span></div>
             );
             // what keeps a project from going: Incus takes only an empty one, and PegaProx none a grant names
-            const busyWhy = !b ? '' : b.empty === false ? incusT(t, 'incusPjaNotEmpty', { n: n(b.used_by) == null ? '-' : b.used_by })
-                : n(b.grants) > 0 ? incusT(t, 'incusPjaGranted', { n: b.grants }) : '';
+            const busyWhy = !b ? '' : b.empty === false ? incusCount(t, n(b.used_by) == null ? '-' : b.used_by, 'incusPjaNotEmptyOne', 'incusPjaNotEmpty')
+                : n(b.grants) > 0 ? incusCount(t, b.grants, 'incusPjaGrantedOne', 'incusPjaGranted') : '';
             let detail;
             if (projects.state === 'ok' && !project) detail = <p className={sk.hint} data-incus-pja-none="">{t('incusProjNone')}</p>;
             else if (!project) detail = null;
@@ -939,18 +995,33 @@
             const [out, setOut] = useState(null);
             const [missing, setMissing] = useState(null);
             const [missingCut, setMissingCut] = useState(0);
+            // a size limit as typed: {key: {num, unit}}; one not touched shows what is set
+            const [sizes, setSizes] = useState({});
             const others = Object.keys(shown).filter(k => !INCUS_LIM_GUEST.includes(k) && !INCUS_LIM_COUNT.includes(k));
             const keys = [...INCUS_LIM_GUEST, ...INCUS_LIM_COUNT, ...Array.from(new Set([...others, ...extra])).sort(incusAdmSort)];
             const diff = incusLimDiff(shown, draft);
             const restricted = Object.keys(diff).filter(incusLimRestricted);
             const frozen = !!out && (out.kind === 'unknown' || out.kind === 'stale');
+            const isSize = (k) => INCUS_LIM_SIZE.includes(k);
+            const now = (k) => (incusAdmOwn(shown, k) && shown[k] != null ? String(shown[k]) : null);
+            const sizeOf = (k) => (incusAdmOwn(sizes, k) ? sizes[k] : incusLimSizeDraft(now(k)));
+            const setSize = (k, part, v) => {
+                const next = { ...(sizeOf(k) || { num: '', unit: 'GiB' }), [part]: v };
+                setSizes(x => ({ ...x, [k]: next }));
+                const val = incusLimSizeValue(next);
+                setDraft(d => ({ ...d, [k]: val === null ? `${next.num}${next.unit}` : val }));
+            };
+            // a number that is no whole MiB is not sent
+            const badSizes = Object.keys(sizes).filter(k => incusLimSizeValue(sizes[k]) === null);
             const used = (k) => {
                 if (!usage || !k.startsWith('limits.')) return '';
                 const u = usage[k.slice(7)];
-                return typeof u === 'number' && Number.isFinite(u) ? String(u) : '';
+                if (typeof u !== 'number' || !Number.isFinite(u)) return '';
+                // Incus counts memory and disk in bytes
+                return isSize(k) ? incusLimSize(u) : String(u);
             };
             const go = async (confirmed) => {
-                if (!Object.keys(diff).length || busy || frozen || !row.etag) return;
+                if (!Object.keys(diff).length || busy || frozen || !row.etag || badSizes.length) return;
                 if (restricted.length && !confirmed) { setAsk(true); return; }
                 setBusy(true); setOut(null); setMissing(null); setMissingCut(0);
                 const r = await incusApi(getAuthHeaders, 'PUT', `${incusAdmBase(cid)}/incus/projects/${encodeURIComponent(row.name)}/limits`,
@@ -989,18 +1060,31 @@
                     <table className={sk.cr ? 'cr-table' : 'text-sm'}>
                         <thead><tr><th className={th}>{t('incusLimKey')}</th><th className={th}>{t('incusLimNow')}</th><th className={th}>{t('incusLimUsed')}</th><th className={th}>{t('incusLimNew')}</th></tr></thead>
                         <tbody>
-                            {keys.map(k => (
-                                <tr key={k} data-incus-lim-key={k} data-incus-lim-guest={INCUS_LIM_GUEST.includes(k) ? '' : undefined}>
-                                    <td className={td}><span className="font-mono text-xs">{k}</span></td>
-                                    <td className={td}>{incusAdmOwn(shown, k) && shown[k] != null ? String(shown[k]) : '-'}</td>
-                                    <td className={td}>{used(k) || '-'}</td>
-                                    <td className={td}>
-                                        {!readOnly && <input className={cell} style={{ width: '10rem' }} value={incusAdmOwn(draft, k) ? draft[k] : (incusAdmOwn(shown, k) && shown[k] != null ? String(shown[k]) : '')}
-                                            onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} disabled={frozen} spellCheck={false}
-                                            aria-label={k} data-incus-lim-input={k} />}
-                                    </td>
-                                </tr>
-                            ))}
+                            {keys.map(k => {
+                                const size = isSize(k) ? sizeOf(k) : null;
+                                return (
+                                    <tr key={k} data-incus-lim-key={k} data-incus-lim-guest={INCUS_LIM_GUEST.includes(k) ? '' : undefined}>
+                                        <td className={td}><span className="font-mono text-xs">{k}</span></td>
+                                        <td className={td} title={size && now(k) ? now(k) : undefined}>{now(k) == null ? '-' : isSize(k) ? incusLimSize(now(k)) : now(k)}</td>
+                                        <td className={td}>{used(k) || '-'}</td>
+                                        <td className={td}>
+                                            {!readOnly && size && (
+                                                <span className="inline-flex items-center gap-1">
+                                                    <input className={cell} style={{ width: '6.5rem' }} type="number" min="0" step="any" value={size.num}
+                                                        onChange={e => setSize(k, 'num', e.target.value)} disabled={frozen} aria-label={k} data-incus-lim-input={k} />
+                                                    <select className={sk.select} style={{ width: 'auto' }} value={size.unit} onChange={e => setSize(k, 'unit', e.target.value)}
+                                                        disabled={frozen} aria-label={`${k} ${t('incusLimUnit')}`} data-incus-lim-unit={k}>
+                                                        {Object.keys(INCUS_LIM_UNITS).map(u => <option key={u} value={u}>{u}</option>)}
+                                                    </select>
+                                                </span>
+                                            )}
+                                            {!readOnly && !size && <input className={cell} style={{ width: '10rem' }} value={incusAdmOwn(draft, k) ? draft[k] : (now(k) == null ? '' : now(k))}
+                                                onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} disabled={frozen} spellCheck={false}
+                                                aria-label={k} data-incus-lim-input={k} />}
+                                        </td>
+                                    </tr>
+                                );
+                            })}
                         </tbody>
                     </table>
                     {!readOnly && (
@@ -1011,6 +1095,11 @@
                                 <button type="button" className={sk.xs} onClick={addKey} data-incus-lim-add="">{t('incusLimAddKey')}</button>
                             </div>
                             <p className={sk.hint}>{t('incusLimHint')}</p>
+                            {badSizes.length > 0 && (
+                                <IncusNote tone="error" hook={{ 'data-incus-lim-badsize': badSizes.join(',') }}>
+                                    {incusT(t, 'incusLimSizeBad', { keys: badSizes.join(', ') })}
+                                </IncusNote>
+                            )}
                             {ask && (
                                 <IncusNote tone="warning" hook={{ 'data-incus-lim-ask': restricted.join(',') }}>
                                     <div>{incusT(t, 'incusLimAskRestricted', { keys: restricted.join(', ') })}</div>
@@ -1023,7 +1112,7 @@
                                     </div>
                                 </IncusNote>
                             )}
-                            <button type="button" className={sk.primary} onClick={() => go(false)} disabled={!Object.keys(diff).length || busy || frozen || ask || !row.etag}
+                            <button type="button" className={sk.primary} onClick={() => go(false)} disabled={!Object.keys(diff).length || busy || frozen || ask || !row.etag || badSizes.length > 0}
                                 data-incus-lim-save="">{busy ? t('saving') : t('incusLimSave')}</button>
                         </>
                     )}
@@ -1032,7 +1121,75 @@
             );
         }
 
+        // LW Dec 2026 - the members of the CVE scan of an Incus cluster as the server counts them: those whose CVEs were read
+        // and showed findings (nodes_with_findings) and those whose CVEs were not read (nodes_not_checked); '' without them
+        function incusCveCounts(summary, t) {
+            const s = summary && typeof summary === 'object' ? summary : {};
+            const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+            const found = num(s.nodes_with_findings), unchecked = num(s.nodes_not_checked);
+            const parts = [];
+            if (found !== null) parts.push(incusCount(t, found, 'incusCveCountFindingsOne', 'incusCveCountFindings'));
+            if (unchecked) parts.push(incusCount(t, unchecked, 'incusCveCountUncheckedOne', 'incusCveCountUnchecked'));
+            return parts.join(', ');
+        }
+
         // ── the client certificate ─────────────────────────────────
+
+        // LW Dec 2026 - the old client certificates of PegaProx a rotation did not see leave the trust store of Incus, as the
+        // cluster list names them (incus_old_certificates, null when that list could not be read), each with the command
+        // that removes it on a member. One listed under another server certificate than the one pinned now
+        // (incus_old_certificates_elsewhere) says which: the server pinned now cannot tell whether it is gone there
+        function IncusOldCertificates({ cluster }) {
+            const { t } = useTranslation();
+            if (clusterKind(cluster) !== 'incus' || !incusAdmOwn(cluster, 'incus_old_certificates')) return null;
+            const list = cluster.incus_old_certificates;
+            const away = cluster.incus_old_certificates_elsewhere;
+            const box = 'mt-4 pt-4 border-t border-proxmox-border';
+            const head = <div className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">{t('incusOldCertsTitle')}</div>;
+            if (list === null) {
+                return <div className={box} data-incus-old-certs="unread">{head}<p className="text-xs text-yellow-300">{t('incusOldCertsUnread')}</p></div>;
+            }
+            const fps = Array.isArray(list) ? list.filter(fp => typeof fp === 'string' && fp) : [];
+            if (!fps.length) return null;
+            const where = away && typeof away === 'object' ? away : {};
+            return (
+                <div className={box} data-incus-old-certs={String(fps.length)}>
+                    {head}
+                    <p className="text-xs text-gray-400">{t('incusOldCertsHint')}</p>
+                    {fps.map(fp => (
+                        <div key={fp} className="mt-2 text-xs" data-incus-old-cert={fp}>
+                            <div className="font-mono text-gray-300 break-all">incus config trust remove {fp}</div>
+                            {typeof where[fp] === 'string' && where[fp] && (
+                                <div className="text-yellow-300" data-incus-old-cert-server={where[fp]}>{incusT(t, 'incusOldCertsElsewhere', { server: where[fp] })}</div>
+                            )}
+                        </div>
+                    ))}
+                    {away === null && <p className="text-xs text-yellow-300 mt-2" data-incus-old-certs-server-unread="">{t('incusOldCertsServerUnread')}</p>}
+                </div>
+            );
+        }
+
+        // the words of what a delete of an Incus cluster left in its trust store: the certificate PegaProx signed in with
+        // last, and the old ones of a rotation (the first 12 characters each, with the server where one is listed under
+        // another). [] when it left nothing to say
+        function incusDeleteLeft(done, t) {
+            const out = [];
+            if (!done || typeof done !== 'object') return out;
+            const left = done.incus_trust_left;
+            if (left && typeof left === 'object') {
+                out.push(t('incusTrustLeft').replace('{name}', left.cert_name || '').replace('{fingerprint}', left.fingerprint || ''));
+            }
+            const old = Array.isArray(done.incus_old_certificates_left) ? done.incus_old_certificates_left.filter(fp => typeof fp === 'string' && fp) : [];
+            const away = done.incus_old_certificates_elsewhere && typeof done.incus_old_certificates_elsewhere === 'object'
+                ? done.incus_old_certificates_elsewhere : {};
+            if (old.length) {
+                const named = old.map(fp => (away[fp] ? incusT(t, 'incusDelOldOne', { fp, server: away[fp] }) : `${fp}...`)).join(', ');
+                out.push(incusT(t, 'incusDelOldLeft', { list: named }));
+            }
+            if (done.incus_old_certificates_unread === true) out.push(t('incusDelOldUnread'));
+            return out;
+        }
+
 
         // the Connection check of an Incus cluster: a new client certificate for PegaProx (D23), behind the typed name
         // of the cluster. The answer says what Incus confirmed, the old certificate's removal included; no answer is

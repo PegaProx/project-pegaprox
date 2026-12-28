@@ -407,11 +407,23 @@
 
         // --- the detail of one control ---------------------------------------------------------
 
+        // LW Dec 2026 (#542) - the two SSH controls of an Incus member read sshd -T, which shows no Match block: with a Match
+        // block, or an Include of anything but sshd_config.d/*.conf, they are not checked, and the evidence lists those
+        // lines (grep -H: file:line). [] when the evidence has none
+        const CR_HD_INCUS_SSHD = ['ssh_root_login', 'ssh_password_auth'];
+        function crHdSshdLines(id, v) {
+            if (!CR_HD_INCUS_SSHD.includes(id) || !v || typeof v.evidence !== 'string') return [];
+            // the Include of sshd_config.d/*.conf itself is searched (Debian has it), as the server leaves it out
+            const own = /^[^\s:]+:\s*Include(\s+|\s*=\s*)(\/etc\/ssh\/)?sshd_config\.d\/\*\.conf\s*$/i;
+            return v.evidence.split('\n').map(l => l.trim()).filter(l => /^[^\s:]+:\s*(Match\s|Include(\s|=))/i.test(l) && !own.test(l));
+        }
+
         function CrHdDetail({ row, node, at, flags, params, setParams, catalog, canEdit, hasKey, onDismiss, incus, t }) {
             const v = row.raw && typeof row.raw === 'object' ? row.raw : null;
             // LW Dec 2026 - a control of an Incus member (#542, phase 4b): what the check read and how; nothing
             // to apply, roll back or declare, so none of those rows
             if (incus) {
+                const sshd = row.st == null ? crHdSshdLines(row.id, v) : [];
                 return (
                     <div className="cr-hd-detail" data-cr-hd-detail={row.id} data-cr-hd-detail-kind="incus">
                         <dl className="cr-hd-dl">
@@ -419,7 +431,13 @@
                             <dd data-cr-hd-detail-check="">
                                 <CrHdCheckBadge st={row.st} pending={null} t={t} />
                                 <span className="cr-muted"> {at ? crFill(t('crHdCheckedAt'), { time: crFmtTime(at), node }) : t('crHdNotCheckedYet')}</span>
-                                {row.st == null && <span className="cr-hd-why" data-cr-hd-why="">{crDash((v && v.not_checked) || t('incusHardenNotRead'))}</span>}
+                                {row.st == null && !sshd.length && <span className="cr-hd-why" data-cr-hd-why="">{crDash((v && v.not_checked) || t('incusHardenNotRead'))}</span>}
+                                {row.st == null && sshd.length > 0 && (
+                                    <span className="cr-hd-why" data-cr-hd-why="sshd" title={v && v.not_checked ? crDash(v.not_checked) : undefined}>
+                                        {t('incusHardenSshdMatch')}
+                                        {sshd.map((l, i) => <span key={i} className="cr-mono" style={{ display: 'block' }} data-cr-hd-sshd-line="">{l}</span>)}
+                                    </span>
+                                )}
                             </dd>
                             {row.desc && <><dt>{t('description')}</dt><dd>{row.desc}</dd></>}
                             <dt>{t('crHdCurrent')}</dt>

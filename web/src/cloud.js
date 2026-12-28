@@ -2573,7 +2573,8 @@
             const scan = () => {
                 setBusy(true); setErr(null);
                 fetch(`/api/clusters/${clusterId}/reports/cve-scan`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, body: '{}' })
-                    .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+                    // LW Dec 2026 - a refusal says its words (a scan of the cluster runs already: INCUS_SCAN_RUNNING), not only its status
+                    .then(r => r.ok ? r.json() : r.json().catch(() => null).then(b => Promise.reject(new Error(PegaProxApiErrors.coded(b, t, 'HTTP ' + r.status)))))
                     .then(d => { setRes(d); setBusy(false); })
                     .catch(e => { setErr(String(e && e.message || e)); setBusy(false); });
             };
@@ -2604,12 +2605,13 @@
                                 <CloudKpiCard icon="Cpu" value={nodes.length} label={t('cloud.colNodes') || 'Nodes'} accent="#6366f1" />
                                 <CloudKpiCard icon={totalVulns ? 'AlertTriangle' : 'Shield'} value={totalVulns} label={t('cloud.cveVulns') || 'Vulnerabilities'} accent={totalVulns ? '#ef4444' : '#22c55e'} />
                             </div>
+                            {incus && incusCveCounts(res.summary, t) && <div className="cloud-card cloud-cell-muted" style={{ padding: 12 }} data-incus-cve-counts="">{incusCveCounts(res.summary, t)}</div>}
                             {nodes.map((n, i) => {
                                 const pkgs = nodeVulns(n);
                                 return (
                                     <div className="cloud-card cloud-table-card" key={n.node || i}>
                                         {cloudHead({ icon: <Icons.Cpu />, title: n.node || ('node ' + i), count: pkgs.length })}
-                                        {n.error ? <div className="cloud-empty" style={{ padding: 14 }}>{n.error}</div> : (pkgs.length ? <div className="cloud-table-scroll"><table className="cloud-table">
+                                        {n.error ? <div className="cloud-empty" style={{ padding: 14 }} data-cve-node-error={n.node || ''}>{PegaProxApiErrors.coded(n, t, String(n.error))}</div> : (pkgs.length ? <div className="cloud-table-scroll"><table className="cloud-table">
                                             <thead><tr><th>{t('cloud.colPackage') || 'Package'}</th><th>{t('cloud.colInstalled') || 'Installed'}</th><th>CVE</th><th>{t('cloud.colSeverity') || 'Severity'}</th></tr></thead>
                                             <tbody>{pkgs.slice(0, 200).map((p, j) => { const level = p.severity || p.urgency; const sev = String(level || '').toLowerCase(); return (<tr className="cloud-table-row cloud-table-row-static" key={j}>
                                                 <td className="cloud-table-mono">{p.package || p.pkg || p.name || '—'}</td>
