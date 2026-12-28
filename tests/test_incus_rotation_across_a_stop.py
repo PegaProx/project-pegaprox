@@ -389,6 +389,49 @@ def test_a_rotation_is_refused_while_incus_shows_the_restriction_otherwise_than_
     assert client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'}).status_code == 200
 
 
+def _rotated_with_the_old_one_kept(api, seed, mgr, fake, times=1):
+    """A rotation whose removal of the old certificate Incus refused: (client, old fingerprint),
+    the old one listed and still trusted."""
+    client = admin(api, seed)
+    old_fp = mgr.client_fingerprint
+    fake.fail(f'/1.0/certificates/{old_fp}', kind='status', status=500, message='Database is locked',
+              method='DELETE', exact=True, times=times)
+    r = client.post(f'/api/clusters/{PCID}/incus/identity/rotate', json={'confirm': 'lab'})
+    assert r.status_code == 200 and r.get_json()['old_removed'] is False, r.get_json()
+    assert old_fp in fake.trusted
+    return client, old_fp
+
+
+def test_a_delete_removes_the_old_certificates_on_the_list_before_its_own(app_lab, seed, db):
+    """Their list goes with the cluster: one left in Incus then would be trusted with no record."""
+    api, mgr, fake = app_lab
+    client, old_fp = _rotated_with_the_old_one_kept(api, seed, mgr, fake)
+    assert db.incus_revocations(PCID) == [old_fp]
+    r = client.delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200, r.get_json()
+    assert 'incus_old_certificates_left' not in r.get_json() and 'incus_old_certificates_unread' not in r.get_json()
+    assert _clients(fake) == []
+
+
+def test_a_delete_names_the_old_certificates_incus_keeps(app_lab, seed, db):
+    api, mgr, fake = app_lab
+    client, old_fp = _rotated_with_the_old_one_kept(api, seed, mgr, fake, times=None)
+    r = client.delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200 and r.get_json()['incus_old_certificates_left'] == [old_fp[:12]], r.get_json()
+    assert _clients(fake) == [old_fp]
+    (row,) = audit(db, 'cluster.deleted')
+    assert f'{old_fp[:12]}...' in row[1] and old_fp not in row[1]
+
+
+def test_a_delete_whose_list_of_old_certificates_cannot_be_read_says_so(app_lab, seed, db, monkeypatch):
+    api, mgr, fake = app_lab
+    monkeypatch.setattr(db, 'incus_revocations', _locked)
+    r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+    assert r.status_code == 200 and r.get_json()['incus_old_certificates_unread'] is True, r.get_json()
+    (row,) = audit(db, 'cluster.deleted')
+    assert 'could not be read' in row[1]
+
+
 def test_a_rotation_does_not_store_its_pair_over_a_re_enrolment_with_a_token(app_lab, seed, db, monkeypatch):
     """A re-configure with a token installs another manager while a rotation has its new pair
     trusted and not stored yet: the rotation's store is fenced, the re-enrolment's identity is
@@ -831,6 +874,27 @@ def test_a_pending_pair_that_cannot_be_settled_refuses_the_rotation(fake, db, mo
         assert [c for c in fake.calls if c.method != 'GET'] == []
         assert idn.fingerprint(db.incus_get_identity(CID)['pending_cert_pem']) == left_fp
         assert sorted(_clients(fake)) == sorted([old_fp, left_fp])
+    finally:
+        again.stop()
+
+
+def test_a_changed_restriction_refuses_the_rotation_before_a_pending_pair_is_settled(fake, db, monkeypatch):
+    """The refusal writes nothing: the pending pair an earlier rotation left stays as it was,
+    and nothing goes on the list."""
+    old_fp, left_fp = _add_stopped_before_the_store(fake, db, monkeypatch)
+    again = manager_from_db(db, CID)
+    try:
+        monkeypatch.setattr(db, 'incus_drop_pending', _locked)
+        assert again.connect(), again.connection_error
+        monkeypatch.undo()
+        fake.trusted[old_fp]['restricted'] = True
+        fake.clear_calls()
+        with pytest.raises(idn.RotationRefused) as e:
+            again.rotate_identity(user='root')
+        assert e.value.code == 'INCUS_RESTRICTION_CHANGED' and e.value.status == 409
+        assert [c for c in fake.calls if c.method != 'GET'] == []
+        assert idn.fingerprint(db.incus_get_identity(CID)['pending_cert_pem']) == left_fp
+        assert db.incus_revocations(CID) == [] and _rows(db, 'incus.identity.new_listed') == []
     finally:
         again.stop()
 
