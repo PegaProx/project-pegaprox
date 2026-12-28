@@ -280,6 +280,42 @@ def worker_here(cluster_id, mgr):
         return thread is None or thread.is_alive()
 
 
+def event_data(mgr, state, **extra):
+    """The fields every lifecycle event of a run carries (#716), from its state. A state
+    without ceph or cluster_nodes (an older version, a scheduled run has every node in its
+    queue) gets the run's defaults. Never raises: the
+    finished event of a run that crashed is built from whatever state it left."""
+    if not isinstance(state, dict):
+        state = {}
+
+    def names(value, default):
+        return [str(n) for n in value] if isinstance(value, (list, tuple)) and value else default
+
+    def seconds(key, default):
+        try:
+            return int(state.get(key) or default)
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    nodes = names(state.get('nodes'), [])
+    cluster_id = str(state.get('cluster_id') or getattr(mgr, 'id', None) or '')
+    data = {
+        'run_id': str(state.get('run_id') or ''),
+        'cluster_id': cluster_id,
+        'cluster_name': str(getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id),
+        'nodes': nodes,
+        'cluster_nodes': names(state.get('cluster_nodes'), list(nodes)),
+        'ceph': bool(state.get('ceph')),
+        'include_reboot': bool(state.get('include_reboot')),
+        'wait_for_reboot': state.get('wait_for_reboot', True) is not False,
+        'timeouts': {'evacuation': seconds('evacuation_timeout', 1800),
+                     'update': seconds('update_timeout', 900),
+                     'reboot': seconds('reboot_timeout', 600)},
+    }
+    data.update(extra)
+    return data
+
+
 def resume_phase(state):
     """The phase a run that was running goes on from: the step it was in."""
     step = state.get('current_step') or ''
@@ -367,7 +403,8 @@ def recover(mgr):
         notify_lifecycle('rolling_update.interrupted', f"Rolling update interrupted on {name}",
                          f"PegaProx stopped while {where}. The run is paused until someone continues "
                          f"or cancels it.", cluster_id=cluster_id, severity='warning',
-                         channel_ids=state.get('notify_channels') or [])
+                         channel_ids=state.get('notify_channels') or [],
+                         data=event_data(mgr, state, node=node, phase=step))
     except Exception:
         pass
     return True

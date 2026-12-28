@@ -6,9 +6,49 @@ NS: Mar 2026 - auto-discover plugins from plugins/ dir, enable/disable via Setti
 Plugins register route handlers via register_plugin_route() which are dispatched
 through a single catch-all Flask route. This avoids Flask's restriction on
 registering blueprints after the first request — plugins can be loaded at runtime.
+
+Lifecycle events of a rolling update (#716): a plugin that appends a handler to
+pegaprox.globals._lifecycle_handlers in register() gets each event as a dict with `event`
+and `data`, while it is enabled and only for the clusters of its scope. Unloading the plugin
+takes the handler out again. Every event's data has run_id, cluster_id, cluster_name, nodes
+(the run's queue), cluster_nodes (every node at the start), ceph, include_reboot,
+wait_for_reboot and timeouts {evacuation, update, reboot}. On top of that:
+
+    rolling_update.started          -
+    rolling_update.node.started     node              (a node about to go into maintenance)
+    rolling_update.node.finished    node, result      ('done' or 'failed')
+    rolling_update.paused           node, reason
+    rolling_update.resumed          node, phase       (where the run goes on after a pause)
+    rolling_update.interrupted      node, phase       (PegaProx stopped while the run was running)
+    rolling_update.finished         -
+
+What a handler can and cannot rely on:
+
+- ceph is true when the probe at the start found Ceph, and also when it got no answer from
+  the node it asked. It is false when Ceph is not installed or not configured, or when no
+  node could be asked.
+- node can be '' on paused and resumed, for a pause outside any node.
+- node.finished can come without node.started: a run that resumes past maintenance goes on
+  inside the node, and a node that fails its checks fails before it starts.
+- node.started can come again for a node: a run that stopped in its maintenance or evacuation
+  starts it again after resumed.
+- node.finished with failed comes after the try to end maintenance, which can have failed too.
+- A node skipped as up to date sends no node event, and a cancelled run can end without
+  node.finished for the node it was on. finished ends every run. interrupted does not: the
+  run stays paused, Continue sends resumed and Cancel sends finished.
+- The phase of resumed is where the run means to go on. The checks on resume can still send
+  it back to an earlier step of that node.
+- A handler is a plugin's by its __module__ (plugins.<id>), a functools.partial by the
+  function it wraps. Anything else counts as PegaProx's own: called for every cluster and
+  kept on unload.
+
+Handlers are called synchronously and in order, from the thread of the run, of a cancel
+request or of the recovery at startup: return quickly, bring your own timeouts, and do not
+assume one thread.
 """
 
 import errno
+import functools
 import hashlib
 import hmac
 import json
@@ -375,15 +415,42 @@ def _drop_plugin_handlers(plugin_id):
     in register()), and unloading dropped the routes and the module only: a disabled plugin
     kept sending every alert until a restart, and the next load put its new function next to
     the old one, so each alert went out twice. A handler is the plugin's by its module."""
-    from pegaprox.globals import _notification_handlers
-    mod_name = f'plugins.{plugin_id}'
-    for handler in list(_notification_handlers):
-        owner = str(getattr(handler, '__module__', '') or '')
-        if owner == mod_name or owner.startswith(mod_name + '.'):
-            try:
-                _notification_handlers.remove(handler)
-            except ValueError:
-                pass
+    from pegaprox.globals import _notification_handlers, _lifecycle_handlers
+    for handlers in (_notification_handlers, _lifecycle_handlers):
+        for handler in list(handlers):
+            if _handler_plugin(handler) == plugin_id:
+                try:
+                    handlers.remove(handler)
+                except ValueError:
+                    pass
+
+
+def _handler_plugin(handler):
+    """The id of the plugin a handler belongs to, by its module. None for PegaProx's own."""
+    while isinstance(handler, functools.partial):
+        handler = handler.func
+    owner = str(getattr(handler, '__module__', '') or '')
+    if not owner.startswith('plugins.'):
+        return None
+    return owner.split('.')[1] or None
+
+
+def lifecycle_handler_applies(handler, cluster_id):
+    """Whether a handler in _lifecycle_handlers hears an event of cluster_id (#716): one of
+    PegaProx's own always, a plugin's only while it runs here and its cluster scope (#642)
+    is empty or names the cluster."""
+    plugin_id = _handler_plugin(handler)
+    if plugin_id is None:
+        return True
+    try:
+        if not plugin_runs_here(plugin_id):
+            return False
+        row = get_db().query_one('SELECT clusters FROM plugin_state WHERE plugin_id = ?', (plugin_id,))
+        scope = _parse_cluster_scope(row['clusters'] if row else '')
+    except Exception as e:
+        logging.debug(f"[PLUGINS] scope of {plugin_id} unreadable, its lifecycle handler is skipped: {e}")
+        return False
+    return not scope or str(cluster_id) in scope
 
 
 def unload_plugin(plugin_id):

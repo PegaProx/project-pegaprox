@@ -6367,7 +6367,8 @@ def start_rolling_update(cluster_id):
       (the three timeouts are clamped to 60-7200)
     - notify_channels: list - Alert channel ids (GET /api/alert-channels) that get
       rolling_update.started, rolling_update.paused, rolling_update.interrupted and
-      rolling_update.finished (default: none)
+      rolling_update.finished (default: none). Plugins get these and the per-node events
+      in any case, see notify_lifecycle and pegaprox.api.plugins.
 
     MK Oct 2026 - the run is kept in rolling_update_runs (core/rolling_runs.py) and refused
     while another one of the cluster is running or paused, across restarts too.
@@ -6509,6 +6510,7 @@ def start_rolling_update(cluster_id):
             'evacuation_parallel': evacuation_parallel,
             'notify_channels': notify_channels,  # #716, for the end of a run that outlived a restart
             'nodes': nodes_to_update,
+            'cluster_nodes': sorted(available_nodes),
             'current_index': 0,
             'current_node': nodes_to_update[0],
             'current_step': 'starting',
@@ -6601,6 +6603,19 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
     def _status():
         return (rolling_runs.current(mgr) or {}).get('status')
 
+    def _data(**extra):
+        return rolling_runs.event_data(mgr, rolling_runs.current(mgr) or {}, **extra)
+
+    def _node_event(event, title, severity='info', **extra):
+        # plugins only: a channel picked for the run keeps the four run-level events of #716,
+        # a 20-node run would otherwise post some 40 messages into it
+        try:
+            notify_lifecycle(event, f"{title} ({getattr(mgr.config, 'name', None) or cluster_id})", title,
+                             cluster_id=cluster_id, severity=severity, channel_ids=None,
+                             data=_data(**extra))
+        except Exception as e:
+            logging.debug(f"[RollingUpdate] {event} of {cluster_id} not sent: {e}")
+
     def _phase(node_name, phase, line=None):
         # in the run's row, and in an automatic group with the members, before its step goes out
         _set(current_step=phase, node=(node_name, {'phase': phase}), log=line)
@@ -6618,7 +6633,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                              f"Rolling update paused on {getattr(mgr.config, 'name', None) or cluster_id}",
                              f"Paused at {node or 'the cluster'} ({reason}): "
                              f"{(details or {}).get('message') or line}",
-                             cluster_id=cluster_id, severity='warning', channel_ids=notify_channels)
+                             cluster_id=cluster_id, severity='warning', channel_ids=notify_channels,
+                             data=_data(node=node, reason=reason))
         except Exception as e:
             logging.debug(f"[RollingUpdate] paused event of {cluster_id} not sent: {e}")
         while _status() == 'paused':
@@ -6628,6 +6644,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             at = resume_at['index']
             _set(paused_reason=None, paused_details=None, resume_at=None, current_index=at,
                  current_node=nodes_to_update[at] if at < total else '', current_step=resume_at['phase'])
+            _node_event('rolling_update.resumed', 'Rolling update continues',
+                        node=nodes_to_update[at] if at < total else '', phase=resume_at['phase'])
         return status
 
     def _lease_holds(idx, node_name, phase):
@@ -6877,6 +6895,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 return 'stop'
             if not _ocfs2_holds(idx, node_name, 'maintenance'):
                 return 'stop'
+            if from_phase in ('checking', 'maintenance'):
+                _node_event('rolling_update.node.started', f"Rolling update starts on {node_name}", node=node_name)
             # NS: force-refresh maintenance state from PVE before each node (#141)
             refresh = getattr(mgr, 'refresh_maintenance_status', None)
             if callable(refresh):
@@ -7323,18 +7343,14 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         _set(add={'completed_nodes': node_name}, node=(node_name, {'phase': 'done', 'result': 'done', 'moved': []}),
              log=f"✓ {node_name} updated successfully")
         logging.info(f"[RollingUpdate] Node {node_name} updated successfully")
+        _node_event('rolling_update.node.finished', f"Rolling update done on {node_name}",
+                    node=node_name, result='done')
         return 'done'
 
     try:
         if resume is None:
             logging.info(f"[RollingUpdate] Starting rolling update for cluster, nodes: {nodes_to_update}")
             _log("Rolling update started")
-            # #716 - the signal the monitoring mutes on
-            notify_lifecycle('rolling_update.started',
-                             f"Rolling update started on {mgr.config.name}",
-                             f"{total} node(s) queued: {', '.join(nodes_to_update)}"
-                             + (" · reboots included" if include_reboot else ""),
-                             cluster_id=cluster_id, channel_ids=notify_channels)
             _log(f"Settings: skip_up_to_date={skip_up_to_date}, skip_evacuation={skip_evacuation}, evacuation_timeout={evacuation_timeout}s, reboot_timeout={reboot_timeout}s, allow_local_disks={allow_local_disks}, ceph_health_gate={ceph_health_gate}, migrate_templates={migrate_templates}, relax_anti_affinity={relax_anti_affinity}")
 
             if skip_evacuation:
@@ -7353,8 +7369,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 _log(f"Cluster state check skipped: {e}")
 
             # Ceph snapshot up front. MK Dec 2026 - not on Incus, whose manager reads no Ceph health
+            has_ceph = False
             try:
                 ceph = None if is_incus(mgr) else mgr.get_ceph_health_summary()
+                has_ceph = ceph is not None
                 if ceph is None and not is_incus(mgr):
                     _log("Ceph: not deployed on this cluster")
                 elif ceph is not None:
@@ -7368,10 +7386,19 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                         _log("⚠️ Ceph is in HEALTH_ERR. Proceeding may put replicas at further risk - consider aborting.")
             except Exception as e:
                 _log(f"Ceph health check skipped: {e}")
+            _set(ceph=has_ceph)
+            # #716 - the signal the monitoring mutes on
+            notify_lifecycle('rolling_update.started',
+                             f"Rolling update started on {mgr.config.name}",
+                             f"{total} node(s) queued: {', '.join(nodes_to_update)}"
+                             + (" · reboots included" if include_reboot else ""),
+                             cluster_id=cluster_id, channel_ids=notify_channels, data=_data())
             start_index, start_phase = 0, rolling_runs.PHASES[0]
         else:
             start_index = int(resume.get('index') or 0)
             start_phase = resume.get('phase') or rolling_runs.PHASES[0]
+            _node_event('rolling_update.resumed', 'Rolling update continues',
+                        node=nodes_to_update[start_index] if start_index < total else '', phase=start_phase)
             logging.info(f"[RollingUpdate] Continuing the rolling update of {cluster_id} at node "
                          f"{start_index + 1}/{total}, phase {start_phase}")
             
@@ -7418,6 +7445,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 except Exception as maint_err:
                     logging.error(f"[RollingUpdate] Failed to exit maintenance on {node_name}: {maint_err}")
                     _log(f"⚠ Failed to exit maintenance on {node_name}: {maint_err}")
+                _node_event('rolling_update.node.finished', f"Rolling update failed on {node_name}",
+                            severity='warning', node=node_name, result='failed')
                 
                 # NS Mar 2026 - #141: STOP the rolling update on node failure.
                 # continuing to the next node is dangerous for HCI (Ceph, etc.)
@@ -7466,7 +7495,7 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                          f"{completed} updated, {skipped} skipped (up-to-date), {failed} failed",
                          cluster_id=cluster_id,
                          severity='warning' if failed or cancelled else 'info',
-                         channel_ids=notify_channels)
+                         channel_ids=notify_channels, data=_data())
 
     except Exception as e:
         logging.error(f"[RollingUpdate] Rolling update failed with exception: {e}")
@@ -7479,7 +7508,7 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                          f"Rolling update FAILED on {mgr.config.name}",
                          f"The run stopped with an error: {e}",
                          cluster_id=cluster_id, severity='critical',
-                         channel_ids=notify_channels)
+                         channel_ids=notify_channels, data=_data())
 
                     
 def _rolling_report_lines(report):
@@ -7583,7 +7612,8 @@ def cancel_rolling_update(cluster_id):
         from pegaprox.utils.webhooks import notify_lifecycle
         notify_lifecycle('rolling_update.finished', f"Rolling update cancelled on {name}",
                          f"Cancelled by {usr} while paused", cluster_id=cluster_id, severity='warning',
-                         channel_ids=state.get('notify_channels') or [])
+                         channel_ids=state.get('notify_channels') or [],
+                         data=rolling_runs.event_data(manager, state))
     except Exception:
         pass
     return jsonify({'success': True, 'message': 'Rolling update cancelled', 'not_undone': undone})
