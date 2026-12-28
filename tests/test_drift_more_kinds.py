@@ -521,8 +521,10 @@ def test_a_promote_of_an_event_whose_cluster_is_not_loaded_acknowledges_nothing(
     drift._scan_cluster(CL, autobaseline=True)
     pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
     eid = drift._scan_cluster(CL)['events'][0]['id']
-    monkeypatch.delitem(ppglobals.cluster_managers, CL)
-    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    # restored before the pve fixture takes the manager out again
+    with monkeypatch.context() as m:
+        m.delitem(ppglobals.cluster_managers, CL)
+        r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
     assert r.status_code == 502 and 'not acknowledged' in r.get_json()['error'], r.get_json()
     db.conn.commit()
     assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
@@ -609,6 +611,52 @@ def test_a_reset_keeps_the_open_deviations_of_what_it_could_not_read(operator, p
         return db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0]
     assert status(events['backup_jobs']) == 'open' and status(events['cluster_options']) == 'superseded'
     assert _baselines()[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
+
+
+def test_a_reset_keeps_an_unread_deviation_whose_baseline_a_promote_of_its_removal_dropped(operator, pve,
+                                                                                              db):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/backup'][0]['schedule'] = 'weekly'
+    (changed,) = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1']
+    pve.routes['/cluster/backup'] = []
+    gone = [e['id'] for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'job1' and e['id'] != changed]
+    assert gone, 'the removal is an event of its own'
+    r = operator.post(f'/api/drift/events/{gone[0]}/acknowledge', json={'promote': True})
+    assert r.status_code == 200 and ('backup_jobs', 'job1') not in _baselines(), r.get_json()
+    pve.routes['/cluster/backup'] = 500
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200, r.get_json()
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (changed,)).fetchone()[0] == 'open'
+
+
+def test_a_reset_writes_one_baseline_for_a_scope_a_promote_rewrote_since_it_read_them(operator, pve, db,
+                                                                                       monkeypatch):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.routes['/cluster/options']['keyboard'] = 'de'
+    pve.routes['/cluster/backup'] = 500
+    load = drift._load_baselines
+
+    def then_a_promote(cid):
+        got = load(cid)
+        monkeypatch.setattr(drift, '_load_baselines', load)
+        (key,) = [k for k in got if k[0] == 'cluster_options']
+        assert drift._set_baseline(cid, *key, {'keyboard': 'fr'}, 'someone')
+        return got
+    monkeypatch.setattr(drift, '_load_baselines', then_a_promote)
+    r = operator.post(f'/api/clusters/{CL}/drift/baseline')
+    assert r.status_code == 200 and r.get_json()['kept_unread'] >= 1, r.get_json()
+    rows = db.conn.execute("SELECT snapshot FROM drift_baselines WHERE cluster_id=? AND kind='cluster_options'",
+                           (CL,)).fetchall()
+    assert len(rows) == 1 and json.loads(rows[0][0])['keyboard'] == 'de', [r[0] for r in rows]
+
+
+def test_a_scope_with_two_baselines_compares_against_the_newer_one(db):
+    for rid, at, schedule in (('newer', '2026-12-02T00:00:00', 'weekly'), ('older', '2026-12-01T00:00:00', 'daily')):
+        db.conn.execute('INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (rid, CL, 'backup_jobs', 'job1', json.dumps({'schedule': schedule}), at, 'x'))
+    db.conn.commit()
+    assert _baselines()[('backup_jobs', 'job1')]['id'] == 'newer'
 
 
 def test_a_baseline_reset_that_fails_half_way_leaves_the_baselines_and_the_events(operator, pve, db,
