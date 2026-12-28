@@ -195,6 +195,59 @@ def test_a_host_another_cluster_dials_keeps_its_pin_unless_the_caller_reaches_th
     assert r.get_json()['kept'] == 0 and removed[-1] == _pairs(ssh, 'incus-1', 'incus-2', 'incus-3')
 
 
+def test_a_host_another_cluster_dials_keeps_its_pin_where_a_pool_grant_confines_the_caller(
+        ssh_app, seed, removed):
+    """The caller reaches that cluster, but a pool grant confines it there: a re-pin of that one
+    would be refused (require_unconfined), so the pin both dial stays."""
+    from pegaprox.utils import rbac
+    api, fake, ssh, mgr = ssh_app
+    ppglobals.cluster_managers['inc0other'] = _other_incus(members={'x1': {}}, at='127.0.0.1')
+    otto = tenant(api, seed, 'otto', {}, permissions=['cluster.config'])
+    r = otto.post(URL, json={})
+    assert r.status_code == 200 and r.get_json()['kept'] == 0, r.get_json()
+    seed.pool('inc0other', 'default', 'otto', ['vm.view'])
+    rbac.invalidate_pool_cache('inc0other')
+    r = otto.post(URL, json={})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['kept'] == 1 and removed[-1] == set()
+
+
+@pytest.mark.parametrize('server', ['pbs', 'esxi', 'qnetd'])
+def test_a_member_incus_names_at_a_host_pegaprox_dials_as_another_server_keeps_its_pin(
+        ssh_app, seed, db, removed, monkeypatch, server):
+    """Where a member is comes from Incus: a host it names that PegaProx dials over SSH as a
+    backup server, an ESXi server or a QNetd host keeps that server's pin, for any caller."""
+    api, fake, ssh, mgr = ssh_app
+    if server == 'pbs':
+        monkeypatch.setitem(ppglobals.pbs_managers, 'pbs1', types.SimpleNamespace(host='127.0.0.1'))
+    elif server == 'esxi':
+        monkeypatch.setitem(ppglobals.vmware_managers, 'esx1', types.SimpleNamespace(host='127.0.0.1'))
+    else:
+        db.save_qnetd_host('q1', {'name': 'q1', 'kind': 'ssh', 'address': '127.0.0.1', 'port': 5403,
+                                  'ssh_host': '127.0.0.1', 'ssh_port': 22, 'ssh_user': 'root'})
+    r = admin(api, seed).post(URL, json={})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['kept'] == 1 and removed == [set()]
+
+
+def test_qnetd_hosts_that_cannot_be_read_drop_no_pin(ssh_app, seed, db, removed, monkeypatch):
+    api, fake, ssh, mgr = ssh_app
+
+    def locked():
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(db, 'list_qnetd_hosts', locked)
+    r = admin(api, seed).post(URL, json={})
+    assert r.status_code == 500 and removed == [], r.get_json()
+
+
+def test_a_delete_keeps_the_pin_of_a_backup_server_on_the_host_of_the_cluster(ssh_app, seed, removed, monkeypatch):
+    api, fake, ssh, mgr = ssh_app
+    monkeypatch.setitem(ppglobals.pbs_managers, 'pbs1', types.SimpleNamespace(host='127.0.0.1'))
+    r = admin(api, seed).delete(f'/api/clusters/{CID}')
+    assert r.status_code == 200, r.get_json()
+    assert all('127.0.0.1' not in hosts for hosts, _ports in removed), removed
+
+
 def _other_incus(members, at, connected=True):
     """Another Incus cluster entry: get_node_status() answers members, each member at `at`."""
     return types.SimpleNamespace(cluster_type='incus', id='inc0other', is_connected=connected,

@@ -527,12 +527,48 @@ def test_a_delete_cleans_up_the_manager_installed_before_it_took_the_claim(app_l
 
 
 def test_an_unrestricted_old_certificate_incus_keeps_is_tried_again_at_the_next_connect(app_lab, seed, db):
+    """Also on a manager that settled the list since its start, before the rotation put it there."""
     api, mgr, fake = app_lab
+    assert mgr._settled is True
     _client, old_fp = _rotated_with_the_old_one_kept(api, seed, mgr, fake, times=None)
-    assert mgr._settle_old_certificates() is False and db.incus_revocations(PCID) == [old_fp]
+    assert mgr.connect() and db.incus_revocations(PCID) == [old_fp] and old_fp in fake.trusted
     fake.clear_faults()
-    assert mgr._settle_old_certificates() is True
+    assert mgr.connect()
     assert _clients(fake) == [mgr.client_fingerprint] and db.incus_revocations(PCID) == []
+
+
+def test_a_re_configure_refused_while_the_cluster_is_deleted_names_a_certificate_incus_keeps(app_lab, seed):
+    """A restricted certificate cannot remove itself: the refusal names the one it left trusted,
+    which no record here holds once the cluster is gone."""
+    from pegaprox.api import clusters as capi
+    from test_ha_api import _admin
+    api, mgr, fake = app_lab
+    body = dict(_token_body(fake), trust_token=fake.issue_token('pegaprox-new', restricted=True, projects=['default']))
+    with capi._adding:
+        capi._incus_deleting.add(PCID)
+    try:
+        r = _admin(api, seed).post(f'/api/clusters/{PCID}/reconfigure', json=body)
+        assert r.status_code == 409 and r.get_json()['code'] == 'CLUSTER_CHANGED', r.get_json()
+        (left,) = [fp for fp in _clients(fake) if fp != mgr.client_fingerprint]
+        assert r.get_json()['incus_certificate_left'] == left
+    finally:
+        with capi._adding:
+            capi._incus_deleting.discard(PCID)
+
+
+def test_a_delete_names_the_server_of_an_old_certificate_listed_under_another(app_lab, seed, db):
+    """One listed under the server pinned before a re-configure with a token is in that one's
+    trust store: the record of which goes with the cluster, so the answer and the audit row name it."""
+    api, mgr, fake = app_lab
+    other_fp, server = 'c' * 64, 'b' * 64
+    db.incus_drop_pending(PCID, revoke=other_fp, server=server)
+    assert db.incus_revocations_elsewhere(PCID) == {other_fp: server}
+    r = admin(api, seed).delete(f'/api/clusters/{PCID}')
+    body = r.get_json()
+    assert r.status_code == 200 and body['incus_old_certificates_left'] == [other_fp[:12]], body
+    assert body['incus_old_certificates_elsewhere'] == {other_fp[:12]: server[:12]}
+    (row,) = audit(db, 'cluster.deleted')
+    assert f'{other_fp[:12]}... (server {server[:12]}...)' in row[1]
 
 
 def test_a_rotation_does_not_store_its_pair_over_a_re_enrolment_with_a_token(app_lab, seed, db, monkeypatch):
