@@ -451,21 +451,11 @@ def _trusted(client):
         return False
 
 
-def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, name=None,
-           stage: Optional[Callable[[ClientIdentity], None]] = None, restricted: Optional[bool] = None):
-    """A new key and certificate for the identity of `client`.
-
-    Unrestricted: the new certificate is added with the old entry's name, checked, handed
-    to persist(), and only then is the old one removed; whenever this raises, the old
-    identity still works. Restricted (Incus lets it add nothing): the holder replaces its
-    own entry, the new one is checked and persisted, and anything that fails from the swap
-    on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
-    error should Incus refuse that too). persist() only ever gets an identity Incus accepted.
-    stage() gets the new pair before anything is written to Incus: a stop of PegaProx between
-    the swap and persist() leaves it stored (IncusCore.connect takes it then).
-    restricted: what the caller stored of the entry; one Incus shows otherwise now raises
-    RotationRefused, as the caller would track and recover the other kind of rotation."""
-    old_fp = client.client_fingerprint
+def rotation_entry(client, restricted: Optional[bool] = None):
+    """Our own trust store entry as a rotation reads it. Raises IncusEnrolError
+    INCUS_UNTRUSTED when Incus does not show it, and RotationRefused INCUS_RESTRICTION_CHANGED
+    when it shows the entry restricted or unrestricted otherwise than restricted, what the
+    caller stored of it: the caller would track and recover the other kind of rotation."""
     entry = own_entry(client)
     if entry is None:
         raise IncusEnrolError('Incus does not show the PegaProx certificate, enrol again with a token',
@@ -478,6 +468,24 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
         raise RotationRefused(f'Incus shows the PegaProx certificate {now} now, which is not what PegaProx '
                               'stored for it, so nothing was rotated: re-configure the cluster with a new trust '
                               'token', 'INCUS_RESTRICTION_CHANGED')
+    return entry
+
+
+def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, name=None,
+           stage: Optional[Callable[[ClientIdentity], None]] = None, restricted: Optional[bool] = None):
+    """A new key and certificate for the identity of `client`.
+
+    Unrestricted: the new certificate is added with the old entry's name, checked, handed
+    to persist(), and only then is the old one removed; whenever this raises, the old
+    identity still works. Restricted (Incus lets it add nothing): the holder replaces its
+    own entry, the new one is checked and persisted, and anything that fails from the swap
+    on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
+    error should Incus refuse that too). persist() only ever gets an identity Incus accepted.
+    stage() gets the new pair before anything is written to Incus: a stop of PegaProx between
+    the swap and persist() leaves it stored (IncusCore.connect takes it then).
+    restricted: what the caller stored of the entry (rotation_entry)."""
+    old_fp = client.client_fingerprint
+    entry = rotation_entry(client, restricted)
     new = generate_identity(name or entry.get('name') or DEFAULT_NAME)
     # MK Dec 2026 - the client of the new pair before anything changes in Incus: one that
     # cannot be built leaves the trust store as it was. And the call that changes it is

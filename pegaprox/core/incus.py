@@ -768,9 +768,11 @@ class IncusCore:
         client, ident = self._client, self._identity
         if client is None or not ident:
             raise IncusError('The Incus cluster is not connected', code='INCUS_UNREACHABLE')
-        self._rotation_refusal(user)
         ident = {k: v for k, v in ident.items() if not k.startswith('pending_')}
         old_fp, restricted = self.client_fingerprint, bool(ident.get('restricted'))
+        # MK Dec 2026 - before a pending pair is settled: a refusal writes nothing, here or in Incus
+        incus_identity.rotation_entry(client, restricted)
+        self._rotation_refusal(user)
         staged = []
 
         def stage(new):
