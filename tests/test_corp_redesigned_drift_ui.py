@@ -637,6 +637,10 @@ def test_runtime_the_panel_compares_what_the_finding_stores(open_app):
     assert all(p['op'] == 'removed' and p['cells'][2] == 'not present' for p in props.values())
     assert props['password']['cells'][1] == 'hidden' and 'old-cleartext' not in panel.inner_text()
     assert panel.locator('[data-cr-drift-why="removed"]').count() == 1
+    # a Promote takes a removal now (the server drops the baseline of the object): the note says so, not that only
+    # a reset does
+    why = panel.locator('[data-cr-drift-why="removed"]').inner_text()
+    assert 'Promote accepts the removal' in why and 'cannot' not in why, why
 
     # not verified: the node did not answer, nothing about the current state
     panel = _open_row(page, 38)
