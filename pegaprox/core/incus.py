@@ -172,7 +172,7 @@ class IncusCore:
         self._consecutive_failures = 0
         self._last_reconnect_attempt = 0
         self._session_lock = threading.Lock()
-        self._settled = False               # the old certificates of a rotation read after a start
+        self._settled = False               # the old certificates of rotations read since a start or a rotation
 
         # the cache the refresh steps fill and the read methods answer from
         self._cache_lock = threading.Lock()
@@ -794,10 +794,14 @@ class IncusCore:
         except Exception:
             if staged:
                 self._after_failed_rotation(client, ident, staged[0], restricted, user)
+                self._settled = False
             raise
         if result.old_removed and not restricted:
             self.drop_old_certificate(old_fp, audit=False)
         self.connect()
+        # MK Dec 2026 - what a rotation put on the list of old certificates is settled at the
+        # next connect, also where the list was settled since the start
+        self._settled = False
         return result
 
     def _rotation_refusal(self, user='system'):
