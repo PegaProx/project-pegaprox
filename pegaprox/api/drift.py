@@ -634,27 +634,40 @@ def _set_baseline(cluster_id, kind, scope, snapshot, user):
     return _set_baselines(cluster_id, [(kind, scope, snapshot)], user)
 
 
-def _set_baselines(cluster_id, rows, user, only_missing=False):
-    """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction
-    (the seeding of a scan writes thousands at 10k guests). only_missing: only where the
-    scope has none, the seeding of a scan, so a reset or a promote that wrote one since it
-    read the baselines stays. True when it was written; False when not, and the open
-    transaction of the connection is rolled back, a write of the caller in it too, so no
-    later commit takes the deletes alone."""
+def _seed_baselines(cluster_id, rows, user):
+    """The seeding of a scan: each (kind, scope, snapshot) of rows as the baseline of its
+    scope where it has none, in one transaction (thousands at 10k guests), so a reset or a
+    promote that wrote one since the scan read the baselines stays. How many it wrote;
+    None when the write failed, rolled back like _set_baselines."""
+    if not rows:
+        return 0
+    try:
+        c = get_db().conn.cursor()
+        now = datetime.now().isoformat()
+        c.executemany('''
+            INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
+            SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?)
+        ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user,
+              cluster_id, kind, scope) for kind, scope, snap in rows])
+        written = max(c.rowcount, 0)
+        get_db().conn.commit()
+        return written
+    except Exception as e:
+        _rollback()
+        logging.warning(f"[drift] seeding the baselines failed: {e}")
+        return None
+
+
+def _set_baselines(cluster_id, rows, user):
+    """Each (kind, scope, snapshot) of rows as the baseline of its scope, in one transaction.
+    True when it was written; False when not, and the open transaction of the connection is
+    rolled back, a write of the caller in it too, so no later commit takes the deletes alone."""
     if not rows:
         return True
     try:
         c = get_db().conn.cursor()
         now = datetime.now().isoformat()
-        if only_missing:
-            c.executemany('''
-                INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
-                SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
-                    SELECT 1 FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?)
-            ''', [(uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), now, user,
-                  cluster_id, kind, scope) for kind, scope, snap in rows])
-            get_db().conn.commit()
-            return True
         # one baseline per (cluster,kind,scope) — replace
         c.executemany("DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?",
                       [(cluster_id, kind, scope) for kind, scope, _snap in rows])
@@ -1150,12 +1163,13 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
         eid = _record_event(cluster_id, kind, scope, diffs, sev, summary, change_id=planned)
         new_events.append({'id': eid, 'kind': kind, 'scope': scope,
                            'severity': sev, 'summary': summary, 'change_id': planned})
-    seeding_failed = not _set_baselines(cluster_id, seeds, by, only_missing=True)
+    written = _seed_baselines(cluster_id, seeds, by)
+    seeding_failed = written is None
     if seeding_failed:
         # nothing was seeded: those scopes still have no baseline to compare with
         have_baseline.difference_update((kind, scope) for kind, scope, _snap in seeds)
-        seeds = []
-    seeded = len(seeds)
+    # a scope a reset wrote meanwhile has one, not of this scan
+    seeded = written or 0
 
     # detect deletions: baseline keys that are no longer in current state
     missing = [(key, bk) for key, bk in baselines.items() if key not in seen_keys]
@@ -1691,8 +1705,10 @@ def acknowledge_event(eid):
 
     A promote whose new baseline cannot be written answers 500, and one whose object this
     read could not see, or whose cluster no manager here reads, answers 502; both leave the
-    baseline and the event as they were. Done, it writes the audit row drift.acknowledged,
-    or drift.baseline_promoted when the baseline became the current state."""
+    baseline and the event as they were. A promote of an object that was read and is gone
+    drops its baseline. A presence-unknown event is acknowledged without a read and keeps
+    its baseline. Done, it answers rebased (whether the baseline became the current state)
+    and writes the audit row drift.baseline_promoted when it did, else drift.acknowledged."""
     body = request.get_json(silent=True) or {}
     promote = bool(body.get('promote', False))
     user = _current_user()
@@ -1734,6 +1750,7 @@ def acknowledge_event(eid):
         c.execute('''UPDATE drift_events SET status='acknowledged',
                      acknowledged_at=?, acknowledged_by=? WHERE id=?''',
                   (datetime.now().isoformat(), user, eid))
+        rebased = False
 
         if promote:
             # re-fetch the live state for that scope and store as new baseline.
@@ -1764,20 +1781,25 @@ def acknowledge_event(eid):
                         if not _set_baseline(cid, kind, scope, snap, user):
                             return jsonify({'error': 'The new baseline could not be written, the event was '
                                                      'not acknowledged'}), 500
+                        rebased = True
                         break
                 else:
                     # MK Dec 2026 - not read this time is not "gone": the baseline stays, and so
                     # does the event, or the next scan that reads it raises the same deviation
+                    # (a guest listed on a node that is offline is one whose read failed)
                     if _not_read(state, ev['kind'], ev['scope']):
                         _rollback()
                         return jsonify({'error': 'The current state of this object could not be read, the '
                                                  'event was not acknowledged'}), 502
+                    # read and gone: the removal is the state now, and its baseline goes with it
+                    c.execute('DELETE FROM drift_baselines WHERE cluster_id=? AND kind=? AND scope=?',
+                              (cid, ev['kind'], ev['scope']))
+                    rebased = True
         get_db().conn.commit()
-        rebased = promote and not unknown
         _audit_drift(user, 'drift.baseline_promoted' if rebased else 'drift.acknowledged', ev['cluster_id'],
                      f"Drift event {eid} acknowledged ({ev['kind']} {ev['scope']})"
                      + (', its baseline is the current state' if rebased else ''))
-        return jsonify({'ok': True})
+        return jsonify({'ok': True, 'rebased': rebased})
     except Exception as e:
         _rollback()
         logging.exception('handler error in drift.py'); return jsonify({'error': 'internal error'}), 500
