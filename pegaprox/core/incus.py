@@ -976,8 +976,9 @@ class IncusCore:
 
     def _settle_old_certificates(self):
         """After a start: each old certificate on the list that Incus shows gone, or that an
-        unrestricted certificate removes now, leaves it. True once every one was read. One of
-        the server pinned before stays until an admin clears it."""
+        unrestricted certificate removes now, leaves it. True once every one was read and,
+        unrestricted, none is left in the trust store. One of the server pinned before stays
+        until an admin clears it."""
         if not ha.is_active():
             return True
         fps, elsewhere = self.old_certificates(), self.old_certificates_elsewhere()
@@ -992,6 +993,10 @@ class IncusCore:
                 read = False
             elif state != 'there':
                 self.drop_old_certificate(fp, state)
+            elif not self.restricted:
+                # still trusted, its removal refused: the next connect tries again. A restricted
+                # certificate removes none, an admin clears it
+                read = False
         return read
 
     def _remove_old_certificate(self, fp):
@@ -1014,7 +1019,8 @@ class IncusCore:
         if fps is None or elsewhere is None:
             return None
         try:
-            pem = (get_db().incus_get_identity(self.id) or {}).get('pending_cert_pem')
+            # the certificate alone: a pending key that does not open still leaves it trusted
+            pem = get_db().incus_pending_cert(self.id)
             pending = cert_fingerprint(pem) if pem else ''
         except Exception:
             return None

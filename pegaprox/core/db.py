@@ -6334,6 +6334,10 @@ class PegaProxDB:
         except ValueError:
             return ''
 
+    def incus_pending_cert(self, cluster_id):
+        """The stored pending certificate, '' when there is none; its key is not opened."""
+        return self._incus_pending_pem(self.conn.cursor(), cluster_id, None)
+
     def _incus_pending_pem(self, cur, cluster_id, pending):
         """The stored pending certificate while it is the one of fingerprint `pending` (None:
         any), else ''. A re-configure may have stored another identity since the caller read it."""

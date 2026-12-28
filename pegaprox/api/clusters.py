@@ -251,6 +251,9 @@ def _added_already(pve_id, exclude=None):
 
 
 _adding = threading.Lock()
+# MK Dec 2026 - the Incus clusters a delete cleans up, under _adding: no re-configure installs
+# another manager for one of them meanwhile
+_incus_deleting = set()
 
 
 def _caller_lists(cluster_id):
@@ -1695,7 +1698,10 @@ def _reconfigure_incus_with(cluster_id, data, username):
         old_ident = old_mgr._identity
         refused = None
         now = cluster_managers.get(cluster_id)
-        if now is not old_mgr or cluster_paused(old_mgr):
+        if cluster_id in _incus_deleting:
+            refused = (jsonify({'error': 'The cluster is being deleted - nothing was re-configured',
+                                'code': 'CLUSTER_CHANGED'}), 409)
+        elif now is not old_mgr or cluster_paused(old_mgr):
             refused = (jsonify({'error': 'Cluster not found'}), 404) if now is None else (
                 paused_refusal(now) or (jsonify({
                     'error': 'The cluster was changed while the connection was tested - nothing was '
@@ -2764,7 +2770,19 @@ def delete_cluster(cluster_id):
         return jsonify({'error': 'A rotation of the certificate of this cluster is under way, or the outcome of '
                                  'the last one is not known yet', 'code': 'INCUS_ROTATE_BUSY'}), 409
     try:
-        return _delete_cluster(cluster_id, mgr)
+        # the manager as it is under the claim: a re-configure with a token may have installed
+        # another one since the read above, and none does from here until the delete is done
+        with _adding:
+            mgr = cluster_managers.get(cluster_id)
+            if mgr is not None:
+                _incus_deleting.add(cluster_id)
+        if mgr is None:
+            return jsonify({'error': 'Cluster not found'}), 404
+        try:
+            return _delete_cluster(cluster_id, mgr)
+        finally:
+            with _adding:
+                _incus_deleting.discard(cluster_id)
     finally:
         incus_storage.release(cluster_id, ROTATE_CLAIM)
 
