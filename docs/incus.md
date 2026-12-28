@@ -397,10 +397,13 @@ another guest.
   shows the one to remove. Incus 7.0 does not let a restricted certificate remove itself:
   the delete then names the certificate left and the `incus config trust remove` to run on a
   member. The old certificates of rotations still on the list go first, where PegaProx's own
-  certificate may remove them; the ones that may stay trusted are named in the answer
-  (`incus_old_certificates_left`, the first 12 characters of each) and in the audit row
-  `cluster.deleted`, as the list goes with the cluster. A list that could not be read says so
-  (`incus_old_certificates_unread`).
+  certificate may remove them, and so does the pending certificate of a rotation that did not
+  finish (after a restricted swap it may be the one Incus trusts); the ones that may stay
+  trusted are named in the answer (`incus_old_certificates_left`, the first 12 characters of
+  each) and in the audit row `cluster.deleted`, as their record goes with the cluster. A list
+  that could not be read is named neither: the answer says so (`incus_old_certificates_unread`)
+  and `incus config trust list` on a member shows what is left. While a rotation runs, or its
+  outcome is not known yet, a delete waits for it (`409 INCUS_ROTATE_BUSY`, nothing removed).
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
   each member. Their addresses become fallback hosts of the cluster: a trust token names
   only the member it was made on, and with that member down PegaProx connects through

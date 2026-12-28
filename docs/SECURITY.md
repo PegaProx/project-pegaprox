@@ -1286,9 +1286,10 @@ rotation retired over the rotation's commit, nor clears a pending pair. A standb
 pair to sign in and writes nothing. A rotation goes only while Incus shows the entry restricted or
 unrestricted as PegaProx stored it (`409 INCUS_RESTRICTION_CHANGED` before anything is written, a
 pending pair it would settle included): the kind of rotation Incus does and the one PegaProx tracks
-and takes back on a restart are the same. A delete of the cluster removes the old certificates still
-listed where it can and names the ones that may stay trusted in its answer and its audit row, so
-none is left in the trust store without a record. A
+and takes back on a restart are the same. A delete of the cluster waits for a rotation, removes the old
+certificates still listed and a pending one where it can, and names the ones that may stay
+trusted in its answer and its audit row; where it could not read their list it says so instead,
+and `incus config trust list` shows what is left. A
 hand-over in the middle of a restricted swap leaves the pair the
 swap put in Incus trusted for its projects until an Incus admin removes it: the new active instance
 never received it, and its re-configure with a token removes only the certificate it knows
