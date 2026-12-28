@@ -2779,8 +2779,22 @@ def delete_cluster(cluster_id):
     # Incus 7.0 refuses a restricted certificate removing itself (403 "Certificate is
     # restricted", lab 23.12.): the answer names the one left, so the admin is told, not
     # only the log
-    trust_left = None
+    trust_left = old_left = None
+    old_unread = False
     if getattr(mgr, 'cluster_type', None) == 'incus':
+        # the old certificates of rotations first, while ours may still remove them: their
+        # list goes with the cluster, so the answer and the audit row name the ones left
+        try:
+            old_left = mgr.forget_old_certificates()
+        except Exception:
+            old_left = None
+        old_unread = old_left is None
+        if old_unread:
+            logging.error(f"The old certificates of rotations of Incus cluster {_sl(cluster_name)} could not "
+                          f"be read, some may stay in its trust store (incus config trust list)")
+        elif old_left:
+            logging.warning(f"{len(old_left)} old certificate(s) of rotations stay in the trust store of Incus "
+                            f"cluster {_sl(cluster_name)}, remove them there (incus config trust remove)")
         try:
             gone = mgr.forget_identity()
         except Exception:
@@ -2917,11 +2931,18 @@ def delete_cluster(cluster_id):
         logging.error(f"Failed to delete cluster from database: {e}")
     
     log_audit(request.session['user'], 'cluster.deleted', f"Deleted cluster: {cluster_name}"
-              + (f" (our cluster claim: {claim.get('state')})" if claim else ''))
+              + (f" (our cluster claim: {claim.get('state')})" if claim else '')
+              + (f", old certificates that may stay in its trust store: "
+                 f"{', '.join(fp[:12] + '...' for fp in old_left)}" if old_left else '')
+              + (", the list of its old certificates could not be read" if old_unread else ''))
 
     result = {'message': 'Cluster deleted successfully'}
     if trust_left:
         result['incus_trust_left'] = trust_left
+    if old_left:
+        result['incus_old_certificates_left'] = [fp[:12] for fp in old_left]
+    if old_unread:
+        result['incus_old_certificates_unread'] = True
     if claim:
         # the cluster is gone from here either way; what is left on it has to be said
         result['claim'] = claim

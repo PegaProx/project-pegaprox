@@ -996,6 +996,24 @@ class IncusCore:
                 self.drop_old_certificate(fp, state)
         return read
 
+    def forget_old_certificates(self):
+        """Best effort, for a cluster that is deleted, before its own certificate goes: each
+        old certificate on the list leaves the trust store of Incus where this one may remove it
+        (unrestricted, the server it was listed under). The fingerprints that may stay trusted,
+        which the list no longer holds once the cluster is gone; None when the list could not
+        be read."""
+        fps, elsewhere = self.old_certificates(), self.old_certificates_elsewhere()
+        if fps is None or elsewhere is None:
+            return None
+        left = []
+        for fp in fps:
+            state = None if fp in elsewhere else self.old_certificate_state(fp)
+            if state == 'there' and not self.restricted and incus_identity.forget(self._client, fp):
+                state = 'gone'
+            if state != 'gone':
+                left.append(fp)
+        return left
+
 
 def _left_trusted(client, fp):
     """fp, unless Incus shows no certificate of that fingerprint (404)."""
