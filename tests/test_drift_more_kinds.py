@@ -545,6 +545,40 @@ def test_an_acknowledgement_and_a_promote_write_their_audit_rows(operator, pve, 
     assert all(r['user'] == rows['drift.acknowledged']['user'] and r.get('ip_address') for r in rows.values())
 
 
+def _removal(pve):
+    drift._scan_cluster(CL, autobaseline=True)
+    pve.guests = [g for g in pve.guests if g['vmid'] != 102]
+    pve.routes.pop('/nodes/n1/qemu/102/config')
+    (ev,) = [e for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'qemu/102']
+    return ev['id']
+
+
+def test_a_promote_of_an_object_that_is_gone_drops_its_baseline(operator, pve, db):
+    """Accepting a removal: the baseline goes, the audit row says the baseline changed, and the
+    next scan does not report the same removal again."""
+    eid = _removal(pve)
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 200, r.get_json()
+    assert ('vm_config', 'qemu/102') not in _baselines()
+    assert not [e for e in drift._scan_cluster(CL)['events'] if e['scope'] == 'qemu/102']
+    assert r.get_json()['rebased'] is True
+    (row,) = [x for x in db.get_audit_log(limit=50) if x.get('action') == 'drift.baseline_promoted']
+    assert f'Drift event {eid} acknowledged (vm_config qemu/102)' in row['details']
+
+
+def test_a_promote_of_a_removal_on_a_node_that_is_offline_now_keeps_its_baseline(operator, pve, db):
+    """The guest is listed again, on a node that does not answer: its read failed, which is not
+    gone, so the promote does not drop its baseline."""
+    eid = _removal(pve)
+    pve.guests.append({'vmid': 102, 'node': 'n1', 'type': 'qemu'})
+    pve.get_node_status = lambda: {'n1': {'status': 'offline'}}
+    r = operator.post(f'/api/drift/events/{eid}/acknowledge', json={'promote': True})
+    assert r.status_code == 502, r.get_json()
+    db.conn.commit()
+    assert ('vm_config', 'qemu/102') in _baselines()
+    assert db.conn.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()[0] == 'open'
+
+
 def test_the_seeding_of_a_scan_leaves_a_baseline_written_since_it_read_them(operator, pve, db, monkeypatch):
     """A reset that commits between the read of the baselines of a scan and its seeding is not
     written over by that older observation."""
@@ -554,7 +588,8 @@ def test_the_seeding_of_a_scan_leaves_a_baseline_written_since_it_read_them(oper
     monkeypatch.setattr(drift, '_load_baselines', lambda cid: {})
     res = drift._scan_cluster(CL, autobaseline=True)
     monkeypatch.undo()
-    assert res['ok'] and res['seeding_failed'] is False
+    # and does not count them as its own
+    assert res['ok'] and res['seeding_failed'] is False and res['seeded_baselines'] == 0, res
     now = _baselines()
     assert now[('backup_jobs', 'job1')]['snapshot']['schedule'] == 'daily'
     assert {k: (v['created_by'], v['snapshot']) for k, v in now.items()} == \

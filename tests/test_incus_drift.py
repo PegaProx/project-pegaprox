@@ -472,13 +472,13 @@ def test_a_proxmox_cluster_keeps_its_fetch_kinds_and_policy(api, seed, db, monke
 def test_the_seeded_baselines_of_a_scan_go_in_one_write(mgr, lab, db, quiet, monkeypatch):
     """One transaction for every baseline a first scan seeds, not a commit per scope."""
     per_scope, batches = [], []
-    real = getattr(drift, '_set_baselines', None)
+    real = drift._seed_baselines
     monkeypatch.setattr(drift, '_set_baseline', lambda *a, **k: per_scope.append(a[1:3]))
 
-    def batch(cid, rows, user, **kw):
+    def batch(cid, rows, user):
         batches.append(len(rows))
-        return real(cid, rows, user, **kw)
-    monkeypatch.setattr(drift, '_set_baselines', batch, raising=False)
+        return real(cid, rows, user)
+    monkeypatch.setattr(drift, '_seed_baselines', batch)
     assert drift._scan_cluster(CID, autobaseline=True, by='root')['seeded_baselines'] == 12
     assert per_scope == [] and batches == [12]
     assert db.conn.execute('SELECT COUNT(*) FROM drift_baselines WHERE cluster_id=? AND created_by=?',
