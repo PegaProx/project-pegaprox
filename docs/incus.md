@@ -1807,6 +1807,9 @@ and of the cluster's host; the next connection pins the new keys.
   same with or without its brackets. Another Incus cluster whose members are not read, or that is
   not connected, counts as one that may dial every host of this cluster: its pins stay unless the
   caller could re-pin that cluster too.
+- A re-pin of a Proxmox VE cluster and the delete of a cluster keep, by the same rule, the pins of
+  the hosts an Incus cluster dials its members at. Of a Proxmox VE cluster PegaProx counts its host,
+  its node endpoints and the node addresses it resolved since its start.
 - Where a member is comes from Incus: a host it names that PegaProx dials over SSH as a backup
   server, an ESXi server or a QNetd host keeps that server's pin, for every caller. While the QNetd
   hosts cannot be read, nothing is dropped (`500`). A delete of the cluster keeps those pins as well.
@@ -2304,7 +2307,9 @@ confirmed, or PegaProx stopped before it) stays on a list: the cluster list show
 `incus_old_certificates`, and so does the export of the cluster's settings. After a start PegaProx
 reads each one: one Incus shows gone leaves the list (`incus.identity.old_gone`), one an
 unrestricted certificate can remove is removed (`incus.identity.old_removed`), and one whose removal
-Incus refused is tried again at the next connect, as is one a later rotation lists. An admin takes one off
+Incus refused is tried again at the next connect and every 5 minutes while PegaProx runs, without
+waiting for a reconnect; so is one a later rotation or a re-configure with a trust token lists. A try
+that read the list before such a listing keeps no result. An admin takes one off
 the list with `DELETE /api/clusters/<id>/incus/identity/old-certificates/<fingerprint>`, which removes
 it from Incus first where it can (`incus.identity.old_cleared` when Incus may still trust it). A
 re-configure with a trust token that pins another server certificate (another Incus, or this one

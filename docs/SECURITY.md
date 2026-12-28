@@ -1304,11 +1304,18 @@ metadata or loopback address) and its ports from `node_ssh_port`, never from the
 only the pin of each (host, port) a member is dialled at (`ssh_security.remove_host_key_pairs`: a pin
 of that host on another port stays, and a line naming other hosts beside it keeps them), nothing
 while the members are not read, and keeps the pin of a
-host another cluster dials unless the caller reaches that cluster too (IPv6 compared without its
-brackets); another Incus cluster whose members were not read counts as dialling every host, so its
-pins stay unless the caller reaches it. A pin file that could not be read or rewritten (a directory
-without search permission is no missing file) is an error, never a removal: `remove_host_keys`
-logs it and counts nothing removed. A member's hardware needs `node.view` and `require_unconfined`;
+host another cluster dials unless the caller could re-pin that cluster too: it reaches it and no pool
+or VM grant confines it there (`caller_is_scoped`; IPv6 compared without its brackets). One rule
+(`_hosts_others_dial`) serves the re-pin of either cluster type and the delete of a cluster: the host,
+the node endpoints and the resolved node addresses of each other cluster, the members of an Incus
+cluster from one read, and an Incus cluster whose members were not read counts as dialling every
+host, so its pins stay unless the caller could re-pin it. The node addresses of a Proxmox VE cluster
+are the ones PegaProx resolved since its start: after a restart a node not dialled yet is not counted.
+A host PegaProx dials as a backup server, an ESXi server or a QNetd host always keeps its pin
+(`_other_ssh_hosts`; those not read is a 500, nothing dropped). A pin file that could not be read or
+rewritten (a directory without search permission is no missing file) is an error, never a removal:
+the re-pin of either type answers 500, the delete of a cluster logs it and counts nothing removed.
+Both drop only the matched names of a line that names other hosts beside them. A member's hardware needs `node.view` and `require_unconfined`;
 a name that is no member reaches nothing, and the answer is capped at 4 MiB with the system, board
 and chassis identifiers left out. The warnings need the server-wide right `can_edit`: a restricted
 certificate's `403` is read as not read, and PegaProx writes nothing to them. Their alerts follow

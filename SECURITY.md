@@ -168,7 +168,8 @@ PegaProx implements the following security measures:
   `PEGAPROX_SSH_STRICT_HOST_KEYS=1`. A re-pin or delete of a cluster drops only the pins of its
   own hosts: a host another cluster dials keeps its pin unless the caller could re-pin that
   cluster too, and one PegaProx dials as a backup server, an ESXi server or a QNetd host keeps it
-  whatever the cluster's nodes or members say they are at.
+  whatever the cluster's nodes or members say they are at. Of another Proxmox VE cluster PegaProx
+  knows its host, its node endpoints and the node addresses it resolved since its start.
 - **Session management:** Sessions end after 8 hours of inactivity by default (configurable)
   and 12 hours after sign-in at the latest. Sessions started with "Remember me" last up to
   7 days.
