@@ -1284,8 +1284,11 @@ claim, it is the way back. Its failure path reads the identity to restore under 
 writes it back only where its own rollback did not take the new one, so it never writes a pair a
 rotation retired over the rotation's commit, nor clears a pending pair. A standby tries a pending
 pair to sign in and writes nothing. A rotation goes only while Incus shows the entry restricted or
-unrestricted as PegaProx stored it (`409 INCUS_RESTRICTION_CHANGED` before anything is written): the
-kind of rotation Incus does and the one PegaProx tracks and takes back on a restart are the same. A
+unrestricted as PegaProx stored it (`409 INCUS_RESTRICTION_CHANGED` before anything is written, a
+pending pair it would settle included): the kind of rotation Incus does and the one PegaProx tracks
+and takes back on a restart are the same. A delete of the cluster removes the old certificates still
+listed where it can and names the ones that may stay trusted in its answer and its audit row, so
+none is left in the trust store without a record. A
 hand-over in the middle of a restricted swap leaves the pair the
 swap put in Incus trusted for its projects until an Incus admin removes it: the new active instance
 never received it, and its re-configure with a token removes only the certificate it knows

@@ -52553,20 +52553,32 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Acknowledged: {ok, rebased}, rebased when a Promote made the current state the baseline"
           },
           "400": {
-            "description": "Bad request"
+            "description": "A Promote of a policy violation, which has no baseline"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such event, or one on a cluster the caller does not reach"
+          },
+          "409": {
+            "description": "DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its scope superseded, or that was acknowledged; the baseline stays as it is"
+          },
+          "500": {
+            "description": "The new baseline of a Promote could not be written; the event was not acknowledged"
+          },
+          "502": {
+            "description": "A Promote whose object could not be read, or whose cluster is not loaded here; the event was not acknowledged"
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
-        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open event is promoted: one a reset\nsuperseded or that was acknowledged answers 409 DRIFT_EVENT_NOT_OPEN. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open deviation is promoted (a policy violation\nhas no baseline, 400): one a reset or a promote of another event of its scope superseded, or\nthat was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its\nread. A promote supersedes the other open deviations of the scope found before its read,\nraised against the baseline it replaces. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
         "parameters": [
           {
             "name": "eid",
@@ -52665,16 +52677,22 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Reset: {ok, baselines, kept_unread, unread}, the kinds of what this read could not see keep their baselines"
           },
           "400": {
-            "description": "Bad request"
+            "description": "The cluster cannot be scanned now (the reason is the error)"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such cluster"
+          },
+          "500": {
+            "description": "The reset failed half way, its read of the baselines too; the baselines and the events are as they were"
           }
         },
         "summary": "Reset all baselines for the cluster from current state. Drops outstanding open events implicitly (they reference old baselines); an object this read could not see keeps its baseline and its open events. The audit row drift.baseline_reset names the request user. A reset that fails half way (500) leaves the baselines and the events as they were.",

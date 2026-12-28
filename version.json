@@ -133,6 +133,7 @@
     "pegaprox/api/datacenter.py",
     "pegaprox/api/dr_drill.py",
     "pegaprox/api/drift.py",
+    "pegaprox/api/drift_openapi.py",
     "pegaprox/api/federation.py",
     "pegaprox/api/federation_relay.py",
     "pegaprox/api/groups.py",

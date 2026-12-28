@@ -396,7 +396,11 @@ another guest.
   store where Incus still answers; otherwise the log says so, and `incus config trust list`
   shows the one to remove. Incus 7.0 does not let a restricted certificate remove itself:
   the delete then names the certificate left and the `incus config trust remove` to run on a
-  member.
+  member. The old certificates of rotations still on the list go first, where PegaProx's own
+  certificate may remove them; the ones that may stay trusted are named in the answer
+  (`incus_old_certificates_left`, the first 12 characters of each) and in the audit row
+  `cluster.deleted`, as the list goes with the cluster. A list that could not be read says so
+  (`incus_old_certificates_unread`).
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
   each member. Their addresses become fallback hosts of the cluster: a trust token names
   only the member it was made on, and with that member down PegaProx connects through
@@ -2133,9 +2137,12 @@ five kinds of objects:
   one baseline per scope it read, also where a scan or a Promote wrote one while it ran, reads the
   baselines under the write lock of the database, so a scan seeds none between that read and its
   writes, and one that fails half way, its read of the baselines too, leaves the baselines and the
-  events as they were. Only an open event is promoted: one a reset superseded or that was
-  acknowledged answers `409 DRIFT_EVENT_NOT_OPEN` and leaves the baseline as it is. All
-  of that holds on Proxmox VE too.
+  events as they were. Only an open deviation is promoted: one a reset or a Promote of another
+  event of its scope superseded, or that was acknowledged, answers `409 DRIFT_EVENT_NOT_OPEN` and
+  leaves the baseline as it is, also when that happened while the Promote read the cluster; a
+  Promote of a policy violation answers `400`. A Promote supersedes the other open deviations of
+  its scope, which were raised against the baseline it replaces; one a scan found while the
+  Promote read stays open. All of that holds on Proxmox VE too.
 - There are no policy checks on the Incus kinds yet: the policy panel says so, and setting a policy
   answers `400 INCUS_NO_POLICY`.
 
@@ -2274,9 +2281,10 @@ PegaProx keeps the old certificate and says whether it still signs in with it. I
 outcome is unknown: the button stays off until you run the check again, which shows the certificate
 Incus trusts. One rotation per cluster runs at a time (`409 INCUS_ROTATE_BUSY`). A certificate Incus shows
 restricted while PegaProx stored it unrestricted, or the other way round, is not rotated
-(`409 INCUS_RESTRICTION_CHANGED`, nothing written to Incus): Incus would add a second certificate
-where PegaProx tracks a swap, or swap where it tracks a second one. Re-configure the cluster with a
-new trust token. The audit log has
+(`409 INCUS_RESTRICTION_CHANGED`, nothing written to Incus or to PegaProx's database, also where
+a pending certificate waits to be settled): Incus would swap where PegaProx tracks a second
+certificate, or add a second one where it tracks a swap. Re-configure the cluster with a new trust
+token. The audit log has
 `incus.identity.rotated` with the first 12 characters of both fingerprints.
 
 An old certificate PegaProx did not see leave the trust store (the removal was refused or not
