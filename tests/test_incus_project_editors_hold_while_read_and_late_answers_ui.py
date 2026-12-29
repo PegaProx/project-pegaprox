@@ -8,8 +8,8 @@ write answer does that comes after another project was picked (#542, phase 4b).
   project's, so it neither notes anything on the page nor reads the project before again (which took the page back to
   "loading" for good). The same for a rename or a delete of a profile whose project was changed while it was on its
   way. A write of the project still on screen notes and rereads it (counterproof).
-- A write of the same project from before a refresh is noted but reads nothing: the editor started over from the
-  refresh, and what was typed into it since stays; its ETag is that of the refresh.
+- A write of the same project from before a refresh, done or lost, is noted but reads nothing: the editor started
+  over from the refresh, and what was typed into it since stays; its ETag is that of the refresh.
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui4b_admin.py (PEGAPROX_B7A_BUNDLE serves
 another build: the one before this change fails them). LW Dec 2026
@@ -105,10 +105,12 @@ def test_runtime_a_write_answering_after_the_next_project_was_read_leaves_that_p
     assert not app.errors, app.errors
 
 
-def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_was_typed_since(open_app):
+@pytest.mark.parametrize('answer', ['done', 'lost'])
+def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_was_typed_since(open_app, answer):
     """A settings write is on its way, a refresh of lab comes and starts the editor over, and something new is typed
-    into it. The old write's answer is noted, but it reads nothing: what was typed stays, and it goes with the ETag of
-    the refresh, which the server checks (here it is refused, the old write changed lab)."""
+    into it. The old write's answer, done or lost, is noted, but it reads nothing: what was typed stays, and it goes
+    with the ETag of the refresh, which the server checks. Done: the old write changed lab, so the new one is refused
+    as stale. Lost before the server got it: lab is as the refresh read it, so the new one goes."""
     app = open_app(layout='modern')
     page, root = _projects(app, project='lab')
     det = _detail(root, 'lab')
@@ -124,17 +126,29 @@ def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_w
     assert _wait(page, lambda: not st.locator('[data-incus-pja-desc]').is_disabled())
     st.locator('[data-incus-pja-desc]').fill('Lab 9')
     reads = len(_reads(app, 'lab'))
-    put.release()
-    root.locator('[data-incus-pja-note="success"]').wait_for(timeout=5000)
-    assert app.server.projects['lab']['description'] == 'Lab 2'
+    if answer == 'done':
+        put.release()
+        root.locator('[data-incus-pja-note="success"]').wait_for(timeout=5000)
+        assert app.server.projects['lab']['description'] == 'Lab 2'
+    else:
+        put.on = False
+        for route in put.held:
+            route.abort('connectionreset')
+        page.unroute(put.rx, put._handle)
+        root.locator('[data-incus-pja-note="warning"]').wait_for(timeout=5000)
+        assert app.server.projects['lab']['description'] == 'Lab'
     page.wait_for_timeout(800)
     assert len(_reads(app, 'lab')) == reads
     assert st.locator('[data-incus-pja-desc]').input_value() == 'Lab 9'
+    assert not st.locator('[data-incus-pja-save]').is_disabled()
     st.locator('[data-incus-pja-save]').click()
-    st.locator('[data-incus-pja-fail]').wait_for(timeout=5000)
-    assert app.server.projects['lab']['description'] == 'Lab 2'
+    if answer == 'done':
+        st.locator('[data-incus-pja-fail="stale"]').wait_for(timeout=5000)
+        assert app.server.projects['lab']['description'] == 'Lab 2'
+    else:
+        assert _wait(page, lambda: app.server.projects['lab']['description'] == 'Lab 9')
+        assert st.locator('[data-incus-pja-fail]').count() == 0
     assert not app.errors, app.errors
-
 
 def test_runtime_a_write_of_the_project_on_screen_is_noted_and_reread(open_app):
     """Counterproof: no other project was picked, so the answer is the page's: noted, and lab read again."""
