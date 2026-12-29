@@ -8,8 +8,9 @@ write answer does that comes after another project was picked (#542, phase 4b).
   project's, so it neither notes anything on the page nor reads the project before again (which took the page back to
   "loading" for good). The same for a rename or a delete of a profile whose project was changed while it was on its
   way. A write of the project still on screen notes and rereads it (counterproof).
-- A write of the same project from before a refresh, done or lost, is noted but reads nothing: the editor started
-  over from the refresh, and what was typed into it since stays; its ETag is that of the refresh.
+- A settings or limits write of the same project from before a refresh, done, lost, or applied with its answer lost,
+  is noted but reads nothing (and a lost one says so): the editor started over from the refresh, and what was typed
+  into it since stays; its ETag is that of the refresh, so it is refused as stale when the old write landed.
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui4b_admin.py (PEGAPROX_B7A_BUNDLE serves
 another build: the one before this change fails them). LW Dec 2026
@@ -105,50 +106,75 @@ def test_runtime_a_write_answering_after_the_next_project_was_read_leaves_that_p
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('answer', ['done', 'lost'])
-def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_was_typed_since(open_app, answer):
-    """A settings write is on its way, a refresh of lab comes and starts the editor over, and something new is typed
-    into it. The old write's answer, done or lost, is noted, but it reads nothing: what was typed stays, and it goes
-    with the ETag of the refresh, which the server checks. Done: the old write changed lab, so the new one is refused
-    as stale. Lost before the server got it: lab is as the refresh read it, so the new one goes."""
+# what each editor writes, where the server keeps it, and the hooks of its save
+_EDITORS = {
+    'settings': dict(tail='', box='[data-incus-pja-settings="lab"]', field='[data-incus-pja-desc]',
+                     save='[data-incus-pja-save]', fail='pja-fail', old='Lab', sent='Lab 2', typed='Lab 9',
+                     held=lambda app: app.server.projects['lab']['description']),
+    'limits': dict(tail='/limits', box='[data-incus-lim="lab"]', field='[data-incus-lim-input="limits.instances"]',
+                   save='[data-incus-lim-save]', fail='lim-fail', old=None, sent='7', typed='9',
+                   held=lambda app: app.server.projects['lab']['config'].get('limits.instances')),
+}
+
+
+@pytest.mark.parametrize('editor', ['settings', 'limits'])
+@pytest.mark.parametrize('answer', ['done', 'lost', 'applied but lost'])
+def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_was_typed_since(open_app, editor, answer):
+    """A write is on its way, a refresh of lab comes and starts the editor over, and something new is typed into
+    it. The old write's answer is noted, but it reads nothing: what was typed stays, and it goes with the ETag of
+    the refresh, which the server checks. Done, or applied by the server with its answer lost on the way back: the
+    old write changed lab, so the new one is refused as stale. Lost before the server got it: lab is as the refresh
+    read it, so the new one goes. A lost answer says that nothing is read again."""
+    e = _EDITORS[editor]
     app = open_app(layout='modern')
     page, root = _projects(app, project='lab')
     det = _detail(root, 'lab')
-    st = det.locator('[data-incus-pja-settings="lab"]')
-    st.wait_for(timeout=5000)
-    put = _Hold(page, r'.*/api/clusters/i1/incus/projects/lab$', method='PUT')
-    _settings_write(det)
+    box = det.locator(e['box'])
+    box.wait_for(timeout=5000)
+    put = _Hold(page, rf'.*/api/clusters/i1/incus/projects/lab{e["tail"]}$', method='PUT')
+    box.locator(e['field']).fill(e['sent'])
+    box.locator(e['save']).click()
     assert _wait(page, lambda: put.held)
     reads = len(_reads(app, 'lab'))
     root.locator('[data-incus-pja-refresh]').click()
     assert _wait(page, lambda: len(_reads(app, 'lab')) > reads)
     assert _wait(page, lambda: det.get_attribute('data-incus-read-state') == 'ok')
-    assert _wait(page, lambda: not st.locator('[data-incus-pja-desc]').is_disabled())
-    st.locator('[data-incus-pja-desc]').fill('Lab 9')
+    assert _wait(page, lambda: not box.locator(e['field']).is_disabled())
+    box.locator(e['field']).fill(e['typed'])
     reads = len(_reads(app, 'lab'))
-    if answer == 'done':
-        put.release()
-        root.locator('[data-incus-pja-note="success"]').wait_for(timeout=5000)
-        assert app.server.projects['lab']['description'] == 'Lab 2'
-    else:
+    if answer == 'lost':
         put.on = False
         for route in put.held:
             route.abort('connectionreset')
         page.unroute(put.rx, put._handle)
-        root.locator('[data-incus-pja-note="warning"]').wait_for(timeout=5000)
-        assert app.server.projects['lab']['description'] == 'Lab'
+    else:
+        if answer == 'applied but lost':
+            # the server gets it and applies it; its answer never comes back
+            app.server.lose.append(('PUT', rf'/incus/projects/lab{e["tail"]}$'))
+        put.release()
+    if answer == 'done':
+        root.locator('[data-incus-pja-note="success"]').wait_for(timeout=5000)
+    else:
+        note = root.locator('[data-incus-pja-note="warning"]')
+        note.wait_for(timeout=5000)
+        words = note.inner_text()
+        assert 'nothing is read again' in words and 'reads it again' not in words, words
+        app.server.lose.clear()     # the send of what was typed gets its answer
+    landed = answer != 'lost'
+    assert e['held'](app) == (e['sent'] if landed else e['old'])
     page.wait_for_timeout(800)
     assert len(_reads(app, 'lab')) == reads
-    assert st.locator('[data-incus-pja-desc]').input_value() == 'Lab 9'
-    assert not st.locator('[data-incus-pja-save]').is_disabled()
-    st.locator('[data-incus-pja-save]').click()
-    if answer == 'done':
-        st.locator('[data-incus-pja-fail="stale"]').wait_for(timeout=5000)
-        assert app.server.projects['lab']['description'] == 'Lab 2'
+    assert box.locator(e['field']).input_value() == e['typed']
+    assert not box.locator(e['save']).is_disabled()
+    box.locator(e['save']).click()
+    if landed:
+        box.locator(f'[data-incus-{e["fail"]}="stale"]').wait_for(timeout=5000)
+        assert e['held'](app) == e['sent']
     else:
-        assert _wait(page, lambda: app.server.projects['lab']['description'] == 'Lab 9')
-        assert st.locator('[data-incus-pja-fail]').count() == 0
+        assert _wait(page, lambda: e['held'](app) == e['typed'])
+        assert box.locator(f'[data-incus-{e["fail"]}]').count() == 0
     assert not app.errors, app.errors
+
 
 def test_runtime_a_write_of_the_project_on_screen_is_noted_and_reread(open_app):
     """Counterproof: no other project was picked, so the answer is the page's: noted, and lab read again."""
