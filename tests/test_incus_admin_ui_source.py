@@ -178,12 +178,7 @@ def _root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def test_the_house_rules_of_the_new_lines():
-    base = _base()
-    if base is None:
-        pytest.skip('the merge base with origin/Testing is not in this checkout (a shallow clone): the lines this branch '
-                    'added to dashboard.js and cloud.js cannot be told from the rest')
-    lines = _src(ADMIN).splitlines() + _added('dashboard.js', base) + _added('cloud.js', base)
+def _house_rules(lines):
     other = 'V' + 'Mware', 'v' + 'Center'
     for line in lines:
         assert DASHES[0] not in line and DASHES[1] not in line, line
@@ -191,8 +186,23 @@ def test_the_house_rules_of_the_new_lines():
         # no handle in a comment
         if '//' in line:
             assert not re.search(r'@\w', line.split('//', 1)[1]), line
+
+
+def test_the_house_rules_of_the_module():
+    # the whole module is new, so it needs no history: this runs in every checkout, a shallow one too
+    lines = _src(ADMIN).splitlines()
+    assert len(lines) > 500
+    _house_rules(lines)
     head = _src(ADMIN)[:800]
     assert 'LW Dec 2026' in head and '#542' in head
+
+
+def test_the_house_rules_of_the_new_lines():
+    base = _base()
+    if base is None:
+        pytest.skip('the merge base with origin/Testing is not in this checkout (a shallow clone): the lines this branch '
+                    'added to dashboard.js and cloud.js cannot be told from the rest')
+    _house_rules(_added('dashboard.js', base) + _added('cloud.js', base))
 
 
 def test_every_class_and_icon_of_the_module_exists():
