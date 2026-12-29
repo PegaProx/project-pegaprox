@@ -39302,7 +39302,7 @@
           }
         },
         "summary": "Scan all nodes in a cluster for package vulnerabilities",
-        "description": "On an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its\nmembers runs; a scan that ran writes the audit row cluster.cve_scanned. A member that\ndid not answer is a row with error and code, never one of 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked) and\nsummary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security\nupdate), nodes_with_findings, nodes_failed and nodes_not_checked add up to\nnodes_scanned.",
+        "description": "A node whose scan did not come back whole (its apt-get -s failed, the answer was cut)\nis a row with error and code, never one of 0 updates or 0 CVEs; where debsecan is\nmissing or did not answer, debsecan_available is false (not checked, cve_error says\nwhy when it is installed) and summary.nodes_not_checked counts it. nodes_ok (CVEs\nread, none found and no security update), nodes_with_findings, nodes_failed and\nnodes_not_checked add up to nodes_scanned.\n\nOn an Incus cluster: one SSH read per member, eight at a time, 503 while the members\nare not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its\nmembers runs; a scan that ran writes the audit row cluster.cve_scanned.",
         "parameters": [
           {
             "name": "cluster_id",

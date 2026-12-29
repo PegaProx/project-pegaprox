@@ -1,4 +1,5 @@
-"""The CVE scan of a Proxmox VE node (manager.scan_node_packages) says what it did not read.
+"""The CVE scan of a Proxmox VE node (manager.scan_node_packages) and its cluster summary
+(reports.scan_all_nodes_cves) say what they did not read.
 
   * debsecan that is installed and did not answer (no security tracker: nothing on stdout,
     exit 1; or killed half way through its list) was a node with 0 CVEs, and the CVE history
@@ -8,6 +9,8 @@
   * apt-get -s that failed (dpkg interrupted, lists that do not parse) went through
     `2>/dev/null | grep '^Inst'` as a node without pending updates. Now it is a row with an
     error and a code, as is an answer that ended before its last section.
+  * nodes_ok counted a node whose CVEs were never read. The summary counts as on Incus:
+    ok, with findings, failed and not checked add up to nodes_scanned.
 
 The shell block itself runs under bash with a debsecan, lsb_release and apt-get of the test
 on PATH, and its answer goes through the parser. MK Dec 2026
@@ -222,3 +225,31 @@ def test_the_block_still_parses_as_shell():
     p = subprocess.run(['bash', '-n'], input=_scan_cmd(), text=True, capture_output=True)
     assert p.returncode == 0, p.stderr
 
+
+# --- the summary -----------------------------------------------------------------------------
+
+def test_the_summary_counts_a_node_whose_cves_were_not_read_as_not_checked(api, seed, tmp_path):
+    from test_ha_api import _admin
+    tail = '---UPDATES---\n---UPDATES_RC---\n0\n---END---'
+    answers = {
+        'clean': f'---DEBSECAN---\nSUITE=trixie\nMODE=all\nNO_RESULTS\n---DEBSECAN_RC---\n0\n{tail}',
+        'found': f'---DEBSECAN---\nSUITE=trixie\nMODE=all\nTOTAL=1\nCVE-2026-1001 openssl\n---DEBSECAN_RC---\n0\n{tail}',
+        'nodebsecan': f'---DEBSECAN---\nNOT_INSTALLED\n---DEBSECAN_RC---\n127\n{tail}',
+        'offline': f'---DEBSECAN---\nSUITE=trixie\nMODE=fixed\nNO_RESULTS\n---DEBSECAN_RC---\n1\n{tail}',
+        'aptfail': ('---DEBSECAN---\nSUITE=trixie\nMODE=all\nNO_RESULTS\n---DEBSECAN_RC---\n0\n---UPDATES---\n'
+                    'E: The package lists or status file could not be parsed or opened.\n---UPDATES_RC---\n100\n---END---'),
+    }
+    fake = api.make_fake_manager('pvecl', get_node_status={**{n: {'status': 'online'} for n in answers},
+                                                           'down': {'status': 'offline'}})
+    fake.is_connected = True
+    fake.config.name = 'pvecl'
+    fake.scan_node_packages.side_effect = lambda node: _mgr(answers[node]).scan_node_packages(node)
+    api.set_manager('pvecl', fake)
+    out = _admin(api, seed).post('/api/clusters/pvecl/reports/cve-scan', json={}).get_json()
+    s = out['summary']
+    assert s['nodes_ok'] == 1, f"a node whose CVEs were not read counted as ok: {s}"
+    assert (s['nodes_with_findings'], s['nodes_failed'], s['nodes_not_checked']) == (1, 2, 2), s
+    assert s['nodes_ok'] + s['nodes_with_findings'] + s['nodes_failed'] + s['nodes_not_checked'] == s['nodes_scanned'] == 6
+    assert s['total_cves'] == 1 and s['debsecan_available'] is True
+    rows = {r['node']: r for r in out['nodes']}
+    assert rows['aptfail']['code'] == 'CVE_SCAN_APT_FAILED' and rows['offline']['cve_error']

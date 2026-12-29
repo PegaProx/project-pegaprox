@@ -755,14 +755,16 @@ threading.Thread(target=lambda: (time.sleep(10), start_metrics_collector()), dae
 def scan_all_nodes_cves(cluster_id):
     """Scan all nodes in a cluster for package vulnerabilities
 
+    A node whose scan did not come back whole (its apt-get -s failed, the answer was cut)
+    is a row with error and code, never one of 0 updates or 0 CVEs; where debsecan is
+    missing or did not answer, debsecan_available is false (not checked, cve_error says
+    why when it is installed) and summary.nodes_not_checked counts it. nodes_ok (CVEs
+    read, none found and no security update), nodes_with_findings, nodes_failed and
+    nodes_not_checked add up to nodes_scanned.
+
     On an Incus cluster: one SSH read per member, eight at a time, 503 while the members
     are not read, 409 INCUS_SCAN_RUNNING while a scan of the cluster or of one of its
-    members runs; a scan that ran writes the audit row cluster.cve_scanned. A member that
-    did not answer is a row with error and code, never one of 0 CVEs; where debsecan is
-    missing or did not answer, debsecan_available is false (not checked) and
-    summary.nodes_not_checked counts it. nodes_ok (CVEs read, none found and no security
-    update), nodes_with_findings, nodes_failed and nodes_not_checked add up to
-    nodes_scanned."""
+    members runs; a scan that ran writes the audit row cluster.cve_scanned."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -806,25 +808,33 @@ def scan_all_nodes_cves(cluster_id):
             logging.warning(f"[cve-scan] node {node_name} scan failed: {e}")  # detail to logs, not the response
             results.append({'node': node_name, 'error': 'package scan failed'})   # sec (audit): no raw str(e) to the client
 
-    total_sec = sum(r.get('security_count', 0) for r in results)
-    total_upd = sum(r.get('total_count', 0) for r in results)
-    total_cves = sum(r.get('cve_count', 0) for r in results)
-    has_debsecan = any(r.get('debsecan_available') for r in results)
-
     return jsonify({
         'cluster_id': cluster_id,
         'cluster_name': getattr(mgr.config, 'name', cluster_id),
         'scanned_at': datetime.now().astimezone().isoformat(),
         'nodes': results,
-        'summary': {
-            'nodes_scanned': len(results),
-            'nodes_ok': sum(1 for r in results if not r.get('error') and r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0),
-            'total_cves': total_cves,
-            'total_security': total_sec,
-            'total_updates': total_upd,
-            'debsecan_available': has_debsecan,
-        }
+        'summary': _cve_scan_summary(results),
     })
+
+
+def _cve_scan_summary(results):
+    """The counts of a cluster scan, on Proxmox VE as on Incus. ok only with its CVEs read,
+    none found and no security update: a node without debsecan, or whose debsecan did not
+    answer, is not checked. ok, with findings, failed and not checked add up."""
+    read = [r for r in results if not r.get('error')]
+    checked = [r for r in read if r.get('debsecan_available')]
+    clean = sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0)
+    return {
+        'nodes_scanned': len(results),
+        'nodes_ok': clean,
+        'nodes_with_findings': len(checked) - clean,
+        'nodes_failed': len(results) - len(read),
+        'nodes_not_checked': len(read) - len(checked),
+        'total_cves': sum(r.get('cve_count', 0) for r in checked),
+        'total_security': sum(r.get('security_count', 0) for r in read),
+        'total_updates': sum(r.get('total_count', 0) for r in read),
+        'debsecan_available': bool(checked),
+    }
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/cve-scan', methods=['POST'])
@@ -955,27 +965,12 @@ def _incus_cve_scan_members(cluster_id, mgr):
             rows[name] = row if isinstance(row, dict) else {
                 'node': name, 'error': 'the package scan did not answer', 'code': 'INCUS_SCAN_INCOMPLETE'}
     results = [rows[n] for n in names]
-    read = [r for r in results if not r.get('error')]
-    checked = [r for r in read if r.get('debsecan_available')]
-    clean = sum(1 for r in checked if r.get('cve_count', 0) == 0 and r.get('security_count', 0) == 0)
     return jsonify({
         'cluster_id': cluster_id,
         'cluster_name': getattr(mgr.config, 'name', cluster_id),
         'scanned_at': datetime.now().astimezone().isoformat(),
         'nodes': results,
-        'summary': {
-            'nodes_scanned': len(results),
-            # ok only with its CVEs read and nothing found, as on Proxmox VE: a member without
-            # debsecan is not checked; ok, with findings, failed and not checked add up
-            'nodes_ok': clean,
-            'nodes_with_findings': len(checked) - clean,
-            'nodes_failed': len(results) - len(read),
-            'nodes_not_checked': len(read) - len(checked),
-            'total_cves': sum(r.get('cve_count', 0) for r in checked),
-            'total_security': sum(r.get('security_count', 0) for r in read),
-            'total_updates': sum(r.get('total_count', 0) for r in read),
-            'debsecan_available': bool(checked),
-        }
+        'summary': _cve_scan_summary(results),
     })
 
 

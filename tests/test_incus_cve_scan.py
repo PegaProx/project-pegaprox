@@ -371,7 +371,8 @@ def test_a_proxmox_cluster_scans_as_before(api, seed):
     out = admin.post('/api/clusters/pvecl/reports/cve-scan', json={}).get_json()
     assert calls == ['pve1']
     assert out['nodes'][1] == {'node': 'pve2', 'error': 'Node offline'}
-    assert out['summary'] == {'nodes_scanned': 2, 'nodes_ok': 0, 'total_cves': 2, 'total_security': 1,
+    assert out['summary'] == {'nodes_scanned': 2, 'nodes_ok': 0, 'nodes_with_findings': 1, 'nodes_failed': 1,
+                              'nodes_not_checked': 0, 'total_cves': 2, 'total_security': 1,
                               'total_updates': 3, 'debsecan_available': True}
     r = admin.post('/api/clusters/pvecl/nodes/pve1/cve-scan', json={})
     assert r.status_code == 200 and r.get_json()['cve_count'] == 2
