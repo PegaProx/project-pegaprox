@@ -94,14 +94,15 @@ def test_runtime_corporate_says_the_same_and_has_unchecked_members_never_up_to_d
 
 
 def test_runtime_the_model_keeps_the_states_of_a_proxmox_node(open_app):
-    """Counterproof in the model itself: without the Incus flag a node with nothing pending is up to date, a debsecan
-    answer or not; with it, the one without an answer is not checked."""
+    """Counterproof in the model itself: without the Incus flag a node without debsecan and with nothing pending is
+    up to date; one whose debsecan did not answer (cve_error, which the Proxmox VE scan sends too) is not checked.
+    With the flag, both are not checked."""
     app = open_app(layout='corporate-redesigned')
     page = app.page
     res = _scan()
     states = page.evaluate('''(res) => [false, true].map(incus => window.PegaProxModules.cveModel(res, null, incus)
         .rows.map(r => r.state))''', res)
-    assert states == [['clean', 'clean', 'failed'], ['unchecked', 'unchecked', 'failed']], states
+    assert states == [['clean', 'unchecked', 'failed'], ['unchecked', 'unchecked', 'failed']], states
     _no_errors(app)
 
 
