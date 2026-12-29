@@ -2619,9 +2619,9 @@
                                                 <td className="cloud-table-mono">{p.cve || p.id || '—'}</td>
                                                 <td>{level ? <span className={'cloud-chip ' + (sev.indexOf('high') >= 0 || sev.indexOf('crit') >= 0 ? 'cloud-chip-err' : 'cloud-chip-soft')}>{level}</span> : <span className="cloud-cell-muted">—</span>}</td>
                                             </tr>); })}</tbody>
-                                        </table></div> : (incus && !n.debsecan_available
+                                        </table></div> : ((incus || n.cve_error) && !n.debsecan_available
                                             // LW Dec 2026 - PegaProx installs nothing on an Incus member: without debsecan its CVEs were not checked,
-                                            // and a debsecan that did not answer says why itself
+                                            // and a debsecan that did not answer says why itself (a Proxmox VE node's too)
                                             ? <div className="cloud-empty" style={{ padding: 14 }} data-incus-cve-unchecked={n.node || ''}>{incusCveWhyUnchecked(n, t, 'incusCveUnchecked')}</div>
                                             : <div className="cloud-empty" style={{ padding: 14 }}>{t('cloud.cveClean') || 'No known vulnerabilities.'}</div>))}
                                     </div>

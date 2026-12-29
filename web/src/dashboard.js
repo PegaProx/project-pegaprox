@@ -29716,7 +29716,8 @@
                                                         {cveResults && !cveScanLoading && (
                                                             <div id="cve-report-content" className="space-y-6">
                                                                 {/* debsecan install banner - only if not installed */}
-                                                                {!cveResults.summary?.debsecan_available && (
+                                                                {/* LW Dec 2026 - not where each Proxmox VE node without CVEs has debsecan and it did not answer: their rows say why */}
+                                                                {!cveResults.summary?.debsecan_available && (clusterKind(selectedCluster) === 'incus' || !crCveUnreadOnly(cveResults.nodes)) && (
                                                                     <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-4">
                                                                         <div className="flex items-start justify-between gap-4">
                                                                             <div className="flex items-start gap-3">
@@ -29839,7 +29840,7 @@
                                                                                         <span className="text-xs bg-orange-500/20 text-orange-400 px-2 py-0.5 rounded">{t('rebootRequired') || 'reboot required'}</span>
                                                                                     )}
                                                                                     {/* an Incus member without debsecan: not checked, never clean. One whose debsecan did not answer says so */}
-                                                                                    {clusterKind(selectedCluster) === 'incus' && !node.error && !node.debsecan_available && (
+                                                                                    {(clusterKind(selectedCluster) === 'incus' || node.cve_error) && !node.error && !node.debsecan_available && (
                                                                                         <span className="text-xs bg-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded" data-incus-cve-unchecked={node.node}>{incusCveWhyUnchecked(node, t, 'incusCveUnchecked')}</span>
                                                                                     )}
                                                                                 </div>

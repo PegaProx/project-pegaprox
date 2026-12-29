@@ -100,6 +100,8 @@
 
         // the scan answer, counted: per node its state, and what the whole cluster comes to. incus: the members of an Incus
         // cluster, where one whose CVEs debsecan did not give is unchecked (as the server counts it), never clean
+        // LW Dec 2026 - so is a Proxmox VE node whose debsecan is installed and did not answer (cve_error). missing: the
+        // nodes that answered without debsecan
         function crCveModel(res, t, incus) {
             if (!res || !Array.isArray(res.nodes)) return null;
             const s = res.summary || {};
@@ -111,7 +113,7 @@
                 // LW Dec 2026 - a member row with a code of its own (INCUS_APT_NO_LISTS) says its headline before the server's words
                 const error = failed && t ? PegaProxApiErrors.coded(n, t, String(n.error)) : n.error;
                 const state = failed ? 'failed'
-                    : incus && !n.debsecan_available ? 'unchecked'
+                    : (incus || n.cve_error) && !n.debsecan_available ? 'unchecked'
                     : (n.cve_count || 0) > 0 && high > 0 ? 'vulnerable'
                     : (n.security_count || 0) > 0 || (n.cve_count || 0) > 0 ? 'security'
                     : (n.total_count || 0) > 0 ? 'updates' : 'clean';
@@ -119,6 +121,7 @@
             });
             const ok = rows.filter(r => !r.failed);
             const withDebsecan = ok.filter(r => r.debsecan_available).length;
+            const missing = ok.filter(r => !r.debsecan_available && (incus || !r.cve_error)).length;
             return {
                 rows, total: rows.length, ok: ok.length, failed: rows.length - ok.length,
                 cves: crMdNum(s.total_cves) ? s.total_cves : ok.reduce((a, r) => a + (r.cve_count || 0), 0),
@@ -127,9 +130,16 @@
                 updates: crMdNum(s.total_updates) ? s.total_updates : ok.reduce((a, r) => a + (r.total_count || 0), 0),
                 clean: ok.filter(r => r.state === 'clean').length,
                 reboot: ok.filter(r => r.reboot_required).length,
-                debsecan: !!s.debsecan_available, withDebsecan,
+                debsecan: !!s.debsecan_available, withDebsecan, missing,
+                unreadOnly: !incus && crCveUnreadOnly(res.nodes),
                 at: res.scanned_at || null,
             };
+        }
+        // every node of the scan that gave no CVEs has debsecan, and it did not answer: "debsecan not installed" is no
+        // word for such a scan, the rows say why
+        function crCveUnreadOnly(nodes) {
+            const none = (Array.isArray(nodes) ? nodes : []).filter(n => n && typeof n === 'object' && !n.error && !n.debsecan_available);
+            return none.length > 0 && none.every(n => !!n.cve_error);
         }
         const crCveSort = (list) => [...list].sort((a, b) => ((CR_CVE_URG[a.urgency] ?? 4) - (CR_CVE_URG[b.urgency] ?? 4)) || String(a.cve).localeCompare(String(b.cve)));
         const crCvePkgSort = (list) => [...list].sort((a, b) => (({ critical: 0, security: 1 })[a.severity] ?? 2) - (({ critical: 0, security: 1 })[b.severity] ?? 2) || String(a.name).localeCompare(String(b.name)));
@@ -154,9 +164,9 @@
                         { k: 'kernel', label: t('crCveKernel'), value: r.kernel, mono: true },
                         incus ? { k: 'incus', label: t('incusVersion'), value: r.incus_version || '', mono: true }
                             : { k: 'pve', label: t('crCvePve'), value: crUpdPve(r.pve_version) || (r.pve_version && r.pve_version !== 'N/A' ? r.pve_version : ''), mono: true },
-                        { k: 'suite', label: t('crCveSuite'), value: r.suite, missing: r.debsecan_available ? undefined : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
+                        { k: 'suite', label: t('crCveSuite'), value: r.suite, missing: r.debsecan_available ? undefined : t(incus || r.cve_error ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
                         { k: 'mode', label: t('crCveMode'), value: r.cve_mode === 'fixed' ? t('crCveModeFixed') : r.cve_mode ? t('crCveModeAll') : '',
-                          missing: r.debsecan_available ? undefined : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
+                          missing: r.debsecan_available ? undefined : t(incus || r.cve_error ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
                         { k: 'at', label: t('scannedAt'), value: r.timestamp ? crFmtDate(r.timestamp) : '' },
                     ]} />
                     {r.cve_truncated && (
@@ -164,7 +174,7 @@
                     )}
                     {!r.debsecan_available && (
                         <p className="cr-sb-fine" data-cr-cve-nodebsecan={r.node}>
-                            {incus ? crDash(incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan')) : t('crCveNodeNoDebsecan')}
+                            {crDash(incusCveWhyUnchecked(r, t, incus ? 'incusCveNodeNoDebsecan' : 'crCveNodeNoDebsecan'))}
                         </p>
                     )}
                     {r.cves.length > 0 && (
@@ -251,7 +261,7 @@
                 { key: 'state', label: t('status'), width: 150, sortValue: r => ({ failed: 0, unchecked: 1, vulnerable: 2, security: 3, updates: 4, clean: 5 })[r.state],
                   render: r => crCveStateBadge(r, t) },
                 { key: 'cves', label: 'CVEs', width: 76, align: 'right', mono: true, sortValue: r => (r.failed || !r.debsecan_available ? null : r.cve_count || 0),
-                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={incus ? incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan') : t('crCveNodeNoDebsecan')}>{none}</span>) },
+                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={incusCveWhyUnchecked(r, t, incus ? 'incusCveNodeNoDebsecan' : 'crCveNodeNoDebsecan')}>{none}</span>) },
                 { key: 'high', label: t('crCveHigh'), width: 64, align: 'right', mono: true, hidden: narrow, sortValue: r => (r.failed || !r.debsecan_available ? null : r.high),
                   render: r => (r.failed || !r.debsecan_available ? '-' : String(r.high)) },
                 { key: 'sec', label: t('securityUpdates'), width: 136, align: 'right', mono: true, sortValue: r => (r.failed ? null : r.security_count || 0),
@@ -330,7 +340,7 @@
                                 <CrNcSection id="cve-debsecan" title={t('incusCveNoneTitle')} desc={t('incusCveNoDebsecan')}
                                     badge={<CrBadge tone="warning">{t('crCveNoCveIds')}</CrBadge>} data-cr-cve-incus-debsecan="" />
                             )}
-                            {!m.debsecan && !incus && (
+                            {!m.debsecan && !incus && !m.unreadOnly && (
                                 <CrNcSection id="cve-debsecan" title={t('debsecanNotInstalled')} desc={t('debsecanExplain')}
                                     badge={<CrBadge tone="warning">{t('crCveNoCveIds')}</CrBadge>}
                                     actions={!readOnly ? (
@@ -340,8 +350,8 @@
                                     <p className="cr-sb-fine">{t('debsecanInstallInfo')}</p>
                                 </CrNcSection>
                             )}
-                            {m.debsecan && m.withDebsecan < m.ok && (
-                                <CrRpNote tone="warning" id="cve-partial">{crFill(t(incus ? 'incusCvePartial' : 'crCvePartial'), { n: m.ok - m.withDebsecan, total: m.ok })}</CrRpNote>
+                            {m.debsecan && m.missing > 0 && (
+                                <CrRpNote tone="warning" id="cve-partial">{crFill(t(incus ? 'incusCvePartial' : 'crCvePartial'), { n: m.missing, total: m.ok })}</CrRpNote>
                             )}
                             {allFailed && <CrRpNote tone="error" id="cve-allfailed">{t('crCveAllFailed')}</CrRpNote>}
                             <section className="cr-stat-row" aria-label={t('crSummary')} data-cr-cve-tiles="">
@@ -349,7 +359,7 @@
                                     sub={m.failed ? crFill(t('crCveNFailed'), { n: m.failed }) : t('crCveAllAnswered')} />
                                 <CrRpStat id="cves" label="CVEs" value={m.withDebsecan ? dash(String(m.cves)) : none}
                                     tone={!allFailed && m.withDebsecan && m.high > 0 ? 'error' : undefined}
-                                    sub={m.withDebsecan ? (allFailed ? '' : crFill(t('crCveNHigh'), { n: m.high })) : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort')} />
+                                    sub={m.withDebsecan ? (allFailed ? '' : crFill(t('crCveNHigh'), { n: m.high })) : t(incus || m.unreadOnly ? 'incusCveNotRead' : 'crCveNoDebsecanShort')} />
                                 <CrRpStat id="security" label={t('securityUpdates')} value={dash(String(m.security))}
                                     tone={!allFailed && m.security > 0 ? 'warning' : undefined} />
                                 <CrRpStat id="updates" label={t('totalUpdates')} value={dash(String(m.updates))} />
