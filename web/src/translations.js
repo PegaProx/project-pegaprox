@@ -14782,6 +14782,7 @@
                 auditIncusProjectDeleteUnknown: 'Incus-Projekt löschen, Ergebnis nicht bekannt',
                 auditIncusProjectLimitsChangeUnknown: 'Limits eines Incus-Projekts ändern, Ergebnis nicht bekannt',
                 incusHwPortsCut: 'Nicht gezeigte Ports dieser Netzwerkkarten: {n}. PegaProx hält die Ports jeder Karte begrenzt.',
+                incusAdmUnknownKept: 'Keine bestätigte Antwort auf eine Änderung von vor dem letzten Einlesen: Ob sie ausgeführt wurde, ist unbekannt. Was du seitdem eingegeben hast, bleibt stehen, und nichts wird neu eingelesen; ging diese Änderung durch, wird das Speichern deiner Eingabe abgelehnt. Lies es neu ein, um den aktuellen Stand zu sehen.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -30152,6 +30153,7 @@
                 auditIncusProjectDeleteUnknown: 'Incus project delete, outcome not known',
                 auditIncusProjectLimitsChangeUnknown: 'Limits of an Incus project change, outcome not known',
                 incusHwPortsCut: 'Ports of these network cards not shown: {n}. PegaProx keeps the ports of each card bounded.',
+                incusAdmUnknownKept: 'No confirmed answer to a change sent before the last read: whether it was made is not known. What you typed since stays and nothing is read again; if that change went through, saving yours is refused. Read it again to see what it holds now.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
@@ -45293,6 +45295,7 @@
                 auditIncusProjectDeleteUnknown: 'Incus 项目删除,结果不明',
                 auditIncusProjectLimitsChangeUnknown: 'Incus 项目限制更改,结果不明',
                 incusHwPortsCut: '这些网卡未显示的端口:{n} 个。PegaProx 对每张网卡的端口数设有上限。',
+                incusAdmUnknownKept: '对上次读取之前发送的更改没有得到确认的答复:不知道它是否已执行。您此后输入的内容会保留,页面不会重新读取;如果那次更改已生效,保存您的内容会被拒绝。请重新读取以查看当前内容。',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "目标为准，{cluster} 上的副本已隔离 ({n}/{total})",
                 srFenceWaiting: "等待 {cluster}：{n} 个待隔离",
@@ -60431,6 +60434,7 @@
                 auditIncusProjectDeleteUnknown: 'Usunięcie projektu Incus, wynik nieznany',
                 auditIncusProjectLimitsChangeUnknown: 'Zmiana limitów projektu Incus, wynik nieznany',
                 incusHwPortsCut: 'Nie pokazano portów tych kart sieciowych: {n}. PegaProx ogranicza porty każdej karty.',
+                incusAdmUnknownKept: 'Brak potwierdzonej odpowiedzi na zmianę wysłaną przed ostatnim wczytaniem: nie wiadomo, czy została wykonana. To, co wpisano od tego czasu, zostaje i nic nie jest wczytywane ponownie; jeśli tamta zmiana przeszła, zapis Twoich zmian zostanie odrzucony. Wczytaj to ponownie, aby zobaczyć aktualny stan.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Cel jest wiodący, kopie na {cluster} odcięte ({n}/{total})",
                 srFenceWaiting: "Oczekiwanie na {cluster}: {n} do odcięcia",
@@ -75766,6 +75770,7 @@
                 auditIncusProjectDeleteUnknown: 'Suppression de projet Incus, résultat inconnu',
                 auditIncusProjectLimitsChangeUnknown: 'Modification des limites d\'un projet Incus, résultat inconnu',
                 incusHwPortsCut: 'Ports de ces cartes réseau non affichés : {n}. PegaProx limite les ports de chaque carte.',
+                incusAdmUnknownKept: 'Aucune réponse confirmée pour une modification envoyée avant la dernière lecture : on ne sait pas si elle a été effectuée. Ce que vous avez saisi depuis reste, et rien n\'est relu ; si cette modification est passée, l\'enregistrement de la vôtre est refusé. Relisez-le pour voir son état actuel.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La cible fait foi, copies sur {cluster} isolées ({n}/{total})",
                 srFenceWaiting: "En attente de {cluster} : {n} à isoler",
@@ -91127,6 +91132,7 @@
                 auditIncusProjectDeleteUnknown: 'Eliminación de proyecto de Incus, resultado desconocido',
                 auditIncusProjectLimitsChangeUnknown: 'Cambio de límites de un proyecto de Incus, resultado desconocido',
                 incusHwPortsCut: 'Puertos de estas tarjetas de red sin mostrar: {n}. PegaProx mantiene acotados los puertos de cada tarjeta.',
+                incusAdmUnknownKept: 'Sin respuesta confirmada a un cambio enviado antes de la última lectura: no se sabe si se realizó. Lo que escribió desde entonces se mantiene y no se vuelve a leer nada; si ese cambio se aplicó, se rechaza guardar el suyo. Léalo de nuevo para ver lo que contiene ahora.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "El destino manda, copias en {cluster} aisladas ({n}/{total})",
                 srFenceWaiting: "Esperando a {cluster}: {n} por aislar",
@@ -106467,6 +106473,7 @@
                 auditIncusProjectDeleteUnknown: 'Remoção de projeto do Incus, resultado desconhecido',
                 auditIncusProjectLimitsChangeUnknown: 'Alteração dos limites de um projeto do Incus, resultado desconhecido',
                 incusHwPortsCut: 'Portas destas placas de rede não mostradas: {n}. O PegaProx mantém limitadas as portas de cada placa.',
+                incusAdmUnknownKept: 'Sem resposta confirmada a uma alteração enviada antes da última leitura: não se sabe se foi feita. O que escreveu desde então mantém-se e nada é lido novamente; se essa alteração foi aplicada, guardar a sua é recusado. Leia-o novamente para ver o que contém agora.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "O destino vale, cópias em {cluster} isoladas ({n}/{total})",
                 srFenceWaiting: "Aguardando {cluster}: {n} a isolar",
@@ -121793,6 +121800,7 @@
                 auditIncusProjectDeleteUnknown: 'Incus 프로젝트 삭제, 결과 알 수 없음',
                 auditIncusProjectLimitsChangeUnknown: 'Incus 프로젝트 제한 변경, 결과 알 수 없음',
                 incusHwPortsCut: '이 네트워크 카드들에서 표시되지 않은 포트: 모두 {n}개. PegaProx는 각 카드의 포트 수를 제한합니다.',
+                incusAdmUnknownKept: '마지막으로 읽기 전에 보낸 변경에 대해 확인된 응답이 없습니다: 수행되었는지 알 수 없습니다. 그 후에 입력한 내용은 그대로 유지되며 다시 읽지 않습니다. 그 변경이 적용되었다면 입력한 내용의 저장은 거부됩니다. 현재 내용을 보려면 다시 읽으세요.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "대상 기준, {cluster}의 사본 격리됨 ({n}/{total})",
                 srFenceWaiting: "{cluster} 대기 중: 격리할 사본 {n}개",
@@ -137109,6 +137117,7 @@
                 auditIncusProjectDeleteUnknown: 'Eliminazione di progetto Incus, esito non noto',
                 auditIncusProjectLimitsChangeUnknown: 'Modifica dei limiti di un progetto Incus, esito non noto',
                 incusHwPortsCut: 'Porte di queste schede di rete non mostrate: {n}. PegaProx mantiene limitate le porte di ogni scheda.',
+                incusAdmUnknownKept: 'Nessuna risposta confermata per una modifica inviata prima dell\'ultima lettura: non si sa se sia stata eseguita. Ciò che hai scritto da allora resta e non viene riletto nulla; se quella modifica è andata a buon fine, il salvataggio della tua viene rifiutato. Rileggilo per vedere ciò che contiene ora.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La destinazione conta, copie su {cluster} isolate ({n}/{total})",
                 srFenceWaiting: "In attesa di {cluster}: {n} da isolare",
@@ -152297,6 +152306,7 @@
                 auditIncusProjectDeleteUnknown: 'Удаление проекта Incus, результат неизвестен',
                 auditIncusProjectLimitsChangeUnknown: 'Изменение лимитов проекта Incus, результат неизвестен',
                 incusHwPortsCut: 'Не показано портов этих сетевых карт: {n}. PegaProx ограничивает число портов каждой карты.',
+                incusAdmUnknownKept: 'Нет подтверждённого ответа на изменение, отправленное до последнего чтения: неизвестно, было ли оно выполнено. Введённое с тех пор остаётся, и ничего не читается заново; если то изменение прошло, сохранение вашего будет отклонено. Прочитайте это заново, чтобы увидеть, что там сейчас.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Целевая копия основная, копии на {cluster} изолированы ({n}/{total})",
                 srFenceWaiting: "Ожидание {cluster}: {n} к изоляции",

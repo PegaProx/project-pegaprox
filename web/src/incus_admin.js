@@ -770,7 +770,8 @@
                 if (addToast) addToast((o && typeof o.message === 'string' && o.message) || words);
             };
             const unknown = () => { setNote({ tone: 'warning', text: t('incusAdmUnknown') }); reloadProjects(); load(); };
-            const lateUnknown = () => setNote({ tone: 'warning', text: t('incusAdmUnknown') });
+            // no read follows this one, so its words do not promise one
+            const lateUnknown = () => setNote({ tone: 'warning', text: t('incusAdmUnknownKept') });
             // LW Dec 2026 - an editor of the project picked before can answer after the next one was read: that answer is
             // the other project's, so it notes and reads nothing here (picking that project again reads it anew).
             // An editor of this project from before the last read (a refresh came while its write was on its way) gets
