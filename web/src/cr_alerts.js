@@ -236,10 +236,13 @@
                 const acked = it.rows.filter(r => r.acked_at).length;
                 const muted = it.rows.filter(r => r.muted_until).length;
                 const note = [acked ? t('crAlAckedN').replace('{n}', acked) : '', muted ? t('crAlMutedN').replace('{n}', muted) : ''].filter(Boolean).join(', ');
-                return note ? `${base} ${t('crAlCountedToo').replace('{what}', note)}` : base;
+                // LW Dec 2026 - a warning Incus keeps itself (#542, phase 4b, metric incus_warning): PegaProx only reads it
+                const incus = it.rows.some(crAlIncusRow) ? ` ${t('incusAlBasis')}` : '';
+                return (note ? `${base} ${t('crAlCountedToo').replace('{what}', note)}` : base) + incus;
             }
             return base;
         }
+        const crAlIncusRow = (r) => !!r && r.metric === 'incus_warning';
         function crAlLastText(last, t) {
             return (last || []).map(w => (w === 'quorum' ? t('crAlLastQuorum') : w === 'hardware' ? t('crAlLastHardware')
                 : w && w.nodes ? (w.nodes === 1 ? t('crAlOneNode') : t('crAlNNodes').replace('{n}', w.nodes)) + ' ' + t('crAlLastOffline') : '')).filter(Boolean).join(', ');
@@ -582,7 +585,8 @@
                                                         <span className="cr-al-msgs">
                                                             {it.rows.slice(0, 5).map(r => (
                                                                 <span key={r.id} className="cr-al-msg" data-cr-al-msg={r.id}>
-                                                                    {r.message || r.metric || ''}
+                                                                    {crAlIncusRow(r) && <span className="cr-strong" data-cr-al-incus={r.id}>{t('incusAlWarning')}: </span>}
+                                                                    {r.message || (crAlIncusRow(r) ? '' : r.metric) || ''}
                                                                     {r.acked_at ? ` (${t('crAlAcked').replace('{who}', r.acked_by || '-')})` : ''}
                                                                     {r.muted_until ? ` (${t('crAlMuted')})` : ''}
                                                                 </span>

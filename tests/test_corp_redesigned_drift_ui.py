@@ -637,6 +637,10 @@ def test_runtime_the_panel_compares_what_the_finding_stores(open_app):
     assert all(p['op'] == 'removed' and p['cells'][2] == 'not present' for p in props.values())
     assert props['password']['cells'][1] == 'hidden' and 'old-cleartext' not in panel.inner_text()
     assert panel.locator('[data-cr-drift-why="removed"]').count() == 1
+    # a Promote takes a removal now (the server drops the baseline of the object): the note says so, not that only
+    # a reset does
+    why = panel.locator('[data-cr-drift-why="removed"]').inner_text()
+    assert 'Promote accepts the removal' in why and 'cannot' not in why, why
 
     # not verified: the node did not answer, nothing about the current state
     panel = _open_row(page, 38)
@@ -760,18 +764,40 @@ def test_runtime_a_refused_promote_is_no_promote(open_app):
     assert all('403' in e for e in app.errors), app.errors
 
 
-@pytest.mark.parametrize('eid', [39, 38])
-def test_runtime_promote_is_off_for_what_has_no_current_state(open_app, eid):
+def test_runtime_promote_is_off_for_what_has_no_current_state(open_app):
+    """A finding of a node that did not answer has no current state to store. A removal has one since phase 4b of
+    #542: the server drops the baseline of the object (test_incus_drift_kinds_removal_promote_and_refusals_ui.py)."""
     app = open_app()
     page = app.page
-    panel = _open_row(page, eid)
-    btn = panel.locator(f'[data-cr-drift-promote="{eid}"]')
+    panel = _open_row(page, 38)
+    btn = panel.locator('[data-cr-drift-promote="38"]')
     assert btn.is_disabled()
-    reason = btn.get_attribute('title')
-    assert ('Only a baseline reset accepts it' in reason) if eid == 39 else ('node did not answer' in reason)
-    assert page.locator(f'[data-cr-table="drift-findings"] [data-cr-drift-promote="{eid}"]').is_disabled()
+    assert 'node did not answer' in btn.get_attribute('title')
+    assert page.locator('[data-cr-table="drift-findings"] [data-cr-drift-promote="38"]').is_disabled()
     # policy rows and incidents have no promote at all
     assert page.locator('[data-cr-drift-promote="37"], [data-cr-drift-promote="34"]').count() == 0
+    assert app.errors == []
+
+
+def test_runtime_a_removal_is_promoted_only_after_its_question(open_app):
+    """Promote of a removal drops the baseline of the object: offered with what it does, asked first, and a
+    question said no to sends nothing."""
+    app = open_app()
+    page = app.page
+    panel = _open_row(page, 39)
+    btn = panel.locator('[data-cr-drift-promote="39"]')
+    assert not btn.is_disabled()
+    assert 'drops its baseline' in btn.get_attribute('title')
+    asked = []
+    page.once('dialog', lambda d: (asked.append(d.message), d.dismiss()))
+    btn.click()
+    page.wait_for_timeout(400)
+    assert len(asked) == 1 and asked[0].startswith('This object was removed.'), asked
+    assert not any(p.endswith('/39/acknowledge') for p, _ in app.server.posts)
+    page.once('dialog', lambda d: d.accept())
+    btn.click()
+    page.locator('[data-cr-drift-msg="success"]').wait_for(timeout=5000)
+    assert ('/api/drift/events/39/acknowledge', {'promote': True}) in app.server.posts
     assert app.errors == []
 
 

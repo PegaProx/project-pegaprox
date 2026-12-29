@@ -8,10 +8,19 @@ same page as the counterproof that the selectors see what they are meant to.
 The built bundle in headless Chromium against the fake server of test_incus_cluster_views_ui.py,
 which keeps the list of the routes it refused. LW Dec 2026
 """
+import re
+
 import pytest
 
-from test_ha_ui import _App, browser  # noqa: F401
+from test_ha_ui import _App, _read, browser  # noqa: F401
 from test_incus_cluster_views_ui import _IncusServer, _modern_cluster, _refused, _wait
+
+
+def _incus_flag(name):
+    # LW Dec 2026 - phase 4b: the compliance tab and the re-pin of an Incus cluster come with their flags
+    src = _read('web', 'src', 'constants.js')
+    block = src[src.index('const INCUS_FEATURES = {'):src.index('const incusCan')]
+    return re.search(r'^\s+%s:' % name, block, re.M) is not None
 
 # what the guest rows offer beyond power, by the title of their buttons
 TOOL_TITLES = {'Console', 'Open Console', 'SPICE Console', 'Configuration', 'Migrate', 'Cross-Cluster Migrate', 'Tags',
@@ -166,7 +175,7 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
 
     _menu, items = _ctx(page, page.locator('.corp-tree-item', has_text='Lab').first)
     # phase 3a (A6): the bulk move of its guests is there, the host keys of the SSH tools stay Proxmox VE's
-    assert 'Re-pin SSH host keys' not in items and 'Bulk Migration' in items, items
+    assert ('Re-pin SSH host keys' in items) == _incus_flag('repin') and 'Bulk Migration' in items, items
     # the connection check is the Incus one since phase 2 (GET .../incus/check)
     assert 'Check connection' in items and 'Re-configure Cluster' in items and 'Delete Cluster' in items, items
     page.keyboard.press('Escape')
@@ -224,7 +233,7 @@ def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
     page.locator('[data-cr-tab="settings"]').first.wait_for(timeout=8000)
     tabs = _cr_cluster_tabs(page)
     # LW Dec 2026 - phase 2: the datastores tab is back with the pools of the cluster (incusCan storage)
-    for gone in ('site-recovery', 'compliance'):
+    for gone in ('site-recovery',) + (() if _incus_flag('compliance') or _incus_flag('drift') else ('compliance',)):
         assert gone not in tabs, (gone, tabs)
     for kept in ('overview', 'resources', 'datacenter', 'datastore', 'settings', 'updates'):
         assert kept in tabs, (kept, tabs)
@@ -269,10 +278,11 @@ def test_runtime_corporate_the_tabs_of_a_proxmox_cluster(open_app):
 def test_runtime_a_tab_an_incus_cluster_has_none_of_falls_back_to_the_overview(open_app):
     app = open_app(layout='corporate-redesigned')
     page = app.page
-    # LW Dec 2026 - compliance: the datastores tab an Incus cluster has since phase 2
+    # LW Dec 2026 - compliance: the datastores tab an Incus cluster has since phase 2; site recovery since phase 4b,
+    # which gives it the compliance tab with its flags
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('[data-cr-tab="compliance"]').first.wait_for(timeout=8000)
-    page.locator('[data-cr-tab="compliance"]').first.click()
+    page.locator('[data-cr-tab="site-recovery"]').first.wait_for(timeout=8000)
+    page.locator('[data-cr-tab="site-recovery"]').first.click()
     page.wait_for_timeout(300)
     page.locator('.corp-tree-item', has_text='Lab').first.click()
     assert _wait(page, lambda: page.locator('[data-cr-tab="overview"][aria-selected="true"]').count() == 1

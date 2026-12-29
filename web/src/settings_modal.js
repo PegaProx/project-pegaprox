@@ -3277,6 +3277,11 @@
             );
         }
 
+        // LW Dec 2026 (#542) - a chargeback statement that left clusters out: the server marks each one it could not
+        // read (by_cluster unread) and the statement (complete false). Its total is then a lower bound, never the whole
+        const chargebackUnread = (cb) => ((cb && Array.isArray(cb.by_cluster)) ? cb.by_cluster.filter(c => c && c.unread === true) : []);
+        const chargebackPartial = (cb) => !!cb && (cb.complete === false || chargebackUnread(cb).length > 0);
+
         // LW Dec 2026 (#1244) - what the search of the dialog that adds VMs to a pool looks at:
         // the id and the name of a VM, each as text, whatever their case. Several words must
         // all be found, each in one of the two.
@@ -4214,8 +4219,10 @@
                         addToast(t('poolPermSaved') || 'Pool permission saved', 'success');
                         setPoolPermForm({ subject_type: 'user', subject_id: '', permissions: [] });
                     } else {
-                        const err = await r.json();
-                        addToast(err.error || 'Error saving permission', 'error');
+                        // LW Dec 2026 - a code with a headline of its own (INCUS_PROJECT_BUSY: the project is being made,
+                        // renamed or deleted) has it before the server's sentence
+                        const err = await r.json().catch(() => ({}));
+                        addToast(PegaProxApiErrors.coded(err, t, 'Error saving permission'), 'error');
                     }
                 } catch(e) {
                     addToast('Error saving permission', 'error');
@@ -5433,6 +5440,39 @@
                     'node.guests_started': t('auditNodeGuestsStarted'),
                     'node.guests_stopped': t('auditNodeGuestsStopped'),
                     'node.guests_migrated': t('auditNodeGuestsMigrated'),
+                    // LW Dec 2026 (#542) - the rows of drift, of the CVE scan and of the profiles, projects and client
+                    // certificate of an Incus cluster
+                    'drift.scanned': t('auditDriftScanned'),
+                    'drift.baseline_reset': t('auditDriftBaselineReset'),
+                    'drift.acknowledged': t('auditDriftAcknowledged'),
+                    'drift.baseline_promoted': t('auditDriftBaselinePromoted'),
+                    'node.cve_scanned': t('auditNodeCveScanned'),
+                    'cluster.cve_scanned': t('auditClusterCveScanned'),
+                    'incus.identity.rotated': t('auditIncusIdentityRotated'),
+                    'incus.identity.rotate_unknown': t('auditIncusIdentityRotateUnknown'),
+                    'incus.identity.rotation_completed': t('auditIncusIdentityRotationCompleted'),
+                    'incus.identity.new_listed': t('auditIncusIdentityNewListed'),
+                    'incus.identity.old_gone': t('auditIncusIdentityOldGone'),
+                    'incus.identity.old_removed': t('auditIncusIdentityOldRemoved'),
+                    'incus.identity.old_cleared': t('auditIncusIdentityOldCleared'),
+                    'incus.profile.created': t('auditIncusProfileCreated'),
+                    'incus.profile.updated': t('auditIncusProfileUpdated'),
+                    'incus.profile.renamed': t('auditIncusProfileRenamed'),
+                    'incus.profile.deleted': t('auditIncusProfileDeleted'),
+                    'incus.profile.create_unknown': t('auditIncusProfileCreateUnknown'),
+                    'incus.profile.update_unknown': t('auditIncusProfileUpdateUnknown'),
+                    'incus.profile.rename_unknown': t('auditIncusProfileRenameUnknown'),
+                    'incus.profile.delete_unknown': t('auditIncusProfileDeleteUnknown'),
+                    'incus.project.created': t('auditIncusProjectCreated'),
+                    'incus.project.updated': t('auditIncusProjectUpdated'),
+                    'incus.project.renamed': t('auditIncusProjectRenamed'),
+                    'incus.project.deleted': t('auditIncusProjectDeleted'),
+                    'incus.project.limits_changed': t('auditIncusProjectLimitsChanged'),
+                    'incus.project.create_unknown': t('auditIncusProjectCreateUnknown'),
+                    'incus.project.update_unknown': t('auditIncusProjectUpdateUnknown'),
+                    'incus.project.rename_unknown': t('auditIncusProjectRenameUnknown'),
+                    'incus.project.delete_unknown': t('auditIncusProjectDeleteUnknown'),
+                    'incus.project.limits_change_unknown': t('auditIncusProjectLimitsChangeUnknown'),
                 };
                 return labels[action] || action;
             };
@@ -6629,7 +6669,11 @@
                                                     <div>
                                                         <h3 className="text-lg font-semibold text-white">{t('chargeback') || 'Chargeback'}: {chargebackTenant.name}</h3>
                                                         {chargeback && (
-                                                            <p className="text-sm text-gray-400">{t('monthlyEstimate') || 'Monthly estimate'}: <span className="text-proxmox-orange font-semibold">{chargeback.monthly_total} {chargeback.currency}</span> <span className="text-xs text-gray-600">({t('basedOnLast') || 'based on last'} {chargeback.days}d)</span></p>
+                                                            <p className="text-sm text-gray-400">{t('monthlyEstimate') || 'Monthly estimate'}: <span className="text-proxmox-orange font-semibold" data-chargeback-total={chargebackPartial(chargeback) ? 'partial' : 'whole'}>
+                                                                {chargebackPartial(chargeback)
+                                                                    ? incusT(t, 'chargebackAtLeast', { total: `${chargeback.monthly_total} ${chargeback.currency}` })
+                                                                    : `${chargeback.monthly_total} ${chargeback.currency}`}
+                                                            </span> <span className="text-xs text-gray-600">({t('basedOnLast') || 'based on last'} {chargeback.days}d)</span></p>
                                                         )}
                                                     </div>
                                                     <button onClick={() => setChargebackTenant(null)} className="p-1 text-gray-400 hover:text-white"><Icons.X className="w-5 h-5" /></button>
@@ -6638,11 +6682,26 @@
                                                     <p className="text-sm text-gray-500 py-6 text-center">{t('loading') || 'Loading...'}</p>
                                                 ) : (
                                                     <div className="space-y-4">
+                                                        {chargebackPartial(chargeback) && (
+                                                            <div className="p-3 rounded-lg text-sm bg-yellow-500/10 border border-yellow-500/30 text-yellow-300" data-chargeback-partial="">
+                                                                {incusT(t, 'chargebackPartial', { clusters: chargebackUnread(chargeback).map(c => c.cluster_name || c.cluster_id).join(', ') || '-' })}
+                                                            </div>
+                                                        )}
                                                         <div className="space-y-1">
                                                             {(chargeback.by_cluster || []).map(c => (
-                                                                <div key={c.cluster_id} className="flex justify-between text-sm bg-proxmox-dark rounded px-3 py-2">
-                                                                    <span className="text-gray-300">{c.cluster_name} <span className="text-xs text-gray-500">({c.vm_count} VMs{c.enough_data ? '' : ' · ' + (t('noData') || 'no data')})</span></span>
-                                                                    <span className="text-gray-200">{c.monthly_subtotal} {chargeback.currency}/mo</span>
+                                                                <div key={c.cluster_id} className="flex justify-between text-sm bg-proxmox-dark rounded px-3 py-2" data-chargeback-cluster={c.cluster_id}>
+                                                                    {/* LW Dec 2026 - a cluster whose guests were not read has no VMs and no subtotal to show, not 0 */}
+                                                                    {c.unread === true ? (
+                                                                        <>
+                                                                            <span className="text-gray-300">{c.cluster_name} <span className="text-xs text-yellow-400" data-chargeback-unread={c.cluster_id}>({t('chargebackNotRead')})</span></span>
+                                                                            <span className="text-gray-500">-</span>
+                                                                        </>
+                                                                    ) : (
+                                                                        <>
+                                                                            <span className="text-gray-300">{c.cluster_name} <span className="text-xs text-gray-500">({c.vm_count} VMs{c.enough_data ? '' : ' · ' + (t('noData') || 'no data')})</span></span>
+                                                                            <span className="text-gray-200">{c.monthly_subtotal} {chargeback.currency}/mo</span>
+                                                                        </>
+                                                                    )}
                                                                 </div>
                                                             ))}
                                                             {(chargeback.by_cluster || []).length === 0 && <p className="text-sm text-gray-500">{t('noClustersForTenant') || 'No clusters assigned to this tenant.'}</p>}
@@ -6662,6 +6721,7 @@
                                                                 </table>
                                                             </div>
                                                         )}
+                                                        {chargebackPartial(chargeback) && <p className="text-xs text-gray-500 text-right" data-chargeback-csv-partial="">{t('chargebackCsvPartial')}</p>}
                                                         <div className="flex justify-end gap-2 pt-2">
                                                             <a href={`${API_URL}/tenants/${chargebackTenant.id}/chargeback?days=30&format=csv`} target="_blank" rel="noopener" className="px-4 py-2 bg-proxmox-dark border border-proxmox-border hover:bg-proxmox-hover rounded-lg text-sm text-gray-300">{t('downloadCsv') || 'Download CSV'}</a>
                                                             <button onClick={() => setChargebackTenant(null)} className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg text-sm">{t('close') || 'Close'}</button>

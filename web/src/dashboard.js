@@ -2065,6 +2065,9 @@
             const [withSsh, setWithSsh] = React.useState(true);
             const [running, setRunning] = React.useState(false);
             const [report, setReport] = React.useState(null);
+            // LW Dec 2026 - when the check of the report on screen started (performance.now()): a rotation whose outcome is
+            // unknown takes only a check that started after it (incus_admin.js IncusRotateIdentity)
+            const [reportFrom, setReportFrom] = React.useState(null);
             const [error, setError] = React.useState('');
             // LW Oct 2026 - what works with this connection, and the role that needs no more
             const [showCaps, setShowCaps] = React.useState(true);
@@ -2072,6 +2075,7 @@
 
             const run = async () => {
                 setRunning(true); setError('');
+                const from = performance.now();
                 try {
                     const res = incus
                         ? await authFetch(`${apiUrl}/clusters/${cluster.id}/incus/check`)
@@ -2080,7 +2084,7 @@
                             body: JSON.stringify({ ssh: withSsh }),
                         });
                     const body = res ? await res.json().catch(() => ({})) : {};
-                    if (res && res.ok) setReport(body);
+                    if (res && res.ok) { setReport(body); setReportFrom(from); }
                     else setError(body.error || t('connCheckFailed'));
                 } catch (e) {
                     setError(t('connCheckFailed'));
@@ -2294,6 +2298,9 @@
                                     <div className="text-xs text-gray-500 mt-4">{t('connCheckCheckedAt').replace('{time}', new Date(report.checked_at).toLocaleString()).replace('{s}', (report.duration_ms / 1000).toFixed(1))}</div>
                                 </div>
                             )}
+                            {/* LW Dec 2026 - a new client certificate for PegaProx, behind the typed name (incus_admin.js, phase 4b) */}
+                            {incus && <IncusOldCertificates cluster={cluster} />}
+                            {incus && <IncusRotateIdentity cluster={cluster} check={report} checkFrom={reportFrom} onRotated={run} />}
                             {/* what works with the credential and the PVE role: the routes behind both are PVE's */}
                             {!incus && (<>
                             <div className="mt-4 pt-4 border-t border-proxmox-border">
@@ -4249,7 +4256,7 @@
         // NS: Mar 2026 - Topology View redesign (#142)
         // SVG bezier connectors, donut gauges, card elevation
         // MK: added diagram view with pan/zoom + export capability
-        function TopologyView({ clusterName, nodes, resources, pbsServers, isCorporate, onVmClick, clusterId, multiCluster, onNodeClick, onClusterClick, onGuestOpen }) {
+        function TopologyView({ clusterName, nodes, resources, pbsServers, isCorporate, onVmClick, clusterId, multiCluster, onNodeClick, onClusterClick, onGuestOpen, kind }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const { isCorpRedesigned } = useLayout();
@@ -5107,10 +5114,13 @@
             const vbX = (effSvgW - vbW) / 2 - pan.x / zoom;
             const vbY = (effSvgH - vbH) / 2 - pan.y / zoom;
 
+            // LW Dec 2026 - the affinity rules are the Proxmox VE balancer's: an Incus cluster has none to show (#542, phase 4b)
+            const incusTopo = !isMultiCluster && !Array.isArray(multiCluster) && kind === 'incus';
+
             // LW Oct 2026 - Corporate Redesigned draws the same snapshot and answers its own way
             if (isCorpRedesigned) {
                 return (
-                    <CrTopology multi={isMultiCluster || Array.isArray(multiCluster)} clusterId={clusterId} clusterName={clusterName}
+                    <CrTopology multi={isMultiCluster || Array.isArray(multiCluster)} clusterId={clusterId} clusterName={clusterName} incusCluster={incusTopo}
                         frozenNodes={frozenNodes} frozenResources={frozenResources} frozenPbs={frozenPbs}
                         frozenMultiCluster={frozenMultiCluster} revision={topoRevision} onRefresh={refreshTopology}
                         networkData={networkData} storageData={storageData} buildStorages={buildStorageList}
@@ -5272,6 +5282,8 @@
                                             }}>×</button>
                                     )}
                                 </div>
+                                {incusTopo && <span style={{fontSize: 11, color: '#728b9a'}} data-topo-incus-affinity="">{t('incusTopoNoAffinity')}</span>}
+                                {!incusTopo && (
                                 <button
                                     onClick={() => {
                                         // lazy-fetch affinity rules the first time the user opens the toggle
@@ -5300,7 +5312,8 @@
                                     title={t('toggleAffinityEdges') || 'Show / hide affinity rule connections'}>
                                     {showAffinity ? '●' : '○'} {t('affinity') || 'Affinity'}
                                 </button>
-                                {showAffinity && affinityUnread && (
+                                )}
+                                {!incusTopo && showAffinity && affinityUnread && (
                                     <span role="status" data-affinity-unread="1" style={{fontSize: 11, color: '#f7b428'}}>
                                         {t('affinityRulesUnread')}
                                     </span>
@@ -5718,7 +5731,7 @@
                                 {/* NS: affinity edges — together = green solid, separate = red dashed.
                                     Draws all-pairs within a rule; with large rules this gets busy, but
                                     it correctly reflects Proxmox semantics (rule applies pairwise). */}
-                                {showAffinity && !isMultiCluster && (() => {
+                                {showAffinity && !isMultiCluster && !incusTopo && (() => {
                                     const vmPosById = {};
                                     diagramNodes.forEach(n => n.vms.forEach(v => { vmPosById[String(v.vmid)] = {x: v.x, y: v.y, node: n.name, name: v.name}; }));
                                     const edges = [];
@@ -6069,7 +6082,7 @@
                                         <span>{t('legendVm') || 'VM / LXC running'}</span>
                                         <span style={{width: 10, height: 10, background: '#475569', display: 'inline-block', borderRadius: 2}} />
                                         <span>{t('legendVmStopped') || 'VM / LXC stopped'}</span>
-                                        {showAffinity && (
+                                        {showAffinity && !incusTopo && (
                                             <>
                                                 <span style={{display: 'inline-block', width: 16, borderTop: '2px dashed #f54f47'}} />
                                                 <span>{t('legendAntiAff') || 'Anti-affinity edge'}</span>
@@ -8655,7 +8668,38 @@
         // firewall, ha_rules, backup_jobs, access).
         // Admin can rescan, set baseline, acknowledge/promote events.
         const DRIFT_KINDS = ['vm_config', 'storage', 'network', 'cluster_options', 'firewall', 'ha_rules', 'backup_jobs', 'access'];
-        function DriftTab({ clusterId, clusterName, authFetch, addToast, t, isAdmin, crNav, crFocus, onCrFocus }) {
+        // the frame of each kind tile; a kind without one (the Incus kinds) takes them in turn
+        const DRIFT_TILE_BORDER = { vm_config: 'border-blue-500/30', storage: 'border-purple-500/30', network: 'border-red-500/30',
+                                    cluster_options: 'border-orange-500/30', firewall: 'border-red-500/30', ha_rules: 'border-blue-500/30',
+                                    backup_jobs: 'border-purple-500/30', access: 'border-orange-500/30' };
+        const DRIFT_TILE_TURN = ['border-blue-500/30', 'border-purple-500/30', 'border-red-500/30', 'border-orange-500/30'];
+        // LW Dec 2026 (#542) - what a refused acknowledge, Promote or baseline reset says. A Promote that could not write
+        // the new baseline (500) or not read the object (502) and a reset that failed half way (500) changed nothing:
+        // the headline says so in the UI's language, the server's own sentence follows it. A code with a headline of
+        // its own (DRIFT_EVENT_NOT_OPEN) gets that one. {head, said, text}
+        function driftRefusal(kind, status, body, t) {
+            const said = PegaProxApiErrors.said(body, '');
+            const code = body && typeof body.code === 'string' && Object.prototype.hasOwnProperty.call(PegaProxApiErrors.CODES, body.code) ? body.code : '';
+            const head = code ? t(PegaProxApiErrors.CODES[code])
+                : kind === 'promote' && status === 500 ? t('driftPromoteNotWritten')
+                : kind === 'promote' && status === 502 ? t('driftPromoteNotRead')
+                : kind === 'reset' && status === 500 ? t('driftResetNotDone') : '';
+            return { head, said, text: head ? (said ? `${head}: ${said}` : head) : said };
+        }
+        // a finding about an object that was read and is gone: a Promote of it drops the baseline of its scope
+        function driftIsRemoval(ev) {
+            const d = Array.isArray(ev && ev.diff) ? ev.diff : [];
+            return d.some(x => x && x.path === '*' && x.op === 'removed');
+        }
+        // what a Promote that went through says: the answer's rebased tells whether the baseline is the state now,
+        // not which state: the object of a removal found again meanwhile is its new baseline, so a removal promoted
+        // says no more than any other Promote
+        function driftPromotedText(j, t) {
+            if (j && j.rebased === true) return t('driftPromoted');
+            if (j && j.rebased === false) return t('driftPromotedKept');
+            return t('driftPromoted');
+        }
+        function DriftTab({ clusterId, clusterName, authFetch, addToast, t, isAdmin, crNav, crFocus, onCrFocus, incus }) {
             // the admin buttons here change things: a standby hands them to the active (#625)
             const { haReadOnly } = useAuth();
             const canAct = isAdmin && !haReadOnly;
@@ -8675,6 +8719,8 @@
             const [catFilter, setCatFilter] = React.useState('');
             const [policy, setPolicy] = React.useState([]);
             const [allowDraft, setAllowDraft] = React.useState({});
+            // LW Dec 2026 - the kinds the policy read names (an Incus cluster: core/incus_drift.py INCUS_KINDS)
+            const [policyKinds, setPolicyKinds] = React.useState([]);
             // NS Nov 2026 - how the last read of status and findings went: null before the first
             // answer, then { ok, error }. A read that failed is no empty list
             const [readState, setReadState] = React.useState(null);
@@ -8693,7 +8739,7 @@
                 if (shownFor.current === clusterId) return;
                 shownFor.current = clusterId;
                 readSeq.current++;
-                setStatus(null); setEvents([]); setPolicy([]); setPolicyRead(null);
+                setStatus(null); setEvents([]); setPolicy([]); setPolicyRead(null); setPolicyKinds([]);
                 setReadState(null); setExpanded({}); setAllowDraft({}); setBusy(false);
             }, [clusterId]);
 
@@ -8728,6 +8774,7 @@
                     setEvents(eventsOk ? e.events : []);
                     setReadState({ ok: statusOk && eventsOk, error: (!eventsOk && why(e)) || (!statusOk && why(s)) || '' });
                     setPolicy(policyOk ? pj.checks : []);
+                    setPolicyKinds(policyOk && Array.isArray(pj.kinds) ? pj.kinds.filter(k => typeof k === 'string' && k) : []);
                     setPolicyRead({ ok: policyOk, error: policyOk ? '' : why(pj) });
                     if (policyOk) {
                         setAllowDraft(d => {
@@ -8804,7 +8851,9 @@
                         const m = j.seeded_baselines > 0
                             ? `${t('driftSeeded') || 'baseline seeded'}: ${j.seeded_baselines}`
                             : `${j.events_count || 0} ${t('driftEvents') || 'events'}`;
-                        addToast(`${t('driftScanned') || 'Scan complete'} — ${m}`, 'success');
+                        addToast(`${t('driftScanned') || 'Scan complete'} - ${m}`, 'success');
+                        // LW Dec 2026 - the first baselines it read could not be written: none was stored
+                        if (j.seeding_failed === true) addToast(t('driftSeedingFailed'), 'warning');
                         // LW Oct 2026 - a read that failed kept its baselines, so "0 events"
                         // is not all clear for it: say which kinds
                         if (Array.isArray(j.unread) && j.unread.length) {
@@ -8826,12 +8875,16 @@
                         addToast(t('driftBaselineDone') || 'Baseline reset', 'success');
                         await refresh();
                     } else {
-                        addToast(t('driftBaselineFailed') || 'Baseline failed', 'error');
+                        const why = driftRefusal('reset', r ? r.status : 0, r ? await r.json().catch(() => null) : null, t);
+                        addToast(why.head ? why.text : (why.said ? `${t('driftBaselineFailed')}: ${why.said}` : t('driftBaselineFailed')), 'error');
                     }
                 } finally { setBusy(false); }
             };
 
             const ack = async (eid, promote = false) => {
+                // LW Dec 2026 - a Promote of a removal drops the baseline of the object: asked first
+                const removal = promote && driftIsRemoval(events.find(e => e.id === eid));
+                if (removal && !confirm(t('driftPromoteRemovalAsk'))) return;
                 try {
                     const r = await authFetch(`${API_URL}/drift/events/${eid}/acknowledge`, {
                         method: 'POST',
@@ -8839,7 +8892,13 @@
                         body: JSON.stringify({ promote }),
                     });
                     if (r?.ok) {
-                        addToast(promote ? (t('driftPromoted') || 'Promoted to baseline') : (t('driftAcknowledged') || 'Acknowledged'), 'success');
+                        const j = await r.json().catch(() => null);
+                        addToast(promote ? driftPromotedText(j, t) : (t('driftAcknowledged') || 'Acknowledged'), 'success');
+                        await refresh();
+                    } else if (r) {
+                        // refused, or not done (500, 502): the finding stays open, the toast says why
+                        const why = driftRefusal(promote ? 'promote' : 'ack', r.status, await r.json().catch(() => null), t);
+                        addToast(why.head ? why.text : why.said ? `${t('crDriftActionFailed')}: ${why.said}` : t('crDriftActionFailed'), 'error');
                         await refresh();
                     }
                 } catch (e) { /* ignore */ }
@@ -8860,7 +8919,11 @@
                 'ha_rules': t('driftKindHa') || 'HA Rules',
                 'backup_jobs': t('driftKindBackup') || 'Backup Jobs',
                 'access': t('driftKindAccess') || 'Access',
-            }[k] || k);
+            }[k] || (String(k || '').startsWith('incus_') ? crTOr(t, `incusDriftKind_${k}`, k) : k));
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): the kinds its scan keeps, as its status names them
+            const statusKinds = Object.keys((status && status.kinds) || {});
+            const driftKinds = !(incus === true || statusKinds.some(k => k.startsWith('incus_'))) ? DRIFT_KINDS
+                : (statusKinds.length ? statusKinds : policyKinds.length ? policyKinds : CR_DRIFT_INCUS_KINDS);
 
             const catLabel = (c) => ({
                 'deviation': t('driftCatDeviation') || 'Deviation',
@@ -8931,7 +8994,7 @@
                             <select value={kindFilter} onChange={e => setKindFilter(e.target.value)} data-drift-filter="kind"
                                 className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
                                 <option value="">{t('driftAllKinds') || 'All kinds'}</option>
-                                {DRIFT_KINDS.map(k => <option key={k} value={k}>{kindLabel(k)}</option>)}
+                                {driftKinds.map(k => <option key={k} value={k}>{kindLabel(k)}</option>)}
                             </select>
                             <select value={catFilter} onChange={e => setCatFilter(e.target.value)} data-drift-filter="category"
                                 className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
@@ -8968,16 +9031,8 @@
 
                     {status && (
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                            {[
-                                { k: 'vm_config', l: kindLabel('vm_config'), c: 'border-blue-500/30' },
-                                { k: 'storage', l: kindLabel('storage'), c: 'border-purple-500/30' },
-                                { k: 'network', l: kindLabel('network'), c: 'border-red-500/30' },
-                                { k: 'cluster_options', l: kindLabel('cluster_options'), c: 'border-orange-500/30' },
-                                { k: 'firewall', l: kindLabel('firewall'), c: 'border-red-500/30' },
-                                { k: 'ha_rules', l: kindLabel('ha_rules'), c: 'border-blue-500/30' },
-                                { k: 'backup_jobs', l: kindLabel('backup_jobs'), c: 'border-purple-500/30' },
-                                { k: 'access', l: kindLabel('access'), c: 'border-orange-500/30' },
-                            ].map(it => {
+                            {/* LW Dec 2026 - the kinds of this cluster: Proxmox VE's eight, or those the scan of an Incus cluster keeps */}
+                            {driftKinds.map((k, i) => ({ k, l: kindLabel(k), c: DRIFT_TILE_BORDER[k] || DRIFT_TILE_TURN[i % DRIFT_TILE_TURN.length] })).map(it => {
                                 const counts = (status.by_kind || {})[it.k] || {};
                                 const total = (counts.critical || 0) + (counts.warning || 0) + (counts.info || 0);
                                 // LW Oct 2026 - a kind the last scan could not read is not "0 drift",
@@ -9091,7 +9146,7 @@
                             {filter !== 'open' || kindFilter || catFilter ? (t('driftNoEvents') || 'No events for this filter.')
                                 : !status.last_scan_at || !Object.keys(status.kinds || {}).length
                                     ? (t('driftNoScanYet') || 'No scan has run since this server started. Use Scan now.')
-                                : status.baselines > 0 && DRIFT_KINDS.every(k => (status.kinds || {})[k] === 'checked')
+                                : status.baselines > 0 && driftKinds.every(k => (status.kinds || {})[k] === 'checked')
                                     ? (t('driftNoOpen') || 'No open drift events. Cluster matches baseline.')
                                     : (t('driftNoOpenUnchecked') || 'No open drift events, but not every kind was compared with a baseline.')}
                         </div>
@@ -9129,7 +9184,8 @@
                                                             {t('driftAck') || 'Ack'}
                                                         </button>
                                                         {ev.category !== 'policy_violation' && ev.category !== 'incident' && (
-                                                            <button onClick={e => { e.stopPropagation(); ack(ev.id, true); }}
+                                                            <button onClick={e => { e.stopPropagation(); ack(ev.id, true); }} data-drift-promote={ev.id}
+                                                                title={driftIsRemoval(ev) ? t('driftPromoteRemovalHint') : undefined}
                                                                 className="text-[11px] px-2 py-0.5 bg-orange-500/80 hover:bg-orange-600 rounded text-white">
                                                                 {t('driftPromote') || 'Promote'}
                                                             </button>
@@ -12857,6 +12913,9 @@
             // LW Oct 2026 - Corporate Redesigned: its own page, and when this browser last got the answers
             const { isCorpRedesigned } = useLayout();
             const [checkedAt, setCheckedAt] = useState(null);
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members run their own read-only set (incus-debian-cis)
+            // whatever profile is picked; the profiles and the compensating controls are Proxmox VE's
+            const incusCmp = clusterKind(selectedCluster) === 'incus';
 
             // #717 — the server answers with a machine code; the sentence the operator reads
             // is chosen here, so it lands in their language. The English error/hint the API
@@ -12916,7 +12975,9 @@
                     setCmpProgress({ cid, done: 0, total: nodes.length });
                     const checkOne = async (n) => {
                         try {
-                            const r = await authFetch(`${API_URL}/clusters/${cid}/nodes/${n}/hardening?profile=${encodeURIComponent(profile)}`);
+                            // a profile picked on a Proxmox VE cluster is none of an Incus member's (a custom one is refused there)
+                            const r = await authFetch(clusterKind(cluster) === 'incus' ? `${API_URL}/clusters/${cid}/nodes/${n}/hardening`
+                                : `${API_URL}/clusters/${cid}/nodes/${n}/hardening?profile=${encodeURIComponent(profile)}`);
                             if (!r || !r.ok) {
                                 // #717 — the reason is in the body. Carry it so the node shows a
                                 // sentence rather than "err 502", and when the cause is the whole
@@ -13043,8 +13104,9 @@
                 if (compRun.current[cid] === run) setComps(prev => ({ ...prev, [cid]: next }));
             };
             useEffect(() => {
-                if (selectedCluster?.id) fetchComps(selectedCluster.id);
-            }, [refreshTick, selectedCluster?.id]);
+                // an Incus cluster has no compensating controls: nothing to read, nothing "unread"
+                if (selectedCluster?.id && !incusCmp) fetchComps(selectedCluster.id);
+            }, [refreshTick, selectedCluster?.id, incusCmp]);
             const compSel = selectedCluster?.id ? comps[selectedCluster.id] || null : null;
             const compItems = compSel && compSel.status === 'ok' ? compSel.items : {};
             const compOf = (cid) => {
@@ -13388,7 +13450,9 @@
                 const now = new Date();
                 const isoTime = now.toISOString();
                 const reportingPeriod = `Snapshot at ${isoTime}`;
-                const profileLabel = customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD' : profile.toUpperCase();
+                // LW Dec 2026 - the members of an Incus cluster ran their own set whatever profile is picked: the page names it
+                const profileLabel = clusterKind(c) === 'incus' ? t('incusCisSet')
+                    : customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD' : profile.toUpperCase();
 
                 // ──────────────────────────────────────────────────────────
                 // 1. Cover page metadata
@@ -13820,6 +13884,10 @@
                             </p>
                         </div>
                         <div className="flex items-center gap-2">
+                            {incusCmp ? (
+                                <span className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm"
+                                    title={t('incusCisSetHint')} data-cmp-set="incus-debian-cis">{t('incusCisSet')}</span>
+                            ) : (
                             <select
                                 value={profile}
                                 onChange={e => setProfile(e.target.value)}
@@ -13839,6 +13907,7 @@
                                     </optgroup>
                                 )}
                             </select>
+                            )}
                             <button
                                 onClick={() => setRefreshTick(t => t + 1)}
                                 className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm hover:bg-proxmox-hover">
@@ -13847,9 +13916,21 @@
                         </div>
                     </div>
 
+                    {/* LW Dec 2026 - an Incus cluster: its own read-only set, no compensating controls (phase 4b) */}
+                    {incusCmp && (
+                        <div role="status" className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-3 text-sm text-blue-300 flex items-start gap-2"
+                            data-cmp-incus="check">
+                            <Icons.Info className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                            <div className="flex-1 min-w-0">
+                                <p>{t('incusCmpNote')}</p>
+                                <p className="text-xs text-blue-300/80">{t('incusCmpNoComp')}</p>
+                            </div>
+                        </div>
+                    )}
+
                     {/* LW Dec 2026 - the marks could not be read: said here as well, every failed control
                         stays failed and the cards show no compensated count until they can (#728) */}
-                    {compSel && compSel.status === 'error' && (
+                    {!incusCmp && compSel && compSel.status === 'error' && (
                         <div role="status" className="bg-yellow-500/10 border border-yellow-500/30 rounded-lg p-3 text-sm text-yellow-300 flex items-start gap-2"
                             data-cmp-comp-unread={compSel.code || ''}>
                             <Icons.AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
@@ -13874,7 +13955,7 @@
                             </p>
                         </div>
                         {/* LW Oct 2026 - the selected custom profile scored over its own controls */}
-                        {customSel && (() => {
+                        {customSel && !incusCmp && (() => {
                             const s = frameworkScore(customSel);
                             return (
                                 <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-4" data-hp-score>
@@ -13894,6 +13975,8 @@
                     </div>
 
                     {/* Framework cards — split by region. Each has a Download Report button. */}
+                    {/* LW Dec 2026 - on an Incus cluster a framework counts the controls of the member set it names, as on the
+                        Corporate Redesigned page */}
                     {[
                         { region: 'EU', label: t('regionEU') || 'EU / DACH frameworks' },
                         { region: 'US', label: t('regionUS') || 'US Defense / Federal frameworks' },
@@ -14042,7 +14125,7 @@
                         </button>
                         <span className="text-gray-500">•</span>
                         <span className="text-gray-500">
-                            {t('complianceProfileNote') || 'Profile: '}<span className="text-gray-300">{customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD (BSI Grundschutz)' : profile.toUpperCase()}</span>
+                            {t('complianceProfileNote') || 'Profile: '}<span className="text-gray-300">{incusCmp ? t('incusCisSet') : customSel ? customSel.name : profile === 'vs-nfd' ? 'VS-NfD (BSI Grundschutz)' : profile.toUpperCase()}</span>
                         </span>
                     </div>
                 </div>
@@ -17345,6 +17428,8 @@
             EVENT_ALERT_METRICS.push('qnetd');
             // LW Dec 2026 (#806) - the copies a failover left on the cluster that are not fenced
             EVENT_ALERT_METRICS.push('site_recovery');
+            // LW Dec 2026 (#542) - what Incus warns about itself, a rule of an Incus cluster only (the server refuses it elsewhere)
+            EVENT_ALERT_METRICS.push('incus_warning');
             const [sessionExpired, setSessionExpired] = useState(false);  // our own 401 -> clear "session expired" overlay instead of silent failure
             const [clusterAffinityRules, setClusterAffinityRules] = useState([]);
             const [showAffinityModal, setShowAffinityModal] = useState(false);
@@ -17409,9 +17494,15 @@
                     { id: 'drift', label: t('driftDetection') || 'Drift Detection', icon: Icons.Shield },
                 ] : []),
                 ...(holds('changes.view') ? [{ id: 'changes', label: t('chgTab'), icon: Icons.ClipboardList }] : []),
-            ];
+            // LW Dec 2026 - an Incus cluster: the check and the drift while the gate serves them, no change plans (#542, 4b)
+            ].filter(x => clusterKind(selectedCluster) !== 'incus'
+                || (x.id !== 'changes' && incusViewShown(selectedCluster, x.id === 'hardening' ? 'compliance' : x.id)));
             const complianceSub = complianceSubs.some(x => x.id === complianceSubTab)
                 ? complianceSubTab : ((complianceSubs[0] || {}).id || '');
+            // and of Reports the summary, the CVE scan, the costs and the topology; any other kind keeps all of them
+            const reportSubIds = ['summary', 'cve', 'insights', 'costs', 'power', 'topology', 'whatif', 'api-health']
+                .filter(id => incusViewShown(selectedCluster, id));
+            const reportSub = reportSubIds.includes(reportSubTab) ? reportSubTab : (reportSubIds[0] || '');
 
             // MK: CVE Scanner state
             const [cveResults, setCveResults] = useState(null);
@@ -19568,6 +19659,9 @@
                 if (alert.metric === 'qdevice') return t('qdeviceAlertSummary');
                 if (alert.metric === 'qnetd') return t('qnetdAlertSummary');
                 if (alert.metric === 'site_recovery') return t('srAlertSummary').replace('{n}', n);
+                if (alert.metric === 'incus_warning') {
+                    return `${t('incusWarningTitle')}: ${t(Number(n) >= 2 ? 'incusWarningHigh' : Number(n) === 1 ? 'incusWarningModerate' : 'incusWarningLow')}`;
+                }
                 if (alert.metric === 'ceph_osd_latency') return t('cephOsdLatencySummary').replace('{n}', n);
                 if (alert.metric === 'replication_rpo') return Number(n) > 0 ? t('replicationRpoSummary').replace('{n}', n) : t('replicationRpoSummaryAuto');
                 if (alert.metric === 'restore_test_age') {
@@ -19750,7 +19844,8 @@
                     } else {
                         // authFetch answers null for a lost or aborted connection: no status to name
                         const errData = response ? await response.json().catch(() => null) : null;
-                        const reason = errData?.error || errData?.message || (response ? `HTTP ${response.status}` : t('cveScanNoAnswer'));
+                        // LW Dec 2026 - a code with a headline of its own (INCUS_SCAN_RUNNING) has it before the server's sentence
+                        const reason = PegaProxApiErrors.coded(errData, t, errData?.message || (response ? `HTTP ${response.status}` : t('cveScanNoAnswer')));
                         setCveError({ code: response ? response.status : 0, reason });
                         addToast((t('cveScanFailed') || 'CVE scan failed') + ': ' + reason, 'error');
                     }
@@ -19969,10 +20064,14 @@
             // LW Dec 2026 - and the tabs an Incus cluster has none of, open on another cluster (#542); the
             // datastores tab stays while it serves its pools (incusCan storage, phase 2)
             const toolsHere = !selectedCluster || clusterHasTools(selectedCluster);
+            const incusAdminHere = incusAdminPages(selectedCluster, isAdmin).length > 0;
             useEffect(() => {
                 if (!toolsHere && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)
-                    && !(activeTab === 'datastore' && incusCan(selectedCluster, 'storage'))) setActiveTab('overview');
-            }, [toolsHere, activeTab]);
+                    && !(activeTab === 'datastore' && incusCan(selectedCluster, 'storage'))
+                    && !(activeTab === 'compliance' && clusterKind(selectedCluster) === 'incus' && complianceSubs.length > 0)) setActiveTab('overview');
+                // LW Dec 2026 - the profiles and projects page belongs to an Incus cluster (phase 4b)
+                if (activeTab === 'incus-admin' && !incusAdminHere) setActiveTab('overview');
+            }, [toolsHere, activeTab, incusAdminHere]);
             // the Timeline filters the alert strip picked hold for that one visit of that cluster
             const crPickCid = selectedCluster ? selectedCluster.id : null;
             useEffect(() => {
@@ -20027,7 +20126,8 @@
             // LW Oct 2026 - the Corporate Redesigned summary reads for itself while it is open, and
             // ranks from the guest list, so it needs no top-vms read
             useEffect(() => {
-                if (activeTab === 'reports' && selectedCluster?.id && !isCorpRedesigned) {
+                // LW Dec 2026 - an Incus cluster without the summary in its gate has no summary to read (#542, 4b)
+                if (activeTab === 'reports' && selectedCluster?.id && !isCorpRedesigned && incusViewShown(selectedCluster, 'summary')) {
                     loadReportSummary(reportPeriod, selectedCluster.id);
                     loadTopVms('cpu', 10, selectedCluster.id);
                     loadTopVms('memory', 10, selectedCluster.id);
@@ -23366,14 +23466,17 @@
                         if (selectedCluster?.id === clusterId) setSelectedCluster(null);
                         addToast(t('clusterDeleted') || 'Cluster deleted');
                         // LW Dec 2026 - what the delete could not clean up on the cluster itself was
-                        // only in the server log: a certificate Incus keeps, the claim of PegaProx HA
-                        const left = done && done.incus_trust_left;
-                        if (left) {
-                            addToast(t('incusTrustLeft').replace('{name}', left.cert_name || '')
-                                .replace('{fingerprint}', left.fingerprint || ''), { type: 'warning', sticky: true });
-                        } else if (done && typeof done.warning === 'string' && done.warning) {
+                        // only in the server log: a certificate Incus keeps, the old ones of a rotation,
+                        // the claim of PegaProx HA
+                        const left = incusDeleteLeft(done, t);
+                        left.forEach(text => addToast(text, { type: 'warning', sticky: true }));
+                        if (!left.length && done && typeof done.warning === 'string' && done.warning) {
                             addToast(done.warning, { type: 'warning', sticky: true });
                         }
+                    } else if (response) {
+                        // LW Dec 2026 - refused (a rotation of an Incus cluster runs, INCUS_ROTATE_BUSY): nothing was deleted
+                        const err = await response.json().catch(() => ({}));
+                        addToast(PegaProxApiErrors.coded(err, t, t('deleteError') || 'Delete error'), 'error');
                     }
                 } catch (error) {
                     addToast(t('deleteError') || 'Delete error', 'error');
@@ -24415,7 +24518,8 @@
                             { perm: 'cluster.config', label: t('connCheckTitle'), icon: <Icons.Activity className="w-3.5 h-3.5" />, onClick: () => setConnCheckCluster(cluster) },
                         ]),
                         { perm: 'cluster.config', label: t('reconfigureCluster') || 'Re-configure', icon: <Icons.Settings className="w-3.5 h-3.5" />, onClick: () => setReconfigureCluster(cluster) },
-                        ...(!clusterHasTools(cluster) ? [] : [
+                        // LW Dec 2026 - and an Incus cluster's members while the gate serves the re-pin (phase 4b)
+                        ...(!clusterHasTools(cluster) && !(clusterKind(cluster) === 'incus' && incusCan(cluster, 'repin')) ? [] : [
                         { perm: 'cluster.config', label: t('repinHostKeys') || 'Re-pin SSH host keys', icon: <Icons.Key className="w-3.5 h-3.5" />, onClick: () => handleRepinHostKeys(cluster.id) },
                         ]),
                         { perm: 'cluster.delete', label: t('deleteCluster') || 'Remove Cluster', icon: <Icons.Trash className="w-3.5 h-3.5" />, danger: true, onClick: () => handleDeleteCluster(cluster.id) },
@@ -25544,7 +25648,7 @@
                     if (activeTab) {
                         // a plugin tab is named after its plugin, two tabs have their own key
                         const plugin = String(activeTab).startsWith('plugin:') && (enabledPlugins || []).find(p => `plugin:${p.id}` === activeTab);
-                        const label = plugin ? (plugin.name || plugin.id) : t({ timeline: 'tlTab', 'site-recovery': 'siteRecovery', updates: 'crUpdTab' }[activeTab] || activeTab);
+                        const label = plugin ? (plugin.name || plugin.id) : t({ timeline: 'tlTab', 'site-recovery': 'siteRecovery', updates: 'crUpdTab', 'incus-admin': 'incusAdmTab' }[activeTab] || activeTab);
                         crCrumbs.push({ key: 'tab', label, onClick: crClearPick });
                     }
                     if (selectedSidebarQdevice && activeTab === 'overview') crCrumbs.push({ key: 'qdevice', label: t('qdeviceTitle'), icon: <Icons.Scale /> });
@@ -25557,7 +25661,7 @@
                     // the sub tab of the reports and compliance tabs, as their strips name it
                     const sub = activeTab === 'reports' ? ({ summary: t('summary') || 'Summary', cve: t('cveScanner') || 'CVE Scanner', insights: t('insights') || 'Insights',
                                                              costs: t('costDashboard') || 'Costs', power: t('powerTitle') || 'Power & Carbon', topology: t('topologyTitle') || 'Topology',
-                                                             whatif: t('whatifTitle'), 'api-health': t('apiHealth') || 'API Health' })[reportSubTab]
+                                                             whatif: t('whatifTitle'), 'api-health': t('apiHealth') || 'API Health' })[reportSub]
                         : activeTab === 'compliance' ? (complianceSubs.find(x => x.id === complianceSub) || {}).label : null;
                     if (sub && sub !== (crCrumbs[crCrumbs.length - 1] || {}).label) crCrumbs.push({ key: 'sub', label: sub });
                 }
@@ -25586,6 +25690,8 @@
                     { id: 'resources', labelKey: 'resources', icon: Icons.Server },
                     { id: 'datacenter', labelKey: 'datacenter', icon: Icons.HardDrive },
                     { id: 'datastore', labelKey: 'datastore', icon: Icons.Database },
+                    // LW Dec 2026 - the profiles and projects of an Incus cluster (incus_admin.js, #542 phase 4b)
+                    ...(incusAdminPages(selectedCluster, isAdmin).length ? [{ id: 'incus-admin', labelKey: 'incusAdmTab', icon: Icons.Layers }] : []),
                     { id: 'automation', labelKey: 'automation', icon: Icons.Zap },
                     { id: 'reports', labelKey: 'reports', icon: Icons.BarChart },
                     { id: 'timeline', labelKey: 'tlTab', icon: Icons.Clock },
@@ -25605,7 +25711,9 @@
                 // LW Dec 2026 - an Incus cluster has no datastores page, site recovery or compliance yet (#542);
                 // the datastores page comes back with its pools (incusCan storage, phase 2)
                 if (selectedCluster && !clusterHasTools(selectedCluster) && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)
-                    && !(tab.id === 'datastore' && incusCan(selectedCluster, 'storage'))) return false;
+                    && !(tab.id === 'datastore' && incusCan(selectedCluster, 'storage'))
+                    // LW Dec 2026 - and the compliance tab with its check or its drift (phase 4b)
+                    && !(tab.id === 'compliance' && clusterKind(selectedCluster) === 'incus' && complianceSubs.length > 0)) return false;
                 // #390 - admin role always passes (matches backend has_permission shortcut).
                 if (tab.id === 'site-recovery') return can('site_recovery.view');
                 if (tab.id === 'plugins') return can('plugins.view');
@@ -27954,6 +28062,7 @@
                                                     <TopologyView
                                                         clusterName={selectedCluster?.name || selectedCluster?.id}
                                                         clusterId={selectedCluster?.id}
+                                                        kind={clusterKind(selectedCluster)}
                                                         nodes={Object.entries(clusterMetrics)
                                                             .filter(([k]) => k !== 'error' && k !== 'offline')
                                                             .map(([name, m]) => ({ name, ...m }))}
@@ -27976,6 +28085,11 @@
                                                 )}
                                                 </>)}
                                             </div>
+                                        )}
+
+                                        {/* LW Dec 2026 - the profiles and projects of an Incus cluster (incus_admin.js, phase 4b) */}
+                                        {activeTab === 'incus-admin' && incusAdminHere && (
+                                            <IncusAdminTab key={selectedCluster.id} cluster={selectedCluster} addToast={addToast} />
                                         )}
 
                                         {/* Datacenter Tab */}
@@ -29164,14 +29278,15 @@
                                                         { id: 'topology', label: t('topologyTitle') || 'Topology', icon: Icons.Network },
                                                         { id: 'whatif', label: t('whatifTitle'), icon: Icons.Scale },
                                                         { id: 'api-health', label: t('apiHealth') || 'API Health', icon: Icons.Zap },
-                                                    ].map(tab => (
+                                                    ].filter(tab => reportSubIds.includes(tab.id)).map(tab => (
                                                         <button
                                                             key={tab.id}
+                                                            data-report-sub={tab.id}
                                                             onClick={() => setReportSubTab(tab.id)}
                                                             className={isCorporate
-                                                                ? `flex items-center gap-1.5 ${reportSubTab === tab.id ? 'active' : ''}`
+                                                                ? `flex items-center gap-1.5 ${reportSub === tab.id ? 'active' : ''}`
                                                                 : `px-4 py-1.5 rounded-lg text-sm flex items-center gap-1.5 ${
-                                                                    reportSubTab === tab.id
+                                                                    reportSub === tab.id
                                                                         ? 'bg-proxmox-orange text-white'
                                                                         : 'text-gray-400 hover:text-white hover:bg-proxmox-hover'
                                                                 }`
@@ -29185,7 +29300,7 @@
 
                                                 {/* LW Oct 2026 - Corporate Redesigned: the summary with its own read states, the
                                                     rankings and guest counts from the guest list the dashboard holds */}
-                                                {reportSubTab === 'summary' && isCorpRedesigned && selectedCluster?.id && (
+                                                {reportSub === 'summary' && isCorpRedesigned && selectedCluster?.id && (
                                                     <CrBoundary key={selectedCluster.id} id="reports">
                                                     <CrReportsSummary cluster={selectedCluster} load={loadReportSummary}
                                                         guests={clusterResources} nodes={clusterMetrics} nav={crTaskNav}
@@ -29195,7 +29310,7 @@
                                                 )}
 
                                                 {/* Summary Sub-Tab */}
-                                                {reportSubTab === 'summary' && !isCorpRedesigned && (
+                                                {reportSub === 'summary' && !isCorpRedesigned && (
                                                     <div className="space-y-6">
                                                         <div className="flex justify-end">
                                                             <div className="flex items-center gap-2">
@@ -29489,14 +29604,14 @@
 
                                                 {/* CVE Scanner Sub-Tab */}
                                                 {/* LW Nov 2026 - Corporate Redesigned: the scan state and the two POSTs of this tab, drawn as tiles and a node table */}
-                                                {reportSubTab === 'cve' && isCorpRedesigned && selectedCluster?.id && (
+                                                {reportSub === 'cve' && isCorpRedesigned && selectedCluster?.id && (
                                                     <CrBoundary key={selectedCluster.id} id="cve">
                                                     <CrCveScan cluster={selectedCluster} results={cveResults} error={cveError} loading={cveScanLoading} installing={debsecanInstalling}
                                                         readOnly={haReadOnly} onScan={() => runCveScan()} onInstall={() => installDebsecan()}
                                                         onOpenUpdates={() => setActiveTab('updates')} nav={crTaskNav} />
                                                     </CrBoundary>
                                                 )}
-                                                {reportSubTab === 'cve' && !isCorpRedesigned && (
+                                                {reportSub === 'cve' && !isCorpRedesigned && (
                                                     <div className="space-y-6">
                                                         <div className="flex justify-between items-center">
                                                             <div className="flex items-center gap-2">
@@ -29611,11 +29726,14 @@
                                                                                     <p className="text-xs text-gray-400 leading-relaxed">
                                                                                         {t('debsecanExplain') || 'debsecan is a Debian tool that cross-references installed packages against the Debian Security Tracker to detect known CVEs (Common Vulnerabilities and Exposures). Without it, only pending package updates are shown — with it, you get actual CVE IDs and severity ratings.'}
                                                                                     </p>
-                                                                                    <p className="text-xs text-gray-500 mt-1">
-                                                                                        {t('debsecanInstallInfo') || 'Installs the lightweight debsecan package (~50KB) on all cluster nodes via SSH.'}
+                                                                                    {/* LW Dec 2026 - PegaProx installs nothing on an Incus member: its CVEs are not checked (D21) */}
+                                                                                    <p className="text-xs text-gray-500 mt-1" data-incus-cve-unchecked={clusterKind(selectedCluster) === 'incus' ? 'all' : undefined}>
+                                                                                        {clusterKind(selectedCluster) === 'incus' ? t('incusCveNotChecked')
+                                                                                            : (t('debsecanInstallInfo') || 'Installs the lightweight debsecan package (~50KB) on all cluster nodes via SSH.')}
                                                                                     </p>
                                                                                 </div>
                                                                             </div>
+                                                                            {clusterKind(selectedCluster) !== 'incus' && (<>
                                                                             {!haReadOnly && (
                                                                             <button
                                                                                 onClick={() => installDebsecan()}
@@ -29633,6 +29751,7 @@
                                                                                 )}
                                                                             </button>
                                                                             )}
+                                                                            </>)}
                                                                         </div>
                                                                     </div>
                                                                 )}
@@ -29689,6 +29808,10 @@
                                                                             </div>
                                                                         )}
                                                                         <div className={lblCls}>{t('nodesClean') || 'Nodes Clean'}</div>
+                                                                        {/* LW Dec 2026 - an Incus scan counts those with findings and those whose CVEs were not read (#542) */}
+                                                                        {clusterKind(selectedCluster) === 'incus' && !allFailed && incusCveCounts(cveResults.summary, t) && (
+                                                                            <div className="text-[11px] text-gray-400 mt-1" data-incus-cve-counts="">{incusCveCounts(cveResults.summary, t)}</div>
+                                                                        )}
                                                                     </div>
                                                                 </div>
                                                                 );
@@ -29715,10 +29838,14 @@
                                                                                     {node.reboot_required && (
                                                                                         <span className="text-xs bg-orange-500/20 text-orange-400 px-2 py-0.5 rounded">{t('rebootRequired') || 'reboot required'}</span>
                                                                                     )}
+                                                                                    {/* an Incus member without debsecan: not checked, never clean. One whose debsecan did not answer says so */}
+                                                                                    {clusterKind(selectedCluster) === 'incus' && !node.error && !node.debsecan_available && (
+                                                                                        <span className="text-xs bg-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded" data-incus-cve-unchecked={node.node}>{incusCveWhyUnchecked(node, t, 'incusCveUnchecked')}</span>
+                                                                                    )}
                                                                                 </div>
                                                                                 <div className="flex items-center gap-3">
                                                                                     {node.error ? (
-                                                                                        <span className="text-sm text-red-400">{node.error}</span>
+                                                                                        <span className="text-sm text-red-400" data-cve-node-error={node.node}>{PegaProxApiErrors.coded(node, t, node.error)}</span>
                                                                                     ) : (
                                                                                         <>
                                                                                             {(node.cve_count || 0) > 0 && (
@@ -29886,7 +30013,7 @@
 
                                                 {/* LW Oct 2026 - Corporate Redesigned: forecast and right-sizing read apart, top
                                                     talkers and rollups from the guest lists the dashboard holds */}
-                                                {reportSubTab === 'insights' && isCorpRedesigned && selectedCluster?.id && (
+                                                {reportSub === 'insights' && isCorpRedesigned && selectedCluster?.id && (
                                                     <CrBoundary key={selectedCluster.id} id="insights">
                                                     <CrInsights cluster={selectedCluster} clusters={clusters}
                                                         authFetch={authFetch} addToast={addToast} isAdmin={isAdmin} nav={crTaskNav}
@@ -29895,7 +30022,7 @@
                                                 )}
 
                                                 {/* MK May 2026 — Insights as Reports sub-tab */}
-                                                {reportSubTab === 'insights' && !isCorpRedesigned && (
+                                                {reportSub === 'insights' && !isCorpRedesigned && (
                                                     <InsightsTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster?.name}
@@ -29907,7 +30034,7 @@
                                                 )}
 
                                                 {/* MK May 2026 — Cost Dashboard as Reports sub-tab */}
-                                                {reportSubTab === 'costs' && (
+                                                {reportSub === 'costs' && (
                                                     <CostDashboardTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster?.name}
@@ -29921,7 +30048,7 @@
                                                 )}
 
                                                 {/* MK May 2026 — Power & Carbon as Reports sub-tab */}
-                                                {reportSubTab === 'power' && (
+                                                {reportSub === 'power' && (
                                                     <PowerCarbonTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster?.name}
@@ -29935,7 +30062,7 @@
                                                 )}
 
                                                 {/* MK May 2026 — Network Topology as Reports sub-tab */}
-                                                {reportSubTab === 'topology' && (
+                                                {reportSub === 'topology' && (
                                                     <TopologyTab
                                                         clusterId={selectedCluster?.id}
                                                         authFetch={authFetch}
@@ -29948,6 +30075,7 @@
 
                                                 {/* LW Oct 2026 - what-if simulator of the cluster; Corporate Redesigned draws its own
                                                     page on the same routes, with the capacity figures of Insights beside it */}
+                                                {/* LW Dec 2026 - never the first sub tab left after the gate's (reportSubIds): the one asked is the one shown */}
                                                 {reportSubTab === 'whatif' && selectedCluster?.id && (isCorpRedesigned
                                                     ? <CrBoundary key={selectedCluster.id} id="whatif"><CrWhatIf cluster={selectedCluster} authFetch={authFetch} nav={crTaskNav} onSub={setReportSubTab} /></CrBoundary>
                                                     : <WhatIfTab clusterId={selectedCluster.id} authFetch={authFetch} />
@@ -29955,10 +30083,10 @@
 
                                                 {/* MK May 2026 — API latency dashboard */}
                                                 {/* LW Nov 2026 - Corporate Redesigned: the same route and poll, with a state for no samples */}
-                                                {reportSubTab === 'api-health' && isCorpRedesigned && selectedCluster?.id && (
+                                                {reportSub === 'api-health' && isCorpRedesigned && selectedCluster?.id && (
                                                     <CrBoundary key={selectedCluster.id} id="api-health"><CrApiHealth cluster={selectedCluster} authFetch={authFetch} /></CrBoundary>
                                                 )}
-                                                {reportSubTab === 'api-health' && !isCorpRedesigned && selectedCluster?.id && (
+                                                {reportSub === 'api-health' && !isCorpRedesigned && selectedCluster?.id && (
                                                     <ApiLatencyDashboard
                                                         clusterId={selectedCluster.id}
                                                         authFetch={authFetch}
@@ -30067,6 +30195,7 @@
                                                     <DriftTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster ? clusterLabel(selectedCluster) : undefined}
+                                                        incus={clusterKind(selectedCluster) === 'incus'}
                                                         authFetch={authFetch}
                                                         addToast={addToast}
                                                         t={t}
@@ -36834,6 +36963,7 @@
                                                 {/* LW Oct 2026 - an administrator's rule, like the QNetd hosts it watches */}
                                                 {(isAdmin || alertMetricSel === 'qnetd') && <option value="qnetd">{t('qnetdAlertTitle')}</option>}
                                                 <option value="site_recovery">{t('srAlertTitle')}</option>
+                                                {(clusterKind(selectedCluster) === 'incus' || alertMetricSel === 'incus_warning') && <option value="incus_warning">{t('incusWarningTitle')}</option>}
                                             </select>
                                         </div>
                                         {alertMetricSel === 'rolling_update' ? (
@@ -36855,6 +36985,7 @@
                                                     : alertMetricSel === 'restore_test_age' ? t('restoreTestAgeHelp')
                                                     : alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`
                                                     : alertMetricSel === 'site_recovery' ? t('srAlertHelp')
+                                                    : alertMetricSel === 'incus_warning' ? t('incusWarningHelp')
                                                     : t('alertSnapHelp')}
                                             </div>
                                         ) : <>
@@ -37004,6 +37135,17 @@
                                                         </div>
                                                     </div>
                                                     <p className="text-xs text-gray-500">{t('backupCoverageTagsHint')}</p>
+                                                </div>
+                                            )}
+                                            {/* the lowest severity Incus gives a warning that still alerts (0 low and up, 2 high only) */}
+                                            {alertMetricSel === 'incus_warning' && (
+                                                <div data-event-fields="incus_warning">
+                                                    <label className="block text-sm text-gray-400 mb-1">{t('incusWarningFloor')}</label>
+                                                    <select name="threshold" defaultValue={saved ? String(saved.threshold) : '0'} className={field}>
+                                                        <option value="0">{t('incusWarningLow')}</option>
+                                                        <option value="1">{t('incusWarningModerate')}</option>
+                                                        <option value="2">{t('incusWarningHigh')}</option>
+                                                    </select>
                                                 </div>
                                             )}
                                             {alertMetricSel !== 'rolling_update' && (
@@ -37787,7 +37929,7 @@
                     
                     {/* Rename Cluster Modal — NS Mar 2026 */}
                     {connCheckCluster && (
-                        <ConnectionCheckModal cluster={connCheckCluster} onClose={() => setConnCheckCluster(null)}
+                        <ConnectionCheckModal cluster={allClusters.find(c => c && c.id === connCheckCluster.id) || connCheckCluster} onClose={() => setConnCheckCluster(null)}
                             authFetch={authFetch} apiUrl={API_URL} t={t} />
                     )}
 

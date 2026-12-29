@@ -95,6 +95,31 @@
             // LW Dec 2026 - phase 4a: the root disk of a guest to another pool, cold (a running guest with restart);
             // Incus deletes the guest's backups with it, so the dialog names them first
             moveDisk: ['vms.move_disk_api'],
+            // LW Dec 2026 - phase 4b: the profiles of a project, read by whoever sees the project, changed by an
+            // admin limited to no tenant, each change with the ETag of the read it was made on
+            profiles: ['incus_profiles.list_profiles', 'incus_profiles.get_profile', 'incus_profiles.create_profile',
+                       'incus_profiles.update_profile', 'incus_profiles.rename_profile', 'incus_profiles.delete_profile'],
+            // a project made, renamed and removed (only empty, never with force) and its limits set, an admin's
+            projectAdmin: ['incus_projects.get_project', 'incus_projects.create_project', 'incus_projects.update_project',
+                           'incus_projects.rename_project', 'incus_projects.delete_project', 'incus_projects.set_project_limits'],
+            // the client certificate PegaProx signs in with, replaced, in the Connection check
+            identity: ['incus_cluster.rotate_identity'],
+            // the SSH host keys of the members dropped, so the next connect pins them anew
+            repin: ['clusters.repin_cluster_host_keys'],
+            // what a member is built of, read when the tab opens
+            hardware: ['incus_cluster.member_hardware'],
+            // the reports: costs, topology, the summary, the CVE scan of the members that have debsecan
+            costs: ['costs.cluster_summary', 'costs.per_vm'],
+            topology: ['topology.topology'],
+            reportSummary: ['reports.get_cluster_report_summary'],
+            cveScan: ['reports.scan_all_nodes_cves', 'reports.scan_single_node_cves'],
+            // the moves of one guest the balancer recorded
+            migrationHistory: ['history.get_vm_migration_history'],
+            // drift of the instances, profiles, projects, networks and pools against a baseline (no policy checks yet)
+            drift: ['drift.drift_status', 'drift.list_events', 'drift.manual_scan', 'drift.reset_baseline',
+                    'drift.get_policy', 'drift.set_policy'],
+            // the read-only check of a member against incus-debian-cis; nothing is applied or rolled back
+            compliance: ['reports.check_hardening'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served

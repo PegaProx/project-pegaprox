@@ -98,8 +98,9 @@
         const CR_CVE_URG_TONE = { high: 'error', medium: 'warning', low: 'neutral', unimportant: 'neutral' };
         const CR_CVE_PKG_TONE = { critical: 'error', security: 'warning', normal: 'neutral' };
 
-        // the scan answer, counted: per node its state, and what the whole cluster comes to
-        function crCveModel(res) {
+        // the scan answer, counted: per node its state, and what the whole cluster comes to. incus: the members of an Incus
+        // cluster, where one whose CVEs debsecan did not give is unchecked (as the server counts it), never clean
+        function crCveModel(res, t, incus) {
             if (!res || !Array.isArray(res.nodes)) return null;
             const s = res.summary || {};
             const rows = res.nodes.filter(n => n && typeof n === 'object').map(n => {
@@ -107,11 +108,14 @@
                 const pkgs = Array.isArray(n.packages) ? n.packages : [];
                 const high = cves.filter(c => c.urgency === 'high').length;
                 const failed = !!n.error;
+                // LW Dec 2026 - a member row with a code of its own (INCUS_APT_NO_LISTS) says its headline before the server's words
+                const error = failed && t ? PegaProxApiErrors.coded(n, t, String(n.error)) : n.error;
                 const state = failed ? 'failed'
+                    : incus && !n.debsecan_available ? 'unchecked'
                     : (n.cve_count || 0) > 0 && high > 0 ? 'vulnerable'
                     : (n.security_count || 0) > 0 || (n.cve_count || 0) > 0 ? 'security'
                     : (n.total_count || 0) > 0 ? 'updates' : 'clean';
-                return { ...n, cves, pkgs, high, failed, state };
+                return { ...n, error, cves, pkgs, high, failed, state };
             });
             const ok = rows.filter(r => !r.failed);
             const withDebsecan = ok.filter(r => r.debsecan_available).length;
@@ -131,13 +135,13 @@
         const crCvePkgSort = (list) => [...list].sort((a, b) => (({ critical: 0, security: 1 })[a.severity] ?? 2) - (({ critical: 0, security: 1 })[b.severity] ?? 2) || String(a.name).localeCompare(String(b.name)));
 
         function crCveStateBadge(r, t) {
-            const map = { failed: ['error', t('crCveStFailed')], vulnerable: ['error', t('crCveStVulnerable')],
+            const map = { failed: ['error', t('crCveStFailed')], unchecked: ['warning', t('incusCveNoneTitle')], vulnerable: ['error', t('crCveStVulnerable')],
                           security: ['warning', t('crCveStSecurity')], updates: ['info', t('crCveStUpdates')], clean: ['success', t('upToDate')] };
             const [tone, text] = map[r.state];
             return <span data-cr-cve-state={r.state}><CrBadge tone={tone}>{text}</CrBadge></span>;
         }
 
-        function CrCveNodeDetail({ r, cid, nav, onOpenUpdates }) {
+        function CrCveNodeDetail({ r, cid, nav, onOpenUpdates, incus }) {
             const { t } = useTranslation();
             const fix = (c) => (c.fix_type === 'apt' ? ['success', t('fixAvailable')] : c.fix_type === 'pve_upgrade' ? ['warning', t('crCveFixPve')] : ['neutral', t('noFix')]);
             if (r.failed) {
@@ -148,16 +152,21 @@
                     <CrNcKv id={`cve-${r.node}`} rows={[
                         { k: 'os', label: t('crCveOs'), value: r.os },
                         { k: 'kernel', label: t('crCveKernel'), value: r.kernel, mono: true },
-                        { k: 'pve', label: t('crCvePve'), value: crUpdPve(r.pve_version) || (r.pve_version && r.pve_version !== 'N/A' ? r.pve_version : ''), mono: true },
-                        { k: 'suite', label: t('crCveSuite'), value: r.suite, missing: r.debsecan_available ? undefined : t('crCveNoDebsecanShort') },
+                        incus ? { k: 'incus', label: t('incusVersion'), value: r.incus_version || '', mono: true }
+                            : { k: 'pve', label: t('crCvePve'), value: crUpdPve(r.pve_version) || (r.pve_version && r.pve_version !== 'N/A' ? r.pve_version : ''), mono: true },
+                        { k: 'suite', label: t('crCveSuite'), value: r.suite, missing: r.debsecan_available ? undefined : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
                         { k: 'mode', label: t('crCveMode'), value: r.cve_mode === 'fixed' ? t('crCveModeFixed') : r.cve_mode ? t('crCveModeAll') : '',
-                          missing: r.debsecan_available ? undefined : t('crCveNoDebsecanShort') },
+                          missing: r.debsecan_available ? undefined : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort') },
                         { k: 'at', label: t('scannedAt'), value: r.timestamp ? crFmtDate(r.timestamp) : '' },
                     ]} />
                     {r.cve_truncated && (
                         <CrNcState id={`cve-cut-${r.node}`} kind="warning">{crFill(t('crCveTruncated'), { n: r.cves.length, total: crMdNum(r.cve_total) ? r.cve_total : '?' })}</CrNcState>
                     )}
-                    {!r.debsecan_available && <p className="cr-sb-fine" data-cr-cve-nodebsecan={r.node}>{t('crCveNodeNoDebsecan')}</p>}
+                    {!r.debsecan_available && (
+                        <p className="cr-sb-fine" data-cr-cve-nodebsecan={r.node}>
+                            {incus ? crDash(incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan')) : t('crCveNodeNoDebsecan')}
+                        </p>
+                    )}
                     {r.cves.length > 0 && (
                         <div className="cr-md-sub">
                             <h4 className="cr-nn-sub">{crFill(t('crCveListTitle'), { n: r.cves.length })}</h4>
@@ -225,7 +234,10 @@
         function CrCveScan({ cluster, results, error, loading, installing, readOnly, onScan, onInstall, onOpenUpdates, nav }) {
             const { t } = useTranslation();
             const cid = cluster && cluster.id;
-            const m = useMemo(() => crCveModel(results), [results]);
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members with their Incus version. PegaProx installs no
+            // debsecan on a member: one without it is said as not checked, never as free of CVEs
+            const incus = clusterKind(cluster) === 'incus';
+            const m = useMemo(() => crCveModel(results, t, incus), [results, t, incus]);
             const [open, setOpen] = useState({});
             const [exporting, setExporting] = useState(false);
             const rootRef = useRef(null);
@@ -236,10 +248,10 @@
             const columns = useMemo(() => [
                 { key: 'node', label: t('node'), flex: true, min: 120, sortValue: r => r.node,
                   render: r => <span className="cr-md-name" data-cr-cve-row={r.node}><CrMdNode cid={cid} name={r.node} nav={nav} /></span> },
-                { key: 'state', label: t('status'), width: 150, sortValue: r => ({ failed: 0, vulnerable: 1, security: 2, updates: 3, clean: 4 })[r.state],
+                { key: 'state', label: t('status'), width: 150, sortValue: r => ({ failed: 0, unchecked: 1, vulnerable: 2, security: 3, updates: 4, clean: 5 })[r.state],
                   render: r => crCveStateBadge(r, t) },
                 { key: 'cves', label: 'CVEs', width: 76, align: 'right', mono: true, sortValue: r => (r.failed || !r.debsecan_available ? null : r.cve_count || 0),
-                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={t('crCveNodeNoDebsecan')}>{none}</span>) },
+                  render: r => (r.failed ? '-' : r.debsecan_available ? String(r.cve_count || 0) : <span className="cr-muted" title={incus ? incusCveWhyUnchecked(r, t, 'incusCveNodeNoDebsecan') : t('crCveNodeNoDebsecan')}>{none}</span>) },
                 { key: 'high', label: t('crCveHigh'), width: 64, align: 'right', mono: true, hidden: narrow, sortValue: r => (r.failed || !r.debsecan_available ? null : r.high),
                   render: r => (r.failed || !r.debsecan_available ? '-' : String(r.high)) },
                 { key: 'sec', label: t('securityUpdates'), width: 136, align: 'right', mono: true, sortValue: r => (r.failed ? null : r.security_count || 0),
@@ -249,9 +261,10 @@
                 { key: 'reboot', label: t('crCveReboot'), width: 120, sortValue: r => (r.failed ? null : r.reboot_required ? 1 : 0),
                   render: r => (r.failed ? '-' : r.reboot_required ? <CrBadge tone="warning">{t('crCveRebootNeeded')}</CrBadge> : <span className="cr-muted">{t('crCveNoReboot')}</span>) },
                 { key: 'kernel', label: t('crCveKernel'), width: 130, mono: true, hidden: true, sortValue: r => r.kernel || null, render: r => r.kernel || '-' },
-                { key: 'pve', label: t('crCvePve'), width: 112, mono: true, hidden: narrow, sortValue: r => crUpdPve(r.pve_version) || null, render: r => crUpdPve(r.pve_version) || '-' },
+                incus ? { key: 'incus', label: t('incusVersion'), width: 112, mono: true, hidden: narrow, sortValue: r => r.incus_version || null, render: r => r.incus_version || '-' }
+                    : { key: 'pve', label: t('crCvePve'), width: 112, mono: true, hidden: narrow, sortValue: r => crUpdPve(r.pve_version) || null, render: r => crUpdPve(r.pve_version) || '-' },
                 { key: 'err', label: t('crCveWhy'), width: 180, hidden: true, sortValue: r => r.error || null, render: r => r.error || '' },
-            ], [t, cid, nav, narrow]);
+            ], [t, cid, nav, narrow, incus]);
 
             const exportPdf = async () => {
                 if (!m || typeof generatePegaProxPDF !== 'function' || exporting) return;
@@ -313,7 +326,11 @@
                     )}
                     {state === 'ok' && (
                         <div className="cr-md-report" data-cr-cve-report="">
-                            {!m.debsecan && (
+                            {!m.debsecan && incus && (
+                                <CrNcSection id="cve-debsecan" title={t('incusCveNoneTitle')} desc={t('incusCveNoDebsecan')}
+                                    badge={<CrBadge tone="warning">{t('crCveNoCveIds')}</CrBadge>} data-cr-cve-incus-debsecan="" />
+                            )}
+                            {!m.debsecan && !incus && (
                                 <CrNcSection id="cve-debsecan" title={t('debsecanNotInstalled')} desc={t('debsecanExplain')}
                                     badge={<CrBadge tone="warning">{t('crCveNoCveIds')}</CrBadge>}
                                     actions={!readOnly ? (
@@ -324,7 +341,7 @@
                                 </CrNcSection>
                             )}
                             {m.debsecan && m.withDebsecan < m.ok && (
-                                <CrRpNote tone="warning" id="cve-partial">{crFill(t('crCvePartial'), { n: m.ok - m.withDebsecan, total: m.ok })}</CrRpNote>
+                                <CrRpNote tone="warning" id="cve-partial">{crFill(t(incus ? 'incusCvePartial' : 'crCvePartial'), { n: m.ok - m.withDebsecan, total: m.ok })}</CrRpNote>
                             )}
                             {allFailed && <CrRpNote tone="error" id="cve-allfailed">{t('crCveAllFailed')}</CrRpNote>}
                             <section className="cr-stat-row" aria-label={t('crSummary')} data-cr-cve-tiles="">
@@ -332,18 +349,21 @@
                                     sub={m.failed ? crFill(t('crCveNFailed'), { n: m.failed }) : t('crCveAllAnswered')} />
                                 <CrRpStat id="cves" label="CVEs" value={m.withDebsecan ? dash(String(m.cves)) : none}
                                     tone={!allFailed && m.withDebsecan && m.high > 0 ? 'error' : undefined}
-                                    sub={m.withDebsecan ? (allFailed ? '' : crFill(t('crCveNHigh'), { n: m.high })) : t('crCveNoDebsecanShort')} />
+                                    sub={m.withDebsecan ? (allFailed ? '' : crFill(t('crCveNHigh'), { n: m.high })) : t(incus ? 'incusCveNotRead' : 'crCveNoDebsecanShort')} />
                                 <CrRpStat id="security" label={t('securityUpdates')} value={dash(String(m.security))}
                                     tone={!allFailed && m.security > 0 ? 'warning' : undefined} />
                                 <CrRpStat id="updates" label={t('totalUpdates')} value={dash(String(m.updates))} />
-                                <CrRpStat id="clean" label={t('nodesClean')} value={dash(`${m.clean}/${m.ok}`)} />
+                                {/* LW Dec 2026 - on Incus the server's count: a member whose CVEs were not read is not clean (#542) */}
+                                <CrRpStat id="clean" label={t('nodesClean')}
+                                    value={dash(`${incus && results && results.summary && typeof results.summary.nodes_ok === 'number' ? results.summary.nodes_ok : m.clean}/${m.ok}`)}
+                                    sub={incus && !allFailed ? incusCveCounts(results && results.summary, t) || undefined : undefined} />
                                 <CrRpStat id="reboot" label={t('crCveReboot')} value={dash(String(m.reboot))} tone={!allFailed && m.reboot > 0 ? 'warning' : undefined}
                                     sub={t('crCveRebootSub')} />
                             </section>
                             <p className="cr-sb-fine" data-cr-cve-basis="">{crFill(t('crCveBasis'), { time: m.at ? crFmtDate(m.at) : '-' })}</p>
                             <CrPanel title={t('crCveNodes')} className="cr-ins-panel" data-cr-cve-nodes="">
                                 <CrTable id="cve-nodes" columns={columns} rows={m.rows} rowKey={r => r.node} ariaLabel={t('crCveNodes')}
-                                    expanded={open} renderExpanded={r => <CrCveNodeDetail r={r} cid={cid} nav={nav} onOpenUpdates={onOpenUpdates} />}
+                                    expanded={open} renderExpanded={r => <CrCveNodeDetail r={r} cid={cid} nav={nav} onOpenUpdates={onOpenUpdates} incus={incus} />}
                                     onRowClick={toggle} initialSort={{ key: 'state', dir: 'asc' }} emptyText={t('crCveNoNodes')} rowHeight={30}
                                     searchable={m.rows.length > 12} maxHeight={720} />
                                 <p className="cr-rp-caption">{t('crCveRowHint')}</p>
@@ -891,6 +911,8 @@
                 const m = n.meta || {};
                 return { id: n.id, kind: n.kind, name: n.label || n.id, node: n.kind === 'sdn_vnet' ? '' : String(n.parent_id || '').replace(/^node:/, ''),
                          address: m.address || '', ports: m.ports || '', vlan: !!m.vlan_aware, type: m.type || '', zone: m.zone || '', tag: m.tag ?? null,
+                         // LW Dec 2026 - an Incus network (#542, phase 4b): whether Incus manages it and NATs it
+                         managed: typeof m.managed === 'boolean' ? m.managed : null, nat: typeof m.nat === 'boolean' ? m.nat : null,
                          alias: m.alias || '', guests: list, vms: list.filter(g => g.kind === 'vm').length, cts: list.filter(g => g.kind === 'ct').length,
                          running: list.filter(g => g.meta && g.meta.status === 'running').length };
             };
@@ -904,20 +926,26 @@
             return {
                 nodes, ifaces, vnets, all: [...ifaces, ...vnets], orphans: guests.filter(g => !linked.has(g.id)),
                 count: { nodes: crMdNum(c.nodes) ? c.nodes : nodes.length, online: nodes.filter(n => n.meta.status === 'online').length,
+                         // LW Dec 2026 - an Incus graph counts its networks (a network is on several members)
+                         ...(crMdNum(c.networks) ? { networks: c.networks } : {}),
                          bridges: ifaces.filter(i => i.kind === 'bridge').length, bonds: ifaces.filter(i => i.kind === 'bond').length,
                          vnets: vnets.length, vms: crMdNum(c.vms) ? c.vms : guests.filter(g => g.kind === 'vm').length,
                          cts: crMdNum(c.cts) ? c.cts : guests.filter(g => g.kind === 'ct').length },
             };
         }
 
-        function CrNetChip({ i, selected, onPick }) {
+        // the word of an interface: an Incus network says its type (bridge, macvlan, sriov, physical) and OVN
+        const crNetKind = (i, t, incus) => (incus ? (i.kind === 'sdn_vnet' ? 'OVN' : i.type || t('crNetBridge'))
+            : i.kind === 'bond' ? t('crNetBond') : i.kind === 'sdn_vnet' ? 'VNet' : t('crNetBridge'));
+
+        function CrNetChip({ i, selected, onPick, incus }) {
             const { t } = useTranslation();
             const n = i.guests.length;
             return (
                 <button type="button" className={`cr-md-chip cr-md-chip-${i.kind}${selected ? ' cr-md-chip-on' : ''}`} aria-pressed={selected}
                     data-cr-net-chip={i.id} onClick={() => onPick(selected ? null : i.id)}
                     title={[i.name, i.address, i.ports && `${t('crNetPorts')}: ${i.ports}`].filter(Boolean).join(' · ')}>
-                    <span className="cr-md-chip-kind">{i.kind === 'bond' ? t('crNetBond') : i.kind === 'sdn_vnet' ? 'VNet' : t('crNetBridge')}</span>
+                    <span className="cr-md-chip-kind">{crNetKind(i, t, incus)}</span>
                     <span className="cr-mono cr-md-chip-name">{i.name}</span>
                     {i.vlan && <span className="cr-md-chip-tag">VLAN</span>}
                     {i.kind === 'sdn_vnet' && i.tag != null && <span className="cr-md-chip-tag">{`tag ${i.tag}`}</span>}
@@ -945,13 +973,20 @@
                 searchable={list.length > 12} maxHeight={420} initialSort={{ key: 'vmid', dir: 'asc' }} />;
         }
 
-        function CrNetDetail({ i, cid, nav, onClose }) {
+        function CrNetDetail({ i, cid, nav, onClose, incus }) {
             const { t } = useTranslation();
-            const kind = i.kind === 'bond' ? t('crNetBond') : i.kind === 'sdn_vnet' ? t('crNetVnet') : t('crNetBridge');
+            const kind = incus ? crNetKind(i, t, true) : i.kind === 'bond' ? t('crNetBond') : i.kind === 'sdn_vnet' ? t('crNetVnet') : t('crNetBridge');
+            const yn = (v) => (v === true ? t('yes') : v === false ? t('no') : '');
             return (
                 <CrNcSection id="net-detail" data-cr-net-detail={i.id} title={`${i.name}${i.node ? ` · ${i.node}` : ''}`} badge={<CrBadge tone="info" dot={false}>{kind}</CrBadge>}
                     actions={<CrButton variant="ghost" icon={<Icons.X />} onClick={onClose} data-cr-net-close="">{t('close')}</CrButton>}>
-                    <CrNcKv id="net-detail" rows={i.kind === 'sdn_vnet' ? [
+                    <CrNcKv id="net-detail" rows={incus ? [
+                        { k: 'node', label: t('node'), value: i.node, missing: t('crNetClusterWide') },
+                        { k: 'type', label: t('type'), value: i.type, mono: true },
+                        { k: 'address', label: t('crNetAddress'), value: i.address, mono: true, missing: t('crNetNoAddress') },
+                        { k: 'managed', label: t('incusNetManaged'), value: yn(i.managed) },
+                        { k: 'nat', label: 'NAT', value: yn(i.nat) },
+                    ] : i.kind === 'sdn_vnet' ? [
                         { k: 'zone', label: t('crNetZone'), value: i.zone },
                         { k: 'tag', label: t('crNetTag'), value: i.tag != null ? String(i.tag) : '' },
                         { k: 'alias', label: t('crNetAlias'), value: i.alias },
@@ -975,6 +1010,9 @@
         function CrNetTopo({ cluster, graph, loading, readErr, onRefresh, nav }) {
             const { t } = useTranslation();
             const cid = cluster && cluster.id;
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): the graph of its networks, per member and OVN, managed and
+            // NAT; no bonds, ports or VLANs, which Incus does not report
+            const incus = clusterKind(cluster) === 'incus';
             const seen = useCrMdSeen(loading);
             const m = useMemo(() => crNetModel(graph), [graph]);
             const [pick, setPick] = useState(null);
@@ -984,7 +1022,18 @@
             useEffect(() => { setPick(null); }, [cid]);
             const state = m && !readErr ? 'ok' : m ? 'stale' : loading || !seen ? 'loading' : 'error';
             const picked = m && pick ? m.all.find(i => i.id === pick) : null;
-            const columns = useMemo(() => [
+            const yn = (v) => (v === true ? t('yes') : v === false ? t('no') : '-');
+            const columns = useMemo(() => (incus ? [
+                { key: 'name', label: t('network'), width: 140, mono: true, sortValue: i => i.name,
+                  render: i => <span data-cr-net-row={i.id}>{i.name}</span> },
+                { key: 'node', label: t('node'), width: 110, sortValue: i => i.node || null, render: i => (i.node ? <CrMdNode cid={cid} name={i.node} nav={nav} /> : <span className="cr-muted">{t('crNetClusterWide')}</span>) },
+                { key: 'kind', label: t('type'), width: 100, sortValue: i => crNetKind(i, t, true), render: i => <CrBadge tone="neutral" dot={false}>{crNetKind(i, t, true)}</CrBadge> },
+                { key: 'address', label: t('crNetAddress'), flex: true, min: 120, mono: true, sortValue: i => i.address || null, render: i => i.address || <span className="cr-muted">-</span> },
+                { key: 'managed', label: t('incusNetManaged'), width: 96, hidden: narrow, sortValue: i => (i.managed == null ? null : i.managed ? 1 : 0), render: i => yn(i.managed) },
+                { key: 'nat', label: 'NAT', width: 70, hidden: narrow, sortValue: i => (i.nat == null ? null : i.nat ? 1 : 0), render: i => yn(i.nat) },
+                { key: 'guests', label: t('crNetGuests'), width: 136, align: 'right', sortValue: i => i.guests.length,
+                  render: i => <span className="cr-mono" data-cr-net-n={i.guests.length} title={crFill(t('crNetVmCt'), { vm: i.vms, ct: i.cts })}>{crFill(t('crNetGuestsCell'), { n: i.guests.length, run: i.running })}</span> },
+            ] : [
                 { key: 'name', label: t('crNetIface'), width: 120, mono: true, sortValue: i => i.name,
                   render: i => <span data-cr-net-row={i.id}>{i.name}</span> },
                 { key: 'node', label: t('node'), width: 110, sortValue: i => i.node || null, render: i => (i.node ? <CrMdNode cid={cid} name={i.node} nav={nav} /> : <span className="cr-muted">{t('crNetClusterWide')}</span>) },
@@ -997,12 +1046,12 @@
                   render: i => (i.kind !== 'bridge' ? <span className="cr-muted">-</span> : i.vlan ? <CrBadge tone="info" dot={false}>{t('crNetAware')}</CrBadge> : <span className="cr-muted">{t('no')}</span>) },
                 { key: 'guests', label: t('crNetGuests'), width: 136, align: 'right', sortValue: i => i.guests.length,
                   render: i => <span className="cr-mono" data-cr-net-n={i.guests.length} title={crFill(t('crNetVmCt'), { vm: i.vms, ct: i.cts })}>{crFill(t('crNetGuestsCell'), { n: i.guests.length, run: i.running })}</span> },
-            ], [t, cid, nav, narrow]);
+            ]), [t, cid, nav, narrow, incus]);  // eslint-disable-line react-hooks/exhaustive-deps
             return (
                 <div className="cr-ins cr-md" data-cr-net={state} ref={rootRef}>
                     <CrPageHeader icon={<Icons.Network />} title={t('topologyTitle')} sub={clusterLabel(cluster)}
                         actions={<CrButton icon={loading ? <span className="cr-spinner" /> : <Icons.RotateCw />} onClick={onRefresh} disabled={loading} data-cr-net-refresh="">{t('refresh')}</CrButton>} />
-                    <p className="cr-cmp-hint">{t('crNetIntro')}</p>
+                    <p className="cr-cmp-hint">{t(incus ? 'incusNetIntro' : 'crNetIntro')}</p>
                     {state === 'loading' && <CrNcState id="net" kind="loading" />}
                     {state === 'error' && <CrNcState id="net" kind="error" onRetry={onRefresh}>{crFill(t('crMdReadFailed'), { why: crMdWhy(readErr, t) })}</CrNcState>}
                     {state === 'stale' && <CrRpNote tone="warning" id="net-stale" onRetry={onRefresh}>{crFill(t('crMdStaleShort'), { why: crMdWhy(readErr, t) })}</CrRpNote>}
@@ -1010,9 +1059,19 @@
                         <>
                             <section className="cr-stat-row" aria-label={t('crSummary')} data-cr-net-tiles="">
                                 <CrRpStat id="nodes" label={t('nodes')} value={String(m.count.nodes)} sub={crFill(t('crNetOnline'), { n: m.count.online })} />
-                                <CrRpStat id="bridges" label={t('crNetBridges')} value={String(m.count.bridges)} />
-                                <CrRpStat id="bonds" label={t('crNetBonds')} value={String(m.count.bonds)} />
-                                <CrRpStat id="vnets" label={t('crNetVnets')} value={String(m.count.vnets)} />
+                                {incus ? (
+                                    <>
+                                        <CrRpStat id="networks" label={t('incusNetNetworks')}
+                                            value={String(m.count.networks != null ? m.count.networks : new Set(m.all.map(i => i.name)).size)} />
+                                        <CrRpStat id="ovn" label={t('incusNetOvn')} value={String(m.count.vnets)} />
+                                    </>
+                                ) : (
+                                    <>
+                                        <CrRpStat id="bridges" label={t('crNetBridges')} value={String(m.count.bridges)} />
+                                        <CrRpStat id="bonds" label={t('crNetBonds')} value={String(m.count.bonds)} />
+                                        <CrRpStat id="vnets" label={t('crNetVnets')} value={String(m.count.vnets)} />
+                                    </>
+                                )}
                                 <CrRpStat id="guests" label={t('crNetGuests')} value={String(m.count.vms + m.count.cts)} sub={crFill(t('crNetVmCt'), { vm: m.count.vms, ct: m.count.cts })} />
                                 <CrRpStat id="orphans" label={t('crNetUnlinked')} value={String(m.orphans.length)} tone={m.orphans.length ? 'warning' : undefined} sub={t('crNetUnlinkedSub')} />
                             </section>
@@ -1028,21 +1087,21 @@
                                                 </div>
                                                 <div className="cr-md-chips">
                                                     {n.ifaces.length === 0 ? <span className="cr-sb-fine">{t('crNetNoIfaces')}</span>
-                                                        : n.ifaces.map(i => <CrNetChip key={i.id} i={i} selected={pick === i.id} onPick={setPick} />)}
+                                                        : n.ifaces.map(i => <CrNetChip key={i.id} i={i} selected={pick === i.id} onPick={setPick} incus={incus} />)}
                                                 </div>
                                             </div>
                                         ))}
                                         {m.vnets.length > 0 && (
                                             <div className="cr-md-lane" role="listitem" data-cr-net-lane="sdn">
-                                                <div className="cr-md-lane-head"><span className="cr-strong">{t('crNetVnets')}</span><span className="cr-muted cr-md-lane-sub">{t('crNetClusterWide')}</span></div>
-                                                <div className="cr-md-chips">{m.vnets.map(i => <CrNetChip key={i.id} i={i} selected={pick === i.id} onPick={setPick} />)}</div>
+                                                <div className="cr-md-lane-head"><span className="cr-strong">{t(incus ? 'incusNetOvn' : 'crNetVnets')}</span><span className="cr-muted cr-md-lane-sub">{t('crNetClusterWide')}</span></div>
+                                                <div className="cr-md-chips">{m.vnets.map(i => <CrNetChip key={i.id} i={i} selected={pick === i.id} onPick={setPick} incus={incus} />)}</div>
                                             </div>
                                         )}
                                     </div>
                                 )}
                                 <p className="cr-rp-caption">{t('crNetMapHint')}</p>
                             </CrPanel>
-                            {picked && <CrNetDetail i={picked} cid={cid} nav={nav} onClose={() => setPick(null)} />}
+                            {picked && <CrNetDetail i={picked} cid={cid} nav={nav} onClose={() => setPick(null)} incus={incus} />}
                             <CrPanel title={t('crNetIfaces')} className="cr-ins-panel" data-cr-net-ifaces="">
                                 <CrTable id="net-ifaces" columns={columns} rows={m.all} rowKey={i => i.id} ariaLabel={t('crNetIfaces')} selectedKey={pick}
                                     onRowClick={i => setPick(p => (p === i.id ? null : i.id))} searchable={m.all.length > 12} initialSort={{ key: 'node', dir: 'asc' }}

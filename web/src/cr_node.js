@@ -2341,6 +2341,54 @@
             );
         }
 
+        // LW Dec 2026 - the hardware of an Incus member in the redesign (#542, phase 4b): the inventory of
+        // useIncusHardware (node_modals.js) as the facts of one card and a table per list. A read that failed
+        // says why with a retry and draws no list; a list Incus gave empty says none; a cut one how many it left out
+        function CrNodeIncusHardware({ clusterId, node }) {
+            const { t } = useTranslation();
+            const read = useIncusHardware(clusterId, node);
+            const m = read.model;
+            const parts = m ? incusHwParts(m, t) : null;
+            return (
+                <div className="cr-nc-page" data-incus-member-hardware={node} data-incus-read-state={read.state}>
+                    <CrNcSection id="incus-hw" title={t('hardware')} desc={incusHwAt(m, t, crFmtDate) || t('incusHwDesc')}
+                        actions={<CrButton icon={<Icons.RotateCw />} onClick={read.reload} disabled={read.state === 'loading'} data-incus-hw-refresh="">{t('refresh')}</CrButton>}>
+                        {read.state === 'error' && (
+                            <CrNcState id="incus-hw" kind="warning" onRetry={read.reload} data-incus-read-error={read.code || read.status}>
+                                <p>{incusHwError(read, t)}</p>
+                            </CrNcState>
+                        )}
+                        {!parts && read.state === 'loading' && <CrNcState id="incus-hw" kind="loading" />}
+                        {parts && (
+                            <div data-incus-hw-facts="">
+                                <CrNcKv id="incus-hw" rows={parts.facts.map(f => ({ k: f.id, label: f.label, value: f.value }))} />
+                            </div>
+                        )}
+                    </CrNcSection>
+                    {parts && parts.lists.map(l => (
+                        <CrNcSection key={l.id} id={`incus-hw-${l.id}`} title={`${l.title} (${l.rows.length})`} data-incus-hw-list={l.id} data-incus-hw-n={l.rows.length}>
+                            {l.rows.length === 0 ? <p className="cr-muted" data-incus-hw-none="">{t('incusHwNone')}</p> : (
+                                <table className="corp-datagrid cr-table cr-nn-table" aria-label={l.title}>
+                                    <thead><tr>{l.cols.map(c => <th key={c.k}>{c.label}</th>)}</tr></thead>
+                                    <tbody>
+                                        {l.rows.map((r, i) => (
+                                            <tr key={`${l.key(r)}:${i}`} data-incus-hw-row={l.key(r)}>
+                                                {l.cols.map(c => <td key={c.k} className={c.mono ? 'cr-mono' : undefined}>{c.cell(r) || <span className="cr-muted">-</span>}</td>)}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                            {l.cut > 0 && <CrNcState id={`incus-hw-cut-${l.id}`} kind="warning" data-incus-hw-cut={l.cut}>{t('incusHwCut').replace('{n}', l.cut)}</CrNcState>}
+                            {/* LW Dec 2026 - the ports a card had beyond what the server keeps, apart from the cards left out */}
+                            {l.portsCut > 0 && <CrNcState id={`incus-hw-ports-cut-${l.id}`} kind="warning" data-incus-hw-ports-cut={l.portsCut}>{t('incusHwPortsCut').replace('{n}', l.portsCut)}</CrNcState>}
+                        </CrNcSection>
+                    ))}
+                    <p className="cr-muted" data-incus-hw-note="">{t('incusHwNote')}</p>
+                </div>
+            );
+        }
+
         // --- the tasks sub tab ------------------------------------------------------------------
 
         // the open task: its log (the task center's reader), and while it runs its status every 2 s,

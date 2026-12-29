@@ -204,6 +204,9 @@
         function CrReportsSummary({ cluster, load, guests, guestsRead, nodes, nav, onSub, onTab }) {
             const { t } = useTranslation();
             const cid = cluster && cluster.id;
+            // LW Dec 2026 - an Incus cluster (#542, phase 4b): its members report no root file system, so that
+            // table says so instead of a row of dashes per member
+            const incus = clusterKind(cluster) === 'incus';
             const [range, setRange] = useState(() => {
                 const v = crRead('cr-reports-range');
                 return CR_RP_RANGES.some(r => r.id === v) ? v : 'day';
@@ -370,7 +373,7 @@
                         content.push({ type: 'table', title: crRpSafe(t('crRpTopCpu')), columns: ['#', crRpSafe(t('name')), 'ID', crRpSafe(t('node')), 'CPU'], rows: rows(ranked.cpu, x => crPct(x.v, 1)) });
                         content.push({ type: 'table', title: crRpSafe(t('crRpTopRam')), columns: ['#', crRpSafe(t('name')), 'ID', crRpSafe(t('node')), 'RAM'], rows: rows(ranked.ram, x => crPct(x.v, 1)) });
                     }
-                    if (nodeRows.length) {
+                    if (nodeRows.length && !incus) {
                         content.push({ type: 'table', title: crRpSafe(t('crRpRootFs')), columns: [crRpSafe(t('node')), crRpSafe(t('status')), crRpSafe(t('crRpUse')), crRpSafe(t('crRpUsed')), crRpSafe(t('crRpSize'))],
                             rows: nodeRows.map(r => [crRpSafe(r.name), crRpSafe(r.online ? t('online') : t('offline')), r.known ? crPct(r.pct, 1) : '-', r.known ? crBytes(r.used) : '-', r.known ? crBytes(r.total) : '-']) });
                     }
@@ -478,6 +481,12 @@
                         </div>
                         <p className="cr-rp-caption">{t('crRpRankBasis')}</p>
 
+                        {incus ? (
+                            <CrRpNote tone="info" id="incus-rootfs">
+                                {t('incusNoRootFs')}
+                                {onTab && <> <button type="button" className="cr-link cr-rp-tolink" data-cr-rp-datastores="" onClick={() => onTab('datastore')}>{t('crRpToDatastores')}</button></>}
+                            </CrRpNote>
+                        ) : (
                         <CrTable id="rp-rootfs" columns={nodeCols} rows={nodeRows} rowKey={r => r.name} ariaLabel={t('crRpRootFs')}
                             initialSort={{ key: 'pct', dir: 'desc' }} showCount={false} rowHeight={28}
                             emptyText={connected ? t('crRpNodesUnread') : t('crRpNotConnected')}
@@ -489,7 +498,8 @@
                                     {onTab && <button type="button" className="cr-link cr-rp-tolink" data-cr-rp-datastores="" onClick={() => onTab('datastore')}>{t('crRpToDatastores')}</button>}
                                 </>
                             )} />
-                        <p className="cr-rp-caption">{t('crRpRootFsBasis')}</p>
+                        )}
+                        {!incus && <p className="cr-rp-caption">{t('crRpRootFsBasis')}</p>}
 
                         <section className="cr-panel cr-rp-more">
                             <button type="button" className="cr-rp-more-head" aria-expanded={more} aria-controls={more ? 'cr-rp-more-body' : undefined}

@@ -1452,6 +1452,196 @@
             );
         }
 
+        // LW Dec 2026 - phase 4b (#542): the hardware of an Incus member, as GET .../incus/members/<member>/hardware
+        // gives it (incus_nodes.get_member_hardware): what Incus reports of its CPUs, memory, GPUs, NICs, disks, USB
+        // and PCI devices and its board, read when the tab opens and on Refresh, never on a timer. No sensors and no
+        // BMC: Incus has neither. An answer that is not the inventory is an error with its reason, never an empty
+        // member, and a list the server cut short says how many rows it left out
+        function useIncusHardware(clusterId, node) {
+            const { getAuthHeaders } = useAuth();
+            const [read, setRead] = useState({ state: 'loading', body: null, error: '', code: '', status: 0 });
+            const seq = useRef(0);
+            const load = React.useCallback(async () => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await fetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/incus/members/${encodeURIComponent(node)}/hardware`,
+                                          { credentials: 'include', headers: getAuthHeaders() });
+                    const body = await r.json().catch(() => null);
+                    next = r.ok && incusHwModel(body) ? { state: 'ok', body, error: '', code: '', status: r.status }
+                        : { state: 'error', body: null, status: r.status, code: (body && typeof body.code === 'string' && body.code) || '',
+                            error: (body && typeof body.error === 'string' && body.error) || `HTTP ${r.status}` };
+                } catch (e) {
+                    next = { state: 'error', body: null, status: 0, code: '', error: String((e && e.message) || e) };
+                }
+                if (my === seq.current) setRead(next);
+            }, [clusterId, node]);
+            useEffect(() => {
+                setRead({ state: 'loading', body: null, error: '', code: '', status: 0 });
+                load();
+                return () => { seq.current++; };
+            }, [load]);
+            return { ...read, model: read.state === 'ok' ? incusHwModel(read.body) : null, reload: load };
+        }
+
+        // the answer as the two cards draw it; null for anything that is not the inventory of one member
+        function incusHwModel(b) {
+            if (!b || typeof b !== 'object' || b.success !== true || !b.cpu || typeof b.cpu !== 'object') return null;
+            const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+            const list = (v) => (Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []);
+            const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+            const sys = obj(b.system);
+            const cut = {};
+            Object.entries(obj(b.cut)).forEach(([k, n]) => { if (num(n) > 0) cut[k] = n; });
+            return {
+                member: String(b.member || ''), at: num(b.read_at),
+                cpu: { ...obj(b.cpu), sockets: list(b.cpu.sockets) }, memory: obj(b.memory),
+                gpus: list(b.gpus), nics: list(b.nics).map(n => ({ ...n, ports: list(n.ports) })), disks: list(b.disks),
+                usb: list(b.usb), pci: list(b.pci),
+                system: { ...sys, firmware: obj(sys.firmware), motherboard: obj(sys.motherboard), chassis: obj(sys.chassis) },
+                cut,
+            };
+        }
+
+        // the facts and lists of the inventory for both cards: [{id, label, value}] and [{id, title, rows, cut, cols}];
+        // the network cards with portsCut too, the ports the server left out of their port lists (cut.nic_ports)
+        function incusHwParts(m, t) {
+            const s = (v) => (v == null || v === '' ? '' : String(v));
+            const join = (...xs) => xs.map(s).filter(Boolean).join(' ');
+            const mhz = (v) => (typeof v === 'number' && v > 0 ? `${v} MHz` : '');
+            const bytes = (v) => (typeof v === 'number' && v >= 0 ? formatBytes(v) : '');
+            const ids = (r) => [s(r.vendor_id), s(r.product_id)].filter(Boolean).join(':');
+            const mem = m.memory, sys = m.system;
+            const facts = [
+                { id: 'arch', label: t('incusArchitecture'), value: s(m.cpu.architecture) },
+                { id: 'threads', label: t('incusHwThreads'), value: s(m.cpu.total) },
+                { id: 'mem', label: t('memory'), value: bytes(mem.total) ? `${bytes(mem.used) || '-'} / ${bytes(mem.total)}` : '' },
+                { id: 'hugepages', label: t('incusHwHugepages'), value: typeof mem.hugepages_total === 'number' && mem.hugepages_total > 0
+                    ? `${bytes(mem.hugepages_used) || '-'} / ${bytes(mem.hugepages_total)}` : '' },
+                { id: 'numa', label: t('incusHwNuma'), value: s(mem.numa_nodes) },
+                { id: 'system', label: t('incusHwSystem'), value: join(sys.vendor, sys.product, sys.version) },
+                { id: 'family', label: t('incusHwFamily'), value: join(sys.family, sys.type) },
+                { id: 'firmware', label: t('incusHwFirmware'), value: join(sys.firmware.vendor, sys.firmware.version, sys.firmware.date && `(${sys.firmware.date})`) },
+                { id: 'board', label: t('incusHwBoard'), value: join(sys.motherboard.vendor, sys.motherboard.product, sys.motherboard.version) },
+                { id: 'chassis', label: t('incusHwChassis'), value: join(sys.chassis.vendor, sys.chassis.type, sys.chassis.version) },
+            ];
+            const port = (p) => [s(p.id), s(p.address), p.link_detected === true
+                ? [t('incusHwLinkUp'), p.link_speed ? `${p.link_speed} Mbit/s` : '', s(p.link_duplex)].filter(Boolean).join(' ')
+                : p.link_detected === false ? t('incusHwLinkDown') : ''].filter(Boolean).join(' ');
+            const lists = [
+                { id: 'sockets', title: t('incusHwSockets'), rows: m.cpu.sockets, cut: m.cut.cpu_sockets, key: r => s(r.socket), cols: [
+                    { k: 'socket', label: '#', cell: r => s(r.socket) },
+                    { k: 'name', label: t('model'), cell: r => join(r.vendor, r.name) },
+                    { k: 'cores', label: t('incusHwCoresThreads'), cell: r => [s(r.cores), s(r.threads)].filter(Boolean).join(' / ') },
+                    { k: 'freq', label: t('incusHwFrequency'), cell: r => [mhz(r.frequency), r.frequency_turbo ? `${t('incusHwTurbo')} ${mhz(r.frequency_turbo)}` : ''].filter(Boolean).join(', ') },
+                ] },
+                { id: 'gpus', title: t('incusHwGpus'), rows: m.gpus, cut: m.cut.gpus, key: r => s(r.pci_address), cols: [
+                    { k: 'name', label: t('model'), cell: r => join(r.vendor, r.product) },
+                    { k: 'driver', label: t('incusHwDriver'), cell: r => join(r.driver, r.driver_version) },
+                    { k: 'pci', label: t('incusHwPciAddress'), mono: true, cell: r => s(r.pci_address) },
+                    { k: 'numa', label: t('incusHwNuma'), cell: r => s(r.numa_node) },
+                ] },
+                { id: 'nics', title: t('incusHwNics'), rows: m.nics, cut: m.cut.nics, portsCut: m.cut.nic_ports, key: r => s(r.pci_address), cols: [
+                    { k: 'name', label: t('model'), cell: r => join(r.vendor, r.product) },
+                    { k: 'driver', label: t('incusHwDriver'), cell: r => s(r.driver) },
+                    { k: 'pci', label: t('incusHwPciAddress'), mono: true, cell: r => s(r.pci_address) },
+                    { k: 'ports', label: t('incusHwPorts'), cell: r => r.ports.map(port).join('; ') },
+                ] },
+                { id: 'disks', title: t('disks'), rows: m.disks, cut: m.cut.disks, key: r => s(r.id), cols: [
+                    { k: 'id', label: t('incusDiskDevice'), mono: true, cell: r => s(r.id) },
+                    { k: 'model', label: t('model'), cell: r => s(r.model) },
+                    { k: 'size', label: t('size'), cell: r => bytes(r.size) },
+                    { k: 'type', label: t('type'), cell: r => [s(r.type), typeof r.rpm === 'number' && r.rpm > 0 ? `${r.rpm} rpm` : ''].filter(Boolean).join(', ') },
+                    { k: 'flags', label: t('incusHwDiskFlags'), cell: r => [r.removable === true ? t('incusHwRemovable') : '', r.read_only === true ? t('incusHwReadOnly') : ''].filter(Boolean).join(', ') },
+                    { k: 'serial', label: t('incusHwSerial'), mono: true, cell: r => s(r.serial) || s(r.wwn) },
+                ] },
+                { id: 'usb', title: 'USB', rows: m.usb, cut: m.cut.usb, key: r => `${s(r.bus_address)}:${s(r.device_address)}`, cols: [
+                    { k: 'name', label: t('model'), cell: r => join(r.vendor, r.product) },
+                    { k: 'ids', label: 'ID', mono: true, cell: ids },
+                    { k: 'bus', label: t('incusHwBus'), mono: true, cell: r => [s(r.bus_address), s(r.device_address)].filter(Boolean).join(':') },
+                    { k: 'speed', label: t('incusHwSpeed'), cell: r => (typeof r.speed === 'number' && r.speed > 0 ? `${r.speed} Mbit/s` : s(r.speed)) },
+                    { k: 'driver', label: t('incusHwDriver'), cell: r => s(r.driver) },
+                ] },
+                { id: 'pci', title: 'PCI', rows: m.pci, cut: m.cut.pci, key: r => s(r.pci_address), cols: [
+                    { k: 'pci', label: t('incusHwPciAddress'), mono: true, cell: r => s(r.pci_address) },
+                    { k: 'name', label: t('model'), cell: r => join(r.vendor, r.product) },
+                    { k: 'ids', label: 'ID', mono: true, cell: ids },
+                    { k: 'driver', label: t('incusHwDriver'), cell: r => s(r.driver) },
+                    { k: 'iommu', label: t('incusHwIommu'), cell: r => s(r.iommu_group) },
+                ] },
+            ];
+            return { facts, lists };
+        }
+
+        // the words of a hardware read that failed: a member Incus has offline is said as such, the rest with the
+        // server's reason
+        function incusHwError(read, t) {
+            return `${t(read.code === 'INCUS_MEMBER_OFFLINE' ? 'incusHwOffline' : 'incusHwReadFailed')}: ${read.error}`;
+        }
+        // LW Dec 2026 - fmt formats in the layout's language: fmtDate in Modern, crFmtDate in Corporate Redesigned
+        const incusHwAt = (m, t, fmt) => (m && m.at ? t('incusHwReadAt').replace('{time}', fmt(m.at)) : '');
+
+        function IncusMemberHardware({ clusterId, node }) {
+            const { t } = useTranslation();
+            const read = useIncusHardware(clusterId, node);
+            const m = read.model;
+            const parts = m ? incusHwParts(m, t) : null;
+            return (
+                <div className="space-y-4" data-incus-member-hardware={node} data-incus-read-state={read.state}>
+                    <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border">
+                        <div className="flex items-center justify-between mb-3">
+                            <h3 className="text-sm font-medium text-white flex items-center gap-2"><Icons.Cpu className="w-4 h-4" />{t('hardware')}</h3>
+                            <div className="flex items-center gap-2">
+                                {m && m.at && <span className="text-xs text-gray-500" data-incus-hw-at="">{incusHwAt(m, t, fmtDate)}</span>}
+                                <button onClick={read.reload} disabled={read.state === 'loading'} title={t('refresh')} data-incus-hw-refresh=""
+                                    className="p-1.5 rounded text-gray-400 hover:text-white disabled:opacity-50">
+                                    <Icons.RefreshCw className={`w-3.5 h-3.5 ${read.state === 'loading' ? 'animate-spin' : ''}`} />
+                                </button>
+                            </div>
+                        </div>
+                        {read.state === 'error' && (
+                            <div className="flex items-center justify-between gap-3 p-3 mb-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-400"
+                                data-incus-read-error={read.code || read.status}>
+                                <span>{incusHwError(read, t)}</span>
+                                <button onClick={read.reload} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-white">{t('retry')}</button>
+                            </div>
+                        )}
+                        {!parts ? (read.state === 'loading' && <div className="text-sm text-gray-500">{t('loading')}</div>) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1 text-sm" data-incus-hw-facts="">
+                                {parts.facts.map(f => (
+                                    <div key={f.id} className="flex justify-between gap-3 py-1 border-b border-proxmox-border/40" data-incus-hw-fact={f.id}>
+                                        <span className="text-gray-500">{f.label}</span>
+                                        <span className={f.value ? 'text-gray-200 text-right' : 'text-gray-500 italic'}>{f.value || t('crNsNotReported')}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    {parts && parts.lists.map(l => (
+                        <div key={l.id} className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border" data-incus-hw-list={l.id} data-incus-hw-n={l.rows.length}>
+                            <div className="text-sm font-medium text-white mb-2">{l.title} <span className="text-gray-500">({l.rows.length})</span></div>
+                            {l.rows.length === 0 ? <div className="text-sm text-gray-500" data-incus-hw-none="">{t('incusHwNone')}</div> : (
+                                <table className="w-full text-sm">
+                                    <thead><tr className="text-left text-xs text-gray-500">{l.cols.map(c => <th key={c.k} className="pb-2 pr-3 font-medium">{c.label}</th>)}</tr></thead>
+                                    <tbody>
+                                        {l.rows.map((r, i) => (
+                                            <tr key={`${l.key(r)}:${i}`} className="border-t border-proxmox-border" data-incus-hw-row={l.key(r)}>
+                                                {l.cols.map(c => <td key={c.k} className={`py-1.5 pr-3 ${c.mono ? 'font-mono' : ''} text-gray-300`}>{c.cell(r) || '-'}</td>)}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                            {l.cut > 0 && <div className="text-xs text-yellow-400 mt-2" data-incus-hw-cut={l.cut}>{t('incusHwCut').replace('{n}', l.cut)}</div>}
+                            {l.portsCut > 0 && <div className="text-xs text-yellow-400 mt-2" data-incus-hw-ports-cut={l.portsCut}>{t('incusHwPortsCut').replace('{n}', l.portsCut)}</div>}
+                        </div>
+                    ))}
+                    <p className="text-xs text-gray-500" data-incus-hw-note="">{t('incusHwNote')}</p>
+                </div>
+            );
+        }
+
         // LW May 2026 — SMART data viewer modal. Replaces the alert(JSON.stringify(...))
         // call site that used to sit on every Disk row's SMART button. PVE returns
         // one of two shapes from /nodes/<n>/disks/smart:
@@ -4145,6 +4335,8 @@
                 ...incusMemberTabs(clusterType).map(id => (id === 'incus-storage'
                     ? { id, label: t('storage'), icon: Icons.HardDrive } : { id, label: t('network'), icon: Icons.Network })),
                 ...(incusSsh.includes('incus-syslog') ? [{ id: 'incus-syslog', label: t('syslog'), icon: Icons.FileText }] : []),
+                // LW Dec 2026 - phase 4b: what Incus reports of the member's hardware, where the gate serves it
+                ...(incusCan({ cluster_type: clusterType }, 'hardware') ? [{ id: 'incus-hardware', label: t('hardware'), icon: Icons.Cpu }] : []),
                 { id: 'tasks', label: t('tasks'), icon: Icons.Play },
                 { id: 'timeline', label: t('tlTab'), icon: Icons.Clock },
             ] : isXcpng ? [
@@ -6282,6 +6474,7 @@
                                     {activeTab === 'incus-storage' && isIncus && <IncusMemberStorage clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-network' && isIncus && <IncusMemberNetworks clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-syslog' && isIncus && <IncusMemberSyslog clusterId={clusterId} node={node} />}
+                                    {activeTab === 'incus-hardware' && isIncus && <IncusMemberHardware clusterId={clusterId} node={node} />}
 
                                     {activeTab === 'timeline' && (
                                         <TimelineView clusterId={clusterId} node={node} t={t}
@@ -8045,8 +8238,10 @@
             const crIncusSsh = crIncus ? incusMemberSshTabs(crKind) : [];
             const crIncusMaint = crIncus && incusCan({ cluster_type: crKind }, 'maintenance');
             const crIncusUpd = crIncus && incusCan({ cluster_type: crKind }, 'updates');
-            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), ...crIncusSsh.filter(x => x === 'incus-syslog'), 'vms',
-                                        ...crIncusSsh.filter(x => x === 'shell')]
+            // LW Dec 2026 - phase 4b: and the hardware Incus reports of it (cr_node.js), where the gate serves it
+            const crIncusHw = crIncus && incusCan({ cluster_type: crKind }, 'hardware');
+            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), ...(crIncusHw ? ['incus-hardware'] : []),
+                                        ...crIncusSsh.filter(x => x === 'incus-syslog'), 'vms', ...crIncusSsh.filter(x => x === 'shell')]
                 : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
             // ... and keeps it until the view shows another node
             useEffect(() => { setCrBmc(null); setUpdAsk(null); }, [clusterId, node]);
@@ -8516,7 +8711,8 @@
                 </div>
             );
             const nodeTabLabel = (tab) => (tab === 'summary' ? t('summary') : tab === 'monitor' ? t('monitor') : tab === 'configure' ? t('configure') : tab === 'hardware' ? (t('hardware') || 'Hardware') : tab === 'vms' ? 'VMs' : tab === 'shell' ? 'Shell'
-                : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : tab === 'incus-syslog' ? t('syslog') : t('subscriptionInfo'));
+                : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : tab === 'incus-syslog' ? t('syslog')
+                : tab === 'incus-hardware' ? t('hardware') : t('subscriptionInfo'));
 
             return (
                 <div className="space-y-0" ref={crRootRef}>
@@ -9385,6 +9581,11 @@
                         {activeDetailTab === 'incus-syslog' && crIncus && (
                             <CrBoundary key={`${navKey}/incus-syslog`} id="node-incus-syslog">
                                 <CrNodeIncusSyslog clusterId={clusterId} node={node} />
+                            </CrBoundary>
+                        )}
+                        {activeDetailTab === 'incus-hardware' && crIncusHw && (
+                            <CrBoundary key={`${navKey}/incus-hardware`} id="node-incus-hardware">
+                                <CrNodeIncusHardware clusterId={clusterId} node={node} />
                             </CrBoundary>
                         )}
                         {activeDetailTab === 'vms' && (isCorpRedesigned ? (

@@ -59,6 +59,26 @@ def _gate():
     return set(incus_routes.INCUS_ENDPOINTS)
 
 
+# LW Dec 2026 - phase 4b: the flags of the administration and the parity views, with their routes
+PHASE4B_FLAGS = {
+    'profiles': ['incus_profiles.list_profiles', 'incus_profiles.get_profile', 'incus_profiles.create_profile',
+                 'incus_profiles.update_profile', 'incus_profiles.rename_profile', 'incus_profiles.delete_profile'],
+    'projectAdmin': ['incus_projects.get_project', 'incus_projects.create_project', 'incus_projects.update_project',
+                     'incus_projects.rename_project', 'incus_projects.delete_project', 'incus_projects.set_project_limits'],
+    'identity': ['incus_cluster.rotate_identity'],
+    'repin': ['clusters.repin_cluster_host_keys'],
+    'hardware': ['incus_cluster.member_hardware'],
+    'costs': ['costs.cluster_summary', 'costs.per_vm'],
+    'topology': ['topology.topology'],
+    'reportSummary': ['reports.get_cluster_report_summary'],
+    'cveScan': ['reports.scan_all_nodes_cves', 'reports.scan_single_node_cves'],
+    'migrationHistory': ['history.get_vm_migration_history'],
+    'drift': ['drift.drift_status', 'drift.list_events', 'drift.manual_scan', 'drift.reset_baseline',
+              'drift.get_policy', 'drift.set_policy'],
+    'compliance': ['reports.check_hardening'],
+}
+
+
 @pytest.fixture(scope='module')
 def routes(_integration_app):
     """endpoint -> the rules of the app it has"""
@@ -90,14 +110,17 @@ def test_every_route_a_feature_needs_is_one_the_gate_lets_through(features, rout
     assert {'projects', 'healing', 'balancer', 'spice'} <= set(features)
     # LW Dec 2026 - phase 4a: Move Disk of a guest's root disk
     assert features['moveDisk'] == ['vms.move_disk_api']
+    # phase 4b: the administration and the parity views
+    assert set(PHASE4B_FLAGS) <= set(features)
+    assert {f: sorted(features[f]) for f in PHASE4B_FLAGS} == {f: sorted(v) for f, v in PHASE4B_FLAGS.items()}
     assert not _problems(features, _gate(), routes)
 
 
 def test_a_feature_with_a_route_the_gate_refuses_fails_the_check(features, routes):
     """Counterproof: the check sees a feature the gate does not serve, and a route that is no route."""
-    planted = dict(features, compliance=['clusters.get_predictive_analysis'], typo=['vms.create_vm_apii'])
+    planted = dict(features, plantedFlag=['clusters.get_predictive_analysis'], typo=['vms.create_vm_apii'])
     bad = _problems(planted, _gate(), routes)
-    assert ('compliance', 'clusters.get_predictive_analysis', 'refused by the gate') in bad
+    assert ('plantedFlag', 'clusters.get_predictive_analysis', 'refused by the gate') in bad
     assert ('typo', 'vms.create_vm_apii', 'no route of the app') in bad
     # and a route of the wizard the gate stops listing
     gate = _gate() - {'incus_catalog.pull_catalog_image'}
@@ -108,6 +131,10 @@ def test_a_feature_with_a_route_the_gate_refuses_fails_the_check(features, route
     # and the one of 4a, Move Disk without its route
     gate = _gate() - {'vms.move_disk_api'}
     assert ('moveDisk', 'vms.move_disk_api', 'refused by the gate') in _problems(features, gate, routes)
+    # and those of 4b, each with one of its routes the gate stops listing
+    for flag, ep in (('profiles', 'incus_profiles.update_profile'), ('projectAdmin', 'incus_projects.set_project_limits'),
+                     ('drift', 'drift.set_policy'), ('hardware', 'incus_cluster.member_hardware')):
+        assert (flag, ep, 'refused by the gate') in _problems(features, _gate() - {ep}, routes)
 
 
 def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
@@ -120,6 +147,8 @@ def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
             asked.setdefault(m.group(1), set()).add(name)
     assert {'create', 'catalog', 'iso', 'storage', 'pools', 'networks'} <= set(asked), asked
     assert {'projects', 'healing', 'balancer', 'spice', 'moveDisk'} <= set(asked), asked
+    # and of 4b; migrationHistory is listed for its route, no view asks it yet
+    assert set(PHASE4B_FLAGS) - {'migrationHistory'} <= set(asked), asked
     assert not set(asked) - set(features), {k: sorted(v) for k, v in asked.items() if k not in features}
 
 

@@ -700,7 +700,7 @@
             img.src = url;
         }
 
-        function CrTopology({ multi, clusterId, clusterName, frozenNodes, frozenResources, frozenPbs, frozenMultiCluster,
+        function CrTopology({ multi, clusterId, clusterName, incusCluster, frozenNodes, frozenResources, frozenPbs, frozenMultiCluster,
                               revision, onRefresh, networkData, storageData, buildStorages, vmStorages, vmBridges,
                               showStorage, onToggleStorage, showNetwork, onToggleNetwork,
                               affinityRules, setAffinityRules, showAffinity, setShowAffinity,
@@ -748,6 +748,12 @@
             // a refused or failed read of the affinity rules is not "no rules"
             const [affUnread, setAffUnread] = useState(false);
             useEffect(() => { setAffUnread(false); }, [clusterId]);
+            // LW Dec 2026 - the members of an Incus cluster (#542, phase 4b): their status rows carry Incus' own state.
+            // The affinity rules are the Proxmox VE balancer's and Incus has none, so the chip is not offered there
+            // LW Dec 2026 - the kind of the cluster as the mount knows it, the members' rows where it does not (a node list
+            // that is empty or not read yet says nothing)
+            const incus = !multi && (incusCluster === true
+                || (Array.isArray(frozenNodes) && frozenNodes.some(n => n && typeof n.incus_status === 'string')));
             const handlers = useRef({});
             handlers.current = { onVmClick, onNodeClick, onClusterClick };
 
@@ -1136,9 +1142,10 @@
                                 {totals.pbs > 0 && chip('pbs', t('backupServers'), show.pbs, () => toggleShow('pbs'), totals.pbs)}
                                 {!multi && !cards && chip('storage', t('storage'), !!showStorage, onToggleStorage)}
                                 {!multi && !cards && chip('network', t('network'), !!showNetwork, onToggleNetwork)}
-                                {!multi && !cards && chip('affinity', t('affinity'), !!showAffinity, toggleAffinity)}
+                                {!multi && !cards && !incus && chip('affinity', t('affinity'), !!showAffinity, toggleAffinity)}
                             </div>
-                            {!multi && !cards && showAffinity && affUnread && (
+                            {incus && !cards && <span className="cr-muted" data-cr-topo-incus-affinity="">{t('incusTopoNoAffinity')}</span>}
+                            {!multi && !cards && !incus && showAffinity && affUnread && (
                                 <span className="cr-topo-unread" role="status" data-affinity-unread="1">
                                     <Icons.AlertTriangle className="w-3.5 h-3.5" />{t('affinityRulesUnread')}
                                 </span>
@@ -1209,7 +1216,7 @@
                                 <g ref={camRef} data-cr-camera="">
                                     <CrTopoScene lay={lay} c={c} hit={hit} multi={multi} t={t} />
                                     <CrTopoLinks lay={lay} focus={focus} c={c} vmStorages={vmStorages || {}} vmBridges={vmBridges || {}}
-                                        affinity={!multi && showAffinity ? affinityRules : null} />
+                                        affinity={!multi && !incus && showAffinity ? affinityRules : null} />
                                 </g>
                             </svg>
                         )}
@@ -1232,7 +1239,7 @@
                                 <div><span className="cr-topo-key cr-topo-key-ct" />{t('container')}</div>
                                 <div><span className="cr-topo-key cr-topo-key-pbs" />{t('crTopoLinkedBackup')}</div>
                                 {!multi && (showStorage || showNetwork) && <div className="cr-topo-legend-note">{t('crTopoLinksHint')}</div>}
-                                {!multi && showAffinity && (
+                                {!multi && !incus && showAffinity && (
                                     <>
                                         <div><span className="cr-topo-key cr-topo-key-aff" />{t('legendAff')}</div>
                                         <div><span className="cr-topo-key cr-topo-key-anti" />{t('legendAntiAff')}</div>

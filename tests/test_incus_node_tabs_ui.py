@@ -15,7 +15,7 @@ import pytest
 
 from _incus_ui2 import open_app, say  # noqa: F401
 from test_ha_ui import browser  # noqa: F401
-from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait
+from test_incus_cluster_views_ui import _modern_cluster, _refused, _wait, incus_flag
 
 
 def _node_modal(app, node='incus-1'):
@@ -115,7 +115,9 @@ def test_runtime_corporate_redesigned_the_member_tabs(open_app):
     page.locator('[data-cr-objhead="node"]').first.wait_for(timeout=10000)
     tabs = [x.get_attribute('data-cr-tab') for x in page.locator('[data-cr-tabs="node"] [data-cr-tab]').all()]
     # LW Dec 2026 (phase 3a, A6) - and its journal and shell over SSH (test_incus_node_shell_syslog_ui.py)
-    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', 'incus-syslog', 'vms', 'shell'], tabs
+    # LW Dec 2026 - phase 4b: and its hardware, with the flag (test_incus_parity_ui.py)
+    hw = ['incus-hardware'] if incus_flag('hardware') else []
+    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', *hw, 'incus-syslog', 'vms', 'shell'], tabs
     page.locator('[data-cr-tab="incus-storage"]').click()
     store = page.locator('[data-incus-member-storage="incus-1"]')
     store.wait_for(timeout=8000)
