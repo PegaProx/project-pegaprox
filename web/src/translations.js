@@ -121792,7 +121792,7 @@
                 auditIncusProjectRenameUnknown: 'Incus 프로젝트 이름 변경, 결과 알 수 없음',
                 auditIncusProjectDeleteUnknown: 'Incus 프로젝트 삭제, 결과 알 수 없음',
                 auditIncusProjectLimitsChangeUnknown: 'Incus 프로젝트 제한 변경, 결과 알 수 없음',
-                incusHwPortsCut: '표시되지 않은 이 네트워크 카드의 포트: {n}개. PegaProx는 각 카드의 포트 수를 제한합니다.',
+                incusHwPortsCut: '이 네트워크 카드들에서 표시되지 않은 포트: 모두 {n}개. PegaProx는 각 카드의 포트 수를 제한합니다.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "대상 기준, {cluster}의 사본 격리됨 ({n}/{total})",
                 srFenceWaiting: "{cluster} 대기 중: 격리할 사본 {n}개",

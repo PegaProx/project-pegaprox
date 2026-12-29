@@ -303,6 +303,10 @@
             const [removing, setRemoving] = useState(null);
             const [note, setNote] = useState(null);     // what the last write said: {tone, text, warnings}
             const tok = useRef(0);
+            // the project picked now; a write that answers for one picked before is that project's
+            const shownNow = useRef(project);
+            shownNow.current = project;
+            useEffect(() => () => { shownNow.current = null; }, []);
             const load = useCallback(() => {
                 if (!project) return;
                 const my = ++tok.current;
@@ -327,6 +331,7 @@
             const lands = b && typeof b.profiles_project === 'string' && b.profiles_project !== project ? b.profiles_project : '';
             const rows = b ? b.profiles.filter(p => p && typeof p.name === 'string').sort((x, y) => incusAdmSort(x.name, y.name)) : [];
             const done = (o, words) => {
+                if (shownNow.current !== project) return;
                 const w = Array.isArray(o.warnings) ? o.warnings.filter(x => typeof x === 'string') : [];
                 const partly = o.applied_to_all === false;
                 // LW Dec 2026 - null: some guests or projects were not read, so whether every guest took it is not known (not "no")
@@ -338,7 +343,7 @@
                 if (addToast) addToast((typeof o.message === 'string' && o.message) || words);
                 load();
             };
-            const unknown = () => { setNote({ tone: 'warning', text: t('incusAdmUnknown'), warnings: [] }); load(); };
+            const unknown = () => { if (shownNow.current === project) { setNote({ tone: 'warning', text: t('incusAdmUnknown'), warnings: [] }); load(); } };
             const used = (p) => (Number(p.used_by) > 0 ? Number(p.used_by) : 0);
             const btn = sk.cr ? 'cr-btn cr-btn-xs' : sk.xs;
             const actions = (p) => (may && (
@@ -726,6 +731,9 @@
             const [removing, setRemoving] = useState(false);
             const [note, setNote] = useState(null);
             const tok = useRef(0);
+            const shownNow = useRef(project);
+            shownNow.current = project;
+            useEffect(() => () => { shownNow.current = null; }, []);
             const load = useCallback(() => {
                 if (!project) return;
                 const my = ++tok.current;
@@ -762,6 +770,10 @@
                 if (addToast) addToast((o && typeof o.message === 'string' && o.message) || words);
             };
             const unknown = () => { setNote({ tone: 'warning', text: t('incusAdmUnknown') }); reloadProjects(); load(); };
+            // LW Dec 2026 - an editor of the project picked before can answer after the next one was read: that answer is
+            // the other project's, so it notes and reads nothing here (picking that project again reads it anew)
+            const mine = (fn) => (...a) => { if (shownNow.current === project) fn(...a); };
+            const reading = read.state === 'loading';
             const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
             const fact = (k, label, v) => (
                 <div className={sk.cr ? undefined : 'text-sm'} data-incus-pja-fact={k}><span className={sk.muted}>{label}: </span><span>{v}</span></div>
@@ -791,11 +803,13 @@
                         </div>
                     )}
                     {/* each read that came starts them over: a write whose answer was lost and that changed nothing
-                        keeps its ETag, and the reread is what is there now */}
-                    {!haReadOnly && <IncusProjectSettings key={`s-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} onDone={(o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); }}
-                        onReread={load} onUnknown={unknown} />}
-                    <IncusLimitsEditor key={`l-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} usage={usage} readOnly={haReadOnly}
-                        onDone={(o) => { done(o, incusT(t, 'incusLimSaved', { name: project })); load(); }} onReread={load} onUnknown={unknown} />
+                        keeps its ETag, and the reread is what is there now. While a read is on its way nothing can be
+                        typed into them, it would go with the start over */}
+                    {!haReadOnly && <IncusProjectSettings key={`s-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} reading={reading}
+                        onDone={mine((o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); })}
+                        onReread={load} onUnknown={mine(unknown)} />}
+                    <IncusLimitsEditor key={`l-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} usage={usage} readOnly={haReadOnly} reading={reading}
+                        onDone={mine((o) => { done(o, incusT(t, 'incusLimSaved', { name: project })); load(); })} onReread={load} onUnknown={mine(unknown)} />
                 </div>
             );
             return (
@@ -947,7 +961,7 @@
         }
 
         // the description and the features of a project, with the ETag of the read on screen
-        function IncusProjectSettings({ cid, row, onDone, onReread, onUnknown }) {
+        function IncusProjectSettings({ cid, row, reading, onDone, onReread, onUnknown }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const sk = useIncusSkin();
@@ -961,8 +975,9 @@
             const changed = Object.keys(want).filter(k => want[k] !== (feats[k] === true));
             const dirty = description !== (row.description || '') || changed.length > 0;
             const frozen = !!out && (out.kind === 'unknown' || out.kind === 'stale');
+            const hold = frozen || !!reading;
             const go = async () => {
-                if (!dirty || busy || frozen || !row.etag) return;
+                if (!dirty || busy || hold || !row.etag) return;
                 setBusy(true); setOut(null);
                 const body = { etag: row.etag };
                 if (description !== (row.description || '')) body.description = description;
@@ -977,19 +992,19 @@
             return (
                 <div className="space-y-2" data-incus-pja-settings={row.name}>
                     <IncusField label={t('description')} field="pja-description">
-                        <input className={sk.input} value={description} onChange={e => setDescription(e.target.value)} disabled={frozen} data-incus-pja-desc="" />
+                        <input className={sk.input} value={description} onChange={e => setDescription(e.target.value)} disabled={hold} data-incus-pja-desc="" />
                     </IncusField>
                     <div className="flex flex-wrap gap-x-4 gap-y-1">
                         {keys.map(k => (
                             <label key={k} className={sk.cr ? 'cr-vc-hint' : 'flex items-center gap-2 text-sm text-gray-300'}>
-                                <input type="checkbox" checked={incusAdmOwn(want, k) ? want[k] : feats[k] === true} disabled={def || frozen}
+                                <input type="checkbox" checked={incusAdmOwn(want, k) ? want[k] : feats[k] === true} disabled={def || hold}
                                     onChange={e => setWant(w => ({ ...w, [k]: e.target.checked }))} data-incus-pja-feature={k} />
                                 <span className="font-mono text-xs">{k}</span>
                             </label>
                         ))}
                     </div>
                     <p className={sk.hint}>{t(def ? 'incusPjaFeaturesDefault' : 'incusPjaFeaturesHint')}</p>
-                    <button type="button" className={sk.primary} onClick={go} disabled={!dirty || busy || frozen || !row.etag} data-incus-pja-save="">{t('save')}</button>
+                    <button type="button" className={sk.primary} onClick={go} disabled={!dirty || busy || hold || !row.etag} data-incus-pja-save="">{t('save')}</button>
                     <IncusAdmOutcome id="pja" out={out} onReread={onReread} />
                 </div>
             );
@@ -998,7 +1013,7 @@
         // the limits of a project (D16): the per-guest ones first, then the counts, the pools and the restricted keys.
         // Only what is typed and differs goes, with the ETag of the read; a restricted key asks once more, and the
         // guests Incus would refuse the write for (they lack the key) are listed first
-        function IncusLimitsEditor({ cid, row, usage, readOnly, onDone, onReread, onUnknown }) {
+        function IncusLimitsEditor({ cid, row, usage, readOnly, reading, onDone, onReread, onUnknown }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const sk = useIncusSkin();
@@ -1018,6 +1033,7 @@
             const diff = incusLimDiff(shown, draft);
             const restricted = Object.keys(diff).filter(incusLimRestricted);
             const frozen = !!out && (out.kind === 'unknown' || out.kind === 'stale');
+            const hold = frozen || !!reading;
             const isSize = (k) => INCUS_LIM_SIZE.includes(k);
             const now = (k) => (incusAdmOwn(shown, k) && shown[k] != null ? String(shown[k]) : null);
             const sizeOf = (k) => (incusAdmOwn(sizes, k) ? sizes[k] : incusLimSizeDraft(now(k)));
@@ -1037,7 +1053,7 @@
                 return isSize(k) ? incusLimSize(u) : String(u);
             };
             const go = async (confirmed) => {
-                if (!Object.keys(diff).length || busy || frozen || !row.etag || badSizes.length) return;
+                if (!Object.keys(diff).length || busy || hold || !row.etag || badSizes.length) return;
                 if (restricted.length && !confirmed) { setAsk(true); return; }
                 setBusy(true); setOut(null); setMissing(null); setMissingCut(0);
                 const r = await incusApi(getAuthHeaders, 'PUT', `${incusAdmBase(cid)}/incus/projects/${encodeURIComponent(row.name)}/limits`,
@@ -1087,15 +1103,15 @@
                                             {!readOnly && size && (
                                                 <span className="inline-flex items-center gap-1">
                                                     <input className={cell} style={{ width: '6.5rem' }} type="number" min="0" step="any" value={size.num}
-                                                        onChange={e => setSize(k, 'num', e.target.value)} disabled={frozen} aria-label={k} data-incus-lim-input={k} />
+                                                        onChange={e => setSize(k, 'num', e.target.value)} disabled={hold} aria-label={k} data-incus-lim-input={k} />
                                                     <select className={sk.select} style={{ width: 'auto' }} value={size.unit} onChange={e => setSize(k, 'unit', e.target.value)}
-                                                        disabled={frozen} aria-label={`${k} ${t('incusLimUnit')}`} data-incus-lim-unit={k}>
+                                                        disabled={hold} aria-label={`${k} ${t('incusLimUnit')}`} data-incus-lim-unit={k}>
                                                         {Object.keys(INCUS_LIM_UNITS).map(u => <option key={u} value={u}>{u}</option>)}
                                                     </select>
                                                 </span>
                                             )}
                                             {!readOnly && !size && <input className={cell} style={{ width: '10rem' }} value={incusAdmOwn(draft, k) ? draft[k] : (now(k) == null ? '' : now(k))}
-                                                onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} disabled={frozen} spellCheck={false}
+                                                onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} disabled={hold} spellCheck={false}
                                                 aria-label={k} data-incus-lim-input={k} />}
                                         </td>
                                     </tr>
@@ -1107,8 +1123,8 @@
                         <>
                             <div className="flex items-center gap-2">
                                 <input className={cell} style={{ width: '16rem' }} value={newKey} onChange={e => setNewKey(e.target.value)} placeholder="limits.disk.pool.local"
-                                    spellCheck={false} aria-label={t('incusLimAddKey')} data-incus-lim-newkey="" />
-                                <button type="button" className={sk.xs} onClick={addKey} data-incus-lim-add="">{t('incusLimAddKey')}</button>
+                                    disabled={hold} spellCheck={false} aria-label={t('incusLimAddKey')} data-incus-lim-newkey="" />
+                                <button type="button" className={sk.xs} onClick={addKey} disabled={hold} data-incus-lim-add="">{t('incusLimAddKey')}</button>
                             </div>
                             <p className={sk.hint}>{t('incusLimHint')}</p>
                             {badSizes.length > 0 && (
@@ -1124,11 +1140,11 @@
                                     )}
                                     <div className="flex gap-2 mt-2">
                                         <button type="button" className={sk.btn} onClick={() => setAsk(false)} disabled={busy}>{t('cancel')}</button>
-                                        <button type="button" className={sk.danger} onClick={() => go(true)} disabled={busy} data-incus-lim-ask-go="">{t('incusLimAskGo')}</button>
+                                        <button type="button" className={sk.danger} onClick={() => go(true)} disabled={busy || hold} data-incus-lim-ask-go="">{t('incusLimAskGo')}</button>
                                     </div>
                                 </IncusNote>
                             )}
-                            <button type="button" className={sk.primary} onClick={() => go(false)} disabled={!Object.keys(diff).length || busy || frozen || ask || !row.etag || badSizes.length > 0}
+                            <button type="button" className={sk.primary} onClick={() => go(false)} disabled={!Object.keys(diff).length || busy || hold || ask || !row.etag || badSizes.length > 0}
                                 data-incus-lim-save="">{busy ? t('saving') : t('incusLimSave')}</button>
                         </>
                     )}
