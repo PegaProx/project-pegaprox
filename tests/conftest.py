@@ -79,6 +79,16 @@ _ha.ORPHANS_DIR = os.path.join(_BOOT_CONFIG_DIR, 'ha_orphans')
 _atexit.register(shutil.rmtree, _BOOT_CONFIG_DIR, True)
 _CHECKOUT_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 'config')
+# The block at the end of pegaprox.api.reports starts the loop of the scheduled actions
+# (api/schedules.check_schedules) five seconds after that module is imported, beside the
+# metrics collector above; main() starts it as well. In a test worker it then ran for the rest
+# of the session against whatever HA state and spies the test of the moment had: once a
+# minute it told a spy on ha.missed_schedules what a new leader had missed among the scheduled
+# actions. reports.py takes start_scheduler by name at its import, so this comes before it
+# (and after the database and HA files above: the import brings api.helpers and api.nodes).
+# A test that wants the loop runs check_schedules by hand.
+import pegaprox.api.schedules as _schedules  # noqa: E402
+_schedules.start_scheduler = lambda: None
 
 
 def _poll(done):
