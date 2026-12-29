@@ -22946,8 +22946,41 @@
                                         cluster_id: cluster.id,
                                         cluster_name: cluster.display_name || cluster.name
                                     }));
+                                    // #1477: a failed status read need not hide the guests this user
+                                    // can see. Count only a new list, without renewing the status.
+                                    if (!statusResp?.ok) {
+                                        const counts = {
+                                            vms: { running: 0, stopped: 0, total: 0 },
+                                            containers: { running: 0, stopped: 0, total: 0 }
+                                        };
+                                        for (const g of guests) {
+                                            const part = g.type === 'lxc' ? counts.containers : counts.vms;
+                                            part.total++;
+                                            if (g.status === 'running' || g.status === 'stopped') part[g.status]++;
+                                        }
+                                        const guestRead = { at: Date.now(), guests: counts };
+                                        setAllClusterMetrics(prev => ({
+                                            ...prev, [cluster.id]: { ...prev[cluster.id], guestRead }
+                                        }));
+                                    }
                                     guests.forEach(g => allGuests.push(g));
                                     if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: started, guests };
+
+                                    // Only on transient failures with a working resource read.
+                                    // /nodes may return a stale or HA cache with HTTP 200.
+                                    if (!cluster.fed && isPveCluster(cluster) && can('node.view') &&
+                                            (!statusResp || [503, 504].includes(statusResp.status))) {
+                                        const r = await authFetch(`${API_URL}/clusters/${cluster.id}/nodes`, { timeout: POLL_TIMEOUT_MS });
+                                        const nodes = r?.ok && await r.json();
+                                        if (Array.isArray(nodes) && nodes.length && nodes.every(n => n?.node &&
+                                                !n.connection_status && ['online', 'offline'].includes(n.status))) {
+                                            const online = nodes.filter(n => n.status === 'online').length;
+                                            const nodeRead = { at: Date.now(), nodes: { online, total: nodes.length } };
+                                            setAllClusterMetrics(prev => ({
+                                                ...prev, [cluster.id]: { ...prev[cluster.id], nodeRead }
+                                            }));
+                                        }
+                                    }
                                 }
                             } catch (e) {
                                 console.log(`Failed to fetch data for cluster ${cluster.id}:`, e);
