@@ -116,8 +116,10 @@ def _config(cfg, fixed):
     also a field of the snapshot goes in as config:<key>."""
     if not isinstance(cfg, dict):
         return {}
-    keys = [k for k in cfg if isinstance(k, str) and len(k) <= NAME_MAX]
-    if len(keys) > KEYS_MAX:
+    keys = [k for k in cfg if isinstance(k, str)]
+    # a key past its bound leaves the object unread like a device does: left out, a change of
+    # it would never be one
+    if len(keys) > KEYS_MAX or any(len(k) > NAME_MAX for k in keys):
         return None
     out = {}
     for k in sorted(keys):
@@ -247,9 +249,13 @@ def _instances(out, rows, turns):
             # listed without its config: Incus could not ask its member (offline)
             out.unread_scopes.add((kind, scope))
             continue
-        profiles = inst.get('profiles')
+        profiles = [_text(p) for p in inst.get('profiles')] if isinstance(inst.get('profiles'), list) else []
+        if len(profiles) > DEVICES_MAX or any(len(p) > NAME_MAX for p in profiles):
+            # cut, the list would hide a change past the cut: unread, as a config past its bound
+            _add(out, seen, kind, scope, None)
+            continue
         fields = {'type': _text(inst.get('type'))[:32], 'architecture': _text(inst.get('architecture'))[:32],
-                  'profiles': [_text(p)[:NAME_MAX] for p in profiles][:DEVICES_MAX] if isinstance(profiles, list) else [],
+                  'profiles': profiles,
                   'description': _value('description', inst.get('description')),
                   'ephemeral': inst.get('ephemeral') is True}
         _add(out, seen, kind, scope, _snap(fields, cfg, inst.get('devices')))
