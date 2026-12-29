@@ -713,7 +713,8 @@ def test_the_cve_scan_of_proxmox_ve_reads_debsecan_present_and_absent(ssh, key, 
     res = _pve_scan(ssh, key, 'incus-1', monkeypatch)
     assert res['debsecan_available'] is False and res['cves'] == [] and res['os'] == 'Debian GNU/Linux 13 (trixie)'
     assert [p['name'] for p in res['packages']] == ['openssl'] and res['packages'][0]['security'] is True
-    assert ssh.runs_on('incus-1')[-1].sections == ['OS', 'KERNEL', 'PVE', 'REBOOT', 'DEBSECAN', 'UPDATES', 'END']
+    assert ssh.runs_on('incus-1')[-1].sections == ['OS', 'KERNEL', 'PVE', 'REBOOT', 'DEBSECAN', 'DEBSECAN_RC', 'UPDATES',
+                                                   'UPDATES_RC', 'END']
     ssh.set_debsecan('incus-1', [('CVE-2025-0001', 'openssl', True, 'high', True),
                                  ('CVE-2025-0002', 'libc6', False, 'low'), ('TEMP-0000000-ABCDEF', 'sudo')])
     res = _pve_scan(ssh, key, 'incus-1', monkeypatch)
@@ -728,12 +729,14 @@ def test_the_cve_scan_of_proxmox_ve_reads_debsecan_present_and_absent(ssh, key, 
 
 
 def test_debsecan_without_the_security_tracker_prints_nothing_and_fails(ssh, key, monkeypatch):
-    """A member without internet (incus-3 of the lab): debsecan fails, so the Proxmox VE block
-    says MODE=all and NO_RESULTS - which is no "no CVEs"; DEBSECAN_RC and the command say 1."""
+    """A member without internet (incus-3 of the lab): debsecan fails, so it prints nothing and
+    exits 1. The Proxmox VE block sends that exit code along, and the node is not checked (never
+    "no CVEs"); DEBSECAN_RC and the command say 1."""
     ssh.set_debsecan('incus-2', [('CVE-2025-0001', 'openssl', True)])
     ssh.members['incus-2'].internet = False
     res = _pve_scan(ssh, key, 'incus-2', monkeypatch)
-    assert (res['debsecan_available'], res['cve_mode'], res['cves']) == (True, 'all', [])
+    assert (res['debsecan_available'], res['debsecan_installed'], res['cves']) == (False, True, [])
+    assert 'exit code 1' in res['cve_error']
     rc, out, _ = _run(ssh, key, 'incus-2', "echo '---DEBSECAN---' && x ; echo '---DEBSECAN_RC---' && echo $RC")
     assert _sections(out) == {'DEBSECAN': ['SUITE=trixie', 'MODE=all', 'NO_RESULTS'], 'DEBSECAN_RC': ['1']}
     rc, out, err = _run(ssh, key, 'incus-2', 'debsecan --suite trixie --only-fixed')

@@ -24758,26 +24758,32 @@ echo "AGENT_INSTALLED_OK"
         """Scan node for CVEs and outdated packages via SSH.
 
         Uses debsecan for real CVE-to-package mapping if available,
-        falls back to apt-get upgrade simulation otherwise.
+        falls back to apt-get upgrade simulation otherwise. A debsecan that is installed
+        and did not answer leaves debsecan_available false with cve_error (not checked,
+        never 0 CVEs). An apt-get -s that failed, or an answer that ended before its last
+        section, is {'node', 'error', 'code'}: never a node without pending updates.
         """
         # NS: one big command block to avoid multiple SSH roundtrips
+        # MK Dec 2026 - debsecan and apt-get -s send their exit codes along. Without the
+        # security tracker debsecan prints nothing, and a failed plan prints no Inst line;
+        # both used to read as a node with nothing to do.
         scan_cmd = (
             "echo '---OS---' && cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|VERSION_ID)=' ; "
             "echo '---KERNEL---' && uname -r ; "
             "echo '---PVE---' && pveversion 2>/dev/null || echo 'N/A' ; "
             "echo '---REBOOT---' && test -f /var/run/reboot-required && echo 'yes' || echo 'no' ; "
-            "echo '---DEBSECAN---' && "
+            "echo '---DEBSECAN---' && RC=127; "
             "if test -x /usr/bin/debsecan || command -v debsecan >/dev/null 2>&1; then "
             "  SUITE=$(lsb_release -cs 2>/dev/null || grep VERSION_CODENAME /etc/os-release 2>/dev/null | cut -d= -f2 || echo bookworm); "
             "  echo \"SUITE=$SUITE\"; "
             # Actionable first: CVEs with a fix available for THIS suite. A short list,
             # so the cap is generous — silently dropping something a node could patch
             # today is the one truncation that actually costs somebody.
-            "  FULL=$(debsecan --suite $SUITE --only-fixed 2>/dev/null); "
-            "  MODE=fixed; "
-            "  if [ -z \"$FULL\" ]; then "
-            "    FULL=$(debsecan --suite $SUITE 2>/dev/null); MODE=all; CAP=500; "
-            "  else CAP=4000; fi; "
+            "  FULL=$(debsecan --suite $SUITE --only-fixed 2>/dev/null); RC=$?; "
+            "  MODE=fixed; CAP=4000; "
+            "  if [ $RC = 0 ] && [ -z \"$FULL\" ]; then "
+            "    FULL=$(debsecan --suite $SUITE 2>/dev/null); RC=$?; MODE=all; CAP=500; "
+            "  fi; "
             "  echo \"MODE=$MODE\"; "
             "  if [ -n \"$FULL\" ]; then "
             "    TOTAL=$(printf '%s\\n' \"$FULL\" | grep -c '^CVE-\\|^TEMP-'); "
@@ -24786,7 +24792,10 @@ echo "AGENT_INSTALLED_OK"
             "    printf '%s\\n' \"$FULL\" | head -$CAP; "
             "  else echo 'NO_RESULTS'; fi; "
             "else echo 'NOT_INSTALLED'; fi ; "
-            "echo '---UPDATES---' && apt-get -s dist-upgrade 2>/dev/null | grep '^Inst' ; "
+            "echo '---DEBSECAN_RC---' && echo \"$RC\" ; "
+            "echo '---UPDATES---' && P=$(LC_ALL=C apt-get -s dist-upgrade 2>&1); A=$?; "
+            "printf '%s\\n' \"$P\" | grep -E '^(Inst|E:) ' ; "
+            "echo '---UPDATES_RC---' && echo \"$A\" ; "
             "echo '---END---'"
         )
 
@@ -24801,7 +24810,7 @@ echo "AGENT_INSTALLED_OK"
             'timestamp': datetime.now().isoformat(),
             'os': '', 'kernel': '', 'pve_version': '',
             'reboot_required': False,
-            'debsecan_available': False,
+            'debsecan_available': False, 'debsecan_installed': False,
             'cves': [],           # real CVE entries from debsecan
             'packages': [],       # pending updates from apt
             'cve_count': 0,
@@ -24816,10 +24825,13 @@ echo "AGENT_INSTALLED_OK"
         }
 
         section = None
+        seen, missing, apt_errors = set(), False, []
+        debsecan_rc = apt_rc = None
         for line in output.strip().split('\n'):
             line = line.strip()
             if line.startswith('---') and line.endswith('---'):
                 section = line.strip('-')
+                seen.add(section)
                 continue
 
             if section == 'OS':
@@ -24836,6 +24848,7 @@ echo "AGENT_INSTALLED_OK"
             elif section == 'DEBSECAN':
                 if line == 'NOT_INSTALLED':
                     result['debsecan_available'] = False
+                    missing = True
                 elif line.startswith('SUITE='):
                     result['suite'] = line.split('=', 1)[1].strip()
                 elif line.startswith('MODE='):
@@ -24876,6 +24889,14 @@ echo "AGENT_INSTALLED_OK"
                                 'remote': 'remotely exploitable' in flags,
                                 'obsolete': 'obsolete' in flags,
                             })
+            elif section in ('DEBSECAN_RC', 'UPDATES_RC'):
+                if line.isdigit():
+                    if section == 'DEBSECAN_RC':
+                        debsecan_rc = int(line)
+                    else:
+                        apt_rc = int(line)
+            elif section == 'UPDATES' and line.startswith('E: '):
+                apt_errors.append(line)
             elif section == 'UPDATES' and line.startswith('Inst '):
                 parts = line.split(' ', 2)
                 pkg = parts[1] if len(parts) > 1 else '?'
@@ -24904,6 +24925,26 @@ echo "AGENT_INSTALLED_OK"
                     'security': is_security, 'severity': severity
                 })
 
+        if 'END' not in seen:
+            # the answer was cut: what came before the cut is no whole scan of the node
+            return {'node': node_name, 'code': 'CVE_SCAN_INCOMPLETE',
+                    'error': f'The package scan of {node_name} ended before it was through: nothing of it is shown'}
+        if apt_rc != 0:
+            said = f" ({'; '.join(apt_errors[:2])})" if apt_errors else ''
+            return {'node': node_name, 'code': 'CVE_SCAN_APT_FAILED',
+                    'error': (f"apt-get -s dist-upgrade on {node_name} ended with exit code "
+                              f"{apt_rc if apt_rc is not None else 'unknown'}{said}: "
+                              "its pending updates are not known")[:400]}
+        result['debsecan_installed'] = not missing
+        if not missing and debsecan_rc != 0:
+            # whatever a debsecan that failed printed is no list of the node's CVEs
+            result.update(debsecan_available=False, cves=[], suite='', cve_mode='', cve_total=0,
+                          cve_truncated=False)
+            result['cve_error'] = (f"debsecan did not answer (exit code "
+                                   f"{debsecan_rc if debsecan_rc is not None else 'unknown'}): the Debian "
+                                   f"security tracker could not be read from {node_name}, or debsecan failed; "
+                                   "its CVEs are not known")
+
         # NS: Track CVE history + determine fix type
         try:
             from pegaprox.core.db import get_db
@@ -24921,7 +24962,11 @@ echo "AGENT_INSTALLED_OK"
                     cve['fix_type'] = 'apt' if pkg in available_updates else 'pve_upgrade'
                 else:
                     cve['fix_type'] = 'apt' if pkg in available_updates else 'none'
-            db.mark_cves_resolved(self.id, node_name, active_cve_ids)
+            # MK Dec 2026 - only a whole list resolves what it no longer names: not one debsecan
+            # did not give, not one cut at its cap, and not the fixed-only one, which leaves out
+            # every CVE without a fix yet
+            if result['debsecan_available'] and result['cve_mode'] == 'all' and not result['cve_truncated']:
+                db.mark_cves_resolved(self.id, node_name, active_cve_ids)
         except Exception as e:
             self.logger.warning(f"[CVE] History tracking error: {e}")
 

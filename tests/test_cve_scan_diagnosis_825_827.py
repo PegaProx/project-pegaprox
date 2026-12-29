@@ -67,6 +67,12 @@ def _mgr(out, reason=None):
     return m
 
 
+def _whole(blob):
+    """A DEBSECAN block as the scan sends it: with the exit code of debsecan and a plan of
+    apt-get that went through after it."""
+    return blob.replace('---END---', '---DEBSECAN_RC---\n0\n---UPDATES---\n---UPDATES_RC---\n0\n---END---')
+
+
 # ── #825: say what actually refused ──────────────────────────────────────────
 
 @pytest.mark.parametrize('stderr,expect', [
@@ -146,15 +152,15 @@ def test_the_block_announces_suite_mode_and_total():
      {'cve_mode': '', 'cve_total': 0, 'cve_truncated': False}),
 ])
 def test_the_markers_reach_the_result(blob, expect):
-    res = _mgr(blob).scan_node_packages('n1')
+    res = _mgr(_whole(blob)).scan_node_packages('n1')
     for k, v in expect.items():
         assert res[k] == v, f"{k}: {res[k]!r} != {v!r}"
 
 
 def test_a_truncated_run_is_flagged_rather_than_silently_short():
-    res = _mgr("---DEBSECAN---\nSUITE=trixie\nMODE=all\nTOTAL=1043\nTRUNCATED=500\n"
-               + '\n'.join(f"CVE-2026-{i} pkg{i} (low urgency)" for i in range(500))
-               + "\n---END---").scan_node_packages('n1')
+    res = _mgr(_whole("---DEBSECAN---\nSUITE=trixie\nMODE=all\nTOTAL=1043\nTRUNCATED=500\n"
+                      + '\n'.join(f"CVE-2026-{i} pkg{i} (low urgency)" for i in range(500))
+                      + "\n---END---")).scan_node_packages('n1')
     assert res['cve_truncated'] is True
     assert res['cve_total'] == 1043
     assert res['cve_count'] < res['cve_total'], "count and total must be allowed to differ"
@@ -251,7 +257,7 @@ def _scan_real(monkeypatch, mode='all'):
 
     monkeypatch.setattr(dbmod, 'get_db', lambda: _Db())
     blob = f"---DEBSECAN---\nSUITE=trixie\nMODE={mode}\nTOTAL=6\n{_REAL_LINES}---END---"
-    res = _mgr(blob).scan_node_packages('n1')
+    res = _mgr(_whole(blob)).scan_node_packages('n1')
     return {c['cve']: c for c in res['cves']}, res, dict(written)
 
 
