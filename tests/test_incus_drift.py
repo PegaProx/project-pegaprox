@@ -229,6 +229,24 @@ def test_a_long_value_is_a_digest_and_too_many_keys_leave_the_object_unread(mgr,
     assert ('incus_instance', 'default/web1') not in _rows(state)
 
 
+def test_a_config_key_or_a_profile_list_past_its_bound_leaves_the_instance_unread(mgr, lab):
+    """Left out or cut, a change of such a key or of a profile past the cut would never be an event."""
+    lab.instance('web1')['config']['user.' + 'k' * 300] = 'x'
+    lab.instance('vm1')['profiles'] = ['default'] * 501
+    state = incus_drift.fetch_state(mgr)
+    rows = _rows(state)
+    for scope in ('default/web1', 'default/vm1'):
+        assert ('incus_instance', scope) in state.unread_scopes, scope
+        assert ('incus_instance', scope) not in rows, scope
+    # counterproof: a key and a list within their bounds are read as before
+    lab.instance('web1')['config'].pop('user.' + 'k' * 300)
+    lab.instance('web1')['config']['user.' + 'k' * 250] = 'x'
+    lab.instance('vm1')['profiles'] = ['default'] * 500
+    rows = _rows(incus_drift.fetch_state(mgr))
+    assert 'user.' + 'k' * 250 in rows[('incus_instance', 'default/web1')]
+    assert rows[('incus_instance', 'default/vm1')]['profiles'] == ['default'] * 500
+
+
 # -- what did not answer -------------------------------------------------------------------------
 
 def test_an_instance_list_that_failed_is_unread_and_removes_nothing(mgr, lab, db, quiet):
