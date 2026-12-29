@@ -8,6 +8,8 @@ write answer does that comes after another project was picked (#542, phase 4b).
   project's, so it neither notes anything on the page nor reads the project before again (which took the page back to
   "loading" for good). The same for a rename or a delete of a profile whose project was changed while it was on its
   way. A write of the project still on screen notes and rereads it (counterproof).
+- A write of the same project from before a refresh is noted but reads nothing: the editor started over from the
+  refresh, and what was typed into it since stays; its ETag is that of the refresh.
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui4b_admin.py (PEGAPROX_B7A_BUNDLE serves
 another build: the one before this change fails them). LW Dec 2026
@@ -100,6 +102,37 @@ def test_runtime_a_write_answering_after_the_next_project_was_read_leaves_that_p
     assert root.locator('[data-incus-pja-detail]').count() == 1
     assert root.locator('[data-incus-pja-note]').count() == 0, root.inner_text()
     assert len(_reads(app, 'lab')) == reads
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_write_from_before_a_refresh_notes_its_answer_and_keeps_what_was_typed_since(open_app):
+    """A settings write is on its way, a refresh of lab comes and starts the editor over, and something new is typed
+    into it. The old write's answer is noted, but it reads nothing: what was typed stays, and it goes with the ETag of
+    the refresh, which the server checks (here it is refused, the old write changed lab)."""
+    app = open_app(layout='modern')
+    page, root = _projects(app, project='lab')
+    det = _detail(root, 'lab')
+    st = det.locator('[data-incus-pja-settings="lab"]')
+    st.wait_for(timeout=5000)
+    put = _Hold(page, r'.*/api/clusters/i1/incus/projects/lab$', method='PUT')
+    _settings_write(det)
+    assert _wait(page, lambda: put.held)
+    reads = len(_reads(app, 'lab'))
+    root.locator('[data-incus-pja-refresh]').click()
+    assert _wait(page, lambda: len(_reads(app, 'lab')) > reads)
+    assert _wait(page, lambda: det.get_attribute('data-incus-read-state') == 'ok')
+    assert _wait(page, lambda: not st.locator('[data-incus-pja-desc]').is_disabled())
+    st.locator('[data-incus-pja-desc]').fill('Lab 9')
+    reads = len(_reads(app, 'lab'))
+    put.release()
+    root.locator('[data-incus-pja-note="success"]').wait_for(timeout=5000)
+    assert app.server.projects['lab']['description'] == 'Lab 2'
+    page.wait_for_timeout(800)
+    assert len(_reads(app, 'lab')) == reads
+    assert st.locator('[data-incus-pja-desc]').input_value() == 'Lab 9'
+    st.locator('[data-incus-pja-save]').click()
+    st.locator('[data-incus-pja-fail]').wait_for(timeout=5000)
+    assert app.server.projects['lab']['description'] == 'Lab 2'
     assert not app.errors, app.errors
 
 
