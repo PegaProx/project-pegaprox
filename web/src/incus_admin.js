@@ -771,8 +771,21 @@
             };
             const unknown = () => { setNote({ tone: 'warning', text: t('incusAdmUnknown') }); reloadProjects(); load(); };
             // LW Dec 2026 - an editor of the project picked before can answer after the next one was read: that answer is
-            // the other project's, so it notes and reads nothing here (picking that project again reads it anew)
-            const mine = (fn) => (...a) => { if (shownNow.current === project) fn(...a); };
+            // the other project's, so it notes and reads nothing here (picking that project again reads it anew).
+            // An editor of this project from before the last read (a refresh came while its write was on its way) gets
+            // late: what it says is noted, but a done reads nothing, since the editors on screen started over from a
+            // later read and what is typed there goes with that read's ETag, which the server checks. An unknown
+            // still reads again, as its note says
+            const genNow = useRef(0);
+            genNow.current = read.gen;
+            const mine = (fn, late) => {
+                const gen = read.gen;
+                return (...a) => {
+                    if (shownNow.current !== project) return;
+                    if (genNow.current === gen) fn(...a);
+                    else if (late) late(...a);
+                };
+            };
             const reading = read.state === 'loading';
             const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
             const fact = (k, label, v) => (
@@ -806,10 +819,11 @@
                         keeps its ETag, and the reread is what is there now. While a read is on its way nothing can be
                         typed into them, it would go with the start over */}
                     {!haReadOnly && <IncusProjectSettings key={`s-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} reading={reading}
-                        onDone={mine((o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); })}
-                        onReread={load} onUnknown={mine(unknown)} />}
+                        onDone={mine((o) => { done(o, incusT(t, 'incusPjaSaved', { name: project })); load(); }, (o) => done(o, incusT(t, 'incusPjaSaved', { name: project })))}
+                        onReread={load} onUnknown={mine(unknown, unknown)} />}
                     <IncusLimitsEditor key={`l-${b.name}-${b.etag || ''}-${read.gen}`} cid={cid} row={b} usage={usage} readOnly={haReadOnly} reading={reading}
-                        onDone={mine((o) => { done(o, incusT(t, 'incusLimSaved', { name: project })); load(); })} onReread={load} onUnknown={mine(unknown)} />
+                        onDone={mine((o) => { done(o, incusT(t, 'incusLimSaved', { name: project })); load(); }, (o) => done(o, incusT(t, 'incusLimSaved', { name: project })))}
+                        onReread={load} onUnknown={mine(unknown, unknown)} />
                 </div>
             );
             return (
