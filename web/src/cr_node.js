@@ -2355,9 +2355,12 @@
             const parts = m ? incusSysParts(what, m, t, node, crIncusSysTime) : null;
             const writable = !!m && (what === 'time' || m.writable);
             const id = `incus-sys-${what}`;
-            const diff = useMemo(() => (what === 'hosts' && s.editing && m ? crNcLineDiff(m.data, s.draft) : null), [what, s.editing, m, s.draft]);
+            // a draft past the size the server takes is not diffed nor scanned on every key: its size error shows
+            const big = what === 'hosts' && s.editing && incusSysTooBig(s.draft);
+            const diff = useMemo(() => (what === 'hosts' && s.editing && m && !big ? crNcLineDiff(m.data, s.draft) : null),
+                                 [what, s.editing, m, s.draft, big]);
             const hint = (k) => s.problems.filter(p => p.field === k).map(p => t(p.key)).join(' ');
-            const lostName = what === 'hosts' && s.editing && !!m && crNcHasName(m.data, node) && !crNcHasName(s.draft, node);
+            const lostName = what === 'hosts' && s.editing && !!m && !big && crNcHasName(m.data, node) && !crNcHasName(s.draft, node);
             const dnsLabel = (k) => (k === 'search' ? t('crNcDnsSearch') : crNnT(t, 'crNcDnsServer', { n: k.slice(3) }));
             let changes = null;
             let count = s.changed ? 1 : 0;
@@ -2399,7 +2402,7 @@
                             hint={hint('data') || (lostName ? crNnT(t, 'crNcHostsLostName', { node }) : t('crNcHostsEditHint'))}
                             hintTone={hint('data') || lostName ? 'warning' : undefined}>
                             <textarea id={`cr-nc-${id}-text`} className="cr-input cr-nc-textarea" value={s.draft} rows={14} spellCheck={false}
-                                disabled={s.saving} onChange={e => s.setDraft(e.target.value)} data-incus-sys-input="hosts" />
+                                maxLength={INCUS_SYS_FILE_MAX * 2} disabled={s.saving} onChange={e => s.setDraft(e.target.value)} data-incus-sys-input="hosts" />
                         </CrNcField>
                     );
                 }

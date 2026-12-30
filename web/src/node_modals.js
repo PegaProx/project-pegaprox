@@ -1464,7 +1464,45 @@
         const INCUS_DNS_KEYS = ['search', 'dns1', 'dns2', 'dns3'];
         const incusSysStr = (v) => (typeof v === 'string' ? v : '');
         const incusSysFlag = (v) => (v === true ? true : v === false ? false : null);
-        const incusSysObj = (b) => b && typeof b === 'object' && !Array.isArray(b) && INCUS_SYS_DIGEST.test(incusSysStr(b.digest));
+        // a read is an object with the digest of what it read, or one the server says may not be written
+        // that has none (a resolv.conf or hosts that is no regular file); only a digest opens an editor
+        const incusSysObj = (b) => b && typeof b === 'object' && !Array.isArray(b)
+            && (INCUS_SYS_DIGEST.test(incusSysStr(b.digest)) || (b.digest === null && b.writable === false));
+        // an IPv4 or IPv6 address (no zone) as the server takes it, Python's ipaddress.ip_address: four decimal octets
+        // without a leading zero, or up to eight groups of 1-4 hex digits with one :: at most and an IPv4 tail
+        function incusSysIsIp(v) {
+            const octets = (x) => {
+                const p = x.split('.');
+                return p.length === 4 && p.every(o => /^(?:0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255);
+            };
+            const s = String(v == null ? '' : v);
+            if (octets(s)) return true;
+            if (!s.includes(':') || !/^[0-9A-Fa-f:.]+$/.test(s)) return false;
+            const parts = s.split(':');
+            if (parts.length < 3) return false;
+            if (parts[parts.length - 1].includes('.')) {
+                if (!octets(parts.pop())) return false;
+                parts.push('0', '0');
+            }
+            if (parts.length > 9) return false;
+            const gaps = parts.slice(1, -1).map((g, i) => (g === '' ? i + 1 : 0)).filter(Boolean);
+            if (gaps.length > 1) return false;
+            let hi = parts.length, lo = 0;
+            if (gaps.length === 1) {
+                hi = gaps[0];
+                lo = parts.length - hi - 1;
+                if (parts[0] === '' && --hi) return false;
+                if (parts[parts.length - 1] === '' && --lo) return false;
+                if (8 - (hi + lo) < 1) return false;
+            } else if (parts.length !== 8) {
+                return false;
+            }
+            return [...parts.slice(0, hi), ...parts.slice(parts.length - lo)].every(g => /^[0-9A-Fa-f]{1,4}$/.test(g));
+        }
+        // a hosts draft past the size the server takes: no diff and no scan of it, the size error says why
+        const incusSysTooBig = (d) => typeof d === 'string' && d.length > INCUS_SYS_FILE_MAX;
+        // a count of bytes, without a decimal below a KiB
+        const incusSysBytes = (n) => (n < 1024 ? `${n} B` : formatBytes(n));
 
         // the answers as the views draw them; null for anything that is not a read of the member
         function incusDnsModel(b) {
@@ -1479,11 +1517,12 @@
         function incusHostsModel(b) {
             if (!incusSysObj(b) || typeof b.data !== 'string') return null;
             return { digest: b.digest, data: b.data, exists: b.exists !== false, link: incusSysStr(b.link) || null,
-                     writable: b.writable === true, cloudInit: incusSysFlag(b.cloud_init), cloudInitSource: incusSysStr(b.cloud_init_source),
+                     writable: b.writable === true, encoding: incusSysStr(b.encoding) || null,
+                     cloudInit: incusSysFlag(b.cloud_init), cloudInitSource: incusSysStr(b.cloud_init_source),
                      size: typeof b.size === 'number' && b.size >= 0 ? b.size : null };
         }
         function incusTimeModel(b) {
-            if (!incusSysObj(b) || typeof b.timezone !== 'string') return null;
+            if (!incusSysObj(b) || !INCUS_SYS_DIGEST.test(incusSysStr(b.digest)) || typeof b.timezone !== 'string') return null;
             const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
             return { digest: b.digest, timezone: b.timezone.trim(), localtime: num(b.localtime), time: num(b.time),
                      ntpActive: incusSysFlag(b.ntp_active), ntpSync: incusSysFlag(b.ntp_synchronized), canNtp: incusSysFlag(b.can_ntp) };
@@ -1504,7 +1543,7 @@
             if (what === 'dns') {
                 ['dns1', 'dns2', 'dns3'].forEach(k => {
                     const v = String(d[k] || '').trim();
-                    if (v && (v.includes('%') || !crNcIsIp(v))) out.push({ field: k, key: 'incusSysBadIp' });
+                    if (v && !incusSysIsIp(v)) out.push({ field: k, key: 'incusSysBadIp' });
                 });
                 if (!['dns1', 'dns2', 'dns3'].some(k => String(d[k] || '').trim())) out.push({ field: 'dns1', key: 'incusSysNoServer' });
                 const s = String(d.search || '');
@@ -1551,7 +1590,7 @@
                 return { kind: b.changed === false ? 'same' : b.read_back === true ? 'readback' : 'saved', text: '', code, close: true, reload: true };
             }
             if (code === 'INCUS_CHANGED') return { kind: 'stale', text, code, close: false, reload: false };
-            const gone = code === 'INCUS_DNS_MANAGED' || code === 'INCUS_FILE_LINK';
+            const gone = code === 'INCUS_DNS_MANAGED' || code === 'INCUS_FILE_LINK' || code === 'INCUS_FILE_NOT_UTF8';
             return { kind: 'refused', text: text || `HTTP ${status}`, code, close: gone, reload: gone };
         }
         function incusSysNoteText(note, t) {
@@ -1608,7 +1647,7 @@
             const changed = editing && incusSysChanged(what, read.model, draft);
             const may = incusHolds(isAdmin, user, haReadOnly, 'node.network');
             const start = () => {
-                if (!m || !may) return;
+                if (!m || !may || !INCUS_SYS_DIGEST.test(incusSysStr(m.digest))) return;
                 setDraft(spec.draft(m)); setBound(m.digest); setNote(null);
             };
             const cancel = () => { setDraft(null); setBound(''); setNote(null); };
@@ -1656,7 +1695,10 @@
                 ] };
             }
             if (what === 'hosts') {
-                if (!m.writable) notes.push({ id: 'locked', tone: 'info', text: t(m.link ? 'incusSysHostsLink' : 'incusSysHostsOdd') });
+                if (!m.writable) {
+                    notes.push({ id: 'locked', tone: 'info',
+                                 text: t(m.link ? 'incusSysHostsLink' : m.encoding === 'not-utf-8' ? 'incusSysHostsNotUtf8' : 'incusSysHostsOdd') });
+                }
                 if (m.cloudInit === true) notes.push({ id: 'cloud-init', tone: 'warning', text: t('incusSysCloudInit') });
                 else if (m.cloudInit === null) notes.push({ id: 'cloud-init-unknown', tone: 'warning', text: t('incusSysCloudInitUnknown') });
                 const lines = m.data ? m.data.replace(/\n$/, '').split('\n').length : 0;
@@ -1665,7 +1707,7 @@
                 const empty = m.exists ? t('incusSysHostsEmptyFile') : t('incusSysHostsNoFile');
                 return { notes, rows: [
                     { k: 'lines', label: t('incusSysHostsLines'), value: m.data ? String(lines) : '', none: empty },
-                    { k: 'size', label: t('size'), value: m.data ? formatBytes(m.size == null ? m.data.length : m.size) : '', none: empty },
+                    { k: 'size', label: t('size'), value: m.data ? incusSysBytes(m.size == null ? m.data.length : m.size) : '', none: empty },
                     ...(m.link ? [{ k: 'link', label: t('incusSysLinkTo'), value: m.link, mono: true, none: '' }] : []),
                     { k: 'cloud-init', label: 'cloud-init', value: ci, mono: m.cloudInit === true && ci.startsWith('/'), none: t('incusSysNotKnown') },
                 ] };
@@ -1705,8 +1747,10 @@
             const writable = !!m && (what === 'time' || m.writable);
             const Icon = icon;
             const field = (k) => s.problems.filter(p => p.field === k);
-            const lostName = what === 'hosts' && s.editing && !!m && crNcHasName(m.data, node) && !crNcHasName(s.draft, node);
+            const lostName = what === 'hosts' && s.editing && !!m && !incusSysTooBig(s.draft) && crNcHasName(m.data, node)
+                && !crNcHasName(s.draft, node);
             const input = 'w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50';
+            const fid = (k) => `incus-sys-${node}-${k}`;
             return (
                 <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border space-y-3" data-incus-sys={what}
                     data-incus-read-state={s.read.state} data-incus-sys-editing={s.editing ? '' : undefined}>
@@ -1759,7 +1803,8 @@
                         </div>
                     )}
                     {what === 'hosts' && m && !s.editing && m.data && (
-                        <pre className="text-xs text-gray-300 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto" data-incus-sys-text="">{m.data}</pre>
+                        <pre className="text-xs text-gray-300 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto" data-incus-sys-text=""
+                            tabIndex={0} aria-label={t('crNcHostsEditLabel')}>{m.data}</pre>
                     )}
                     {s.editing && (
                         <div className="space-y-3" data-incus-sys-editor={what}>
@@ -1767,8 +1812,8 @@
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     {INCUS_DNS_KEYS.map(k => (
                                         <div key={k}>
-                                            <label className="block text-xs text-gray-400 mb-1">{k === 'search' ? t('crNcDnsSearch') : t('crNcDnsServer').replace('{n}', k.slice(3))}</label>
-                                            <input type="text" value={s.draft[k]} spellCheck={false} disabled={s.saving} data-incus-sys-input={k}
+                                            <label htmlFor={fid(k)} className="block text-xs text-gray-400 mb-1">{k === 'search' ? t('crNcDnsSearch') : t('crNcDnsServer').replace('{n}', k.slice(3))}</label>
+                                            <input id={fid(k)} type="text" value={s.draft[k]} spellCheck={false} disabled={s.saving} data-incus-sys-input={k}
                                                 onChange={e => s.setDraft({ ...s.draft, [k]: e.target.value })} className={`${input}${k === 'search' ? '' : ' font-mono'}`} />
                                             {field(k).map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem={k}>{t(p.key)}</p>)}
                                         </div>
@@ -1777,7 +1822,9 @@
                             )}
                             {what === 'hosts' && (
                                 <div>
-                                    <textarea value={s.draft} rows={12} spellCheck={false} disabled={s.saving} data-incus-sys-input="hosts"
+                                    <label htmlFor={fid('hosts')} className="block text-xs text-gray-400 mb-1">{t('crNcHostsEditLabel')}</label>
+                                    <textarea id={fid('hosts')} value={s.draft} rows={12} spellCheck={false} disabled={s.saving} data-incus-sys-input="hosts"
+                                        maxLength={INCUS_SYS_FILE_MAX * 2}
                                         onChange={e => s.setDraft(e.target.value)} className={`${input} font-mono`} />
                                     {field('data').map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem="data">{t(p.key)}</p>)}
                                     {lostName && <p className="text-xs text-yellow-400 mt-1" data-incus-sys-hint="lost-name">{t('crNcHostsLostName').replace('{node}', node)}</p>}
@@ -1785,8 +1832,8 @@
                             )}
                             {what === 'time' && (
                                 <div>
-                                    <label className="block text-xs text-gray-400 mb-1">{t('crNcTimezone')}</label>
-                                    <input type="text" list={`incus-sys-zones-${node}`} value={s.draft} spellCheck={false} disabled={s.saving} data-incus-sys-input="timezone"
+                                    <label htmlFor={fid('timezone')} className="block text-xs text-gray-400 mb-1">{t('crNcTimezone')}</label>
+                                    <input id={fid('timezone')} type="text" list={`incus-sys-zones-${node}`} value={s.draft} spellCheck={false} disabled={s.saving} data-incus-sys-input="timezone"
                                         placeholder="Europe/Vienna" onChange={e => s.setDraft(e.target.value)} className={`${input} font-mono`} />
                                     <datalist id={`incus-sys-zones-${node}`}>{incusSysZones(m && m.timezone).map(z => <option key={z} value={z} />)}</datalist>
                                     {field('timezone').map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem="timezone">{t(p.key)}</p>)}
