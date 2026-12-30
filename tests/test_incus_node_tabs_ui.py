@@ -117,7 +117,9 @@ def test_runtime_corporate_redesigned_the_member_tabs(open_app):
     # LW Dec 2026 (phase 3a, A6) - and its journal and shell over SSH (test_incus_node_shell_syslog_ui.py)
     # LW Dec 2026 - phase 4b: and its hardware, with the flag (test_incus_parity_ui.py)
     hw = ['incus-hardware'] if incus_flag('hardware') else []
-    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', *hw, 'incus-syslog', 'vms', 'shell'], tabs
+    # LW Dec 2026 - phase 4c: and its DNS, hosts and time, with the flag (test_incus_member_system_ui.py)
+    sys_ = ['incus-system'] if incus_flag('nodeSystem') else []
+    assert tabs == ['summary', 'monitor', 'incus-storage', 'incus-network', *sys_, *hw, 'incus-syslog', 'vms', 'shell'], tabs
     page.locator('[data-cr-tab="incus-storage"]').click()
     store = page.locator('[data-incus-member-storage="incus-1"]')
     store.wait_for(timeout=8000)

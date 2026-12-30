@@ -1422,6 +1422,10 @@ READ_SITES = [
     # phase 4b: the hardening checks and the package scan of an Incus member, one script of
     # constants each that reads (sshd -T, sysctl, stat, apt-get -s, debsecan) and writes nothing
     ('pegaprox/core/incus_hardening.py', 'IncusHardeningMixin._hd_ssh', {'_ssh_exec': 1}),
+    # phase 4c: resolv.conf, /etc/hosts and timedatectl show of an Incus member, one script of
+    # constants as the login that writes nothing (also the read back of a lost write, and the
+    # keys of a cloud-init config only root reads, as root)
+    ('pegaprox/core/incus_member_system.py', 'IncusMemberSystemMixin._sys_read', {'_ssh_exec': 1}),
 ]
 
 

@@ -77,6 +77,11 @@ PHASE4B_FLAGS = {
               'drift.get_policy', 'drift.set_policy'],
     'compliance': ['reports.check_hardening'],
 }
+# LW Dec 2026 - phase 4c: the System tab of a member (DNS, hosts file, timezone)
+PHASE4C_FLAGS = {
+    'nodeSystem': ['nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api',
+                   'nodes.update_node_hosts_api', 'nodes.get_node_time_api', 'nodes.update_node_time_api'],
+}
 
 
 @pytest.fixture(scope='module')
@@ -113,6 +118,8 @@ def test_every_route_a_feature_needs_is_one_the_gate_lets_through(features, rout
     # phase 4b: the administration and the parity views
     assert set(PHASE4B_FLAGS) <= set(features)
     assert {f: sorted(features[f]) for f in PHASE4B_FLAGS} == {f: sorted(v) for f, v in PHASE4B_FLAGS.items()}
+    # and 4c: the System tab of a member
+    assert {f: sorted(features.get(f, [])) for f in PHASE4C_FLAGS} == {f: sorted(v) for f, v in PHASE4C_FLAGS.items()}
     assert not _problems(features, _gate(), routes)
 
 
@@ -135,6 +142,9 @@ def test_a_feature_with_a_route_the_gate_refuses_fails_the_check(features, route
     for flag, ep in (('profiles', 'incus_profiles.update_profile'), ('projectAdmin', 'incus_projects.set_project_limits'),
                      ('drift', 'drift.set_policy'), ('hardware', 'incus_cluster.member_hardware')):
         assert (flag, ep, 'refused by the gate') in _problems(features, _gate() - {ep}, routes)
+    # and of 4c, the System tab without the change of the timezone
+    ep = 'nodes.update_node_time_api'
+    assert ('nodeSystem', ep, 'refused by the gate') in _problems(features, _gate() - {ep}, routes)
 
 
 def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
@@ -149,6 +159,8 @@ def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
     assert {'projects', 'healing', 'balancer', 'spice', 'moveDisk'} <= set(asked), asked
     # and of 4b; migrationHistory is listed for its route, no view asks it yet
     assert set(PHASE4B_FLAGS) - {'migrationHistory'} <= set(asked), asked
+    # and of 4c
+    assert set(PHASE4C_FLAGS) <= set(asked), asked
     assert not set(asked) - set(features), {k: sorted(v) for k, v in asked.items() if k not in features}
 
 
