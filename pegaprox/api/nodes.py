@@ -26,6 +26,7 @@ from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_row
                                   bounded_limit, upstream_failure, UPSTREAM_AUTH_STATUSES, parse_pve_error,
                                   require_guest_node, caller_guest_nodes)
 from pegaprox.api.helpers import unread_failure, is_incus, incus_read, incus_member_refusal
+from pegaprox.api.helpers import IncusMissing, incus_failed, incus_method, incus_missing
 
 bp = Blueprint('nodes', __name__)
 
@@ -1086,9 +1087,112 @@ def _networks_for_confined(cluster_id, got, mine):
     return dict(got, networks=out, storage_assignments=kept)
 
 
+# MK Dec 2026 - phase 4c (#542): DNS, hosts and time of an Incus member over SSH
+# (core/incus_member_system.py). Before the member is read: the permission (require_auth),
+# the access, the whole cluster (require_unconfined, the time read too), the caller, then
+# whether the name is a member. A failure keeps the status and code of the attempt.
+
+def _incus_system_gate(cluster_id, mgr, node):
+    """(caller, None) for a route of an Incus member that may go on, else (None, the response)."""
+    from pegaprox.api.helpers import incus_caller
+    from pegaprox.utils.auth import build_authz_user
+    session = getattr(request, 'session', None) or {}
+    name = session.get('user')
+    if not isinstance(name, str) or not name:
+        return None, (jsonify({'error': 'Permission denied', 'code': 'INCUS_NO_CALLER'}), 403)
+    user = build_authz_user(name, session)
+    refused = require_unconfined(cluster_id, user)
+    if refused:
+        return None, refused
+    caller = incus_caller(user, cluster_id)
+    if caller is None:
+        return None, (jsonify({'error': 'Permission denied', 'code': 'INCUS_NO_CALLER'}), 403)
+    refused = incus_member_refusal(mgr, node)
+    if refused:
+        return None, refused
+    return caller, None
+
+
+def _incus_system_read(cluster_id, mgr, node, method):
+    caller, refused = _incus_system_gate(cluster_id, mgr, node)
+    if refused:
+        return refused
+    try:
+        got = incus_method(mgr, method)(node, caller=caller)
+    except IncusMissing:
+        return incus_missing()
+    if getattr(got, 'unavailable', False):
+        status = getattr(got, 'status', 0)
+        status = status if isinstance(status, int) and 400 <= status <= 599 else 502
+        return jsonify({'error': str(getattr(got, 'text', '') or 'The member could not be read')[:400],
+                        'code': getattr(got, 'code', None) or 'INCUS_SYSTEM_UNREAD'}), status
+    return jsonify(got)
+
+
+_INCUS_SYSTEM_WHAT = {'dns': 'DNS', 'hosts': '/etc/hosts', 'timezone': 'the timezone'}
+
+
+def _incus_system_audit_text(kind, node, result):
+    old, new = result.get('old'), result.get('new')
+    if kind == 'dns':
+        text = (f"DNS of {node} changed: nameservers {', '.join((old or {}).get('servers') or []) or 'none'} -> "
+                f"{', '.join((new or {}).get('servers') or []) or 'none'}; search "
+                f"{(old or {}).get('search') or 'none'} -> {(new or {}).get('search') or 'none'}")
+    elif kind == 'hosts':
+        # sizes and digests, never the text of the file
+        size = (old or {}).get('size')
+        text = (f"/etc/hosts of {node} replaced: {'?' if size is None else size} -> {(new or {}).get('size')} bytes, "
+                f"digest {str((old or {}).get('digest') or '')[:12]} -> {str((new or {}).get('digest') or '')[:12]}")
+    else:
+        text = f"Timezone of {node} changed: {old or 'none'} -> {new}"
+    if result.get('read_back'):
+        text += '; the answer was lost, read back'
+    return text
+
+
+def _incus_system_write(cluster_id, mgr, node, method, kind, args_of):
+    """The Incus arm of a write: the gate, the body (args_of(body) -> the arguments after the
+    node), the manager, and the audit row: incus.node.<kind>_changed for a change made,
+    incus.node.<kind>_change_unknown for one whose outcome is not known, none for a refusal."""
+    from pegaprox.core.incus_member_system import WRITE_UNKNOWN
+    from pegaprox.utils.audit import get_client_ip
+    caller, refused = _incus_system_gate(cluster_id, mgr, node)
+    if refused:
+        return refused
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'The body is a JSON object', 'code': 'INVALID_BODY'}), 400
+    try:
+        result = incus_method(mgr, method)(node, *args_of(body), caller=caller)
+    except IncusMissing:
+        return incus_missing()
+    user = (getattr(request, 'session', None) or {}).get('user', 'system')
+    where = dict(ip_address=get_client_ip(), cluster=getattr(mgr.config, 'name', None) or cluster_id,
+                 cluster_id=cluster_id)
+    if isinstance(result, dict) and result.get('success') is True:
+        if result.get('changed') is not False:
+            log_audit(user, f'incus.node.{kind}_changed', _incus_system_audit_text(kind, node, result), **where)
+        return jsonify({k: v for k, v in result.items() if k not in ('success', 'http_status', 'old', 'new')})
+    if isinstance(result, dict) and result.get('code') == WRITE_UNKNOWN:
+        log_audit(user, f'incus.node.{kind}_change_unknown',
+                  f"Change of {_INCUS_SYSTEM_WHAT[kind]} of {node} sent; its answer was lost and it could not be "
+                  f"read back: the outcome is not known", **where)
+    extra = {'field': result['field']} if isinstance(result, dict) and result.get('field') else {}
+    return incus_failed(result, f'{_INCUS_SYSTEM_WHAT[kind]} of {node} was not changed', **extra)
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/dns', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_node_dns_api(cluster_id, node):
+    """The DNS settings of a node: search and dns1-dns3
+
+    A read that failed is no node without DNS servers: Proxmox VE's refusal of the stored
+    credentials is its UPSTREAM_AUTH status, any other failure a 502. On an Incus member,
+    /etc/resolv.conf over SSH, with digest (sent back with a change), exists, link, manager
+    (who owns the file: systemd-resolved, NetworkManager, netplan, resolvconf, cloud-init,
+    link, not-a-file, unknown; null where PegaProx may write it), manager_text and writable.
+    A caller confined to some guests is refused (403). A member read that failed keeps its
+    status and code (409, 502, 503 and the codes of an Incus member over SSH)."""
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) — cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -1101,6 +1205,8 @@ def get_node_dns_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     manager = cluster_managers[cluster_id]
+    if is_incus(manager):
+        return _incus_system_read(cluster_id, manager, node, 'get_node_dns')
     read = getattr(manager, 'get_node_dns', None)
     if not callable(read):
         return jsonify({'error': 'DNS settings are not available for this cluster type'}), 501
@@ -1119,6 +1225,15 @@ def get_node_dns_api(cluster_id, node):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/dns', methods=['PUT'])
 @require_auth(perms=['node.network'])
 def update_node_dns_api(cluster_id, node):
+    """Change the DNS settings of a node: search and dns1-dns3
+
+    On an Incus member only where no manager owns /etc/resolv.conf (409 INCUS_DNS_MANAGED
+    names it), with digest of the read it is based on (400 INCUS_DIGEST_REQUIRED without,
+    409 INCUS_CHANGED when the file changed since): dns1-dns3 are IP addresses, at least
+    one; search up to 6 domain names. The nameserver, search and domain lines are replaced,
+    the rest of the file is kept. A lost answer is read back: 502 INCUS_WRITE_LOST when the
+    file reads as before, 504 INCUS_WRITE_UNKNOWN when that is not known. Audit
+    incus.node.dns_changed."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1129,6 +1244,8 @@ def update_node_dns_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr):
+        return _incus_system_write(cluster_id, mgr, node, 'update_node_dns', 'dns', lambda body: (body,))
     result = mgr.update_node_dns(node, request.json or {})
     
     if result['success']:
@@ -1139,6 +1256,13 @@ def update_node_dns_api(cluster_id, node):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/hosts', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_node_hosts_api(cluster_id, node):
+    """The hosts file of a node as text ('data')
+
+    On an Incus member, /etc/hosts over SSH with digest (sent back with a change), exists,
+    link, writable (false for a link), size, cloud_init (true when cloud-init puts the file
+    back at boot, null when that could not be read) and cloud_init_source. A caller confined
+    to some guests is refused (403). A file over 64 KiB is 409 INCUS_FILE_TOO_LARGE; a read
+    that failed keeps its status and code, never an empty file."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1148,6 +1272,8 @@ def get_node_hosts_api(cluster_id, node):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
     
+    if is_incus(cluster_managers[cluster_id]):
+        return _incus_system_read(cluster_id, cluster_managers[cluster_id], node, 'get_node_hosts')
     hosts = cluster_managers[cluster_id].get_node_hosts(node)
     if hosts is None:
         return jsonify({'error': 'Could not read hosts file from node'}), 502
@@ -1157,6 +1283,14 @@ def get_node_hosts_api(cluster_id, node):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/hosts', methods=['POST'])
 @require_auth(perms=['node.network'])
 def update_node_hosts_api(cluster_id, node):
+    """Replace the hosts file of a node with 'data'
+
+    On an Incus member with digest of the read it is based on (400 INCUS_DIGEST_REQUIRED
+    without, 409 INCUS_CHANGED when the file changed since): data is text up to 64 KiB, no
+    control character but tab and newline, lines up to 4096 characters. It is written
+    atomically as root, 0644; a link is refused (409 INCUS_FILE_LINK). A lost answer is read
+    back: 502 INCUS_WRITE_LOST when the file reads as before, 504 INCUS_WRITE_UNKNOWN when
+    that is not known. Audit incus.node.hosts_changed with sizes and digests only."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1167,6 +1301,9 @@ def update_node_hosts_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr):
+        return _incus_system_write(cluster_id, mgr, node, 'update_node_hosts', 'hosts',
+                                   lambda body: (body.get('data'), body.get('digest')))
     data = request.json or {}
     result = mgr.update_node_hosts(node, data.get('data', ''))
     
@@ -1178,11 +1315,19 @@ def update_node_hosts_api(cluster_id, node):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/time', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_node_time_api(cluster_id, node):
+    """The timezone and time of a node: timezone, localtime, time
+
+    A caller confined to some guests reads the nodes its guests run on. On an Incus member
+    over SSH (timedatectl), with digest (sent back with a change), ntp_active,
+    ntp_synchronized and can_ntp (null when timedatectl did not say), and refused to a
+    confined caller (403). A read that failed keeps its status and code, never UTC."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
+    if is_incus(cluster_managers[cluster_id]):
+        return _incus_system_read(cluster_id, cluster_managers[cluster_id], node, 'get_node_time')
     _nerr = require_guest_node(cluster_id, node)
     if _nerr:
         return _nerr
@@ -1194,7 +1339,14 @@ def get_node_time_api(cluster_id, node):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/time', methods=['PUT'])
 @require_auth(perms=['node.network'])
 def update_node_time_api(cluster_id, node):
-    """Update node timezone"""
+    """Update node timezone
+
+    On an Incus member with timedatectl, with digest of the read it is based on (400
+    INCUS_DIGEST_REQUIRED without, 409 INCUS_CHANGED when the zone changed since): timezone
+    is UTC or Area/City and must be under /usr/share/zoneinfo of the member (409
+    INCUS_NO_ZONE). The clock is never set. A lost answer is read back: 502
+    INCUS_WRITE_LOST when the zone reads as before, 504 INCUS_WRITE_UNKNOWN when that is not
+    known. Audit incus.node.timezone_changed."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1205,6 +1357,9 @@ def update_node_time_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    if is_incus(mgr):
+        return _incus_system_write(cluster_id, mgr, node, 'update_node_time', 'timezone',
+                                   lambda body: (body.get('timezone'), body.get('digest')))
     data = request.json or {}
     result = mgr.update_node_time(node, data.get('timezone', 'UTC'))
     

@@ -45,6 +45,7 @@ from pegaprox.core.incus_hardening import IncusHardeningMixin
 from pegaprox.core.incus_images import IncusImagesMixin
 from pegaprox.core.incus_lifecycle import IncusLifecycleMixin
 from pegaprox.core.incus_maintenance import IncusMaintenanceMixin
+from pegaprox.core.incus_member_system import IncusMemberSystemMixin
 from pegaprox.core.incus_metrics import IncusMetricsMixin
 from pegaprox.core.incus_migrate import IncusMigrateMixin
 from pegaprox.core.incus_network import IncusNetworkMixin
@@ -1105,7 +1106,7 @@ class IncusManager(IncusNodesMixin, IncusGuestsMixin, IncusTasksMixin, IncusMetr
                    IncusEventsMixin, IncusScheduleMixin, IncusMigrateMixin, IncusMaintenanceMixin,
                    IncusSshMixin, IncusBackupsMixin, IncusProjectsMixin, IncusHaMixin,
                    IncusBalancerMixin, IncusSpiceMixin, IncusTransferMixin, IncusRemoteMixin,
-                   IncusProfilesMixin, IncusWarningsMixin, IncusHardeningMixin,
+                   IncusProfilesMixin, IncusWarningsMixin, IncusHardeningMixin, IncusMemberSystemMixin,
                    IncusCore):
     """The manager of an Incus cluster. The mixins of the read path and the operations go
     in front of IncusCore here, as they come. MK Dec 2026 - the ones of phase 2, 3a, 3b, 4a
