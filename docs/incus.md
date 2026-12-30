@@ -1932,8 +1932,8 @@ carry the traffic of the cluster.
   zone; up to six search domains, at most 256 characters.
 - **Hosts** replaces the whole file (UTF-8, at most 64 KiB, no control character but tab and newline,
   lines of at most 4096 characters). A link or a file that is not a regular one is not written (`409
-  INCUS_FILE_LINK`), and the card says why. A file that is no UTF-8 is shown, with a placeholder for
-  each byte that cannot be shown, and not written (`409 INCUS_FILE_NOT_UTF8`): saving that text would
+  INCUS_FILE_LINK`), and the card says why. A file that is not UTF-8 is shown, with a placeholder where
+  bytes cannot be shown, and not written (`409 INCUS_FILE_NOT_UTF8`): saving that text would
   replace those bytes. Where cloud-init manages the file (`manage_etc_hosts`, or
   its header in the file), the card warns that a change may be put back at the next boot and names
   the file that says so: cloud-init writes it from its template (`/etc/cloud/templates/hosts.*.tmpl`),
@@ -1986,7 +1986,7 @@ known. A refusal and a change that was not needed write no row.
 | `INCUS_DNS_MANAGED` (409) | A manager owns `/etc/resolv.conf`; the text names it. |
 | `INCUS_CHANGED` (409) | The file or the zone changed since it was loaded: load it again. |
 | `INCUS_FILE_LINK` (409) | The file is a link or no regular file. |
-| `INCUS_FILE_NOT_UTF8` (409) | `/etc/hosts` is no UTF-8: it is shown, not written. |
+| `INCUS_FILE_NOT_UTF8` (409) | `/etc/hosts` is not UTF-8: it is shown, not written. |
 | `INCUS_FILE_TOO_LARGE` (409) | The file is over 64 KiB. |
 | `INCUS_NO_ZONE` (409) | The member has no such zone under `/usr/share/zoneinfo`. |
 | `INCUS_SYSTEM_BUSY` (409) | Another change of that file runs, or a lost one is not settled yet. |
