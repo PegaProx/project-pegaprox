@@ -1500,7 +1500,9 @@
             return [...parts.slice(0, hi), ...parts.slice(parts.length - lo)].every(g => /^[0-9A-Fa-f]{1,4}$/.test(g));
         }
         // a hosts draft past the size the server takes: no diff and no scan of it, the size error says why
-        const incusSysTooBig = (d) => typeof d === 'string' && d.length > INCUS_SYS_FILE_MAX;
+        // past the size the server takes, in characters or in UTF-8 bytes: no diff and no name scan of it
+        const incusSysTooBig = (d) => typeof d === 'string'
+            && (d.length > INCUS_SYS_FILE_MAX || new TextEncoder().encode(d).length > INCUS_SYS_FILE_MAX);
         // a count of bytes, without a decimal below a KiB
         const incusSysBytes = (n) => (n < 1024 ? `${n} B` : formatBytes(n));
 
@@ -1559,7 +1561,8 @@
                     out.push({ field: 'data', key: 'incusSysHostsTooBig' });
                 }
                 if (/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/.test(s)) out.push({ field: 'data', key: 'incusSysHostsCtrl' });
-                if (s.split('\n').some(l => l.length > INCUS_SYS_LINE_MAX)) out.push({ field: 'data', key: 'incusSysHostsLine' });
+                // characters as the server counts them (code points, not UTF-16 units)
+                if (s.split('\n').some(l => l.length > INCUS_SYS_LINE_MAX && [...l].length > INCUS_SYS_LINE_MAX)) out.push({ field: 'data', key: 'incusSysHostsLine' });
             } else if (!INCUS_SYS_ZONE.test(String(d || '').trim())) {
                 out.push({ field: 'timezone', key: 'incusSysBadZone' });
             }

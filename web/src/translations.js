@@ -30249,7 +30249,7 @@
                 incusSysCloudInitNo: 'does not write this file',
                 incusSysHostsLines: 'Lines',
                 incusSysLinkTo: 'Link to',
-                incusSysHostsNotUtf8: 'PegaProx does not write /etc/hosts of this member: it is no UTF-8 text, and saving the text shown here would replace the bytes it cannot show. Change it on the member.',
+                incusSysHostsNotUtf8: 'PegaProx does not write /etc/hosts of this member: it is not UTF-8 text, and saving the text shown here would replace the bytes it cannot show. Change it on the member.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
