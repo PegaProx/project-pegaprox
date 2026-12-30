@@ -3734,6 +3734,13 @@
            light palette too; Corporate pins its green with !important */
         body.light-theme [data-kex] .text-yellow-400, body[data-cloud-theme="light"] [data-kex] .text-yellow-400 { color: #a16207 !important; }
         body.light-theme [data-kex] .text-emerald-400, body[data-cloud-theme="light"] [data-kex] .text-emerald-400 { color: #047857 !important; }
+        /* LW Dec 2026 - the notes and checks of the System tab of an Incus member (INCUS_SYS_TONE, node_modals.js) on the
+           light palette of Modern: the -300/-400 shades of the dark palettes are pale on its card, the -800 ones keep
+           4.5:1 on their tint. Cloud opens the node modal on its dark card in either theme, so it keeps them */
+        body.light-theme [data-incus-member-system] .text-blue-300 { color: #1e40af; }
+        body.light-theme [data-incus-member-system] .text-yellow-400 { color: #854d0e; }
+        body.light-theme [data-incus-member-system] .text-green-400 { color: #166534; }
+        body.light-theme [data-incus-member-system] .text-red-400 { color: #991b1b; }
         /* a glyph in a badge has the size and the colour of its text: most icons of icons.js keep their own
            size, the triangle its own yellow */
         [data-bp] .bp-chip svg { width: 12px; height: 12px; flex-shrink: 0; color: inherit !important; }

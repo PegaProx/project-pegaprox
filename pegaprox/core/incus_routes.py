@@ -263,6 +263,18 @@ INCUS_ENDPOINTS = frozenset((
     'reports.scan_single_node_cves',
     'reports.scan_all_nodes_cves',
     'reports.get_cluster_report_summary',
+
+    # MK Dec 2026 - phase 4c. DNS, hosts and timezone of a member over SSH
+    # (core/incus_member_system.py), each arm right after the route's own checks and refused to a
+    # confined caller. A change goes with the digest of the read it was made on, compared on the
+    # member in the command that writes; a lost answer is read back, never sent again.
+    # resolv.conf is written only where no manager owns it, a network config never, nor the clock
+    'nodes.get_node_dns_api',
+    'nodes.update_node_dns_api',                # 409 INCUS_DNS_MANAGED where a manager owns resolv.conf
+    'nodes.get_node_hosts_api',
+    'nodes.update_node_hosts_api',              # atomic replace as root, a link refused
+    'nodes.get_node_time_api',                  # require_unconfined here too, PVE keeps require_guest_node
+    'nodes.update_node_time_api',               # timedatectl set-timezone, a zone the member has
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

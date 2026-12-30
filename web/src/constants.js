@@ -120,6 +120,10 @@
                     'drift.get_policy', 'drift.set_policy'],
             // the read-only check of a member against incus-debian-cis; nothing is applied or rolled back
             compliance: ['reports.check_hardening'],
+            // LW Dec 2026 - phase 4c: the System tab of a member, its DNS, hosts file and timezone over SSH. A change
+            // goes with the digest of the read it was made on; resolv.conf only where no manager owns it, never the clock
+            nodeSystem: ['nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api',
+                         'nodes.update_node_hosts_api', 'nodes.get_node_time_api', 'nodes.update_node_time_api'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served

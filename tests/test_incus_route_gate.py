@@ -34,6 +34,11 @@ scan. The empty bodies and the names x1 of the walk are refused before anything 
 the re-pin drops the pins of the walk's member from a known_hosts file of the test, and the
 compliance check and the CVE scan of the member find no SSH key and dial nothing.
 
+Phase 4c lists the DNS, the hosts file and the timezone of a member over SSH. The walk's
+member has no SSH key: the reads answer 409 INCUS_NO_SSH_KEY and dial nothing, and the
+changes with the empty body are refused before that (no server, no digest). The network
+config of a member stays refused by the gate.
+
 MK Dec 2026 (#542)
 """
 import contextlib
@@ -268,6 +273,9 @@ def test_every_route_is_refused_unless_it_is_listed_and_none_ends_in_a_500(gate,
     walked = {e: statuses[e] for e in sorted(PHASE4B - _ENTRY_WRITES)}
     assert walked == PHASE4B_WALKED, walked
     assert known_hosts.read_text() == other
+    # MK Dec 2026 - phase 4c: the reads find no SSH key, the changes want a server or a digest first
+    assert {e: statuses.get(e) for e in sorted(PHASE4C)} == PHASE4C_WALKED
+    assert no_dial == []
 
     # the rolling run starts with the walk's empty body: its worker pauses at the member it
     # cannot evacuate (the last one) and is cancelled, and nothing but reads went to Incus
@@ -449,13 +457,12 @@ PHASE4B_WALKED = {
 # a host key line of known_hosts, whose key nobody holds
 _HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 # what 4b leaves out: applying and rolling back the hardening of Proxmox VE, installing debsecan
-# on a member and the compensations of a control (D21); a member's DNS, hosts and time (4c)
+# on a member and the compensations of a control (D21). MK Dec 2026 - a member's DNS, hosts and
+# time came with phase 4c (PHASE4C)
 NOT_IN_4B = frozenset((
     'reports.apply_hardening', 'reports.rollback_hardening', 'reports.install_debsecan',
     'reports.list_compensations', 'reports.compensation_history', 'reports.mark_compensation',
     'reports.withdraw_compensation',
-    'nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api', 'nodes.update_node_hosts_api',
-    'nodes.get_node_time_api', 'nodes.update_node_time_api',
 ))
 
 
@@ -486,6 +493,61 @@ def test_the_routes_of_phase_4b_are_listed_and_what_it_leaves_out_is_not(gate, f
         r = getattr(admin, method)(f'/api/clusters/{CID}/{path}', **({} if method == 'get' else {'json': {}}))
         assert (r.status_code, r.get_json().get('code')) == (400, 'NOT_ON_INCUS'), (path, r.get_json())
     assert [c for c in fake.calls if c.method != 'GET'] == []
+
+
+# MK Dec 2026 - phase 4c: the DNS, the hosts file and the timezone of a member over SSH
+PHASE4C = frozenset((
+    'nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api', 'nodes.update_node_hosts_api',
+    'nodes.get_node_time_api', 'nodes.update_node_time_api',
+))
+# what the walk's empty bodies get: the reads find no SSH key stored (nothing dialled), a DNS
+# change names no server, a change of the hosts file or the timezone has no digest
+PHASE4C_WALKED = {
+    'nodes.get_node_dns_api': 409, 'nodes.get_node_hosts_api': 409, 'nodes.get_node_time_api': 409,
+    'nodes.update_node_dns_api': 400, 'nodes.update_node_hosts_api': 400, 'nodes.update_node_time_api': 400,
+}
+# what 4c leaves out: the network config of a member (its bridges and NICs carry the traffic of
+# the cluster) and the certificates of a node
+NOT_IN_4C = frozenset((
+    'nodes.update_node_network_api', 'nodes.create_node_network_api', 'nodes.delete_node_network_api',
+    'nodes.apply_node_network_api', 'nodes.revert_node_network_api', 'nodes.get_node_certificates_api',
+))
+_DIGEST = 'a' * 64
+
+
+def test_the_member_settings_of_phase_4c_are_listed_and_reach_their_incus_arm(gate, fake, no_dial):
+    """Each of the six reaches its Incus arm: with no SSH key stored a read answers 409
+    INCUS_NO_SSH_KEY, and so does a change that passed its checks; a change without the digest of
+    a read, a zone that is no Area/City and a DNS change without a server are refused first. None
+    of them dials, none reaches Incus. The network config of a member stays refused by the gate."""
+    api, admin, _mgr = gate
+    assert not PHASE4C - incus_routes.INCUS_ENDPOINTS, sorted(PHASE4C - incus_routes.INCUS_ENDPOINTS)
+    assert set(PHASE4C_WALKED) == PHASE4C and not PHASE4C & _ENTRY_WRITES
+    endpoints = {r[2] for r in _routes(api.app)}
+    assert PHASE4C <= endpoints and NOT_IN_4C <= endpoints, sorted((PHASE4C | NOT_IN_4C) - endpoints)
+    assert not NOT_IN_4C & incus_routes.INCUS_ENDPOINTS, sorted(NOT_IN_4C & incus_routes.INCUS_ENDPOINTS)
+    base = f'/api/clusters/{CID}/nodes/incus1'
+    fake.clear_calls()
+
+    def code(r):
+        return r.status_code, (r.get_json() or {}).get('code')
+    for what in ('dns', 'hosts', 'time'):
+        assert code(admin.get(f'{base}/{what}')) == (409, 'INCUS_NO_SSH_KEY'), what
+    assert code(admin.put(f'{base}/dns', json={})) == (400, 'INCUS_BAD_REQUEST')
+    assert code(admin.put(f'{base}/dns', json={'dns1': '192.0.2.53'})) == (400, 'INCUS_DIGEST_REQUIRED')
+    assert code(admin.put(f'{base}/dns', json={'dns1': '192.0.2.53', 'digest': _DIGEST})) == (409, 'INCUS_NO_SSH_KEY')
+    assert code(admin.post(f'{base}/hosts', json={'data': '127.0.0.1 localhost\n'})) == (400, 'INCUS_DIGEST_REQUIRED')
+    assert code(admin.post(f'{base}/hosts', json={'data': '127.0.0.1 localhost\n', 'digest': _DIGEST})) \
+        == (409, 'INCUS_NO_SSH_KEY')
+    assert code(admin.put(f'{base}/time', json={'timezone': 'Europe/Vienna'})) == (400, 'INCUS_DIGEST_REQUIRED')
+    r = admin.put(f'{base}/time', json={'timezone': '../../etc/shadow', 'digest': _DIGEST})
+    assert code(r) == (400, 'INCUS_BAD_REQUEST') and r.get_json().get('field') == 'timezone', r.get_json()
+    assert code(admin.put(f'{base}/time', json={'timezone': 'Europe/Vienna', 'digest': _DIGEST})) \
+        == (409, 'INCUS_NO_SSH_KEY')
+    for method, path in (('put', 'network'), ('post', 'network'), ('put', 'network/eth0'), ('delete', 'network')):
+        r = getattr(admin, method)(f'{base}/{path}', **({} if method == 'delete' else {'json': {}}))
+        assert code(r) == (400, 'NOT_ON_INCUS'), (method, path, r.get_json())
+    assert no_dial == [] and fake.calls == []
 
 
 def _until(cond, timeout=20.0):

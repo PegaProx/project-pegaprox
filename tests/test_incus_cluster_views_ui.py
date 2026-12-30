@@ -453,7 +453,9 @@ def test_runtime_modern_an_incus_member_has_four_tabs_and_its_own_summary(open_a
     # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its shell over SSH
     # phase 4b: the hardware of a member comes with its flag (test_incus_parity_ui.py)
     hw = ['Hardware'] if incus_flag('hardware') else []
-    assert _modal_tabs(page) == ['Summary', 'Performance', 'Shell', 'Storage', 'Network', *hw, 'Tasks', 'Timeline']
+    # LW Dec 2026 - phase 4c: its DNS, hosts and time come with their flag (test_incus_member_system_ui.py)
+    sys_ = ['System'] if incus_flag('nodeSystem') else []
+    assert _modal_tabs(page) == ['Summary', 'Performance', 'Shell', 'Storage', 'Network', *sys_, *hw, 'Tasks', 'Timeline']
     summary = page.locator('[data-incus-member-summary]')
     summary.wait_for(timeout=5000)
     tiles = {t: summary.locator(f'[data-incus-tile="{t}"]').inner_text() for t in ('status', 'uptime', 'cpu', 'load')}
@@ -666,7 +668,9 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     page = _cr_node(app)
     # LW Dec 2026 (phase 2, S8) - and its storage and networks; phase 3a (A6) its journal and shell over SSH
     hw = ['Hardware'] if incus_flag('hardware') else []
-    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', *hw, 'Syslog', 'VMs', 'Shell']
+    # LW Dec 2026 - phase 4c: its DNS, hosts and time come with their flag (test_incus_member_system_ui.py)
+    sys_ = ['System'] if incus_flag('nodeSystem') else []
+    assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'Storage', 'Network', *sys_, *hw, 'Syslog', 'VMs', 'Shell']
     head = page.locator('[data-cr-objhead="node"]')
     assert head.locator('[data-cr-meta="incus"]').inner_text().endswith('7.0.2')
     assert head.locator('[data-cr-meta="kind"]').inner_text().endswith('Incus member')

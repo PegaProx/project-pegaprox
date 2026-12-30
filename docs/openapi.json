@@ -23688,6 +23688,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The DNS settings of a node: search and dns1-dns3",
+        "description": "A read that failed is no node without DNS servers: Proxmox VE's refusal of the stored\ncredentials is its UPSTREAM_AUTH status, any other failure a 502. On an Incus member,\n/etc/resolv.conf over SSH, with digest (sent back with a change), exists, link, manager\n(who owns the file: systemd-resolved, NetworkManager, netplan, resolvconf, cloud-init,\ndhcp, link, not-a-file, unknown; null where PegaProx may write it), manager_text and\nwritable. A caller confined to some guests is refused (403). A member read that failed\nkeeps its status and code (409, 502, 503 and the codes of an Incus member over SSH).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -23738,6 +23740,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "Change the DNS settings of a node: search and dns1-dns3",
+        "description": "On an Incus member only where no manager owns /etc/resolv.conf (409 INCUS_DNS_MANAGED\nnames it, manager its kind), with digest of the read it is based on (400\nINCUS_DIGEST_REQUIRED without, 409 INCUS_CHANGED when the file changed since): dns1-dns3\nare IP addresses, at least one; search up to 6 domain names. The nameserver, search and\ndomain lines are replaced, the rest of the file is kept. A lost answer is read back: 502\nINCUS_WRITE_LOST when the file reads as before, 504 INCUS_WRITE_UNKNOWN when that is not\nknown. Audit incus.node.dns_changed.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -23800,6 +23804,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The hosts file of a node as text ('data')",
+        "description": "On an Incus member, /etc/hosts over SSH with digest (sent back with a change), exists,\nlink, writable (false for a link, a file that is no regular one or no UTF-8), encoding\n(utf-8 or not-utf-8), size, cloud_init (true when cloud-init puts the file back at boot,\nnull when that could not be read) and cloud_init_source. A caller confined to some\nguests is refused (403). A file over 64 KiB is 409 INCUS_FILE_TOO_LARGE; a read that\nfailed keeps its status and code, never an empty file.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -23850,6 +23856,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "Replace the hosts file of a node with 'data'",
+        "description": "On an Incus member with digest of the read it is based on (400 INCUS_DIGEST_REQUIRED\nwithout, 409 INCUS_CHANGED when the file changed since): data is text up to 64 KiB, no\ncontrol character but tab and newline, lines up to 4096 characters. It is written\natomically as root, 0644; a link is refused (409 INCUS_FILE_LINK), a file that is no\nUTF-8 too (409 INCUS_FILE_NOT_UTF8), and the text the file has already sends nothing\n(changed false). A lost answer is read back: 502 INCUS_WRITE_LOST when the file reads\nas before, 504 INCUS_WRITE_UNKNOWN when that is not known. Audit incus.node.hosts_changed\nwith sizes and digests only.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -23912,6 +23920,8 @@
             "description": "Insufficient permissions"
           }
         },
+        "summary": "The timezone and time of a node: timezone, localtime, time",
+        "description": "On Proxmox VE a caller confined to some guests reads the nodes its guests run on. On an\nIncus member it is refused (403); the member is read over SSH (timedatectl), with digest\n(sent back with a change), ntp_active, ntp_synchronized and can_ntp (null when\ntimedatectl did not say). A read that failed keeps its status and code, never UTC.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -23963,6 +23973,7 @@
           }
         },
         "summary": "Update node timezone",
+        "description": "On an Incus member with timedatectl, with digest of the read it is based on (400\nINCUS_DIGEST_REQUIRED without, 409 INCUS_CHANGED when the zone changed since): timezone\nis UTC or Area/City and must be under /usr/share/zoneinfo of the member (409\nINCUS_NO_ZONE). The clock is never set. A lost answer is read back: 502\nINCUS_WRITE_LOST when the zone reads as before, 504 INCUS_WRITE_UNKNOWN when that is not\nknown. Audit incus.node.timezone_changed.",
         "parameters": [
           {
             "name": "cluster_id",

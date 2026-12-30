@@ -1064,14 +1064,43 @@ not read is an error, never `{}` ("off").
 - Host keys: trust on first use into `config/.ssh_known_hosts` with reject-on-change, strict by
   env or on a standby, checked before authentication. Every command asks the HA guard and the
   federation lease (`ha_transport.guard_client`); a refusal is raised as such.
-- Commands are constants with integers only (journal line counts); nothing of a request goes
-  into a command line. Root commands go through `sudo -n`. `incus.socket` and `incus.service`
+- Commands are constants with integers only (journal line counts, time limits); nothing of a
+  request goes into a command line. What a change of a member's DNS, hosts file or timezone
+  carries (the text, the zone, the digest it is bound to) goes on the command's stdin
+  (`_ssh_exec(stdin=)`); the zone is checked by a strict pattern before and by the shell once more
+  on the member. Root commands go through `sudo -n`. `incus.socket` and `incus.service`
   are never stopped: that would stop the member's guests.
 - A reboot is proven by a changed boot id plus Incus answering for the member. The boot id of
   before is kept in memory only: after a restart of PegaProx in the middle of a reboot, the
   rolling update falls back to the uptime check of the other cluster kinds.
 - The member shell is the node shell as it is: consoles on a standby first, then `node.shell`,
   not for a confined caller, at the member's address only, with the login the operator types.
+- **DNS, hosts and time of a member** (`core/incus_member_system.py`): `node.view` and
+  `node.network` as on Proxmox VE, `require_unconfined` on all six routes (the time read too), and
+  the Caller refused again in the manager (missing, of another cluster, portal, confined), each
+  before anything is read. A write is bound to the digest of what was shown: PegaProx reads the file
+  first and refuses a changed one before anything is sent, and the member compares it again in the
+  command that replaces the file. That command also refuses a link and a file that is not regular,
+  writes a temp file of a random name (`mktemp`) in the same directory, checks it against the digest
+  of what was sent (a stdin cut short writes nothing), sets 0644 root:root, syncs it and renames it
+  onto the path (`mv -T`: a directory in its place makes the rename fail); every exit before the
+  rename removes that temp file and nothing else (a command the member's `timeout` has to kill
+  leaves it behind: nothing reads it, and no later write removes it). The compare and the rename are
+  milliseconds apart in that one command: a change another program makes to the file inside that
+  window is replaced, as no lock of PegaProx binds other programs.
+  `/etc/resolv.conf` is written only where no manager owns it (a DHCP client of the member
+  included), checked at the read and again in the write command right before the compare, and a
+  manager PegaProx cannot rule out counts as one. A hosts file that is no UTF-8 is shown, never
+  written. A network configuration is never written, the clock never set. A change is sent once its
+  exec request may have reached the member; a lost answer is read back after the member's own time
+  limit, counted from when the command was handed to the member, never sent again; an outcome not
+  known (a read back that failed or was refused at the exit included) is said so and keeps the
+  claim of the file for a minute. The keys of cloud-init in a config (or `cloud.cfg.d`) the login
+  may not read are read as root (`sudo -n`), those lines only.
+  Reads pass the HA guard as reads (`ha.reading()`), a write asks for the lease. Error texts name
+  neither the SSH login nor an address of the member (text the member printed is scrubbed of both).
+  Audit rows of the hosts file carry sizes and digests, never its text
+  (`tests/test_incus_member_system.py`).
 
 **Backups.**
 
@@ -1103,8 +1132,8 @@ stay on the server: the policy, the project rule of the create and the pull, the
 rule of the pool, the network and the upload, and the permission of each route. The UI hides
 what a caller may not do and shows the refusal the server gives. A list or check that was not
 read (the move check, backups, a journal, the capacity preview, the projects, the limits, the
-healing status) is shown as an error with its reason, never as "none", "no limits", "off" or
-"nothing blocks"; no move goes out that a block of the check refuses, and no cold move of a
+healing status, the DNS, hosts file and time of a member) is shown as an error with its reason,
+never as "none", "no limits", "off", "nothing blocks", an empty file or UTC; no move goes out that a block of the check refuses, and no cold move of a
 running guest without the operator's restart tick. The backup file of an import is sent as the
 raw body, so the server reads its length and enforces the cap before the body.
 

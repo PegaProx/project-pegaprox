@@ -266,6 +266,7 @@
     "pegaprox/core/incus_images.py",
     "pegaprox/core/incus_lifecycle.py",
     "pegaprox/core/incus_maintenance.py",
+    "pegaprox/core/incus_member_system.py",
     "pegaprox/core/incus_metrics.py",
     "pegaprox/core/incus_migrate.py",
     "pegaprox/core/incus_network.py",

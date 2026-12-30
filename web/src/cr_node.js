@@ -2341,6 +2341,142 @@
             );
         }
 
+        // LW Dec 2026 - DNS, /etc/hosts and the time of an Incus member in the redesign (#542, phase 4c): the read and
+        // the editor of useIncusSystem (node_modals.js) in the section cards of a node's configuration. The editor opens
+        // only where the server says the file may be written and the caller holds node.network; its Save is bound to
+        // the read it was opened on
+        const crIncusSysTime = (sec) => new Date(sec * 1000).toLocaleString(crLocale(), { timeZone: 'UTC' });
+        const CR_INCUS_SYS_NOTE = { unknown: 'error', stale: 'warning', refused: 'warning' };
+
+        function CrIncusSysPart({ clusterId, node, what, title, desc }) {
+            const { t } = useTranslation();
+            const s = useIncusSystem(clusterId, node, what);
+            const m = s.read.model;
+            const parts = m ? incusSysParts(what, m, t, node, crIncusSysTime) : null;
+            const writable = !!m && (what === 'time' || m.writable);
+            const id = `incus-sys-${what}`;
+            // a draft past the size the server takes is not diffed nor scanned on every key: its size error shows
+            const big = what === 'hosts' && s.editing && incusSysTooBig(s.draft);
+            const diff = useMemo(() => (what === 'hosts' && s.editing && m && !big ? crNcLineDiff(m.data, s.draft) : null),
+                                 [what, s.editing, m, s.draft, big]);
+            const hint = (k) => s.problems.filter(p => p.field === k).map(p => t(p.key)).join(' ');
+            const lostName = what === 'hosts' && s.editing && !!m && !big && crNcHasName(m.data, node) && !crNcHasName(s.draft, node);
+            const dnsLabel = (k) => (k === 'search' ? t('crNcDnsSearch') : crNnT(t, 'crNcDnsServer', { n: k.slice(3) }));
+            let changes = null;
+            let count = s.changed ? 1 : 0;
+            if (s.editing && m && s.changed) {
+                if (what === 'dns') {
+                    const sent = INCUS_SYS.dns.body(s.draft);
+                    const rows = INCUS_DNS_KEYS.filter(k => sent[k] !== m[k]).map(k => ({ k, label: dnsLabel(k), from: m[k], to: sent[k] }));
+                    count = rows.length;
+                    changes = <CrNcChanges id={id} rows={rows} />;
+                } else if (what === 'time') {
+                    changes = <CrNcChanges id={id} rows={[{ k: 'timezone', label: t('crNcTimezone'), from: m.timezone, to: String(s.draft).trim() }]} />;
+                } else if (diff && !diff.same) {
+                    count = Math.max(1, diff.added + diff.removed);
+                    changes = (
+                        <>
+                            <p className="cr-nc-diffsum" data-cr-nc-diffsum="">{diff.eolOnly ? t('crNcEolOnly') : crNnT(t, 'crNcLinesChanged', { a: diff.added, r: diff.removed })}</p>
+                            {!diff.eolOnly && <CrNnDiffView diff={diff} />}
+                        </>
+                    );
+                }
+            }
+            const editor = () => {
+                if (what === 'dns') {
+                    return (
+                        <div className="cr-nc-form">
+                            {INCUS_DNS_KEYS.map(k => (
+                                <CrNcField key={k} id={`${id}-${k}`} label={dnsLabel(k)} changed={INCUS_SYS.dns.body(s.draft)[k] !== m[k]} was={m[k]}
+                                    hint={hint(k)} hintTone={hint(k) ? 'warning' : undefined}>
+                                    <input id={`cr-nc-${id}-${k}`} className={`cr-input${k === 'search' ? '' : ' cr-nc-mono-input'}`} value={s.draft[k]} spellCheck={false}
+                                        autoComplete="off" disabled={s.saving} onChange={e => s.setDraft({ ...s.draft, [k]: e.target.value })} data-incus-sys-input={k} />
+                                </CrNcField>
+                            ))}
+                        </div>
+                    );
+                }
+                if (what === 'hosts') {
+                    return (
+                        <CrNcField id={`${id}-text`} label={t('crNcHostsEditLabel')} wide changed={!!diff && !diff.same}
+                            hint={hint('data') || (lostName ? crNnT(t, 'crNcHostsLostName', { node }) : t('crNcHostsEditHint'))}
+                            hintTone={hint('data') || lostName ? 'warning' : undefined}>
+                            <textarea id={`cr-nc-${id}-text`} className="cr-input cr-nc-textarea" value={s.draft} rows={14} spellCheck={false}
+                                maxLength={INCUS_SYS_FILE_MAX * 2} disabled={s.saving} onChange={e => s.setDraft(e.target.value)} data-incus-sys-input="hosts" />
+                        </CrNcField>
+                    );
+                }
+                return (
+                    <div className="cr-nc-form">
+                        <CrNcField id={`${id}-tz`} label={t('crNcTimezone')} changed={s.changed} was={m.timezone} hint={hint('timezone') || t('incusSysTimeHint')}
+                            hintTone={hint('timezone') ? 'warning' : undefined}>
+                            <input id={`cr-nc-${id}-tz`} className="cr-input cr-nc-mono-input" list={`cr-incus-sys-zones-${node}`} value={s.draft} spellCheck={false}
+                                autoComplete="off" placeholder="Europe/Vienna" disabled={s.saving} onChange={e => s.setDraft(e.target.value)} data-incus-sys-input="timezone" />
+                            <datalist id={`cr-incus-sys-zones-${node}`}>{incusSysZones(m.timezone).map(z => <option key={z} value={z} />)}</datalist>
+                        </CrNcField>
+                    </div>
+                );
+            };
+            return (
+                <CrNcSection id={id} data-incus-sys={what} data-incus-read-state={s.read.state} data-incus-sys-editing={s.editing ? '' : undefined}
+                    title={title} desc={desc} editing={s.editing}
+                    badge={s.editing ? <CrBadge tone="info" dot={false}>{t('crNcEditing')}</CrBadge> : <CrNcUpdating on={s.read.state === 'loading' && !!m} />}
+                    actions={!s.editing && (
+                        <>
+                            {writable && s.may && <CrButton icon={<Icons.Edit />} onClick={s.start} disabled={s.read.state !== 'ok'} data-incus-sys-edit={what}>{t('edit')}</CrButton>}
+                            <CrButton icon={<Icons.RotateCw />} onClick={s.reload} disabled={s.read.state === 'loading' || s.saving} data-incus-sys-refresh={what}>{t('refresh')}</CrButton>
+                        </>
+                    )}
+                    foot={s.editing && m && (
+                        <CrNcEditBar id={id} count={count} saving={s.saving} canSave={s.canSave} danger={what === 'hosts'}
+                            onCancel={s.cancel} onSave={s.save} saveProps={{ 'data-incus-sys-save': what }}>
+                            {changes}
+                        </CrNcEditBar>
+                    )}>
+                    {s.read.state === 'error' && (
+                        <CrNcState id={id} kind="error" onRetry={s.reload} data-incus-sys-unread={s.read.code || s.read.status}>{incusSysUnread(what, s.read, t)}</CrNcState>
+                    )}
+                    {!m && s.read.state === 'loading' && <CrNcState id={id} kind="loading" />}
+                    {s.note && (
+                        <CrNcState id={`${id}-note`} kind={CR_INCUS_SYS_NOTE[s.note.kind] || 'info'} data-incus-sys-note={s.note.kind}>
+                            <p>{incusSysNoteText(s.note, t)}</p>
+                            {s.note.kind === 'stale' && <button type="button" className="cr-btn cr-btn-xs" onClick={s.reread} data-incus-sys-reread={what}>{t('incusAdmReread')}</button>}
+                        </CrNcState>
+                    )}
+                    {s.stale && (!s.note || s.note.kind !== 'stale') && (
+                        <CrNcState id={`${id}-stale`} kind="warning" data-incus-sys-note="stale">
+                            <p>{t('incusAdmStale')}</p>
+                            <button type="button" className="cr-btn cr-btn-xs" onClick={s.reread} data-incus-sys-reread={what}>{t('incusAdmReread')}</button>
+                        </CrNcState>
+                    )}
+                    {parts && parts.notes.map(n => (
+                        <CrNcState key={n.id} id={`${id}-${n.id}`} kind={n.tone === 'warning' ? 'warning' : 'info'} data-incus-sys-hint={n.id}>{n.text}</CrNcState>
+                    ))}
+                    {s.editing && m ? <div data-incus-sys-editor={what}>{editor()}</div> : parts && (
+                        <>
+                            <div data-incus-sys-facts={what}>
+                                <CrNcKv id={id} rows={parts.rows.map(r => ({ k: r.k, label: r.label, value: r.value, mono: r.mono, missing: r.none }))} />
+                            </div>
+                            {what === 'hosts' && m.data && <CrNcLines id={id} text={m.data} />}
+                        </>
+                    )}
+                    {m && writable && !s.may && <p className="cr-muted" data-incus-sys-readonly="">{t('incusSysReadOnly')}</p>}
+                </CrNcSection>
+            );
+        }
+
+        function CrNodeIncusSystem({ clusterId, node }) {
+            const { t } = useTranslation();
+            return (
+                <div className="cr-nc-page" data-incus-member-system={node}>
+                    <CrIncusSysPart clusterId={clusterId} node={node} what="dns" title={t('dns')} desc={t('incusSysDnsDesc')} />
+                    <CrIncusSysPart clusterId={clusterId} node={node} what="hosts" title={t('hostsFile')} desc={t('incusSysHostsDesc')} />
+                    <CrIncusSysPart clusterId={clusterId} node={node} what="time" title={t('timeConfig')} desc={t('incusSysTimeDesc')} />
+                    <p className="cr-muted" data-incus-sys-about="">{t('incusSysNote')}</p>
+                </div>
+            );
+        }
+
         // LW Dec 2026 - the hardware of an Incus member in the redesign (#542, phase 4b): the inventory of
         // useIncusHardware (node_modals.js) as the facts of one card and a table per list. A read that failed
         // says why with a retry and draws no list; a list Incus gave empty says none; a cut one how many it left out

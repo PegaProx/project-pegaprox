@@ -1414,10 +1414,11 @@
         }
 
         // LW Dec 2026 - phase 3a (#542): what an Incus member has over SSH, where the gate serves it: its shell
-        // (the login the operator types, as on Proxmox VE) and its journal
+        // (the login the operator types, as on Proxmox VE) and its journal; since 4c its DNS, hosts and time
         function incusMemberSshTabs(kind) {
             const c = { cluster_type: kind };
-            return [...(incusCan(c, 'nodeShell') ? ['shell'] : []), ...(incusCan(c, 'syslog') ? ['incus-syslog'] : [])];
+            return [...(incusCan(c, 'nodeShell') ? ['shell'] : []), ...(incusCan(c, 'syslog') ? ['incus-syslog'] : []),
+                    ...(incusCan(c, 'nodeSystem') ? ['incus-system'] : [])];
         }
         const INCUS_SYSLOG_LINES = 500;
         // a journal line as the route gives it ({n, t} as Proxmox VE has it, or a plain line)
@@ -1448,6 +1449,421 @@
                         : lines.length === 0 ? <div className="text-sm text-gray-500" data-incus-syslog-empty="">{t('incusSyslogEmpty')}</div>
                         : <pre className="text-xs text-gray-300 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto" data-incus-syslog-lines={lines.length}>{lines.join('\n')}</pre>}
                     <p className="text-xs text-gray-500">{t('incusSyslogNote')}</p>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - phase 4c (#542): DNS, /etc/hosts and the time of an Incus member over SSH (GET and PUT/POST
+        // .../nodes/<member>/dns|hosts|time). Each read answers the digest of what it read; a write sends back the
+        // digest of the read its editor was opened on, and the member refuses it (409 INCUS_CHANGED) when the file
+        // changed in between. A read that did not come is said with its reason, never an empty list, file or UTC
+        const INCUS_SYS_DIGEST = /^[0-9a-f]{64}$/;
+        const INCUS_SYS_ZONE = /^(?:UTC|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)(?:\/[A-Za-z][A-Za-z0-9_+-]{0,39}){1,2})$/;
+        const INCUS_SYS_FILE_MAX = 65536;
+        const INCUS_SYS_LINE_MAX = 4096;
+        const INCUS_DNS_KEYS = ['search', 'dns1', 'dns2', 'dns3'];
+        const incusSysStr = (v) => (typeof v === 'string' ? v : '');
+        const incusSysFlag = (v) => (v === true ? true : v === false ? false : null);
+        // a read is an object with the digest of what it read, or one the server says may not be written
+        // that has none (a resolv.conf or hosts that is no regular file); only a digest opens an editor
+        const incusSysObj = (b) => b && typeof b === 'object' && !Array.isArray(b)
+            && (INCUS_SYS_DIGEST.test(incusSysStr(b.digest)) || (b.digest === null && b.writable === false));
+        // an IPv4 or IPv6 address (no zone) as the server takes it, Python's ipaddress.ip_address: four decimal octets
+        // without a leading zero, or up to eight groups of 1-4 hex digits with one :: at most and an IPv4 tail
+        function incusSysIsIp(v) {
+            const octets = (x) => {
+                const p = x.split('.');
+                return p.length === 4 && p.every(o => /^(?:0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255);
+            };
+            const s = String(v == null ? '' : v);
+            if (octets(s)) return true;
+            if (!s.includes(':') || !/^[0-9A-Fa-f:.]+$/.test(s)) return false;
+            const parts = s.split(':');
+            if (parts.length < 3) return false;
+            if (parts[parts.length - 1].includes('.')) {
+                if (!octets(parts.pop())) return false;
+                parts.push('0', '0');
+            }
+            if (parts.length > 9) return false;
+            const gaps = parts.slice(1, -1).map((g, i) => (g === '' ? i + 1 : 0)).filter(Boolean);
+            if (gaps.length > 1) return false;
+            let hi = parts.length, lo = 0;
+            if (gaps.length === 1) {
+                hi = gaps[0];
+                lo = parts.length - hi - 1;
+                if (parts[0] === '' && --hi) return false;
+                if (parts[parts.length - 1] === '' && --lo) return false;
+                if (8 - (hi + lo) < 1) return false;
+            } else if (parts.length !== 8) {
+                return false;
+            }
+            return [...parts.slice(0, hi), ...parts.slice(parts.length - lo)].every(g => /^[0-9A-Fa-f]{1,4}$/.test(g));
+        }
+        // a hosts draft past the size the server takes: no diff and no scan of it, the size error says why
+        // past the size the server takes, in characters or in UTF-8 bytes: no diff and no name scan of it
+        const incusSysTooBig = (d) => typeof d === 'string'
+            && (d.length > INCUS_SYS_FILE_MAX || new TextEncoder().encode(d).length > INCUS_SYS_FILE_MAX);
+        // a count of bytes, without a decimal below a KiB
+        const incusSysBytes = (n) => (n < 1024 ? `${n} B` : formatBytes(n));
+
+        // the answers as the views draw them; null for anything that is not a read of the member
+        function incusDnsModel(b) {
+            if (!incusSysObj(b) || typeof b.writable !== 'boolean') return null;
+            const manager = incusSysStr(b.manager) || null;
+            const m = { digest: b.digest, exists: b.exists !== false, link: incusSysStr(b.link) || null, manager,
+                        managerText: incusSysStr(b.manager_text), writable: b.writable === true && !manager };
+            INCUS_DNS_KEYS.forEach(k => { m[k] = incusSysStr(b[k]).trim(); });
+            m.servers = ['dns1', 'dns2', 'dns3'].map(k => m[k]).filter(Boolean);
+            return m;
+        }
+        function incusHostsModel(b) {
+            if (!incusSysObj(b) || typeof b.data !== 'string') return null;
+            return { digest: b.digest, data: b.data, exists: b.exists !== false, link: incusSysStr(b.link) || null,
+                     writable: b.writable === true, encoding: incusSysStr(b.encoding) || null,
+                     cloudInit: incusSysFlag(b.cloud_init), cloudInitSource: incusSysStr(b.cloud_init_source),
+                     size: typeof b.size === 'number' && b.size >= 0 ? b.size : null };
+        }
+        function incusTimeModel(b) {
+            if (!incusSysObj(b) || !INCUS_SYS_DIGEST.test(incusSysStr(b.digest)) || typeof b.timezone !== 'string') return null;
+            const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+            return { digest: b.digest, timezone: b.timezone.trim(), localtime: num(b.localtime), time: num(b.time),
+                     ntpActive: incusSysFlag(b.ntp_active), ntpSync: incusSysFlag(b.ntp_synchronized), canNtp: incusSysFlag(b.can_ntp) };
+        }
+        // per part: its model, the method of its write, the editor's start from a read and the body it sends
+        // (the digest is added from the read the editor was opened on)
+        const INCUS_SYS = {
+            dns: { model: incusDnsModel, method: 'PUT', draft: m => ({ search: m.search, dns1: m.dns1, dns2: m.dns2, dns3: m.dns3 }),
+                   body: d => ({ search: String(d.search || '').trim().split(/\s+/).filter(Boolean).join(' '),
+                                 dns1: String(d.dns1 || '').trim(), dns2: String(d.dns2 || '').trim(), dns3: String(d.dns3 || '').trim() }) },
+            hosts: { model: incusHostsModel, method: 'POST', draft: m => m.data, body: d => ({ data: d }) },
+            time: { model: incusTimeModel, method: 'PUT', draft: m => m.timezone, body: d => ({ timezone: String(d || '').trim() }) },
+        };
+
+        // what keeps a draft from being sent, as the server checks it: [{field, key}]
+        function incusSysProblems(what, d) {
+            const out = [];
+            if (what === 'dns') {
+                ['dns1', 'dns2', 'dns3'].forEach(k => {
+                    const v = String(d[k] || '').trim();
+                    if (v && !incusSysIsIp(v)) out.push({ field: k, key: 'incusSysBadIp' });
+                });
+                if (!['dns1', 'dns2', 'dns3'].some(k => String(d[k] || '').trim())) out.push({ field: 'dns1', key: 'incusSysNoServer' });
+                const s = String(d.search || '');
+                const names = s.trim().split(/\s+/).filter(Boolean);
+                const label = (p) => /^[A-Za-z0-9-]{1,63}$/.test(p) && !p.startsWith('-') && !p.endsWith('-');
+                if (s.length > 256 || names.length > 6 || !names.every(n => n.length <= 253 && n.split('.').every(label))) {
+                    out.push({ field: 'search', key: 'incusSysBadSearch' });
+                }
+            } else if (what === 'hosts') {
+                const s = typeof d === 'string' ? d : '';
+                if (!s.trim()) out.push({ field: 'data', key: 'incusSysHostsBlank' });
+                else if (s.length > INCUS_SYS_FILE_MAX || new TextEncoder().encode(s.endsWith('\n') ? s : `${s}\n`).length > INCUS_SYS_FILE_MAX) {
+                    out.push({ field: 'data', key: 'incusSysHostsTooBig' });
+                }
+                if (/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/.test(s)) out.push({ field: 'data', key: 'incusSysHostsCtrl' });
+                // characters as the server counts them (code points, not UTF-16 units)
+                if (s.split('\n').some(l => l.length > INCUS_SYS_LINE_MAX && [...l].length > INCUS_SYS_LINE_MAX)) out.push({ field: 'data', key: 'incusSysHostsLine' });
+            } else if (!INCUS_SYS_ZONE.test(String(d || '').trim())) {
+                out.push({ field: 'timezone', key: 'incusSysBadZone' });
+            }
+            return out;
+        }
+        function incusSysChanged(what, m, d) {
+            if (!m || d === null || d === undefined) return false;
+            if (what === 'dns') {
+                const b = INCUS_SYS.dns.body(d);
+                return INCUS_DNS_KEYS.some(k => b[k] !== m[k]);
+            }
+            return what === 'hosts' ? d !== m.data : String(d).trim() !== m.timezone;
+        }
+
+        // the outcome of a write: kind saved | readback | same (nothing to change) | stale (409 INCUS_CHANGED: the editor
+        // keeps what was typed, Save waits for a new read) | unknown (no answer, an answer that is no JSON, a 504 or a 5xx
+        // without a code: the editor closes and the member is read again, nothing is sent again) | refused (the server
+        // said why; a manager or a link that showed up closes the editor and reads again, the rest keeps it)
+        function incusSysOutcome(res) {
+            const b = res && res.body && typeof res.body === 'object' && !Array.isArray(res.body) ? res.body : null;
+            const code = b && typeof b.code === 'string' ? b.code : '';
+            const text = b && typeof b.error === 'string' ? b.error : '';
+            const status = res ? res.status : 0;
+            if (!res || res.lost || !b || status === 504 || code === 'INCUS_WRITE_UNKNOWN' || (status >= 500 && !code)) {
+                return { kind: 'unknown', text, code, close: true, reload: true };
+            }
+            if (status >= 200 && status < 300) {
+                return { kind: b.changed === false ? 'same' : b.read_back === true ? 'readback' : 'saved', text: '', code, close: true, reload: true };
+            }
+            if (code === 'INCUS_CHANGED') return { kind: 'stale', text, code, close: false, reload: false };
+            const gone = code === 'INCUS_DNS_MANAGED' || code === 'INCUS_FILE_LINK' || code === 'INCUS_FILE_NOT_UTF8';
+            return { kind: 'refused', text: text || `HTTP ${status}`, code, close: gone, reload: gone };
+        }
+        function incusSysNoteText(note, t) {
+            const why = note.text ? `: ${note.text}` : '';
+            if (note.kind === 'saved') return t('incusSysSaved');
+            if (note.kind === 'readback') return t('incusSysSavedReadBack');
+            if (note.kind === 'same') return t('incusSysSame');
+            if (note.kind === 'stale') return t('incusAdmStale');
+            if (note.kind === 'unknown') return `${t('incusAdmUnknown')}${why}`;
+            return `${t('incusSysNotSaved')}${why}`;
+        }
+
+        // the read and the editor of one part (dns, hosts or time) of a member, for both layouts. The editor is bound
+        // to the digest of the read it was opened on (bound), never to a later one: a read that comes back with
+        // another digest while it is open makes it stale as a 409 would
+        function useIncusSystem(clusterId, node, what) {
+            const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
+            const spec = INCUS_SYS[what];
+            const blank = { state: 'loading', model: null, error: '', code: '', status: 0 };
+            const [read, setRead] = useState(blank);
+            const [draft, setDraft] = useState(null);
+            const [bound, setBound] = useState('');
+            const [saving, setSaving] = useState(false);
+            const [note, setNote] = useState(null);
+            const seq = useRef(0);
+            const gen = useRef(0);
+            const url = `${API_URL}/clusters/${encodeURIComponent(clusterId)}/nodes/${encodeURIComponent(node)}/${what}`;
+            const load = React.useCallback(async () => {
+                const my = ++seq.current;
+                setRead(r => ({ ...r, state: 'loading' }));
+                let next;
+                try {
+                    const r = await fetch(url, { credentials: 'include', headers: getAuthHeaders() });
+                    const body = await r.json().catch(() => null);
+                    const model = r.ok ? spec.model(body) : null;
+                    next = model ? { state: 'ok', model, error: '', code: '', status: r.status }
+                        : { state: 'error', model: null, status: r.status, code: (body && typeof body.code === 'string' && body.code) || '',
+                            error: (body && typeof body.error === 'string' && body.error) || (r.ok ? 'incusSysNotAnswer' : `HTTP ${r.status}`) };
+                } catch (e) {
+                    next = { state: 'error', model: null, status: 0, code: '', error: String((e && e.message) || e) };
+                }
+                if (my === seq.current) setRead(next);
+            }, [url]);
+            useEffect(() => {
+                gen.current++;
+                setRead(blank); setDraft(null); setBound(''); setNote(null); setSaving(false);
+                load();
+                return () => { seq.current++; gen.current++; };
+            }, [load]);
+            const m = read.state === 'ok' ? read.model : null;
+            const editing = draft !== null;
+            const stale = editing && ((note && note.kind === 'stale') || (!!m && m.digest !== bound));
+            const problems = editing ? incusSysProblems(what, draft) : [];
+            const changed = editing && incusSysChanged(what, read.model, draft);
+            const may = incusHolds(isAdmin, user, haReadOnly, 'node.network');
+            const start = () => {
+                if (!m || !may || !INCUS_SYS_DIGEST.test(incusSysStr(m.digest))) return;
+                setDraft(spec.draft(m)); setBound(m.digest); setNote(null);
+            };
+            const cancel = () => { setDraft(null); setBound(''); setNote(null); };
+            const reread = () => { setDraft(null); setBound(''); setNote(null); load(); };
+            const save = async () => {
+                if (!editing || !bound || !m || stale || problems.length) return;
+                setSaving(true);
+                const my = gen.current;
+                let res;
+                try {
+                    const r = await fetch(url, { method: spec.method, credentials: 'include',
+                                                 headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+                                                 body: JSON.stringify({ ...spec.body(draft), digest: bound }) });
+                    res = { status: r.status, body: await r.json().catch(() => null) };
+                } catch (e) {
+                    res = { status: 0, body: null, lost: true };
+                }
+                if (my !== gen.current) return;
+                setSaving(false);
+                const out = incusSysOutcome(res);
+                setNote(out);
+                if (out.close) { setDraft(null); setBound(''); }
+                if (out.reload) load();
+            };
+            // the Save is drawn disabled while a write is out (!saving): one write at a time. And while the card
+            // reads again (!m): that read may say the draft was made on a file that is no more
+            return { read, m, draft, setDraft, editing, stale, problems, changed, saving, note, may,
+                     canSave: editing && !!bound && !!m && !stale && !saving && changed && problems.length === 0,
+                     start, cancel, reread, save, reload: load };
+        }
+
+        // the facts of a read for both layouts: rows [{k, label, value, none, mono}] (an empty value is said with none)
+        // and notes [{id, tone, text}]. fmt formats a time of the member's wall clock in the layout's language. Who
+        // manages a file, where a link goes and what tells cloud-init's part are rows, the notes say what follows
+        function incusSysParts(what, m, t, node, fmt) {
+            const notes = [];
+            if (what === 'dns') {
+                if (m.manager) notes.push({ id: 'managed', tone: 'info', text: t('incusSysDnsManaged') });
+                if (m.manager === 'systemd-resolved' && m.servers.includes('127.0.0.53')) notes.push({ id: 'stub', tone: 'info', text: t('incusSysDnsStub') });
+                return { notes, rows: [
+                    { k: 'servers', label: t('incusSysDnsServers'), value: m.servers.join(', '), mono: true,
+                      none: m.exists ? t('incusSysDnsNone') : t('incusSysDnsNoFile') },
+                    { k: 'search', label: t('crNcDnsSearch'), value: m.search, none: t('crNcNotSet') },
+                    { k: 'manager', label: t('incusSysDnsManagedBy'), value: m.manager ? (m.managerText || m.manager) : '', none: t('incusSysDnsPlain') },
+                ] };
+            }
+            if (what === 'hosts') {
+                if (!m.writable) {
+                    notes.push({ id: 'locked', tone: 'info',
+                                 text: t(m.link ? 'incusSysHostsLink' : m.encoding === 'not-utf-8' ? 'incusSysHostsNotUtf8' : 'incusSysHostsOdd') });
+                }
+                if (m.cloudInit === true) notes.push({ id: 'cloud-init', tone: 'warning', text: t('incusSysCloudInit') });
+                else if (m.cloudInit === null) notes.push({ id: 'cloud-init-unknown', tone: 'warning', text: t('incusSysCloudInitUnknown') });
+                const lines = m.data ? m.data.replace(/\n$/, '').split('\n').length : 0;
+                const ci = m.cloudInit === true ? (m.cloudInitSource && m.cloudInitSource !== 'header' ? m.cloudInitSource : t('incusSysCloudInitByHeader'))
+                    : m.cloudInit === false ? t('incusSysCloudInitNo') : '';
+                const empty = m.exists ? t('incusSysHostsEmptyFile') : t('incusSysHostsNoFile');
+                return { notes, rows: [
+                    { k: 'lines', label: t('incusSysHostsLines'), value: m.data ? String(lines) : '', none: empty },
+                    { k: 'size', label: t('size'), value: m.data ? incusSysBytes(m.size == null ? m.data.length : m.size) : '', none: empty },
+                    ...(m.link ? [{ k: 'link', label: t('incusSysLinkTo'), value: m.link, mono: true, none: '' }] : []),
+                    { k: 'cloud-init', label: 'cloud-init', value: ci, mono: m.cloudInit === true && ci.startsWith('/'), none: t('incusSysNotKnown') },
+                ] };
+            }
+            const onOff = (v, on, off) => (v === true ? on : v === false ? off : t('incusSysNotKnown'));
+            if (m.ntpSync === false) notes.push({ id: 'unsynced', tone: 'warning', text: t('incusSysNtpUnsynced') });
+            return { notes, rows: [
+                { k: 'timezone', label: t('crNcTimezone'), value: m.timezone, none: t('incusSysTimeNoZone') },
+                { k: 'local', label: t('crNcLocalTime'), value: m.localtime != null ? fmt(m.localtime) : '', none: t('incusSysNotKnown') },
+                { k: 'utc', label: t('crNcUtcTime'), value: m.time != null ? fmt(m.time) : '', none: t('incusSysNotKnown') },
+                { k: 'ntp', label: t('incusSysNtp'), value: onOff(m.ntpActive, t('incusSysOn'), t('incusSysOff')), state: m.ntpActive },
+                { k: 'synced', label: t('incusSysNtpSync'), value: onOff(m.ntpSync, t('yes'), t('no')), state: m.ntpSync },
+            ] };
+        }
+        // the words of a read that failed, by part; an answer that was no read says so
+        function incusSysUnread(what, read, t) {
+            const lead = { dns: 'incusSysDnsUnread', hosts: 'incusSysHostsUnread', time: 'incusSysTimeUnread' }[what];
+            return `${t(lead)}: ${read.error === 'incusSysNotAnswer' ? t('incusSysNotAnswer') : read.error}`;
+        }
+        // the zones the time editor offers: the member's own (when it is one the server takes) and the list
+        const incusSysZones = (cur) => (cur && INCUS_SYS_ZONE.test(cur) && !TIMEZONES.includes(cur) ? [cur, ...TIMEZONES] : TIMEZONES)
+            .filter(z => INCUS_SYS_ZONE.test(z));
+        const incusSysTime = (sec) => new Date(sec * 1000).toLocaleString(undefined, { timeZone: 'UTC' });
+        const INCUS_SYS_TONE = {
+            info: 'bg-blue-500/10 border-blue-500/30 text-blue-300', warning: 'bg-yellow-500/10 border-yellow-500/30 text-yellow-400',
+            ok: 'bg-green-500/10 border-green-500/30 text-green-400', error: 'bg-red-500/10 border-red-500/30 text-red-400',
+        };
+        const incusSysNoteTone = (kind) => (kind === 'unknown' ? 'error' : ['saved', 'readback', 'same'].includes(kind) ? 'ok' : 'warning');
+
+        // one part in the Modern node modal (and in Cloud, which opens it): the read with Refresh, its facts, the
+        // editor where the server says it may be written and the caller holds node.network, the outcome of the last write
+        function IncusSysCard({ clusterId, node, what, title, desc, icon }) {
+            const { t } = useTranslation();
+            const s = useIncusSystem(clusterId, node, what);
+            const m = s.read.model;
+            const parts = m ? incusSysParts(what, m, t, node, incusSysTime) : null;
+            const writable = !!m && (what === 'time' || m.writable);
+            const Icon = icon;
+            const field = (k) => s.problems.filter(p => p.field === k);
+            const lostName = what === 'hosts' && s.editing && !!m && !incusSysTooBig(s.draft) && crNcHasName(m.data, node)
+                && !crNcHasName(s.draft, node);
+            const input = 'w-full px-3 py-2 bg-proxmox-card border border-proxmox-border rounded-lg text-white text-sm disabled:opacity-50';
+            const fid = (k) => `incus-sys-${node}-${k}`;
+            return (
+                <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border space-y-3" data-incus-sys={what}
+                    data-incus-read-state={s.read.state} data-incus-sys-editing={s.editing ? '' : undefined}>
+                    <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-medium text-white flex items-center gap-2"><Icon className="w-4 h-4" />{title}</h3>
+                        <div className="flex items-center gap-2">
+                            {!s.editing && writable && s.may && (
+                                <button onClick={s.start} disabled={s.read.state !== 'ok'} data-incus-sys-edit={what}
+                                    className="px-2 py-1 rounded text-xs bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50">{t('edit')}</button>
+                            )}
+                            <button onClick={s.reload} disabled={s.read.state === 'loading' || s.saving} title={t('refresh')} data-incus-sys-refresh={what}
+                                className="p-1.5 rounded text-gray-400 hover:text-white disabled:opacity-50">
+                                <Icons.RefreshCw className={`w-3.5 h-3.5 ${s.read.state === 'loading' ? 'animate-spin' : ''}`} />
+                            </button>
+                        </div>
+                    </div>
+                    <p className="text-xs text-gray-500">{desc}</p>
+                    {s.read.state === 'error' && (
+                        <div className={`flex items-center justify-between gap-3 p-3 rounded-lg border text-sm ${INCUS_SYS_TONE.warning}`} data-incus-sys-unread={s.read.code || s.read.status}>
+                            <span>{incusSysUnread(what, s.read, t)}</span>
+                            <button onClick={s.reload} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-white">{t('retry')}</button>
+                        </div>
+                    )}
+                    {!m && s.read.state === 'loading' && <div className="text-sm text-gray-500">{t('loading')}</div>}
+                    {s.note && (
+                        <div className={`flex items-center justify-between gap-3 p-3 rounded-lg border text-sm ${INCUS_SYS_TONE[incusSysNoteTone(s.note.kind)]}`}
+                            data-incus-sys-note={s.note.kind} role={s.note.kind === 'unknown' ? 'alert' : 'status'}>
+                            <span>{incusSysNoteText(s.note, t)}</span>
+                            {s.note.kind === 'stale' && <button onClick={s.reread} data-incus-sys-reread={what} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-white">{t('incusAdmReread')}</button>}
+                        </div>
+                    )}
+                    {s.stale && (!s.note || s.note.kind !== 'stale') && (
+                        <div className={`flex items-center justify-between gap-3 p-3 rounded-lg border text-sm ${INCUS_SYS_TONE.warning}`} data-incus-sys-note="stale">
+                            <span>{t('incusAdmStale')}</span>
+                            <button onClick={s.reread} data-incus-sys-reread={what} className="px-2 py-1 rounded text-xs bg-proxmox-hover text-white">{t('incusAdmReread')}</button>
+                        </div>
+                    )}
+                    {parts && parts.notes.map(n => (
+                        <div key={n.id} className={`p-3 rounded-lg border text-sm ${INCUS_SYS_TONE[n.tone]}`} data-incus-sys-hint={n.id}>{n.text}</div>
+                    ))}
+                    {parts && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1 text-sm" data-incus-sys-facts={what}>
+                            {parts.rows.map(r => (
+                                <div key={r.k} className="flex justify-between gap-3 py-1 border-b border-proxmox-border/40" data-incus-sys-fact={r.k}
+                                    data-incus-sys-v={r.state === true ? 'yes' : r.state === false ? 'no' : r.state === null ? 'unknown' : undefined}>
+                                    <span className="text-gray-500">{r.label}</span>
+                                    <span className={r.value ? `text-gray-200 text-right${r.mono ? ' font-mono' : ''}` : 'text-gray-500 italic text-right'}>{r.value || r.none}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {what === 'hosts' && m && !s.editing && m.data && (
+                        <pre className="text-xs text-gray-300 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto" data-incus-sys-text=""
+                            tabIndex={0} aria-label={t('crNcHostsEditLabel')}>{m.data}</pre>
+                    )}
+                    {s.editing && (
+                        <div className="space-y-3" data-incus-sys-editor={what}>
+                            {what === 'dns' && (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    {INCUS_DNS_KEYS.map(k => (
+                                        <div key={k}>
+                                            <label htmlFor={fid(k)} className="block text-xs text-gray-400 mb-1">{k === 'search' ? t('crNcDnsSearch') : t('crNcDnsServer').replace('{n}', k.slice(3))}</label>
+                                            <input id={fid(k)} type="text" value={s.draft[k]} spellCheck={false} disabled={s.saving} data-incus-sys-input={k}
+                                                onChange={e => s.setDraft({ ...s.draft, [k]: e.target.value })} className={`${input}${k === 'search' ? '' : ' font-mono'}`} />
+                                            {field(k).map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem={k}>{t(p.key)}</p>)}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                            {what === 'hosts' && (
+                                <div>
+                                    <label htmlFor={fid('hosts')} className="block text-xs text-gray-400 mb-1">{t('crNcHostsEditLabel')}</label>
+                                    <textarea id={fid('hosts')} value={s.draft} rows={12} spellCheck={false} disabled={s.saving} data-incus-sys-input="hosts"
+                                        maxLength={INCUS_SYS_FILE_MAX * 2}
+                                        onChange={e => s.setDraft(e.target.value)} className={`${input} font-mono`} />
+                                    {field('data').map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem="data">{t(p.key)}</p>)}
+                                    {lostName && <p className="text-xs text-yellow-400 mt-1" data-incus-sys-hint="lost-name">{t('crNcHostsLostName').replace('{node}', node)}</p>}
+                                </div>
+                            )}
+                            {what === 'time' && (
+                                <div>
+                                    <label htmlFor={fid('timezone')} className="block text-xs text-gray-400 mb-1">{t('crNcTimezone')}</label>
+                                    <input id={fid('timezone')} type="text" list={`incus-sys-zones-${node}`} value={s.draft} spellCheck={false} disabled={s.saving} data-incus-sys-input="timezone"
+                                        placeholder="Europe/Vienna" onChange={e => s.setDraft(e.target.value)} className={`${input} font-mono`} />
+                                    <datalist id={`incus-sys-zones-${node}`}>{incusSysZones(m && m.timezone).map(z => <option key={z} value={z} />)}</datalist>
+                                    {field('timezone').map(p => <p key={p.key} className="text-xs text-yellow-400 mt-1" data-incus-sys-problem="timezone">{t(p.key)}</p>)}
+                                    <p className="text-xs text-gray-500 mt-1">{t('incusSysTimeHint')}</p>
+                                </div>
+                            )}
+                            <div className="flex justify-end gap-2">
+                                <button onClick={s.cancel} disabled={s.saving} data-incus-sys-cancel={what}
+                                    className="px-3 py-1 rounded text-sm bg-proxmox-hover text-gray-300 hover:text-white disabled:opacity-50">{t('cancel')}</button>
+                                <button onClick={s.save} disabled={!s.canSave} data-incus-sys-save={what}
+                                    className="px-3 py-1 rounded text-sm bg-proxmox-orange text-white hover:bg-orange-600 disabled:opacity-50">{s.saving ? t('loading') : t('save')}</button>
+                            </div>
+                        </div>
+                    )}
+                    {m && writable && !s.may && <p className="text-xs text-gray-500" data-incus-sys-readonly="">{t('incusSysReadOnly')}</p>}
+                </div>
+            );
+        }
+
+        function IncusMemberSystem({ clusterId, node }) {
+            const { t } = useTranslation();
+            return (
+                <div className="space-y-4" data-incus-member-system={node}>
+                    <IncusSysCard clusterId={clusterId} node={node} what="dns" title={t('dns')} desc={t('incusSysDnsDesc')} icon={Icons.Globe} />
+                    <IncusSysCard clusterId={clusterId} node={node} what="hosts" title={t('hostsFile')} desc={t('incusSysHostsDesc')} icon={Icons.FileText} />
+                    <IncusSysCard clusterId={clusterId} node={node} what="time" title={t('timeConfig')} desc={t('incusSysTimeDesc')} icon={Icons.Clock} />
+                    <p className="text-xs text-gray-500" data-incus-sys-about="">{t('incusSysNote')}</p>
                 </div>
             );
         }
@@ -4334,6 +4750,8 @@
                 ...(incusSsh.includes('shell') ? [{ id: 'shell', label: t('shell'), icon: Icons.Terminal }] : []),
                 ...incusMemberTabs(clusterType).map(id => (id === 'incus-storage'
                     ? { id, label: t('storage'), icon: Icons.HardDrive } : { id, label: t('network'), icon: Icons.Network })),
+                // LW Dec 2026 - phase 4c: its DNS, /etc/hosts and time over SSH, where the gate serves them
+                ...(incusSsh.includes('incus-system') ? [{ id: 'incus-system', label: t('nodeTabSystem'), icon: Icons.Cog }] : []),
                 ...(incusSsh.includes('incus-syslog') ? [{ id: 'incus-syslog', label: t('syslog'), icon: Icons.FileText }] : []),
                 // LW Dec 2026 - phase 4b: what Incus reports of the member's hardware, where the gate serves it
                 ...(incusCan({ cluster_type: clusterType }, 'hardware') ? [{ id: 'incus-hardware', label: t('hardware'), icon: Icons.Cpu }] : []),
@@ -6474,6 +6892,7 @@
                                     {activeTab === 'incus-storage' && isIncus && <IncusMemberStorage clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-network' && isIncus && <IncusMemberNetworks clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-syslog' && isIncus && <IncusMemberSyslog clusterId={clusterId} node={node} />}
+                                    {activeTab === 'incus-system' && isIncus && incusSsh.includes('incus-system') && <IncusMemberSystem clusterId={clusterId} node={node} />}
                                     {activeTab === 'incus-hardware' && isIncus && <IncusMemberHardware clusterId={clusterId} node={node} />}
 
                                     {activeTab === 'timeline' && (
@@ -8240,7 +8659,9 @@
             const crIncusUpd = crIncus && incusCan({ cluster_type: crKind }, 'updates');
             // LW Dec 2026 - phase 4b: and the hardware Incus reports of it (cr_node.js), where the gate serves it
             const crIncusHw = crIncus && incusCan({ cluster_type: crKind }, 'hardware');
-            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), ...(crIncusHw ? ['incus-hardware'] : []),
+            // LW Dec 2026 - phase 4c: its DNS, /etc/hosts and time over SSH (cr_node.js), where the gate serves them
+            const nodeTabs = crIncus ? ['summary', 'monitor', ...incusMemberTabs(crKind), ...crIncusSsh.filter(x => x === 'incus-system'),
+                                        ...(crIncusHw ? ['incus-hardware'] : []),
                                         ...crIncusSsh.filter(x => x === 'incus-syslog'), 'vms', ...crIncusSsh.filter(x => x === 'shell')]
                 : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
             // ... and keeps it until the view shows another node
@@ -8712,7 +9133,7 @@
             );
             const nodeTabLabel = (tab) => (tab === 'summary' ? t('summary') : tab === 'monitor' ? t('monitor') : tab === 'configure' ? t('configure') : tab === 'hardware' ? (t('hardware') || 'Hardware') : tab === 'vms' ? 'VMs' : tab === 'shell' ? 'Shell'
                 : tab === 'incus-storage' ? t('storage') : tab === 'incus-network' ? t('network') : tab === 'incus-syslog' ? t('syslog')
-                : tab === 'incus-hardware' ? t('hardware') : t('subscriptionInfo'));
+                : tab === 'incus-hardware' ? t('hardware') : tab === 'incus-system' ? t('nodeTabSystem') : t('subscriptionInfo'));
 
             return (
                 <div className="space-y-0" ref={crRootRef}>
@@ -9581,6 +10002,11 @@
                         {activeDetailTab === 'incus-syslog' && crIncus && (
                             <CrBoundary key={`${navKey}/incus-syslog`} id="node-incus-syslog">
                                 <CrNodeIncusSyslog clusterId={clusterId} node={node} />
+                            </CrBoundary>
+                        )}
+                        {activeDetailTab === 'incus-system' && crIncusSsh.includes('incus-system') && (
+                            <CrBoundary key={`${navKey}/incus-system`} id="node-incus-system">
+                                <CrNodeIncusSystem clusterId={clusterId} node={node} />
                             </CrBoundary>
                         )}
                         {activeDetailTab === 'incus-hardware' && crIncusHw && (
