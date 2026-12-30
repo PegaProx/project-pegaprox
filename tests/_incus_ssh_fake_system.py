@@ -19,8 +19,8 @@ of the form
     [sudo -n] timeout -k K N sh -c '<script>'
 
 whose script touches /etc/resolv.conf, /etc/hosts, /etc/cloud or timedatectl runs in that
-root with the real dash and the real timeout: every absolute path of /etc, /usr, /sbin, /run
-and /var in it is moved into the root, and a command with one left outside is refused (rc 126), so
+root with the real dash and the real timeout: every absolute path of /etc, /usr, /sbin, /run,
+/var and /proc in it is moved into the root, and a command with one left outside is refused (rc 126), so
 nothing here reaches a file of this host. Its stdin is what the client sent, to its end
 (the commands of a write read it whole before they act). The paths of the root are taken
 out of what it prints. sudo is as the member's sudo setting says (nopasswd, password,
@@ -34,8 +34,12 @@ after it ran, before its answer goes (sshd off, another change of the file); tor
 hands it only the first n bytes of its stdin. fail_reads(member, n): the next n reads answer exit 1 with an
 I/O error. slow(member, step, seconds): mv or timedatectl wait that long first;
 breaks(member, step, text): mv, mktemp, sync or timedatectl (set-timezone) fail, with text on
-stderr when given. set_cloud_cfg(member, name, text, root_only=True): a config only root reads
-(0600 as an installer leaves it), readable in a run as root (sudo) and not in one as the login.
+stderr when given. at(member, step, shell): the next sync or mv runs `shell` (in the root, with
+$FAKE_ROOT and $FAKE_STATE) right before it does its work. set_cloud_cfg(member, name, text,
+root_only=True): a config only root reads (0600 as an installer leaves it), readable in a run as
+root (sudo) and not in one as the login; set_cloud_dir(member, ...) the same for cloud.cfg.d.
+The processes of a member are its /proc: pid 1 (systemd) and what process(member, pid, comm,
+nspid) adds; hide_processes(member) takes pid 1 away, as hidepid hides it from a login.
 
 Records: stdins ((member, command, bytes) per script run), chowns(member), temp_files(member),
 steps(member) (the sync and mv calls of the writes, in order).
@@ -53,7 +57,7 @@ import threading
 from _incus_ssh_fake import IncusSshFake, Run
 
 TOOLS = ('timeout', 'cat', 'sha256sum', 'mktemp', 'mv', 'rm', 'chmod', 'readlink', 'head', 'tail', 'base64',
-         'grep', 'tr', 'wc', 'sed', 'sleep', 'cut', 'ls', 'env', 'date', 'printf', 'true', 'false')
+         'grep', 'tr', 'wc', 'sed', 'sleep', 'cut', 'ls', 'env', 'date', 'printf', 'true', 'false', 'mkdir')
 WRAPPED = ('mv', 'mktemp', 'date')
 DASH = shutil.which('dash') or shutil.which('sh')
 ZONES = ('UTC', 'Etc/UTC', 'Europe/Vienna', 'Europe/Berlin', 'America/New_York', 'America/Argentina/Buenos_Aires')
@@ -67,7 +71,7 @@ CLOUD_HEADER = ("## template:jinja\n# Your system has configured 'manage_etc_hos
                 "wish for changes to this file to be\n# permanent you can edit the template\n")
 CLOUD_CFG_HOSTS = 'manage_etc_hosts: true\ncloud_init_modules:\n - set_hostname\n - update_etc_hosts\n'
 
-_PATH_RE = re.compile(r'(?<![\w./-])(/(?:etc|usr|sbin|run|var)/)')
+_PATH_RE = re.compile(r'(?<![\w./-])(/(?:etc|usr|sbin|run|var|proc)/)')
 _ABSOLUTE_RE = re.compile(r'(?<![\w./-])/(?=[A-Za-z])')
 _SYSTEM_RE = re.compile(r'/etc/resolv\.conf|/etc/hosts|/etc/cloud/|timedatectl')
 
@@ -95,9 +99,12 @@ _STUBS = {
                     'esac\necho "fake timedatectl: $*" >&2\nexit 1\n'),
     'mv': ('[ -e "$FAKE_STATE/slow_mv" ] && sleep "$(cat "$FAKE_STATE/slow_mv")"\n'
            '[ -e "$FAKE_STATE/mv_fails" ] && { cat "$FAKE_STATE/mv_fails" >&2; exit 1; }\n'
+           'if [ -e "$FAKE_STATE/at_mv" ]; then a=$(cat "$FAKE_STATE/at_mv"); rm -f -- "$FAKE_STATE/at_mv"; eval "$a"; fi\n'
            'printf "mv %s\\n" "$*" >> "$FAKE_STATE/steps.log"\n'
            'exec {real} "$@"\n'),
     'sync': ('[ -e "$FAKE_STATE/sync_fails" ] && { cat "$FAKE_STATE/sync_fails" >&2; exit 1; }\n'
+             'if [ -e "$FAKE_STATE/at_sync" ]; then a=$(cat "$FAKE_STATE/at_sync"); rm -f -- "$FAKE_STATE/at_sync"; '
+             'eval "$a"; fi\n'
              'printf "sync %s\\n" "$*" >> "$FAKE_STATE/steps.log"\nexit 0\n'),
     'mktemp': ('[ -e "$FAKE_STATE/mktemp_fails" ] && { cat "$FAKE_STATE/mktemp_fails" >&2; exit 1; }\n'
                'exec {real} "$@"\n'),
@@ -146,6 +153,7 @@ class IncusSshSystemFake(IncusSshFake):
         root, state, bindir = self.root(name), self.state(name), self.bin(name)
         for d in ('etc/cloud/cloud.cfg.d', 'run/systemd/resolve', 'sbin', 'usr/sbin', 'var/tmp'):
             os.makedirs(os.path.join(root, d), exist_ok=True)
+        self.process(name, 1, 'systemd')
         os.makedirs(os.path.join(state, 'active'), exist_ok=True)
         os.makedirs(bindir, exist_ok=True)
         for tool in TOOLS:
@@ -271,6 +279,23 @@ class IncusSshSystemFake(IncusSshFake):
         if root_only:
             self._root_only.setdefault(member, set()).add(self._path(member, path))
 
+    def set_cloud_dir(self, member, readable=True, root_only=False):
+        """/etc/cloud/cloud.cfg.d listable by all, by root only, or by nobody."""
+        p = self._path(member, '/etc/cloud/cloud.cfg.d')
+        os.chmod(p, 0o755 if readable and not root_only else 0o000)
+        if root_only:
+            self._root_only.setdefault(member, set()).add(p)
+
+    def process(self, member, pid, comm, nspid=None):
+        """A process of the member: /proc/<pid>/comm and its NSpid (the pids of its namespaces,
+        more than one for a process in a container of the member)."""
+        self._write(member, f'/proc/{pid}/comm', f'{comm}\n')
+        ns = '\t'.join(str(n) for n in (nspid or (pid,)))
+        self._write(member, f'/proc/{pid}/status', f'Name:\t{comm}\nPid:\t{pid}\nNSpid:\t{ns}\n', mode=0o444)
+
+    def hide_processes(self, member):
+        shutil.rmtree(self._path(member, '/proc/1'))
+
     def set_time(self, member, tz='Etc/UTC', ntp=True, synced=True, can_ntp=True):
         """What timedatectl says: the zone, NTP=, NTPSynchronized=, CanNTP= (None: the line
         is not printed)."""
@@ -316,6 +341,10 @@ class IncusSshSystemFake(IncusSshFake):
 
     def breaks(self, member, step, on=True, text=None):
         self._state(member, f'{step}_fails', (text or self._BROKEN[step]) + '\n' if on else None)
+
+    def at(self, member, step, shell):
+        assert step in ('sync', 'mv'), step
+        self._state(member, f'at_{step}', shell)
 
     # -- switches -----------------------------------------------------------------------
 
@@ -433,7 +462,7 @@ class IncusSshSystemFake(IncusSshFake):
         # a file only root reads: readable for the length of a run as root, one run at a time
         with self._mode_lock:
             for p in only:
-                os.chmod(p, 0o644 if root else 0o000)
+                os.chmod(p, (0o755 if os.path.isdir(p) else 0o644) if root else 0o000)
             try:
                 return self._run_in_root(member, inner, data)
             finally:

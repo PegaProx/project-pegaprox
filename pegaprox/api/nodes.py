@@ -1177,7 +1177,8 @@ def _incus_system_write(cluster_id, mgr, node, method, kind, args_of):
         log_audit(user, f'incus.node.{kind}_change_unknown',
                   f"Change of {_INCUS_SYSTEM_WHAT[kind]} of {node} sent; its answer was lost and it could not be "
                   f"read back: the outcome is not known", **where)
-    extra = {'field': result['field']} if isinstance(result, dict) and result.get('field') else {}
+    # the field a 400 names, the manager a 409 INCUS_DNS_MANAGED names (its kind, as the read has it)
+    extra = {k: result[k] for k in ('field', 'manager') if isinstance(result, dict) and result.get(k)}
     return incus_failed(result, f'{_INCUS_SYSTEM_WHAT[kind]} of {node} was not changed', **extra)
 
 
@@ -1190,9 +1191,9 @@ def get_node_dns_api(cluster_id, node):
     credentials is its UPSTREAM_AUTH status, any other failure a 502. On an Incus member,
     /etc/resolv.conf over SSH, with digest (sent back with a change), exists, link, manager
     (who owns the file: systemd-resolved, NetworkManager, netplan, resolvconf, cloud-init,
-    link, not-a-file, unknown; null where PegaProx may write it), manager_text and writable.
-    A caller confined to some guests is refused (403). A member read that failed keeps its
-    status and code (409, 502, 503 and the codes of an Incus member over SSH)."""
+    dhcp, link, not-a-file, unknown; null where PegaProx may write it), manager_text and
+    writable. A caller confined to some guests is refused (403). A member read that failed
+    keeps its status and code (409, 502, 503 and the codes of an Incus member over SSH)."""
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) — cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -1228,12 +1229,12 @@ def update_node_dns_api(cluster_id, node):
     """Change the DNS settings of a node: search and dns1-dns3
 
     On an Incus member only where no manager owns /etc/resolv.conf (409 INCUS_DNS_MANAGED
-    names it), with digest of the read it is based on (400 INCUS_DIGEST_REQUIRED without,
-    409 INCUS_CHANGED when the file changed since): dns1-dns3 are IP addresses, at least
-    one; search up to 6 domain names. The nameserver, search and domain lines are replaced,
-    the rest of the file is kept. A lost answer is read back: 502 INCUS_WRITE_LOST when the
-    file reads as before, 504 INCUS_WRITE_UNKNOWN when that is not known. Audit
-    incus.node.dns_changed."""
+    names it, manager its kind), with digest of the read it is based on (400
+    INCUS_DIGEST_REQUIRED without, 409 INCUS_CHANGED when the file changed since): dns1-dns3
+    are IP addresses, at least one; search up to 6 domain names. The nameserver, search and
+    domain lines are replaced, the rest of the file is kept. A lost answer is read back: 502
+    INCUS_WRITE_LOST when the file reads as before, 504 INCUS_WRITE_UNKNOWN when that is not
+    known. Audit incus.node.dns_changed."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1259,10 +1260,11 @@ def get_node_hosts_api(cluster_id, node):
     """The hosts file of a node as text ('data')
 
     On an Incus member, /etc/hosts over SSH with digest (sent back with a change), exists,
-    link, writable (false for a link), size, cloud_init (true when cloud-init puts the file
-    back at boot, null when that could not be read) and cloud_init_source. A caller confined
-    to some guests is refused (403). A file over 64 KiB is 409 INCUS_FILE_TOO_LARGE; a read
-    that failed keeps its status and code, never an empty file."""
+    link, writable (false for a link, a file that is no regular one or no UTF-8), encoding
+    (utf-8 or not-utf-8), size, cloud_init (true when cloud-init puts the file back at boot,
+    null when that could not be read) and cloud_init_source. A caller confined to some
+    guests is refused (403). A file over 64 KiB is 409 INCUS_FILE_TOO_LARGE; a read that
+    failed keeps its status and code, never an empty file."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1288,9 +1290,11 @@ def update_node_hosts_api(cluster_id, node):
     On an Incus member with digest of the read it is based on (400 INCUS_DIGEST_REQUIRED
     without, 409 INCUS_CHANGED when the file changed since): data is text up to 64 KiB, no
     control character but tab and newline, lines up to 4096 characters. It is written
-    atomically as root, 0644; a link is refused (409 INCUS_FILE_LINK). A lost answer is read
-    back: 502 INCUS_WRITE_LOST when the file reads as before, 504 INCUS_WRITE_UNKNOWN when
-    that is not known. Audit incus.node.hosts_changed with sizes and digests only."""
+    atomically as root, 0644; a link is refused (409 INCUS_FILE_LINK), a file that is no
+    UTF-8 too (409 INCUS_FILE_NOT_UTF8), and the text the file has already sends nothing
+    (changed false). A lost answer is read back: 502 INCUS_WRITE_LOST when the file reads
+    as before, 504 INCUS_WRITE_UNKNOWN when that is not known. Audit incus.node.hosts_changed
+    with sizes and digests only."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -1317,10 +1321,10 @@ def update_node_hosts_api(cluster_id, node):
 def get_node_time_api(cluster_id, node):
     """The timezone and time of a node: timezone, localtime, time
 
-    A caller confined to some guests reads the nodes its guests run on. On an Incus member
-    over SSH (timedatectl), with digest (sent back with a change), ntp_active,
-    ntp_synchronized and can_ntp (null when timedatectl did not say), and refused to a
-    confined caller (403). A read that failed keeps its status and code, never UTC."""
+    On Proxmox VE a caller confined to some guests reads the nodes its guests run on. On an
+    Incus member it is refused (403); the member is read over SSH (timedatectl), with digest
+    (sent back with a change), ntp_active, ntp_synchronized and can_ntp (null when
+    timedatectl did not say). A read that failed keeps its status and code, never UTC."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     

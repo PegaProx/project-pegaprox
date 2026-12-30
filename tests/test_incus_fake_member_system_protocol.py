@@ -68,8 +68,12 @@ def test_resolv_conf_as_the_stub_link_of_systemd_resolved(ssh):
 def test_a_script_runs_in_the_root_of_its_member_and_nowhere_else(ssh, tmp_path):
     assert _run(ssh, 'cat /etc/hosts')[1].startswith('127.0.0.1\tlocalhost\n127.0.1.1\tm1\n')
     assert _run(ssh, 'cat /etc/hosts', member='m2')[1].startswith('127.0.0.1\tlocalhost\n127.0.1.1\tm2\n')
-    rc, _, err = _run(ssh, 'cat /etc/hosts /proc/self/status')
+    rc, _, err = _run(ssh, 'cat /etc/hosts /home/someone/.profile')
     assert rc == 126 and 'outside the member root' in err
+    # its /proc is the member's own: pid 1 and what a test adds, never this host's
+    ssh.process('m1', 812, 'dhclient')
+    rc, out, _ = _run(ssh, 'for p in /proc/[0-9]*; do cat "$p/comm"; done; : /etc/hosts')
+    assert (rc, out) == (0, 'systemd\ndhclient\n')
     # what it prints carries no path of the root
     assert str(tmp_path) not in _run(ssh, 'ls -d /etc/hosts')[1]
 

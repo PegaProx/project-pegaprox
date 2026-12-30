@@ -260,7 +260,14 @@ def test_a_stale_digest_is_refused_and_the_newer_file_stays(env):
     got = env.mgr.update_node_hosts('incus-1', shown['data'] + '10.2.2.2 mine\n', shown['digest'], caller=ROOT)
     assert got['http_status'] == 409 and got['code'] == 'INCUS_CHANGED' and 'since it was loaded' in got['error']
     assert env.ssh.file('incus-1', '/etc/hosts') == b'127.0.0.1 localhost\n10.1.1.1 someone-else\n'
-    # the member compared it: the write went out and was refused there
+    # the read before the write saw it: nothing went out
+    assert _writes_sent(env.ssh, 'incus-1') == 0
+    # one that changes after that read is refused on the member, in the command that writes
+    shown = env.mgr.get_node_hosts('incus-1', caller=ROOT)
+    env.ssh.before('incus-1', lambda m: env.ssh.set_hosts(m, '127.0.0.1 localhost\n10.1.1.2 just-now\n'))
+    got = env.mgr.update_node_hosts('incus-1', shown['data'] + '10.2.2.2 mine\n', shown['digest'], caller=ROOT)
+    assert got['http_status'] == 409 and got['code'] == 'INCUS_CHANGED', got
+    assert env.ssh.file('incus-1', '/etc/hosts') == b'127.0.0.1 localhost\n10.1.1.2 just-now\n'
     assert _writes_sent(env.ssh, 'incus-1') == 1 and env.ssh.temp_files('incus-1') == []
 
 
@@ -460,23 +467,26 @@ def test_a_write_that_outlasts_the_members_own_timeout_is_ended_there_and_read_b
     assert env.ssh.file('incus-1', '/etc/hosts').decode() == shown['data'] and env.ssh.temp_files('incus-1') == []
 
 
-def test_a_lost_answer_waits_for_the_members_deadline_from_when_the_loss_was_seen(env, monkeypatch):
+def test_a_lost_answer_waits_for_the_members_deadline_from_when_the_command_went_out(env, monkeypatch):
     """The connect took long and the channel broke while the command still ran on the member. Its
     own limit runs from when it started there, after the connect, so the read back waits from when
-    the loss was seen and finds the write done. Counted from before the connect it read the old
-    file while the write was still to land, and said it was not changed."""
+    the command was handed over and finds the write done. Counted from before the connect it read
+    the old file while the write was still to land, and said it was not changed. (The write is
+    the second SSH command: the file is read first.)"""
     monkeypatch.setattr(ms, 'MEMBER_LIMIT', 5)
     shown = env.mgr.get_node_hosts('incus-2', caller=ROOT)
     real_open, real_collect = env.mgr._ssh_open, incus_ssh._collect
-    first = {'open': True, 'collect': True}
+    calls = {'open': 0, 'collect': 0}
 
     def open_slowly(*a, **k):
-        if first.pop('open', False):
+        calls['open'] += 1
+        if calls['open'] == 2:
             time.sleep(4)
         return real_open(*a, **k)
 
     def broke_off(*a, **k):
-        if first.pop('collect', False):
+        calls['collect'] += 1
+        if calls['collect'] == 2:
             time.sleep(0.5)
             raise EOFError('the channel went')
         return real_collect(*a, **k)
@@ -556,7 +566,7 @@ def test_the_temp_file_is_on_disk_before_it_is_renamed_over(env):
     for (sync, mv), f in zip((steps[:2], steps[2:]), ('/etc/hosts', '/etc/resolv.conf')):
         tmp = sync.partition(' -- ')[2]
         assert sync == f'sync -- {tmp}' and re.fullmatch(re.escape(f) + r'\.pegaprox\.[A-Za-z0-9]{10}', tmp), sync
-        assert mv == f'mv -f -- {tmp} {f}', mv
+        assert mv == f'mv -f -T -- {tmp} {f}', mv
     # a temp file that cannot be synced is not renamed over: the file stays, the temp file goes
     env.ssh.breaks('incus-2', 'sync')
     before = env.ssh.file('incus-2', '/etc/hosts')

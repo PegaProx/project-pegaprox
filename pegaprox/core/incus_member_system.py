@@ -8,14 +8,17 @@ MK Dec 2026 - Incus support, phase 4c (#542). Mixed into IncusManager:
   get_node_dns(node, caller)      the resolvers and search domains of /etc/resolv.conf in the
                                   shape of Proxmox VE (search, dns1-dns3), its digest, and
                                   who owns the file: a link and its target, systemd-resolved,
-                                  NetworkManager, netplan, resolvconf, cloud-init, or nobody
+                                  NetworkManager, netplan, resolvconf, cloud-init, a DHCP
+                                  client of the member (dhclient, dhcpcd), or nobody
   update_node_dns(node, cfg, caller)
                                   only where nobody owns it (D26): a plain file, no manager
                                   running or configured. Else 409 INCUS_DNS_MANAGED naming it.
                                   The nameserver, search and domain lines are replaced, the
                                   rest of the file is kept
   get_node_hosts(node, caller)    /etc/hosts as text with its digest, and whether cloud-init
-                                  puts it back at boot (manage_etc_hosts)
+                                  puts it back at boot (manage_etc_hosts). A file that is no
+                                  UTF-8 is shown, not written (saving what is shown would
+                                  change the bytes it cannot show)
   update_node_hosts(node, text, digest, caller)
   get_node_time(node, caller)     timezone, localtime and time as Proxmox VE gives them, and
                                   NTP active and synchronized from `timedatectl show`
@@ -38,23 +41,29 @@ unread.
 
 Every write is one script of constants as root (sudo -n for a login that is not root). What
 it writes goes on its stdin, never into its line: the digest the write is bound to, the
-digest of what is sent, then the text (or the zone). On the member, in that one command: a
-link or a file that is not regular is refused, the text goes into a temp file of a random
-name in the same directory, is checked against its digest, gets 0644 root:root and is
-synced to disk, the file is compared with the bound digest and only then renamed over
-(atomic). Every exit before the rename removes that temp file, and only it; a command the
-member's timeout has to kill (SIGKILL, MEMBER_KILL after its TERM) leaves it behind as
-<file>.pegaprox.<random>, which nothing reads and no later write removes. The timezone is
-checked under /usr/share/zoneinfo and against the bound digest in the command that sets it.
+digest of what is sent, then the text (or the zone). It reads the file (the zone) first, as
+the login: one that changed since it was shown is refused before anything is sent, one that
+would change nothing sends nothing. On the member, in that one command: a link or a file
+that is not regular is refused, the text goes into a temp file of a random name in the same
+directory, is checked against its digest, gets 0644 root:root and is synced to disk, the
+managers of resolv.conf are checked once more, the file is compared with the bound digest
+and only then renamed over (rename(2) onto the path, mv -T). The compare and the rename are
+milliseconds apart in that command; another program that changes the file in between has
+its change replaced (no lock of PegaProx binds another writer). Every exit before the
+rename removes that temp file, and only it; a command the member's timeout has to kill
+(SIGKILL, MEMBER_KILL after its TERM) leaves it behind as <file>.pegaprox.<random>, which
+nothing reads and no later write removes. The timezone is checked under /usr/share/zoneinfo
+and against the bound digest in the command that sets it.
 
 A write whose answer was lost (no exit status, a broken channel, a time-out, an answer that
 does not end as the command ends) is never sent again. It is read back once the member's own
-timeout of the command has passed, counted from when the loss was seen (the command started
-on the member after the connect, before that): the new digest is done, the old one is not,
-anything else or a read back that failed or raised is unknown (504 INCUS_WRITE_UNKNOWN) and
-nothing more is done. From when the loss was seen the claim of that file stays, LOST_HOLD
-seconds, unless it read back as done. Failure texts name neither the login nor an address
-of the member. The audit rows are the routes' (api/nodes.py).
+timeout of the command has passed, counted from when the command was handed to the member
+(exec_command came back after the connect), or from when the loss was seen where it never
+came back: the new digest is done, the old one is not, anything else or a read back that
+failed or raised is unknown (504 INCUS_WRITE_UNKNOWN) and nothing more is done. From when
+the loss was seen the claim of that file stays, LOST_HOLD seconds, unless it read back as
+done. Failure texts name neither the login nor an address of the member. The audit rows are
+the routes' (api/nodes.py).
 """
 import base64
 import binascii
@@ -69,7 +78,7 @@ from pegaprox.core import ha
 
 # seconds. The member's own timeout ends a command (MEMBER_LIMIT, then MEMBER_KILL) well
 # before PegaProx stops reading; a lost write is read back SETTLE after that deadline, counted
-# from when the loss was seen
+# from when the command was handed to the member (_sys_back)
 READ_TIMEOUT = 30
 WRITE_TIMEOUT = 30
 MEMBER_LIMIT = 15
@@ -83,6 +92,7 @@ SEARCH_MAX = 6
 SEARCH_CHARS = 256
 SERVERS_MAX = 3             # dns1-dns3, as Proxmox VE (and glibc's MAXNS)
 LINK_MAX = 300
+CI_LINES = 16               # lines of its keys PegaProx takes of one cloud-init config
 CLAIM_KIND = 'member-system'
 
 UNREAD = 'INCUS_SYSTEM_UNREAD'
@@ -91,6 +101,7 @@ CHANGED = 'INCUS_CHANGED'
 DIGEST_REQUIRED = 'INCUS_DIGEST_REQUIRED'
 BAD_REQUEST = 'INCUS_BAD_REQUEST'
 FILE_LINK = 'INCUS_FILE_LINK'
+NOT_UTF8 = 'INCUS_FILE_NOT_UTF8'
 TOO_LARGE = 'INCUS_FILE_TOO_LARGE'
 NO_ZONE = 'INCUS_NO_ZONE'
 BUSY = 'INCUS_SYSTEM_BUSY'
@@ -119,9 +130,11 @@ EMPTY_DIGEST = hashlib.sha256(b'').hexdigest()
 RESOLV = '/etc/resolv.conf'
 HOSTS = '/etc/hosts'
 CLOUD_CFGS = '/etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d/*.cfg'
+CLOUD_DIRS = '/etc/cloud /etc/cloud/cloud.cfg.d'
 NETPLAN = '/etc/netplan'
 RESOLVCONF_BINS = '/sbin/resolvconf /usr/sbin/resolvconf'
 ZONEINFO = '/usr/share/zoneinfo'
+PROC_ONE = '/proc/1/status'     # hidden from the login where /proc is mounted with hidepid
 
 # -- the scripts (POSIX sh, as the member's sh -c runs them) -----------------------------------
 
@@ -136,16 +149,28 @@ b=$(head -c {FILE_MAX + 1} -- "$f" | base64 -w0) || exit {RC_UNREAD}; printf '@b
 fi
 """
 # the keys of cloud-init that decide on resolv.conf and hosts, per file in the order cloud-init
-# reads them (the last one wins)
-_CI_FACTS = rf"""for c in {CLOUD_CFGS}; do
+# reads them (the last one wins). A directory the login may not list is unread as a file it may
+# not read is (its glob would stay unexpanded and say nothing), a key in quotes as YAML has it
+# ("manage_resolv_conf":) is that key, and a file with more than CI_LINES such lines says so
+# (@ci_cut) instead of dropping the rest
+_CI_GREP = (r'''"^[\"']?manage_(resolv_conf|etc_hosts)([^A-Za-z0-9_]|\$)'''
+            r'''|^[[:space:]]*-[[:space:]]*\[?[[:space:]]*update_etc_hosts([^A-Za-z0-9_]|\$)"''')
+_CI_FACTS = rf"""for d in {CLOUD_DIRS}; do if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then printf '@ci_unread %s\n' "$d"; fi; done
+for c in {CLOUD_CFGS}; do
 [ -f "$c" ] || continue
-if [ -r "$c" ]; then grep -Ei '^(manage_(resolv_conf|etc_hosts)[[:space:]]*:|[[:space:]]*-[[:space:]]*\[?[[:space:]]*update_etc_hosts([^A-Za-z0-9_]|$))' -- "$c" | head -n 16 | while IFS= read -r l; do printf '@ci %s\t%s\n' "$c" "$l"; done
+if [ -r "$c" ]; then grep -Ei {_CI_GREP} -- "$c" | head -n {CI_LINES + 1} | {{ n=0; while IFS= read -r l; do n=$((n + 1)); if [ "$n" -gt {CI_LINES} ]; then printf '@ci_cut %s\n' "$c"; break; fi; printf '@ci %s\t%s\n' "$c" "$l"; done; }}
 else printf '@ci_unread %s\n' "$c"; fi
 done
 """
+# a DHCP client of the member itself (not one in a container of it: its NSpid names a second
+# pid) that rewrites resolv.conf at each lease; {found} runs with its name in $n. Where the
+# processes of root are hidden from the login (hidepid), it is not known
+_DHCP_SCAN = r"""for p in /proc/[0-9]*; do {{ read -r n < "$p/comm"; }} 2>/dev/null || continue; case "$n" in dhclient*|dhcpcd*) ;; *) continue;; esac; s=$(grep '^NSpid:' "$p/status" 2>/dev/null); set -- $s; [ "$#" -gt 2 ] || {found}; done"""
+_DHCP_READ = _DHCP_SCAN.format(found=r'''printf '@dhcp %s\n' "$n"''')
 _DNS_FACTS = rf"""if command -v systemctl >/dev/null 2>&1; then systemctl is-active --quiet NetworkManager 2>/dev/null; printf '@nm %s\n' "$?"; else echo '@nm none'; fi
 if [ -d {NETPLAN} ]; then if [ -r {NETPLAN} ] && [ -x {NETPLAN} ]; then for y in {NETPLAN}/*.yaml; do if [ -e "$y" ]; then echo '@netplan yes'; break; fi; done; else echo '@netplan unknown'; fi; fi
 for r in {RESOLVCONF_BINS}; do if [ -x "$r" ]; then printf '@resolvconf %s\n' "$r"; break; fi; done
+if [ -r {PROC_ONE} ]; then {_DHCP_READ}; else echo '@dhcp unknown'; fi
 """
 DNS_READ = f'f={RESOLV}\n' + _FILE_FACTS + _DNS_FACTS + _CI_FACTS + 'echo @end\n'
 HOSTS_READ = f'f={HOSTS}\n' + _FILE_FACTS + _CI_FACTS + 'echo @end\n'
@@ -165,20 +190,31 @@ case "$want$new" in *[!0-9a-f]*) exit {RC_INPUT};; esac
 [ -L "$f" ] && exit {RC_LINK}
 [ ! -e "$f" ] || [ -f "$f" ] || exit {RC_LINK}
 """
-# a manager of resolv.conf, again in the command that writes it (the header is bound by the digest)
+# a manager of resolv.conf, again in the command that writes it, right before the compare and the
+# rename (the header is bound by the digest). cloud-init as the read takes it: a line of its key
+# that is not `key:` in one of the forms read here, or a value that is neither true nor false,
+# is not known
+_DHCP_OWNED = _DHCP_SCAN.format(found=r"""{ printf '@managed dhcp\n@client %s\n' "$n"; exit """ + f'{RC_MANAGED}; }}')
+_CI_RESOLV_KEY = r"""^(manage_resolv_conf|\"manage_resolv_conf\"|'manage_resolv_conf')[[:blank:]]*:"""
 _DNS_OWNED = rf"""if command -v systemctl >/dev/null 2>&1; then systemctl is-active --quiet NetworkManager 2>/dev/null; case $? in 0) echo '@managed NetworkManager'; exit {RC_MANAGED};; 3|4) ;; *) exit {RC_UNREAD};; esac; fi
 if [ -d {NETPLAN} ]; then {{ [ -r {NETPLAN} ] && [ -x {NETPLAN} ]; }} || exit {RC_UNREAD}; for y in {NETPLAN}/*.yaml; do if [ -e "$y" ]; then echo '@managed netplan'; exit {RC_MANAGED}; fi; done; fi
 for r in {RESOLVCONF_BINS}; do if [ -x "$r" ]; then echo '@managed resolvconf'; exit {RC_MANAGED}; fi; done
+[ -r {PROC_ONE} ] || exit {RC_UNREAD}
+{_DHCP_OWNED}
+for d in {CLOUD_DIRS}; do [ ! -d "$d" ] || {{ [ -r "$d" ] && [ -x "$d" ]; }} || exit {RC_UNREAD}; done
 v=
-for c in {CLOUD_CFGS}; do [ -f "$c" ] || continue; [ -r "$c" ] || exit {RC_UNREAD}; l=$(grep -Ei '^manage_resolv_conf[[:space:]]*:' -- "$c" | tail -n 1); [ -z "$l" ] || v=$l; done
-v=${{v#*:}}; v=${{v%%#*}}; v=$(printf %s "$v" | tr -d " \t\"'" | tr '[:upper:]' '[:lower:]')
-case "$v" in true|yes|on) echo '@managed cloud-init'; exit {RC_MANAGED};; esac
+for c in {CLOUD_CFGS}; do [ -f "$c" ] || continue; [ -r "$c" ] || exit {RC_UNREAD}
+a=$(grep -Eic "^[\"']?manage_resolv_conf([^A-Za-z0-9_]|\$)" -- "$c"); [ $? -le 1 ] || exit {RC_UNREAD}
+k=$(grep -Eic "{_CI_RESOLV_KEY}" -- "$c"); [ "$a" = "$k" ] || exit {RC_UNREAD}
+l=$(grep -Ei "{_CI_RESOLV_KEY}" -- "$c" | tail -n 1); [ -z "$l" ] || v=$l; done
+v=${{v#*:}}; v=${{v%%#*}}; v=$(printf %s "$v" | tr -d " \t\r\"'" | tr '[:upper:]' '[:lower:]')
+case "$v" in true|yes|on|1) echo '@managed cloud-init'; exit {RC_MANAGED};; ''|false|no|off|0|null|'~') ;; *) exit {RC_UNREAD};; esac
 """
 # the temp file is this write's (mktemp's random name): every exit before the rename removes it.
 # A signal there is exit 1, not a code that says nothing was written: PegaProx reads back. It is
 # synced before the rename, so a power cut after that leaves the old file or the new one, not an
 # empty one
-_WRITE_TAIL = rf"""tmp=$(mktemp "$f.pegaprox.XXXXXXXXXX") || exit {RC_TEMP}
+_WRITE_TEMP = rf"""tmp=$(mktemp "$f.pegaprox.XXXXXXXXXX") || exit {RC_TEMP}
 trap 'rm -f -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM PIPE
 cat > "$tmp" || exit {RC_TEMP}
@@ -186,16 +222,20 @@ got=$(sha256sum < "$tmp") || exit {RC_TEMP}
 [ "${{got%% *}}" = "$new" ] || exit {RC_TORN}
 chmod 0644 "$tmp" && chown 0:0 "$tmp" || exit {RC_TEMP}
 sync -- "$tmp" || exit {RC_TEMP}
-[ -L "$f" ] && exit {RC_LINK}
+"""
+# the rename is rename(2) onto the path (-T, GNU mv as Debian and Ubuntu have it): a
+# directory that took the place of the file makes it fail, where a plain mv would move the temp
+# file into it and end with 0
+_WRITE_SWAP = rf"""[ -L "$f" ] && exit {RC_LINK}
 if [ -e "$f" ]; then [ -f "$f" ] || exit {RC_LINK}; have=$(sha256sum < "$f") || exit {RC_UNREAD}; osz=$(wc -c < "$f") || exit {RC_UNREAD}
 else have=$(printf '' | sha256sum); osz=0; fi
 [ "${{have%% *}}" = "$want" ] || exit {RC_CHANGED}
-mv -f -- "$tmp" "$f" || exit {RC_RENAME}
+mv -f -T -- "$tmp" "$f" || exit {RC_RENAME}
 trap - EXIT HUP INT TERM PIPE
 printf '@old_size %s\n@digest %s\n@end\n' "$osz" "$new"
 """
-DNS_WRITE = f'f={RESOLV}\n' + _WRITE_HEAD + _DNS_OWNED + _WRITE_TAIL
-HOSTS_WRITE = f'f={HOSTS}\n' + _WRITE_HEAD + _WRITE_TAIL
+DNS_WRITE = f'f={RESOLV}\n' + _WRITE_HEAD + _WRITE_TEMP + _DNS_OWNED + _WRITE_SWAP
+HOSTS_WRITE = f'f={HOSTS}\n' + _WRITE_HEAD + _WRITE_TEMP + _WRITE_SWAP
 # stdin: the digest of the zone it is bound to, then the zone
 TIME_WRITE = rf"""IFS= read -r want || exit {RC_INPUT}
 IFS= read -r tz || exit {RC_INPUT}
@@ -215,16 +255,21 @@ _DIGEST_RE = re.compile(r'^[0-9a-f]{64}\Z')
 _ZONE_RE = re.compile(r'^(?:UTC|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)'
                       r'(?:/[A-Za-z][A-Za-z0-9_+-]{0,39}){1,2})\Z')
 _LABEL_RE = re.compile(r'^(?!-)[A-Za-z0-9-]{1,63}(?<!-)\Z')
-_CI_KEY_RE = re.compile(r'^(manage_resolv_conf|manage_etc_hosts)\s*:(.*)$', re.I)
+# a key of cloud-init as the scripts take it: `key:`, the key bare or in a matching pair of quotes.
+# _CI_LIKE_RE is any line that starts as one; such a line of a key that is no `key:` is not known
+_CI_KEY_RE = re.compile(r'''^(["']?)(manage_resolv_conf|manage_etc_hosts)\1[ \t]*:(.*)$''', re.I)
+_CI_LIKE_RE = re.compile(r'''^["']?(manage_resolv_conf|manage_etc_hosts)(?![A-Za-z0-9_])''', re.I)
 _CI_MODULE_RE = re.compile(r'^\s*-\s*\[?\s*update_etc_hosts(?:[^A-Za-z0-9_]|$)', re.I)
-_TRUE = ('true', 'yes', 'on')
+# what cloud-init takes for true and for false (a YAML bool, or 1 and 0); anything else is not known
+_TRUE = ('true', 'yes', 'on', '1')
 _HOSTS_TRUE = _TRUE + ('localhost', 'template')
-_FALSE = ('false', 'no', 'off', '')
+_FALSE = ('false', 'no', 'off', '0', '', 'null', '~')
 
-# a generator header of resolv.conf, in its first comment lines
-_HEADERS = (('networkmanager', 'NetworkManager'), ('systemd-resolved', 'systemd-resolved'),
-            ('resolvconf', 'resolvconf'), ('cloud-init', 'cloud-init'), ('manage-resolv-conf', 'cloud-init'),
-            ('manage_resolv_conf', 'cloud-init'))
+# a generator header of resolv.conf, in its first comment lines: (needle, manager, its name)
+_HEADERS = (('networkmanager', 'NetworkManager', 'NetworkManager'),
+            ('systemd-resolved', 'systemd-resolved', 'systemd-resolved'), ('resolvconf', 'resolvconf', 'resolvconf'),
+            ('cloud-init', 'cloud-init', 'cloud-init'), ('manage-resolv-conf', 'cloud-init', 'cloud-init'),
+            ('manage_resolv_conf', 'cloud-init', 'cloud-init'), ('dhcpcd', 'dhcp', 'dhcpcd'))
 _LINKS = (('systemd/resolve', 'systemd-resolved'), ('networkmanager', 'NetworkManager'),
           ('resolvconf', 'resolvconf'))
 
@@ -294,29 +339,50 @@ def _file_of(facts):
 
 def _ci_value(raw):
     v = raw.split('#', 1)[0]
-    return ''.join(ch for ch in v if ch not in ' \t"\'').lower()
+    return ''.join(ch for ch in v if ch not in ' \t\r"\'').lower()
 
 
-def _cloud_init(facts, key):
-    """(value or None, the file that set it, unread) of a key of cloud-init: the last file
-    that sets it wins, as cloud-init merges cloud.cfg and cloud.cfg.d. unread: a file that
-    could not be read. And whether the update_etc_hosts module is listed."""
-    value, where, module = None, None, False
+def _cloud_init(facts, key, true):
+    """(on, the file that set it, why not known or None, module) of a key of cloud-init: the
+    last file that sets it wins, as cloud-init merges cloud.cfg and cloud.cfg.d; on is whether it
+    is one of `true`. Not known: a config (or a directory of them) that could not be read or was
+    cut, a line of the key that is no `key:`, a value neither true nor false. module: whether
+    the update_etc_hosts module is listed."""
+    on, where, module, odd = False, None, False, False
     for row in facts.get('ci') or ():
         path, _, line = row.partition('\t')
-        m = _CI_KEY_RE.match(line)
-        if m and m.group(1).lower() == key:
-            value, where = _ci_value(m.group(2)), path
-        elif _CI_MODULE_RE.match(line):
+        if _CI_MODULE_RE.match(line):
             module = True
-    return value, _printable(where, 200) if where else None, bool(facts.get('ci_unread')), module
+            continue
+        m = _CI_KEY_RE.match(line)
+        if m is None:
+            like = _CI_LIKE_RE.match(line)
+            odd = odd or bool(like and like.group(1).lower() == key)
+        elif m.group(2).lower() == key:
+            v = _ci_value(m.group(3))
+            if v in true:
+                on, where = True, path
+            elif v in _FALSE:
+                on, where = False, None
+            else:
+                odd = True
+    why = None
+    if facts.get('ci_unread'):
+        why = 'a cloud-init config could not be read'
+    elif facts.get('ci_cut'):
+        why = f'a cloud-init config has more than {CI_LINES} lines of its keys'
+    elif odd:
+        why = f'a cloud-init config sets {key} in a form PegaProx does not read'
+    return on, _printable(where, 200) if where else None, why, module
 
 
 def _resolv_view(data):
     """search, dns1-dns3 of resolv.conf as glibc reads them: the first three nameservers, the
     last search or domain line."""
     servers, search = [], ''
-    for line in data.decode('utf-8', 'replace').splitlines():
+    # lines end at a newline only, as _resolv_with and glibc take them: a U+2028 or
+    # a form feed in a comment does not make the rest of it a nameserver line
+    for line in data.decode('utf-8', 'replace').split('\n'):
         words = line.split()
         if not words:
             continue
@@ -352,17 +418,18 @@ def _resolv_with(data, servers, search):
 
 
 def _header_owner(data):
-    for line in data.decode('utf-8', 'replace').splitlines()[:12]:
+    """(manager, its name) a generator header names, or (None, None)."""
+    for line in data.decode('utf-8', 'replace').split('\n')[:12]:
         s = line.strip()
         if not s:
             continue
         if not s.startswith(('#', ';')):
             break
         low = s.lower()
-        for needle, who in _HEADERS:
+        for needle, who, name in _HEADERS:
             if needle in low:
-                return who
-    return None
+                return who, name
+    return None, None
 
 
 def _dns_owner(facts, data, node):
@@ -377,11 +444,11 @@ def _dns_owner(facts, data, node):
         return 'link', f'a link (to {target})'
     if 'odd' in facts:
         return 'not-a-file', 'something else than a file (it is no regular file)'
-    who = _header_owner(data or b'')
+    who, name = _header_owner(data or b'')
     if who:
-        return who, f'{who} (its header says it generated the file)'
-    value, where, unread, _module = _cloud_init(facts, 'manage_resolv_conf')
-    if value in _TRUE:
+        return who, f'{name} (its header says it generated the file)'
+    on, where, ci_why, _module = _cloud_init(facts, 'manage_resolv_conf', _TRUE)
+    if on:
         return 'cloud-init', f'cloud-init (manage_resolv_conf in {where})'
     nm, netplan = _last(facts, 'nm'), _last(facts, 'netplan')
     if nm == '0':
@@ -391,9 +458,17 @@ def _dns_owner(facts, data, node):
     rc = _last(facts, 'resolvconf')
     if rc:
         return 'resolvconf', f'resolvconf ({_printable(rc, 64)} is installed)'
+    # a DHCP client writes the servers of each lease into the file (dhclient where
+    # no resolvconf takes them, dhcpcd with its hook)
+    dhcp = [c for c in facts.get('dhcp') or () if c != 'unknown']
+    if dhcp:
+        client = _printable(dhcp[0], 32)
+        return 'dhcp', f'{client} (a DHCP client that runs on {node} and writes the file at each lease)'
     unknown = []
-    if unread:
-        unknown.append('a cloud-init config could not be read')
+    if ci_why:
+        unknown.append(ci_why)
+    if 'unknown' in (facts.get('dhcp') or ()):
+        unknown.append('whether a DHCP client runs could not be read')
     if nm not in ('3', '4', 'none'):
         unknown.append('whether NetworkManager runs could not be read')
     if netplan == 'unknown':
@@ -410,10 +485,10 @@ def _hosts_cloud_init(facts, data):
     for line in (data or b'').decode('utf-8', 'replace').splitlines():
         if line.lstrip().startswith('#') and 'manage_etc_hosts' in line:
             return True, 'header'
-    value, where, unread, module = _cloud_init(facts, 'manage_etc_hosts')
-    if value in _HOSTS_TRUE and module:
+    on, where, why, module = _cloud_init(facts, 'manage_etc_hosts', _HOSTS_TRUE)
+    if on and module:
         return True, where
-    if unread:
+    if why:
         return None, None
     return False, None
 
@@ -453,6 +528,14 @@ def _dns_body(cfg):
 
 def _hostname(name):
     return len(name) <= 253 and all(_LABEL_RE.match(p) for p in name.split('.'))
+
+
+def _utf8(data):
+    try:
+        (data or b'').decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _hosts_bytes(text):
@@ -622,13 +705,14 @@ class IncusMemberSystemMixin:
             return 'ok', facts, rc, err, failure
         return 'lost', facts, rc, err, failure
 
-    def _sys_back(self, node, noticed, read):
+    def _sys_back(self, node, since, read):
         """What read() answers ((value, None) or (None, the failure dict)) once the member's
-        own timeout of a lost command is past and what it did is final. The command started
-        on the member after the connect and before the loss was seen (`noticed`), so its
-        deadline is counted from there. A read back that raised (a lease refused at the exit)
-        is one that failed."""
-        wait = noticed + MEMBER_LIMIT + MEMBER_KILL + SETTLE - time.monotonic()
+        own timeout of a lost command is past and what it did is final. Its deadline counts
+        from `since`: when the command was handed to the member (exec_command came back after
+        the connect, failure['started']: the member runs it by then), or when the loss was
+        seen where exec_command never came back (it did not start after that). A read back
+        that raised (a lease refused at the exit) is one that failed."""
+        wait = since + MEMBER_LIMIT + MEMBER_KILL + SETTLE - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         try:
@@ -661,7 +745,9 @@ class IncusMemberSystemMixin:
             return _fail(f'{what} of {node} is a link or no regular file: PegaProx does not write it', 409, FILE_LINK)
         if rc == RC_MANAGED:
             who = _printable(_last(facts, 'managed') or 'a manager', 64)
-            return _fail(f'{what} of {node} is managed by {who}: PegaProx writes it only where it is a plain file no '
+            client = _last(facts, 'client')
+            name = f'{_printable(client, 32)} (a DHCP client)' if who == 'dhcp' and client else who
+            return _fail(f'{what} of {node} is managed by {name}: PegaProx writes it only where it is a plain file no '
                          f'manager owns. Change the DNS servers there', 409, DNS_MANAGED, manager=who)
         if rc == RC_UNREAD:
             return _fail(f'{what} of {node} was not changed: what decides on it could not be read there '
@@ -695,7 +781,8 @@ class IncusMemberSystemMixin:
         held['at'] = time.monotonic()
         self.logger.warning(f"The change of {what} of {node} got no clear answer "
                             f"({self._sys_lost_why(node, rc, err)}): reading it back")
-        digest, failed = self._sys_back(node, held['at'], lambda: self._sys_file(node, read_script, what)[2:])
+        digest, failed = self._sys_back(node, failure.get('started', held['at']),
+                                        lambda: self._sys_file(node, read_script, what)[2:])
         if failed is None and digest == new:
             held.pop('at', None)
             return {'success': True, 'digest': new, 'read_back': True, 'old_size': None}
@@ -782,8 +869,10 @@ class IncusMemberSystemMixin:
 
     def get_node_hosts(self, node, *, caller=None):
         """/etc/hosts of member `node`: {'data' (the text), 'digest', 'exists', 'link',
-        'writable', 'cloud_init', 'cloud_init_source', 'size'}; an UnreadDict when it was not
-        read (409 INCUS_FILE_TOO_LARGE past FILE_MAX)."""
+        'writable', 'encoding', 'cloud_init', 'cloud_init_source', 'size'}; an UnreadDict when
+        it was not read (409 INCUS_FILE_TOO_LARGE past FILE_MAX). A file that is no UTF-8
+        reads with U+FFFD for what it cannot show, encoding 'not-utf-8' and writable
+        false: saving that text would replace those bytes."""
         refused = self._sys_refusal(caller)
         if refused:
             return self._sys_unread(refused)
@@ -793,14 +882,18 @@ class IncusMemberSystemMixin:
         facts = self._sys_ci_as_root(node, facts)
         link = _last(facts, 'link')
         managed, where = _hosts_cloud_init(facts, data)
+        text = _utf8(data)
         return {'data': (data or b'').decode('utf-8', 'replace'), 'digest': digest,
                 'exists': 'absent' not in facts, 'link': _printable(link) if link is not None else None,
-                'writable': link is None and 'odd' not in facts, 'cloud_init': managed,
+                'writable': link is None and 'odd' not in facts and text,
+                'encoding': 'utf-8' if text else 'not-utf-8', 'cloud_init': managed,
                 'cloud_init_source': where, 'size': len(data or b'')}
 
     def update_node_hosts(self, node, hosts_content, digest=None, *, caller=None):
         """Replace /etc/hosts of member `node` with `hosts_content`, bound to `digest` of the read
-        the editor showed. The answer names sizes and digests, never the text."""
+        the editor showed. The answer names sizes and digests, never the text. It is
+        read first, as DNS and time are: one that changed since, a link and a file that is no
+        UTF-8 are refused before anything is sent, the text it already has sends nothing."""
         refused = self._sys_refusal(caller)
         if refused:
             return refused
@@ -815,6 +908,21 @@ class IncusMemberSystemMixin:
             return self._sys_busy(node, '/etc/hosts')
         held = {}
         try:
+            facts, old, have, failed = self._sys_file(node, HOSTS_READ, '/etc/hosts')
+            if failed:
+                return failed
+            if _last(facts, 'link') is not None or 'odd' in facts:
+                return self._sys_file_refused(node, '/etc/hosts', RC_LINK, facts, '')
+            if have != want:
+                return self._sys_file_refused(node, '/etc/hosts', RC_CHANGED, facts, '')
+            if not _utf8(old):
+                return _fail(f'/etc/hosts of {node} is no UTF-8 text: PegaProx shows it but does not write it, as '
+                             f'saving what it shows would change the bytes it cannot show. Change it on {node}', 409,
+                             NOT_UTF8)
+            if hashlib.sha256(data).hexdigest() == want:
+                return {'success': True, 'message': 'Hosts unchanged', 'digest': want, 'size': len(data),
+                        'read_back': False, 'changed': False, 'old': {'size': len(old), 'digest': want},
+                        'new': {'size': len(data), 'digest': want}}
             done = self._sys_replace(node, '/etc/hosts', HOSTS_WRITE, HOSTS_READ, want, data, held)
             if not done.get('success'):
                 return done
@@ -927,7 +1035,7 @@ class IncusMemberSystemMixin:
         held['at'] = time.monotonic()
         self.logger.warning(f"Setting the timezone of {node} got no clear answer "
                             f"({self._sys_lost_why(node, rc, err)}): reading it back")
-        state, failed = self._sys_back(node, held['at'], lambda: self._time_state(node))
+        state, failed = self._sys_back(node, failure.get('started', held['at']), lambda: self._time_state(node))
         if failed is None and state['timezone'] == tz:
             held.pop('at', None)
             return {'success': True, 'read_back': True}

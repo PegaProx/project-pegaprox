@@ -37,6 +37,7 @@ stopped: that takes the guests of the member down.
 """
 
 import collections
+import contextlib
 import io
 import re
 import socket
@@ -175,6 +176,39 @@ def plan_rows(text):
     return rows
 
 
+@contextlib.contextmanager
+def _session_watch(client, failure):
+    """MK Dec 2026 - failure['unopened'] when the session channel of the exec_command inside
+    does not open: paramiko's SSHClient.exec_command opens it (Transport.open_session) and
+    only then sends the exec request on it, so nothing went out. Nothing is marked without a
+    failure dict or a transport to watch: a failure then counts as one that may have run."""
+    transport = None
+    if failure is not None:
+        try:
+            transport = client.get_transport()
+        except Exception:
+            transport = None
+    real = getattr(transport, 'open_session', None)
+    if real is None:
+        yield
+        return
+
+    def open_session(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        except BaseException:
+            failure['unopened'] = True
+            raise
+    transport.open_session = open_session
+    try:
+        yield
+    finally:
+        try:
+            del transport.open_session
+        except AttributeError:
+            pass
+
+
 class IncusSshMixin:
     """The SSH side of a member (see the module docstring)."""
 
@@ -284,7 +318,9 @@ class IncusSshMixin:
         says why, `failure` gets its kind), 124 when it did not end within `timeout`. A
         refusal of the HA guard or the federation's lease is raised: nothing went out.
         stdin: bytes or text for the command's stdin, closed after it. MK Dec 2026 - a command
-        that broke off once it went out marks failure['sent']: it may have run (phase 4c)."""
+        that broke off marks failure['sent'] (phase 4c): True once its exec request may have
+        gone out (it may have run), False where its session channel did not open (nothing
+        went out). failure['started'] is when exec_command came back."""
         failure = {} if failure is None else failure
         from pegaprox.core.federation import LeaseRefused
         client = self._ssh_open(node, timeout=min(CONNECT_TIMEOUT, max(1, timeout)), failure=failure,
@@ -292,11 +328,12 @@ class IncusSshMixin:
         if client is None:
             return -1, '', self._ssh_failed(failure)[2]
         try:
-            return self._ssh_run(client, cmd, timeout, stdin=stdin)
+            return self._ssh_run(client, cmd, timeout, stdin=stdin, failure=failure)
         except (ha.NoLease, LeaseRefused):
             raise
         except Exception as e:
-            failure.update(kind='error', sent=True, detail=f'the command broke off ({type(e).__name__})')
+            failure.update(kind='error', sent=not failure.pop('unopened', False),
+                           detail=f'the command broke off ({type(e).__name__})')
             return -1, '', failure['detail']
         finally:
             try:
@@ -305,11 +342,15 @@ class IncusSshMixin:
                 pass
 
     @staticmethod
-    def _ssh_run(client, cmd, timeout, stdin=None):
+    def _ssh_run(client, cmd, timeout, stdin=None, failure=None):
         """(rc, out, err) of one command on an open client, bounded as utils/ssh._collect is.
-        stdin goes to the command, then its end: a command that reads it to the end stops there."""
+        stdin goes to the command, then its end: a command that reads it to the end stops there.
+        failure: gets 'unopened' (_session_watch) and 'started', when exec_command came back."""
         deadline = time.monotonic() + max(1, timeout)
-        _in, stdout, stderr = client.exec_command(cmd, timeout=timeout)
+        with _session_watch(client, failure):
+            _in, stdout, stderr = client.exec_command(cmd, timeout=timeout)
+        if failure is not None:
+            failure['started'] = time.monotonic()
         if stdin is not None:
             _feed_stdin(_in, stdin)
         return _collect(stdout, stderr, timeout, deadline)
