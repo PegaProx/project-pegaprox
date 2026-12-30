@@ -7307,7 +7307,7 @@
                                                                                         {' '}{t('vmAclRowGroups').replace('{count}', String(acl.groups.length))} •
                                                                                     </span>
                                                                                 )}
-                                                                                {acl.inherit_role ? ' Inherits role permissions' : ` ${acl.permissions?.length || 0} custom permissions`}
+                                                                                {acl.inherit_role ? <span data-vm-acl-row-full={acl.vmid}>{' '}{t('inheritRolePerms')}</span> : ` ${acl.permissions?.length || 0} custom permissions`}
                                                                             </div>
                                                                         </div>
                                                                         <div className="flex items-center gap-2">
@@ -7474,7 +7474,7 @@
                                                             onChange={e => setVmAclInherit(e.target.checked)}
                                                             className="rounded border-gray-600"
                                                         />
-                                                        <span className="text-sm text-gray-300">{t('inheritRolePerms') || 'Use role-based permissions'}</span>
+                                                        <span className="text-sm text-gray-300">{t('inheritRolePerms') || 'Full VM access (start, stop, console, etc.)'}</span>
                                                     </label>
                                                     
                                                     {/* Custom permissions (if not inheriting) */}
