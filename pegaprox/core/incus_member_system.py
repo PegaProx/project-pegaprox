@@ -163,9 +163,10 @@ else printf '@ci_unread %s\n' "$c"; fi
 done
 """
 # a DHCP client of the member itself (not one in a container of it: its NSpid names a second
-# pid) that rewrites resolv.conf at each lease; {found} runs with its name in $n. Where the
-# processes of root are hidden from the login (hidepid), it is not known
-_DHCP_SCAN = r"""for p in /proc/[0-9]*; do {{ read -r n < "$p/comm"; }} 2>/dev/null || continue; case "$n" in dhclient*|dhcpcd*) ;; *) continue;; esac; s=$(grep '^NSpid:' "$p/status" 2>/dev/null); set -- $s; [ "$#" -gt 2 ] || {found}; done"""
+# pid) that rewrites resolv.conf at each lease; {found} runs with its name in $n. One whose status
+# is gone by then has ended; one without an NSpid line counts. Where the processes of root are
+# hidden from the login (hidepid), it is not known
+_DHCP_SCAN = r"""for p in /proc/[0-9]*; do {{ read -r n < "$p/comm"; }} 2>/dev/null || continue; case "$n" in dhclient*|dhcpcd*) ;; *) continue;; esac; s=$(grep '^NSpid:' "$p/status" 2>/dev/null); [ "$?" -le 1 ] || continue; set -- $s; [ "$#" -gt 2 ] || {found}; done"""
 _DHCP_READ = _DHCP_SCAN.format(found=r'''printf '@dhcp %s\n' "$n"''')
 _DNS_FACTS = rf"""if command -v systemctl >/dev/null 2>&1; then systemctl is-active --quiet NetworkManager 2>/dev/null; printf '@nm %s\n' "$?"; else echo '@nm none'; fi
 if [ -d {NETPLAN} ]; then if [ -r {NETPLAN} ] && [ -x {NETPLAN} ]; then for y in {NETPLAN}/*.yaml; do if [ -e "$y" ]; then echo '@netplan yes'; break; fi; done; else echo '@netplan unknown'; fi; fi
@@ -664,7 +665,8 @@ class IncusMemberSystemMixin:
         if failed:
             self.logger.debug(f"cloud-init configs of {node} stay unread: {failed['error']}")
             return facts
-        return dict(facts, ci=got.get('ci') or [], ci_unread=got.get('ci_unread') or [])
+        return dict(facts, ci=got.get('ci') or [], ci_unread=got.get('ci_unread') or [],
+                    ci_cut=got.get('ci_cut') or [])
 
     def _sys_claim(self, node, what):
         from pegaprox.core import incus_storage as st
@@ -916,13 +918,14 @@ class IncusMemberSystemMixin:
             if have != want:
                 return self._sys_file_refused(node, '/etc/hosts', RC_CHANGED, facts, '')
             if not _utf8(old):
-                return _fail(f'/etc/hosts of {node} is no UTF-8 text: PegaProx shows it but does not write it, as '
+                return _fail(f'/etc/hosts of {node} is not UTF-8 text: PegaProx shows it but does not write it, as '
                              f'saving what it shows would change the bytes it cannot show. Change it on {node}', 409,
                              NOT_UTF8)
-            if hashlib.sha256(data).hexdigest() == want:
-                return {'success': True, 'message': 'Hosts unchanged', 'digest': want, 'size': len(data),
+            # the text the file has, as sent or with the final newline the write would add
+            if hosts_content.encode('utf-8') == old or hashlib.sha256(data).hexdigest() == want:
+                return {'success': True, 'message': 'Hosts unchanged', 'digest': want, 'size': len(old),
                         'read_back': False, 'changed': False, 'old': {'size': len(old), 'digest': want},
-                        'new': {'size': len(data), 'digest': want}}
+                        'new': {'size': len(old), 'digest': want}}
             done = self._sys_replace(node, '/etc/hosts', HOSTS_WRITE, HOSTS_READ, want, data, held)
             if not done.get('success'):
                 return done

@@ -34,12 +34,14 @@ after it ran, before its answer goes (sshd off, another change of the file); tor
 hands it only the first n bytes of its stdin. fail_reads(member, n): the next n reads answer exit 1 with an
 I/O error. slow(member, step, seconds): mv or timedatectl wait that long first;
 breaks(member, step, text): mv, mktemp, sync or timedatectl (set-timezone) fail, with text on
-stderr when given. at(member, step, shell): the next sync or mv runs `shell` (in the root, with
-$FAKE_ROOT and $FAKE_STATE) right before it does its work. set_cloud_cfg(member, name, text,
+stderr when given. at(member, step, op): the next sync or mv does op, one of the fixed
+operations of AT_OPS (a manager starts, /etc/hosts becomes a directory), right before it does
+its work. set_cloud_cfg(member, name, text,
 root_only=True): a config only root reads (0600 as an installer leaves it), readable in a run as
 root (sudo) and not in one as the login; set_cloud_dir(member, ...) the same for cloud.cfg.d.
 The processes of a member are its /proc: pid 1 (systemd) and what process(member, pid, comm,
-nspid) adds; hide_processes(member) takes pid 1 away, as hidepid hides it from a login.
+nspid, status=False: a process that ended after its comm was read) adds; hide_processes(member)
+takes pid 1 away, as hidepid hides it from a login.
 
 Records: stdins ((member, command, bytes) per script run), chowns(member), temp_files(member),
 steps(member) (the sync and mv calls of the writes, in order).
@@ -75,6 +77,22 @@ _PATH_RE = re.compile(r'(?<![\w./-])(/(?:etc|usr|sbin|run|var|proc)/)')
 _ABSOLUTE_RE = re.compile(r'(?<![\w./-])/(?=[A-Za-z])')
 _SYSTEM_RE = re.compile(r'/etc/resolv\.conf|/etc/hosts|/etc/cloud/|timedatectl')
 
+# what a test has happen at a step of a write, at(member, step, op): fixed operations under the
+# member root, picked by name in the stub, never shell text a test hands in
+AT_OPS = {
+    'start-NetworkManager': 'printf active > "$FAKE_STATE/active/NetworkManager"',
+    'start-dhclient': ('mkdir -p "$FAKE_ROOT/proc/913" && printf "dhclient\\n" > "$FAKE_ROOT/proc/913/comm" && '
+                       'printf "NSpid:\\t913\\n" > "$FAKE_ROOT/proc/913/status"'),
+    'hosts-becomes-a-dir': 'rm -f -- "$FAKE_ROOT/etc/hosts" && mkdir -- "$FAKE_ROOT/etc/hosts"',
+}
+
+
+def _at(step):
+    cases = ''.join(f'{name}) {op};;\n' for name, op in AT_OPS.items())
+    state = f'"$FAKE_STATE/at_{step}"'
+    return f'if [ -e {state} ]; then a=$(cat {state}); rm -f -- {state}\ncase "$a" in\n{cases}esac; fi\n'
+
+
 _STUBS = {
     'chown': 'printf "%s\\n" "$*" >> "$FAKE_STATE/chown.log"\nexit 0\n',
     'systemctl': ('[ -e "$FAKE_STATE/systemctl_broken" ] && { echo "Failed to connect to bus" >&2; exit 1; }\n'
@@ -99,12 +117,11 @@ _STUBS = {
                     'esac\necho "fake timedatectl: $*" >&2\nexit 1\n'),
     'mv': ('[ -e "$FAKE_STATE/slow_mv" ] && sleep "$(cat "$FAKE_STATE/slow_mv")"\n'
            '[ -e "$FAKE_STATE/mv_fails" ] && { cat "$FAKE_STATE/mv_fails" >&2; exit 1; }\n'
-           'if [ -e "$FAKE_STATE/at_mv" ]; then a=$(cat "$FAKE_STATE/at_mv"); rm -f -- "$FAKE_STATE/at_mv"; eval "$a"; fi\n'
+           + _at('mv') +
            'printf "mv %s\\n" "$*" >> "$FAKE_STATE/steps.log"\n'
            'exec {real} "$@"\n'),
     'sync': ('[ -e "$FAKE_STATE/sync_fails" ] && { cat "$FAKE_STATE/sync_fails" >&2; exit 1; }\n'
-             'if [ -e "$FAKE_STATE/at_sync" ]; then a=$(cat "$FAKE_STATE/at_sync"); rm -f -- "$FAKE_STATE/at_sync"; '
-             'eval "$a"; fi\n'
+             + _at('sync') +
              'printf "sync %s\\n" "$*" >> "$FAKE_STATE/steps.log"\nexit 0\n'),
     'mktemp': ('[ -e "$FAKE_STATE/mktemp_fails" ] && { cat "$FAKE_STATE/mktemp_fails" >&2; exit 1; }\n'
                'exec {real} "$@"\n'),
@@ -286,10 +303,13 @@ class IncusSshSystemFake(IncusSshFake):
         if root_only:
             self._root_only.setdefault(member, set()).add(p)
 
-    def process(self, member, pid, comm, nspid=None):
+    def process(self, member, pid, comm, nspid=None, status=True):
         """A process of the member: /proc/<pid>/comm and its NSpid (the pids of its namespaces,
-        more than one for a process in a container of the member)."""
+        more than one for a process in a container of the member). status=False: no status file,
+        as a process that ended between the two reads leaves it."""
         self._write(member, f'/proc/{pid}/comm', f'{comm}\n')
+        if not status:
+            return
         ns = '\t'.join(str(n) for n in (nspid or (pid,)))
         self._write(member, f'/proc/{pid}/status', f'Name:\t{comm}\nPid:\t{pid}\nNSpid:\t{ns}\n', mode=0o444)
 
@@ -342,9 +362,10 @@ class IncusSshSystemFake(IncusSshFake):
     def breaks(self, member, step, on=True, text=None):
         self._state(member, f'{step}_fails', (text or self._BROKEN[step]) + '\n' if on else None)
 
-    def at(self, member, step, shell):
-        assert step in ('sync', 'mv'), step
-        self._state(member, f'at_{step}', shell)
+    def at(self, member, step, op):
+        """op (a name of AT_OPS) happens once, when the next write reaches step."""
+        assert step in ('sync', 'mv') and op in AT_OPS, (step, op)
+        self._state(member, f'at_{step}', op)
 
     # -- switches -----------------------------------------------------------------------
 

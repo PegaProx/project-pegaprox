@@ -7,10 +7,10 @@ once more, against the SSH fake with the system files of a member
   is: root reads it once more, and where root cannot either it stays not known;
 - a key in quotes as YAML has it is that key; a line of the key that is no `key:` and a value
   that is neither true nor false are not known; a config with more lines of its keys than are
-  read says so; the command that writes takes all of them as the read does;
+  read says so, read as root too; the command that writes takes all of them as the read does;
 - a DHCP client of the member itself (dhclient, dhcpcd, or the header dhcpcd writes) owns the
-  file, one in a container of the member does not, and where its processes cannot be seen that
-  is not known;
+  file, one in a container of the member or one that ended while it was looked at does not, and
+  where its processes cannot be seen that is not known;
 - a line ends at a newline only: text after a U+2028 in a comment is no nameserver, and the view
   saved back keeps the servers of the file;
 - the managers are checked again right before the compare and the rename, so one that starts
@@ -91,6 +91,16 @@ def test_a_config_with_more_lines_of_its_keys_than_are_read_is_not_known(env):
     assert env.mgr.get_node_dns('incus-1', caller=ROOT)['manager'] == 'cloud-init'
 
 
+def test_a_config_only_root_reads_with_more_lines_of_its_keys_than_are_read_is_not_known(env):
+    """The read as root says a config was cut as the read of the login does, and that is kept."""
+    env.ssh.set_cloud_cfg('incus-2', '60-long.cfg', 'manage_etc_hosts: false\n' * (ms.CI_LINES + 4)
+                          + 'manage_resolv_conf: true\n', root_only=True)
+    got = env.mgr.get_node_dns('incus-2', caller=ROOT)
+    assert [r.sudo for r in env.ssh.runs_on('incus-2')] == [False, True]
+    assert got['manager'] == 'unknown' and f'more than {ms.CI_LINES} lines' in got['manager_text'], got
+    assert got['writable'] is False and env.mgr.get_node_hosts('incus-2', caller=ROOT)['cloud_init'] is None
+
+
 # -- a DHCP client -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('seed_it,manager,client', [
@@ -100,7 +110,8 @@ def test_a_config_with_more_lines_of_its_keys_than_are_read_is_not_known(env):
      'dhcpcd'),
     (lambda s: s.process('incus-2', 4242, 'dhcpcd', nspid=(4242, 37)), None, None),
     (lambda s: s.hide_processes('incus-2'), 'unknown', None),
-], ids=['dhclient', 'dhcpcd', 'dhcpcd-header', 'in-a-container', 'hidepid'])
+    (lambda s: s.process('incus-2', 812, 'dhclient', status=False), None, None),
+], ids=['dhclient', 'dhcpcd', 'dhcpcd-header', 'in-a-container', 'hidepid', 'ended'])
 def test_a_dhcp_client_of_the_member_owns_resolv_conf_and_one_of_a_container_does_not(env, seed_it, manager,
                                                                                       client):
     seed_it(env.ssh)
@@ -143,10 +154,7 @@ def test_a_manager_that_starts_while_the_temp_file_is_made_is_seen_before_the_re
     """The check of the managers is the last thing before the compare and the rename: one that
     starts after the temp file was made (here: while it is synced) refuses the write."""
     shown = env.mgr.get_node_dns('incus-1', caller=ROOT)
-    shell = ('printf active > "$FAKE_STATE/active/NetworkManager"' if starts == 'NetworkManager' else
-             'mkdir -p "$FAKE_ROOT/proc/913" && printf "dhclient\\n" > "$FAKE_ROOT/proc/913/comm" && '
-             'printf "NSpid:\\t913\\n" > "$FAKE_ROOT/proc/913/status"')
-    env.ssh.at('incus-1', 'sync', shell)
+    env.ssh.at('incus-1', 'sync', f'start-{starts}')
     got = env.mgr.update_node_dns('incus-1', dict(shown, dns1='9.9.9.9'), caller=ROOT)
     assert got['http_status'] == 409 and got['code'] == 'INCUS_DNS_MANAGED', got
     assert got['manager'] == ('NetworkManager' if starts == 'NetworkManager' else 'dhcp'), got

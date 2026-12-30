@@ -59,9 +59,29 @@ def test_a_hosts_change_to_the_text_the_file_has_sends_nothing(env):
     assert _audit(env.seed, 'incus.node.hosts_changed') == []
 
 
+def test_the_text_of_a_hosts_file_without_a_final_newline_sent_back_as_it_is_sends_nothing(env):
+    """The write ends the text with a newline; the text the file has, sent back without one as an
+    API client reads it, is still nothing to change."""
+    env.ssh.set_hosts('incus-2', '127.0.0.1\tlocalhost')
+    shown = env.admin.get(_url('incus-2', 'hosts')).get_json()
+    assert shown['data'] == '127.0.0.1\tlocalhost' and shown['writable'] is True, shown
+    inode = os.stat(env.ssh._path('incus-2', '/etc/hosts')).st_ino
+    r = env.admin.post(_url('incus-2', 'hosts'), json={'data': shown['data'], 'digest': shown['digest']})
+    got = r.get_json()
+    assert r.status_code == 200 and got['changed'] is False and got['message'] == 'Hosts unchanged', got
+    assert got['size'] == shown['size'] == len('127.0.0.1\tlocalhost'), got
+    assert _writes_sent(env.ssh) == 0 and os.stat(env.ssh._path('incus-2', '/etc/hosts')).st_ino == inode
+    assert env.ssh.file('incus-2', '/etc/hosts') == b'127.0.0.1\tlocalhost'
+    # another text is written, with the newline
+    more = {'data': shown['data'] + '\n10.0.0.2\tb', 'digest': shown['digest']}
+    r = env.admin.post(_url('incus-2', 'hosts'), json=more)
+    assert r.status_code == 200 and r.get_json()['changed'] is True, r.data
+    assert env.ssh.file('incus-2', '/etc/hosts') == b'127.0.0.1\tlocalhost\n10.0.0.2\tb\n'
+
+
 def test_a_directory_that_takes_the_place_of_the_file_before_the_rename_is_no_save(env):
     shown = env.mgr.get_node_hosts('incus-3', caller=ROOT)
-    env.ssh.at('incus-3', 'mv', 'rm -f -- "$FAKE_ROOT/etc/hosts" && mkdir -- "$FAKE_ROOT/etc/hosts"')
+    env.ssh.at('incus-3', 'mv', 'hosts-becomes-a-dir')
     got = env.mgr.update_node_hosts('incus-3', shown['data'] + '10.0.0.30 late\n', shown['digest'], caller=ROOT)
     assert got['http_status'] == 502 and got['code'] == 'INCUS_WRITE_FAILED' and 'was not changed' in got['error'], got
     where = env.ssh._path('incus-3', '/etc/hosts')

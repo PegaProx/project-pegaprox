@@ -22,6 +22,7 @@ import re
 import pytest
 
 from _incus_system_env import HOSTS, RESOLVED, STUB, Member, open_app, sha, sys_calls  # noqa: F401
+from pegaprox.core import incus_member_system as ms
 from test_blueprints_modern_cloud_ui import CONTRAST
 from test_ha_ui import _blocks, _read, browser  # noqa: F401
 from test_incus_cluster_views_ui import _wait
@@ -109,8 +110,19 @@ def test_a_read_only_answer_without_a_digest_is_a_read_and_opens_no_editor():
 
 def test_a_draft_past_the_size_is_known_and_a_size_is_a_count_of_bytes():
     got = _run("""return {big: incusSysTooBig('a'.repeat(INCUS_SYS_FILE_MAX + 1)), edge: incusSysTooBig('a'.repeat(INCUS_SYS_FILE_MAX)),
+                          wide: incusSysTooBig('\\u00e4'.repeat(INCUS_SYS_FILE_MAX / 2 + 1)),
                           none: incusSysTooBig(null), small: incusSysBytes(541), zero: incusSysBytes(0)};""")
-    assert got == {'big': True, 'edge': False, 'none': False, 'small': '541 B', 'zero': '0 B'}, got
+    # 'wide' has fewer characters than the size and more UTF-8 bytes
+    assert got == {'big': True, 'edge': False, 'wide': True, 'none': False, 'small': '541 B', 'zero': '0 B'}, got
+
+
+def test_a_hosts_line_is_counted_in_characters_as_the_server_counts_them():
+    """A line of characters past the BMP (two UTF-16 units each) is as long as the server counts it."""
+    texts = ['#' + '\U0001F600' * 3000 + '\n', '#' + '\U0001F600' * ms.LINE_MAX + '\n', '#' + 'a' * ms.LINE_MAX + '\n',
+             '#' + 'a' * (ms.LINE_MAX - 1) + '\n']
+    got = _run(f'return {json.dumps(texts)}.map(s => incusSysProblems("hosts", s).map(p => p.key));')
+    assert got == [[], ['incusSysHostsLine'], ['incusSysHostsLine'], []], got
+    assert [ms._hosts_bytes(text)[1] is None for text in texts] == [keys == [] for keys in got]
 
 
 def test_the_dns_card_says_its_rule_once_and_the_polish_note_names_the_standby():
@@ -213,7 +225,7 @@ def _tones(page):
            'warning': page.evaluate(CONTRAST, '[data-incus-sys="hosts"] [data-incus-sys-hint="cloud-init"]')}
     hosts = _card(box, 'hosts')
     hosts.locator('[data-incus-sys-edit="hosts"]').click()
-    hosts.locator('[data-incus-sys-input="hosts"]').fill(HOSTS + '10.0.0.9 a\r\n')
+    hosts.locator('[data-incus-sys-input="hosts"]').fill(HOSTS + '10.0.0.9 a\x07\n')
     hosts.locator('[data-incus-sys-problem="data"]').first.wait_for(timeout=5000)
     got['check'] = page.evaluate(CONTRAST, '[data-incus-sys="hosts"] [data-incus-sys-problem="data"]')
     hosts.locator('[data-incus-sys-input="hosts"]').fill(HOSTS + '10.0.0.9 a\n')
