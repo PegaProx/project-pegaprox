@@ -1078,20 +1078,25 @@ not read is an error, never `{}` ("off").
 - **DNS, hosts and time of a member** (`core/incus_member_system.py`): `node.view` and
   `node.network` as on Proxmox VE, `require_unconfined` on all six routes (the time read too), and
   the Caller refused again in the manager (missing, of another cluster, portal, confined), each
-  before anything is read. A write is bound to the digest of what was shown and compared on the
-  member in the command that replaces the file. That command also refuses a link and a file that is
-  not regular, writes a temp file of a random name (`mktemp`) in the same directory, checks it
-  against the digest of what was sent (a stdin cut short writes nothing), sets 0644 root:root,
-  syncs it and renames it over; every exit before the rename removes that temp file and nothing
-  else (a command the member's `timeout` has to kill leaves it behind: nothing reads it, and no
-  later write removes it).
-  `/etc/resolv.conf` is written only where no manager owns it, checked at the read and again in the
-  write command, and a manager PegaProx cannot rule out counts as one. A network configuration is
-  never written, the clock never set. A lost answer is read back after the member's own time limit,
-  counted from when the loss was seen, never sent again; an outcome not known (a read back that
-  failed or was refused at the exit included) is said so and keeps the claim of the file for a
-  minute. The keys of cloud-init in a config the login may not read are read as root (`sudo -n`),
-  those lines only.
+  before anything is read. A write is bound to the digest of what was shown: PegaProx reads the file
+  first and refuses a changed one before anything is sent, and the member compares it again in the
+  command that replaces the file. That command also refuses a link and a file that is not regular,
+  writes a temp file of a random name (`mktemp`) in the same directory, checks it against the digest
+  of what was sent (a stdin cut short writes nothing), sets 0644 root:root, syncs it and renames it
+  onto the path (`mv -T`: a directory in its place makes the rename fail); every exit before the
+  rename removes that temp file and nothing else (a command the member's `timeout` has to kill
+  leaves it behind: nothing reads it, and no later write removes it). The compare and the rename are
+  milliseconds apart in that one command: a change another program makes to the file inside that
+  window is replaced, as no lock of PegaProx binds other programs.
+  `/etc/resolv.conf` is written only where no manager owns it (a DHCP client of the member
+  included), checked at the read and again in the write command right before the compare, and a
+  manager PegaProx cannot rule out counts as one. A hosts file that is no UTF-8 is shown, never
+  written. A network configuration is never written, the clock never set. A change is sent once its
+  exec request may have reached the member; a lost answer is read back after the member's own time
+  limit, counted from when the command was handed to the member, never sent again; an outcome not
+  known (a read back that failed or was refused at the exit included) is said so and keeps the
+  claim of the file for a minute. The keys of cloud-init in a config (or `cloud.cfg.d`) the login
+  may not read are read as root (`sudo -n`), those lines only.
   Reads pass the HA guard as reads (`ha.reading()`), a write asks for the lease. Error texts name
   neither the SSH login nor an address of the member (text the member printed is scrubbed of both).
   Audit rows of the hosts file carry sizes and digests, never its text
