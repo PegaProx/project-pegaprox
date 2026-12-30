@@ -1500,7 +1500,7 @@ def load_vm_acls() -> dict:
                 "users": ["user1", "user2"],  # users with access
                 "groups": ["Team-Web"],  # directory groups with access (#635)
                 "permissions": ["vm.view", "vm.console"],  # specific perms
-                "inherit_role": true  # use user's role permissions
+                "inherit_role": true  # the fixed set ACL_INHERITED_VM_PERMISSIONS, not the role
             }
         }
     }

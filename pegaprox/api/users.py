@@ -2465,6 +2465,11 @@ def set_vm_acl(cluster_id, vmid):
     of their last sign-in, a bare name matching the group's DN or path as well), inherit_role
     and permissions. Without a `groups` key the row keeps the groups it has.
 
+    inherit_role true hands out a fixed set, whatever the account's role: vm.view, vm.start,
+    vm.stop, vm.restart, vm.console, vm.snapshot, vm.migrate, vm.clone, vm.config and
+    vm.backup. false hands out `permissions` and nothing else. Left out, it is true only when
+    no permissions are sent: a row sent with permissions of its own is those permissions.
+
     A group, and a change to a row that names one, needs a global admin: a group carries no
     tenant. The same holds for a row that names an account of another tenant or '*'.
 
@@ -2477,7 +2482,10 @@ def set_vm_acl(cluster_id, vmid):
     data = request.json or {}
     users = data.get('users', [])
     permissions = data.get('permissions', [])
-    inherit_role = data.get('inherit_role', True)
+    # MK Dec 2026 - permissions sent without inherit_role are the row's permissions. The
+    # default true handed out the fixed full-access set instead, the list sent went unused,
+    # and a row meant for vm.view let its accounts reconfigure and migrate the VM
+    inherit_role = data.get('inherit_role', not permissions)
 
     # NS Oct 2026 (#1085) - one reading of each field for the ceiling below and the row the
     # DB stores. inherit_role=[] was weighed as false here and stored as true, a string of
@@ -2566,9 +2574,11 @@ def set_vm_acl(cluster_id, vmid):
     
     cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
     _gnote = f", groups: {', '.join(groups)}" if groups else ''
+    # what the row hands out: the count of a list that inherit_role leaves unused said nothing
+    _grant = 'full VM access (the fixed set)' if inherit_role else f"{len(permissions)} perms"
     log_audit(request.session['user'], 'vm.acl_updated', 
               f"VM {vmid} ACL updated: {len(users)} users, {len(groups)} groups, "
-              f"{len(permissions)} perms{_gnote}",
+              f"{_grant}{_gnote}",
               cluster=cluster_name)
     
     return jsonify({'success': True})
