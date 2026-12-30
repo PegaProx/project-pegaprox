@@ -35,8 +35,10 @@ account reaches `/portal` and nothing else. The account needs:
   Viewer and User roles have it.
 - Its guests: a VM ACL row or a resource pool grant that names them, or a directory group
   they are in (see [Grant a guest to a directory group](#grant-a-guest-to-a-directory-group)),
-  carrying `vm.view` (a row that inherits the account's role has it with Viewer and User) and
-  the rights for what the portal offers there:
+  carrying `vm.view` and the rights for what the portal offers there. A row with **Full VM
+  access** (`inherit_role`) hands out a fixed set whatever the account's role: view, start,
+  stop, restart, console, snapshots, migrate, clone, config and backup. For less, untick it
+  and pick the row's own permissions:
 
 | In the portal | Offered by | Right on the guest |
 |---|---|---|
