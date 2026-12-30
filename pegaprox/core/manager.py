@@ -7003,13 +7003,22 @@ class PegaProxManager:
             if not node_ip:
                 result['error'] = 'node not reachable'
                 return result
-            # check if ceph is even installed
-            cmd = "which ceph >/dev/null 2>&1 && ceph osd set norebalance 2>&1 && ceph osd add-noout " + shlex.quote(node_name) + " 2>&1 && echo CEPH_OK || echo CEPH_SKIP"
+            # only a node that is a CRUSH host of the Ceph it talks to: a node that reaches an
+            # external Ceph set norebalance there for the whole cluster and never cleared it
+            node = shlex.quote(node_name)
+            cmd = ("if ! { which ceph && ceph osd crush ls " + node + "; } >/dev/null 2>&1; then echo CEPH_SKIP;"
+                   " elif ceph osd add-noout " + node + " 2>&1 && ceph osd set norebalance 2>&1; then"
+                   " echo CEPH_OK; else echo CEPH_FAILED; fi")
             out = self._ssh_node_output(node_name, cmd, timeout=30)
             if out and 'CEPH_OK' in out:
                 result['present'] = True
                 result['flags_set'] = True
                 self.logger.info(f"[MAINT] Ceph flags set for {node_name} (norebalance + noout)")
+            elif out and 'CEPH_FAILED' in out:
+                # a noout that was set goes when the node leaves maintenance
+                result['present'] = True
+                result['error'] = ' '.join(out.replace('CEPH_FAILED', '').split())[:300]
+                self.logger.warning(f"[MAINT] Ceph flags not all set for {node_name}: {result['error']}")
             else:
                 self.logger.debug(f"[MAINT] No ceph on {node_name} or flags skipped")
         except Exception as e:
