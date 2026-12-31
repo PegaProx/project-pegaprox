@@ -24,14 +24,18 @@ def test_a_user_bind_that_was_not_accepted_signs_nobody_in(db, directory, pki, c
     from pegaprox.utils.ldap import ldap_authenticate
     d = directory(False, bind_answers={1: code})      # 0 is the service account, 1 the user
     ldap_settings(db, d, ca=pki['ca'], verify=verify)
-    assert ldap_authenticate('jdoe', 'wrong-pw') == {'error': 'Invalid LDAP credentials'}
+    # the refusal names the entry it was tried on, which the lockout of its account goes by
+    assert ldap_authenticate('jdoe', 'wrong-pw') == {'error': 'Invalid LDAP credentials',
+                                                     'username': 'jdoe', 'user_dn': USER_DN,
+                                                     'entry_ids': [], 'entry_names': []}
 
 
 def test_a_user_bind_answered_with_a_referral_is_not_a_sign_in_with_the_check_on(db, directory, pki):
     from pegaprox.utils.ldap import ldap_authenticate
     d = directory(False, bind_answers={1: 10})
     ldap_settings(db, d, ca=pki['ca'])
-    assert ldap_authenticate('jdoe', 'wrong-pw') == {'error': 'Invalid LDAP credentials'}
+    res = ldap_authenticate('jdoe', 'wrong-pw')
+    assert res.get('error') == 'Invalid LDAP credentials' and 'success' not in res, res
     assert len(d.binds) == 2
 
 
