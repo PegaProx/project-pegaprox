@@ -6,8 +6,8 @@ Redesigned. Its summary has the Incus version and the member's roles, the CPU na
 (the guests' share of the cores) and no root file system, which Incus does not report. An
 instance shows its type, project, profiles and addresses, its power buttons and its load; no
 console, configuration, snapshots, migration, clone or delete, and HA stays Proxmox VE's. The
-Corporate Redesigned pages of updates, hardening and insights say that Incus has none of it here,
-and the Cloud layout keeps its blueprints to Proxmox VE.
+Corporate Redesigned page of updates says that Incus has none of it here, Insights and the hardening
+of Automation are not offered (LW Dec 2026), and the Cloud layout keeps its blueprints to Proxmox VE.
 
 The fake server answers the Incus cluster the way the route gate does (pegaprox/core/incus_routes.py):
 the routes of the read path and power with the shapes of the Incus manager (incus_nodes.py,
@@ -345,10 +345,12 @@ def _src(name):
 
 
 KEYS = ['incusMember', 'incusGuestCpu', 'incusGuestCpuHint', 'incusVersion', 'incusMemberStatus', 'incusArchitecture',
-        'incusProcesses', 'incusStoragePools', 'incusNoRootFs', 'incusNodePreview', 'incusPerfNotReported',
+        'incusProcesses', 'incusStoragePools', 'incusNoRootFs', 'incusPerfNotReported',
         'incusUpdatesNa', 'incusHardenNa', 'incusInsightsNa', 'incusInstance', 'incusType', 'incusTypeVm',
         'incusTypeContainer', 'incusProject', 'incusProfiles', 'incusStatusLabel', 'incusCreated', 'incusAgentDown',
-        'incusGuestPreview']
+        # LW Dec 2026 - one line under a guest and a member, beside the Tech Preview badge (was incusGuestPreview and
+        # incusNodePreview, a paragraph each)
+        'incusPreviewHa']
 VIEW_FILES = ('node_modals.js', 'vm_modals.js', 'vm_config.js', 'cr_perf.js', 'cr_updates.js', 'cr_harden.js',
               'cr_node.js', 'cr_views.js', 'cr_alerts.js', 'cr_reports.js', 'cr_vm.js')
 
@@ -371,7 +373,7 @@ def test_every_key_of_the_views_is_in_english_and_german_once_before_the_pinned_
     en = dict(re.findall(r"^                (incus[A-Za-z]+): '(.*)',$", blocks['en'], re.M))
     for key in KEYS:
         assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', de[key])), key
-    assert de['incusGuestPreview'] != en['incusGuestPreview'] and de['incusMember'] == 'Incus-Mitglied'
+    assert de['incusPreviewHa'] != en['incusPreviewHa'] and de['incusMember'] == 'Incus-Mitglied'
 
 
 def test_the_proxmox_only_config_cards_ask_is_pve_cluster():
@@ -496,13 +498,13 @@ def _modern_dc_summary(app):
 
 def test_runtime_modern_the_datacenter_summary_has_no_failed_quorum(open_app):
     """LW Dec 2026 - an Incus cluster answers quorate null (no corosync): the classic summary showed a red
-    cross and 'Quorate: No'. Its counts are the guest list's."""
+    cross and 'Quorate: No'. It says the quorum is not applicable, as Corporate Redesigned does
+    (tests/test_incus_views_worded_for_incus_ui.py). Its counts are the guest list's."""
     app = open_app(layout='modern')
     page = _modern_dc_summary(app)
     status = page.locator('[data-dc-quorum="na"]')
     status.wait_for(timeout=5000)
-    assert status.inner_text().strip() == '-'
-    assert page.get_by_text('Lab | Quorate: unavailable', exact=True).count() == 1
+    assert page.get_by_text('Lab | Quorum: Not applicable', exact=True).count() == 1
     assert page.get_by_text('Quorate: No', exact=False).count() == 0
     assert page.locator('[data-dc-guests-unread]').count() == 0
     assert not app.errors, app.errors
@@ -564,7 +566,8 @@ def test_runtime_modern_an_instance_shows_what_incus_says_and_only_its_power(ope
     assert got == {'type': 'Instance type: Virtual machine', 'project': 'Project: default', 'profiles': 'Profiles: default',
                    'ips': 'IP Address: 10.61.0.10, fd42::10', 'member': 'Incus member: incus-2', 'arch': 'Architecture: x86_64',
                    'state': 'Incus status: Running', 'os': 'Guest Operating System: Debian 13'}, got
-    assert 'Tech Preview: power actions, load and history of this instance.' in facts.inner_text()
+    # LW Dec 2026 - the Tech Preview badge and one line of safety (test_incus_views_worded_for_incus_ui.py)
+    assert 'Tech Preview' in facts.inner_text() and 'The HA of PegaProx does not run on Incus' in facts.inner_text()
     head = panel.inner_text()
     assert 'Virtual machine' in head and 'QEMU VM' not in head
     labels = [b.strip() for b in panel.locator('button').all_inner_texts()]
@@ -690,7 +693,7 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     info.wait_for(timeout=5000)
     text = info.inner_text()
     for needle in ('7.0.2', 'database-leader, database', 'Debian GNU/Linux 13', 'Online: Fully operational', 'AMD EPYC 7302P',
-                   'Tech Preview: summary, load, tasks and timeline of this member.'):
+                   'Tech Preview', 'The HA of PegaProx does not run on Incus'):
         assert needle in text, needle
     # no reboot or the Proxmox VE web UI; LW Dec 2026 (phase 3a, A6) - its maintenance and its update
     # (test_incus_maintenance_ui.py) besides the node settings
@@ -713,15 +716,17 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     assert 'Incus reports no IO wait, no root file system and no pressure stall of a member.' in perf.inner_text()
     assert not [c for c in app.server.calls if c[1].endswith('/netstats')]
     # the alert rules of the cluster are read (the gate lets them through): the member's own one counts
-    assert _rules_note(page) == 'Alert rules for CPU or memory that watch this node: 1.'
+    # LW Dec 2026 - of this member, as the views of an Incus cluster name it
+    assert _rules_note(page) == 'Alert rules for CPU or memory that watch this member: 1.'
     assert ('GET', '/api/clusters/i1/alerts') in app.server.calls
     assert not _refused(app), _refused(app)
     assert not app.errors, app.errors
 
 
-# LW Dec 2026 - the notes of a member and an instance say when Incus heals: once its healing is switched on, and
-# only the guests on a remote pool come back; the HA of PegaProx is named apart, first
-HEAL_NOTE = ('The HA of PegaProx does not run on Incus', 'healing is switched on', 'off by default', 'remote pool')
+# LW Dec 2026 - the notes of a member and an instance say when Incus heals: its healing is off by default and is
+# switched on in the cluster settings, the HA of PegaProx is named apart, first. That the guests on a remote pool come
+# back is said where the healing is set (incusHealDesc)
+HEAL_NOTE = ('The HA of PegaProx does not run on Incus', 'healing of Incus is off by default', 'switched on in the cluster settings')
 
 
 @pytest.mark.parametrize('view', ['modern-guest', 'modern-member', 'cr-guest', 'cr-member'])
@@ -740,6 +745,8 @@ def test_runtime_the_preview_notes_say_when_incus_heals(open_app, view):
     text = box.inner_text()
     assert all(w in text for w in HEAL_NOTE), text
     assert text.index(HEAL_NOTE[0]) < text.index(HEAL_NOTE[1]), text
+    # said once
+    assert text.count(HEAL_NOTE[0]) == 1, text
     assert not app.errors, app.errors
 
 
@@ -828,39 +835,37 @@ def test_runtime_corporate_redesigned_pages_that_incus_has_none_of(open_app):
     upd.wait_for(timeout=8000)
     assert upd.get_attribute('data-cr-upd-state') == 'incus' and upd.get_attribute('data-cr-upd-kind') == 'incus'
 
-    # Reports > Insights: no forecast or right-sizing panel, the lists from the guest list stay
+    # Reports: LW Dec 2026 - no Insights, its routes are refused by the gate (test_incus_views_offered_follow_the_gate_*)
     page.locator('[data-cr-tab="reports"]').click()
-    page.locator('.corp-tab-strip button', has_text='Insights').first.click()
-    ins = page.locator('[data-cr-ins]')
-    ins.wait_for(timeout=8000)
-    note = ins.locator('[data-cr-rp-note="incus"]')
-    note.wait_for(timeout=5000)
-    assert note.inner_text().startswith('Capacity forecast and right-sizing are not available for an Incus cluster')
-    assert ins.locator('[data-cr-ins-fc]').count() == 0 and ins.locator('[data-cr-ins-rs]').count() == 0
+    page.locator('[data-report-sub]').first.wait_for(timeout=8000)
+    subs = page.locator('[data-report-sub]').evaluate_all('bs => bs.map(b => b.getAttribute("data-report-sub"))')
+    assert 'insights' not in subs and 'summary' in subs, subs
 
     # Automation > hardening: no check to run, and why
     page.locator('[data-cr-tab="automation"]').click()
     page.wait_for_timeout(300)
-    page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Harden PVE Node\s*$')).first.click()
-    hd = page.locator('[data-cr-harden]')
-    hd.wait_for(timeout=8000)
-    # LW Dec 2026 - phase 4b: with the compliance flag a member has its read-only check, run on a click
-    # only (test_incus_parity_ui.py); without it the page says there is none
+    labels = [x.strip() for x in page.locator('.corp-tab-strip button').all_inner_texts()]
     checks = incus_flag('compliance')
-    hd.locator(f'[data-cr-hd-state="{"incus-check" if checks else "incus"}"]').wait_for(timeout=5000)
-    if not checks:
-        assert 'Incus members have no such check in this version.' in hd.inner_text()
-    if hd.locator('[data-cr-hd-node]').count():
-        hd.locator('[data-cr-hd-node]').select_option('incus-1')
-    assert hd.locator('[data-cr-hd-check-btn]').is_disabled() != checks
+    # LW Dec 2026 - phase 4b: with the compliance flag a member has its read-only check, run on a click only
+    # (test_incus_parity_ui.py), under a name of its own; without the flag the sub tab is not offered
+    # (incus_admin.js INCUS_VIEWS)
+    assert 'Harden PVE Node' not in labels and ('Member check' in labels) == checks, labels
+    if checks:
+        page.locator('[data-automation-sub="hardening"]').first.click()
+        hd = page.locator('[data-cr-harden]')
+        hd.wait_for(timeout=8000)
+        hd.locator('[data-cr-hd-state="incus-check"]').wait_for(timeout=5000)
+        if hd.locator('[data-cr-hd-node]').count():
+            hd.locator('[data-cr-hd-node]').select_option('incus-1')
+        assert not hd.locator('[data-cr-hd-check-btn]').is_disabled()
 
     page.wait_for_timeout(500)
     # none of the two asks its routes (the tabs around them read the dashboard's own lists, dashboard.js)
     for part in ('/insights/right-sizing', '/hardening'):
         assert not [c for c in app.server.calls if c[1].startswith('/api/clusters/i1') and part in c[1]], (part, app.server.calls)
-    # the scripts list of the Automation tab logs its refusal (dashboard.js), not a view of this test
-    errors = [e for e in app.errors if '[Scripts] Failed to load' not in e]
-    assert not errors, errors
+    # and the Automation tab no longer asks the scripts of an Incus cluster
+    assert not [c for c in app.server.calls if c[1].startswith('/api/clusters/i1') and c[1].endswith('/scripts')]
+    assert not app.errors, app.errors
 
 
 # -- Cloud -------------------------------------------------------------------------------------

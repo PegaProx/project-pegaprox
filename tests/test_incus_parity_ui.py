@@ -186,7 +186,8 @@ def _cr_harden(app, name='Lab'):
     _cr_cluster(page, name)
     page.locator('[data-cr-tab="automation"]').click()
     page.wait_for_timeout(300)
-    page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Harden PVE Node\s*$')).first.click()
+    # LW Dec 2026 - "Harden PVE Node" on Proxmox VE, the check of the members on Incus (incusHardenTab)
+    page.locator('[data-automation-sub="hardening"]').first.click()
     hd = page.locator('[data-cr-harden]')
     hd.wait_for(timeout=8000)
     return page, hd
@@ -303,12 +304,16 @@ def test_runtime_a_profile_picked_for_a_proxmox_node_does_not_go_to_a_member(ope
 
 
 def test_runtime_without_the_flag_the_member_check_is_not_offered(open_app):
+    """LW Dec 2026 - without the flag of the check its sub tab is not there at all (incus_admin.js INCUS_VIEWS,
+    hardenCheck), and nothing of it is asked."""
     app = open_app(layout='corporate-redesigned', flags=False)
-    page, hd = _cr_harden(app)
-    hd.locator('[data-cr-hd-state="incus"]').wait_for(timeout=5000)
-    assert _say('incusHardenNa') in hd.inner_text() or 'Incus members have no such check' in hd.inner_text()
-    hd.locator('[data-cr-hd-node]').select_option('incus-1')
-    assert hd.locator('[data-cr-hd-check-btn]').is_disabled()
+    page = app.page
+    _cr_cluster(page, 'Lab')
+    page.locator('[data-cr-tab="automation"]').click()
+    page.locator('[data-automation-sub]').first.wait_for(timeout=8000)
+    subs = page.locator('[data-automation-sub]').evaluate_all('bs => bs.map(b => b.getAttribute("data-automation-sub"))')
+    assert 'hardening' not in subs and 'alerts' in subs, subs
+    assert page.locator('[data-cr-harden]').count() == 0
     page.wait_for_timeout(300)
     assert not seen(app, 'GET', '/hardening')
     _no_errors(app)

@@ -5,7 +5,8 @@ web/src/incus_admin.js run under node, and the house rules of the files.
   new one is typed and never goes back, an emptied key is taken away, a device shown masked is not sent;
 - incusLimDiff: only the limits typed that differ, null to take one away;
 - incusAdmOutcome: no answer and a 504 are unknown, a 409 INCUS_CHANGED is stale, anything else said is a refusal;
-- incusAdminPages and incusViewShown: nothing new for any kind but Incus, and on Incus only what its flags name.
+- incusAdminPages and incusViewShown: nothing new for any kind but Incus, and on Incus only what its flags name
+  (and of the views only those INCUS_VIEWS lists, tests/test_incus_views_fail_closed.py).
 The runtime of the pages is in tests/test_incus_profiles_ui.py, test_incus_project_admin_ui.py,
 test_incus_rotate_identity_ui.py and test_incus_admin_views_ui.py. LW Dec 2026
 """
@@ -143,10 +144,11 @@ def test_only_an_incus_cluster_gets_the_pages_and_only_what_its_flags_name(flags
                       f'{json.dumps(VIEWS)}.filter(v => !incusViewShown(c, v))]);')
     pve_like = [[], [], []]
     assert out[:4] == [pve_like] * 4
+    # LW Dec 2026 - a view incus_admin.js does not list (Insights, Power & Carbon) is never on Incus, flags or not
     if flags:
-        assert out[4] == [['profiles', 'projects'], ['profiles'], []]
+        assert out[4] == [['profiles', 'projects'], ['profiles'], ['insights', 'power']]
     else:
-        assert out[4] == [[], [], ['summary', 'cve', 'costs', 'topology', 'compliance', 'drift']]
+        assert out[4] == [[], [], ['summary', 'cve', 'costs', 'topology', 'compliance', 'drift', 'insights', 'power']]
     # no cluster at all is no Incus cluster
     assert out[5] == pve_like
 
@@ -155,6 +157,10 @@ def test_the_views_ask_their_flags_by_name():
     asked = set()
     for name in (ADMIN, 'dashboard.js', 'cloud.js'):
         asked |= set(re.findall(r"incusCan\([^,()]+(?:\([^()]*\))?,\s*'([A-Za-z]+)'\)", _src(name)))
+    # LW Dec 2026 - and those the views name in INCUS_VIEWS, which incusViewShown asks
+    admin = _src(ADMIN)
+    views = admin[admin.index('        const INCUS_VIEWS = {'):admin.index('        function incusViewShown(')]
+    asked |= set(re.findall(r"'([A-Za-z]+)'", views))
     assert set(FLAGS_4B) <= asked, sorted(set(FLAGS_4B) - asked)
 
 
@@ -221,5 +227,5 @@ def test_the_bundle_was_rebuilt():
     bundle = _read('web', 'index.html')
     for needle in ('function IncusAdminTab(', 'function IncusProfilesPage(', 'function IncusLimitsEditor(',
                    'function IncusRotateIdentity(', 'data-incus-prf-ask', 'data-incus-lim-missing', 'incusViewShown(',
-                   "'incus-admin'", 'CLOUD_INCUS_VIEWS', 'data-incus-cve-unchecked'):
+                   "'incus-admin'", 'CLOUD_GLOBAL_PAGES', 'data-incus-cve-unchecked'):
         assert needle in bundle, needle

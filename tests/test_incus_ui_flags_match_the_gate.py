@@ -155,6 +155,12 @@ def test_every_incus_can_of_the_ui_asks_a_feature_that_is_listed(features):
         text = _read('web', 'src', name)
         for m in re.finditer(r"incusCan\([^,()]+(?:\([^()]*\))?,\s*'([A-Za-z]+)'\)", text):
             asked.setdefault(m.group(1), set()).add(name)
+    # LW Dec 2026 - the flags the views of incus_admin.js INCUS_VIEWS name, which incusViewShown asks with incusCan
+    admin = _read('web', 'src', 'incus_admin.js')
+    views = admin[admin.index('        const INCUS_VIEWS = {'):admin.index('        function incusViewShown(')]
+    for m in re.finditer(r"\[([^\[\]]*)\]", views):
+        for flag in re.findall(r"'([A-Za-z]+)'", m.group(1)):
+            asked.setdefault(flag, set()).add('incus_admin.js INCUS_VIEWS')
     assert {'create', 'catalog', 'iso', 'storage', 'pools', 'networks'} <= set(asked), asked
     assert {'projects', 'healing', 'balancer', 'spice', 'moveDisk'} <= set(asked), asked
     # and of 4b; migrationHistory is listed for its route, no view asks it yet
