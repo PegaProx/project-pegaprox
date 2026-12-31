@@ -123,7 +123,7 @@ def test_the_refusal_to_move_the_credential_asks_for_it():
     assert "setNeedsSecret(true)" in comp
     assert "if (secret) body[secretField] = secret;" in comp
     # what was typed stays in the draft: no setDraft(saved) on that path
-    refusal = comp[comp.index("CREDENTIAL_REQUIRED"):comp.index("addToast(await PegaProxApiErrors.message")]
+    refusal = comp[comp.index("CREDENTIAL_REQUIRED"):comp.index("addToast(PegaProxApiErrors.coded")]
     assert 'setDraft' not in refusal
 
 
@@ -253,6 +253,22 @@ def test_the_credential_goes_in_the_field_the_server_names():
     src = _read('web', 'src', 'dashboard.js')
     assert 'body[secretField] = secret' in src and 'body.pass = secret' not in src
     assert 'setSecretField(d.credential_field)' in src
+
+
+def test_the_field_names_the_one_credential_the_cluster_needs():
+    """It said "password or token secret", and the password went in as the secret (#1485)."""
+    comp = _component()
+    assert "setSecretKind(d.credential_kind || 'password')" in comp
+    assert "secretKind === 'token_secret' ? t('apiTokenSecret') : t('nodeEpCredPlaceholder')" in comp
+    for lang, block in _blocks().items():
+        assert len(re.findall(r'^ +apiTokenSecret:', block, re.M)) == 1, lang
+
+
+def test_a_refused_save_says_why():
+    """The body was read twice, so every refusal but the first ended as "save error"."""
+    comp = _component()
+    assert "PegaProxApiErrors.coded(d, t, t('saveError'))" in comp
+    assert 'PegaProxApiErrors.message(r' not in comp
 
 
 def test_a_poll_of_the_cluster_list_does_not_wipe_what_is_typed():

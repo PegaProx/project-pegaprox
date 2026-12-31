@@ -629,6 +629,8 @@ def make_fake_manager(cluster_id='cluster_1', cluster_type='proxmox', **method_r
     m.cluster_type = cluster_type
     m.name = cluster_id
     m.online = True
+    # a credential typed again for an edit: no Proxmox VE here to say yes or no (#1485)
+    m.try_credential.return_value = (None, '')
     for meth, ret in method_returns.items():
         getattr(m, meth).return_value = ret
     return m

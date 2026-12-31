@@ -4382,6 +4382,12 @@ def _config_edit_checks(mgr, data):
         return isinstance(data.get(key), str) and data[key] not in ('', '********')
 
     token_user = getattr(cfg, 'api_token_user', '') or ''
+    # nobody was ever shown the secret of a token PegaProx made itself (#110), the admin of
+    # such a cluster has the password (#1485)
+    is_pve = getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
+    own_token = bool(token_user) and is_pve and mgr._is_own_management_token(token_user)
+    asks_secret = bool(token_user) and not own_token
+    login_is_token = '!' in (getattr(cfg, 'user', '') or '')
     creds = {'pass_': data['pass'] if typed('pass') else '',
              'api_token_user': '', 'api_token_secret': ''}
     if token_user and typed('api_token_secret'):
@@ -4392,7 +4398,37 @@ def _config_edit_checks(mgr, data):
                          'code': 'CREDENTIAL_REQUIRED',
                          # which one this cluster logs in with, for a form that asks for
                          # one secret: a token secret sent as pass replaces the token
-                         'credential_field': 'api_token_secret' if token_user else 'pass'}), 400), None
+                         'credential_field': 'api_token_secret' if asks_secret else 'pass',
+                         # a token id typed as the user has its secret in pass
+                         'credential_kind': 'token_secret' if asks_secret or login_is_token
+                         else 'password'}), 400), None
+    # What was typed replaces the only login there is, so PVE is asked first, where the
+    # cluster is now. Another host, a fallback as well, may have another credential, and
+    # without an answer the edit goes on: it may be what brings the cluster back.
+    same_host = 'host' not in data or _host_key(data['host']) == _host_key(cfg.host)
+    if same_host and is_pve and getattr(cfg, 'paused', False) is not True:
+        tries = []
+        if creds['api_token_secret']:
+            tries.append(('', f"{token_user}={creds['api_token_secret']}"))
+        if creds['pass_']:
+            tries.append(('', f"{cfg.user}={creds['pass_']}") if login_is_token else (creds['pass_'], ''))
+        # audited and limited, or this would be a quiet way to guess the password
+        from pegaprox.utils.ssh import check_auth_action_rate_limit
+        usr = getattr(request, 'session', {}).get('user', 'system')
+        if not check_auth_action_rate_limit(f'cluster_credential:{usr}:{mgr.id}', max_attempts=5, window=300):
+            return (jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429), None
+        for password, token in tries:
+            taken, why = mgr.try_credential(password, token)
+            if taken is False:
+                log_audit(usr, 'cluster.credential_refused',
+                          f"Cluster {cfg.name}: Proxmox VE refused the credential typed to change {', '.join(moved)}",
+                          severity='warning')
+                return (jsonify({'error': f"{why.rstrip('.')}. Nothing was changed.",
+                                 'code': 'CREDENTIAL_REFUSED'}), 400), None
+        if taken and own_token and not creds['api_token_secret']:
+            # who has the password can make such a token: it moves along, instead of staying
+            # behind on the cluster next to a new one. Not copied, it may be renewed meanwhile
+            del creds['api_token_user'], creds['api_token_secret']
     return None, {'creds': creds, 'moved': moved}
 
 

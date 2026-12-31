@@ -60,11 +60,22 @@ Changing it needs `cluster.config` on the whole cluster.
 
 A new address or a changed port moves where the cluster's password or API token secret
 is offered, so the same rule applies as to `host`, `fallback_hosts` and `ssh_port`: the
-request has to carry the credential again (`pass`, or `api_token_secret` on a token
-cluster), else it is refused with `CREDENTIAL_REQUIRED`. The UI asks for it and sends it
-with the save. An entry whose address and ports are a listener the cluster already uses
-(its host or a fallback host on its SSH and API port, or another node's entry) is not a
-move and needs nothing. The same address on another port is a move.
+request has to carry the credential again, else it is refused with `CREDENTIAL_REQUIRED`.
+The answer names the field: `api_token_secret` for a token somebody entered, `pass`
+otherwise, also where PegaProx made the token itself. The UI asks for it and sends it
+with the save.
+
+Proxmox VE is asked first, at the address the cluster is on now. When it refuses the
+credential, or the password belongs to an account with two-factor authentication, the
+answer is `CREDENTIAL_REFUSED` and nothing changes. The edit goes through unchecked when
+there is no answer, when the cluster is paused, with another cluster host (a fallback as
+well) in the same edit, and for a password while PegaProx is connected to a node that has
+its own root password.
+After five of these checks in five minutes the same user gets a 429 for that cluster.
+
+An entry whose address and ports are a listener the cluster already uses (its host or a
+fallback host on its SSH and API port, or another node's entry) is not a move and needs
+nothing. The same address on another port is a move.
 
 Like the other endpoint edits, a node's own stored root password is dropped by the move
 rather than carried to the new address. An edit that points a node at another address or

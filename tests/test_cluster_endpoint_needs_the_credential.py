@@ -51,6 +51,8 @@ def env(api, seed, monkeypatch):
     m.is_connected = True
     m._ticket = 'PVE:root@pam:TICKET'
     m._csrf_token = 'csrf'
+    # no Proxmox VE here to try a credential at (test_a_retyped_credential_is_checked_1485.py)
+    monkeypatch.setattr(m, 'try_credential', lambda *a: (None, ''))
     api.set_manager('c1', m)
     admin = seed.user('root', role='admin')
     return types.SimpleNamespace(api=api, seed=seed, mgr=m, c=api.as_user(admin), db=seed.db)

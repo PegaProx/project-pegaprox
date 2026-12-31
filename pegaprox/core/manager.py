@@ -143,32 +143,39 @@ def _refuse_redirects(session):
     return session
 
 
-def _password_login(mgr, usr, pwd, what):
+def _login_session(mgr):
+    """A session of its own for one login at mgr.host, nothing of the cached one on it."""
+    s = requests.Session()
+    s.trust_env = False
+    _pool_kw = dict(pool_connections=2, pool_maxsize=4, pool_block=False, max_retries=0)
+    if mgr._ssl_verify:
+        _ca = ssl.get_default_verify_paths()
+        s.verify = _ca.cafile or _ca.openssl_cafile or True
+        s.mount('https://', HTTPAdapter(**_pool_kw))
+    else:
+        s.verify = False
+        s.mount('https://', _NoHostnameCheckAdapter(**_pool_kw))
+    # MK Nov 2026 - the same path check as the cached session, this one is a password login
+    from pegaprox.utils.sanitization import refuse_climbing_paths
+    refuse_climbing_paths(s)
+    _refuse_redirects(s)
+    ha_transport.guard_session(s, cluster_id=getattr(mgr, 'id', None))
+    return s
+
+
+def _password_login(mgr, usr, pwd, what, as_given=False):
     """A session of its own with a fresh password ticket of `usr` and its CSRF token, at
     mgr.host. (session, None, 200), or (None, why, status) when PVE said no: a refused
     login (401) or a partial ticket of a two-factor account. A login that got no such
-    answer raises, LoginNotTaken for another status. The caller closes the session."""
+    answer raises, LoginNotTaken for another status. The caller closes the session.
+    as_given: `pwd` is the one to try, not a stored one that may stand in for it."""
     s = None
     try:
-        s = requests.Session()
-        s.trust_env = False
-        _pool_kw = dict(pool_connections=2, pool_maxsize=4, pool_block=False, max_retries=0)
-        if mgr._ssl_verify:
-            _ca = ssl.get_default_verify_paths()
-            s.verify = _ca.cafile or _ca.openssl_cafile or True
-            s.mount('https://', HTTPAdapter(**_pool_kw))
-        else:
-            s.verify = False
-            s.mount('https://', _NoHostnameCheckAdapter(**_pool_kw))
-        # MK Nov 2026 - the same path check as the cached session, this one is a password login
-        from pegaprox.utils.sanitization import refuse_climbing_paths
-        refuse_climbing_paths(s)
-        _refuse_redirects(s)
-        ha_transport.guard_session(s, cluster_id=getattr(mgr, 'id', None))
+        s = _login_session(mgr)
         # mgr.host is already IPv6-bracketed by the property, use it directly.
         login_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/access/ticket"
         # failed over to a node with a root password of its own: that one (#1136)
-        if node_creds.secrets_of(getattr(mgr, 'id', None)):
+        if not as_given and node_creds.secrets_of(getattr(mgr, 'id', None)):
             pwd = mgr.api_password_for(mgr.host) or pwd
         resp = s.post(login_url, data={'username': usr, 'password': pwd}, timeout=10)
         if resp.status_code != 200:
@@ -17619,6 +17626,32 @@ echo "AGENT_INSTALLED_OK"
         """True for the id of a token _try_create_api_token made for this cluster's account."""
         owner, _, name = (token_user or '').partition('!')
         return owner == self.config.user and bool(_MANAGEMENT_TOKEN_RE.fullmatch(name))
+
+    def try_credential(self, password='', token=''):
+        """Whether PVE takes `token` (user@realm!tokenid=secret), else `password`, at the
+        address the cluster is on: (True, ''), (False, why), or (None, '') when that cannot
+        be told: paused, no answer, a node with a root password of its own (#1136)."""
+        if getattr(self.config, 'paused', False) is True or (
+                not token and self.api_password_for(self.host) != (self.config.pass_ or '')):
+            return None, ''
+        session = None
+        try:
+            if token:
+                session = _login_session(self)
+                r = session.get(f"https://{self.host}:{self.api_port}/api2/json/version",
+                                headers={'Authorization': f'PVEAPIToken={token}'}, timeout=10)
+                if r.status_code == 401:
+                    return False, f"Proxmox VE refused the secret of the API token {token.split('=', 1)[0]}"
+                return (True, '') if r.status_code == 200 else (None, '')
+            session, why, _status = _password_login(self, self.config.user, password,
+                                                    'this change', as_given=True)
+            return (True, '') if session else (False, why)
+        except Exception as e:
+            self.logger.info(f"A re-entered credential could not be checked: {type(e).__name__}")
+            return None, ''
+        finally:
+            if session is not None:
+                session.close()
 
     # the cluster's API token policy (token_policy_of) is read again after this
     TOKEN_POLICY_TTL = 120

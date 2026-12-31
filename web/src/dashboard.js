@@ -2335,8 +2335,9 @@
             const [draft, setDraft] = React.useState(saved);
             const [secret, setSecret] = React.useState('');
             const [needsSecret, setNeedsSecret] = React.useState(false);
-            // pass, or api_token_secret on a cluster that logs in with a token: the server says which
+            // pass or api_token_secret, the server says which and what to call it
             const [secretField, setSecretField] = React.useState('pass');
+            const [secretKind, setSecretKind] = React.useState('password');
             const [saving, setSaving] = React.useState(false);
             // the cluster list is polled and hands a new object every time; only a map that
             // really changed may replace what is being typed
@@ -2407,11 +2408,13 @@
                         // so the server asks for it to be typed again (same rule as the host)
                         if (d && d.code === 'CREDENTIAL_REQUIRED') {
                             if (d.credential_field) setSecretField(d.credential_field);
+                            setSecretKind(d.credential_kind || 'password');
                             setNeedsSecret(true);
                             addToast(t('nodeEpCredNeeded'), 'error');
                             return;
                         }
-                        addToast(await PegaProxApiErrors.message(r, t('saveError')), 'error');
+                        // the body is read already, a second read of r finds nothing
+                        addToast(PegaProxApiErrors.coded(d, t, t('saveError')), 'error');
                         return;
                     }
                     // a save that moved where the credential goes drops the nodes' own passwords
@@ -2426,6 +2429,7 @@
             };
 
             const inputCls = 'bg-proxmox-dark border border-proxmox-border rounded-lg px-2 py-1 text-xs text-gray-300 disabled:opacity-50';
+            const secretLabel = secretKind === 'token_secret' ? t('apiTokenSecret') : t('nodeEpCredPlaceholder');
 
             return (
                 <div className="space-y-3 min-w-0" data-node-endpoints>
@@ -2472,8 +2476,8 @@
                             <div className="space-y-1" data-node-ep-secret>
                                 <div className="text-xs text-yellow-400">{t('nodeEpCredNeeded')}</div>
                                 <input type="password" value={secret} autoComplete="off"
-                                    onChange={e => setSecret(e.target.value)} placeholder={t('nodeEpCredPlaceholder')}
-                                    aria-label={t('nodeEpCredPlaceholder')} className={`${inputCls} w-full`} />
+                                    onChange={e => setSecret(e.target.value)} placeholder={secretLabel}
+                                    aria-label={secretLabel} className={`${inputCls} w-full`} />
                             </div>
                         )}
                         <div className="flex items-center gap-2">
