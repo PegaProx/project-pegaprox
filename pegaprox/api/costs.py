@@ -9,10 +9,16 @@ per-cluster overrides (different hardware tiers, different price plans, etc.).
 Cost model — keep it explainable. Marketing won't beat us up if the numbers
 are slightly off, but they will if we can't explain how we got them:
 
-    cost_cpu     = avg_cpu_pct/100 × hours_window × maxcpu × cpu_per_core_h
-    cost_memory  = avg_mem_pct/100 × hours_window × (maxmem_gb) × mem_per_gb_h
+    active_h     = hours_window × running snapshots / snapshots of the window
+    cost_cpu     = avg_cpu_pct/100 × active_h × maxcpu × cpu_per_core_h
+    cost_memory  = avg_mem_pct/100 × active_h × (maxmem_gb) × mem_per_gb_h
     cost_storage = sum(disk_size_gb)              × storage_per_gb_month × (days/30)
+                   × snapshots the guest was in / snapshots of the window
     cost_total   = cost_cpu + cost_memory + cost_storage
+
+The snapshots of the window are the ones that read the guest list in full, plus
+the others a guest was in. A guest created or deleted inside the window is costed
+for the part of it the guest existed, not for all of it (#1487).
 
 Defaults (~AWS m6i.large utilization-equivalent prices, in EUR — adjust per
 deployment):
@@ -133,15 +139,19 @@ def _cost_stats(snapshots):
     # same result (tests/test_metrics_column_engines.py). A change here goes there as well.
     # vmid -> {cpu_samples, mem_samples, name, node, type, maxmem, maxcpu, running_samples, total_samples}
     by_vm = {}
+    full = 0
 
     for ts, cd in snapshots:
+        whole = _read_in_full(cd)
+        full += whole
         for vmid, v in (cd.get('vms') or {}).items():
             entry = by_vm.setdefault(vmid, {
                 'cpu_samples': [], 'mem_samples': [],
                 'maxmem': 0, 'maxcpu': 0,
-                't': v.get('t'), 'r_count': 0, 'total': 0,
+                't': v.get('t'), 'r_count': 0, 'total': 0, 'in_full': 0,
             })
             entry['total'] += 1
+            entry['in_full'] += whole
             if v.get('r'):
                 entry['r_count'] += 1
             if v.get('cpu') is not None:
@@ -158,10 +168,19 @@ def _cost_stats(snapshots):
         cpu_samples = e['cpu_samples'] or [0]
         mem_samples = e['mem_samples'] or [0]
         out[vmid] = {'t': e['t'], 'r_count': e['r_count'], 'total': e['total'],
+                     'window': e['total'] + full - e['in_full'],
                      'maxcpu': e['maxcpu'], 'maxmem': e['maxmem'],
                      'avg_cpu_pct': sum(cpu_samples) / len(cpu_samples),
                      'avg_mem_pct': sum(mem_samples) / len(mem_samples)}
     return out
+
+
+def _read_in_full(cd):
+    """True for a snapshot that read the guest list of the cluster in full. The collector
+    leaves the guest counts out where the list did not answer, the gap filler where only
+    some guests had a point: a guest missing from such a snapshot may still have existed,
+    so the snapshot counts towards the window only for the guests it has."""
+    return 'vms_running' in (cd.get('totals') or {})
 
 
 def _cost_stats_cols(cols):
@@ -172,15 +191,21 @@ def _cost_stats_cols(cols):
     of the dict way, 0 / 1."""
     out = {}
     S, get = cols.S, FT.__getitem__
+    whole = bytes(_read_in_full(cd) for _ts, cd in cols.rows)
+    full = whole.count(1)
+    # where some snapshot was not read in full: one bit per snapshot, to count the ones of
+    # those a guest was in with a single AND
+    mask = int.from_bytes(whole, 'little') if full != S else None
     for vmid, g in cols.order:
         fl = cols.flags_of(g)
         here = fl.translate(HERE)
         cpu_set, mem_set = fl.translate(CPU_SET), fl.translate(MEM_SET)
-        nc, nm = cpu_set.count(1), mem_set.count(1)
+        nc, nm, nh = cpu_set.count(1), mem_set.count(1), here.count(1)
         cpu, mem = cols.cpu_of(g), cols.mem_of(g)
         # the largest of what each snapshot said, 0 where none said more (all ints, >= 0)
         out[vmid] = {'t': cols.kind(g, here.find(1)), 'r_count': fl.translate(RUN).count(1),
-                     'total': here.count(1),
+                     'total': nh,
+                     'window': S if mask is None else nh + full - (int.from_bytes(here, 'little') & mask).bit_count(),
                      'maxcpu': max(chain((0,), cols.values(cols.maxcpu, g))),
                      'maxmem': max(chain((0,), cols.values(cols.maxmem, g))),
                      'avg_cpu_pct': sum(map(get, cpu if nc == S else compress(cpu, cpu_set))) / nc if nc else 0 / 1,
@@ -209,8 +234,10 @@ def _cost_rows(stats, live, rates, hours_window):
     for vmid, e in stats.items():
         avg_cpu_pct = e['avg_cpu_pct']
         avg_mem_pct = e['avg_mem_pct']
-        running_ratio = (e['r_count'] / e['total']) if e['total'] else 0
-        # only count utilization for the time the VM was running
+        # only count utilization for the time the VM was running, out of the whole window:
+        # its own samples alone made a guest deleted on day 2 cost as if it ran all month
+        running_ratio = (e['r_count'] / e['window']) if e['window'] else 0
+        present_ratio = (e['total'] / e['window']) if e['window'] else 0
         active_h = hours_window * running_ratio
 
         maxcpu = e['maxcpu'] or 0
@@ -220,9 +247,9 @@ def _cost_rows(stats, live, rates, hours_window):
 
         cost_cpu = (avg_cpu_pct / 100.0) * active_h * maxcpu * rates['cpu_per_core_h']
         cost_mem = (avg_mem_pct / 100.0) * active_h * maxmem_gb * rates['mem_per_gb_h']
-        # storage billed regardless of running state
+        # storage billed regardless of running state, for the part of the window it existed
         days = hours_window / 24.0
-        cost_storage = disk_gb * rates['storage_per_gb_month'] * (days / 30.0)
+        cost_storage = disk_gb * rates['storage_per_gb_month'] * (days / 30.0) * present_ratio
         total = cost_cpu + cost_mem + cost_storage
 
         rows.append({
