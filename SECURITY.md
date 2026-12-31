@@ -150,6 +150,11 @@ PegaProx implements the following security measures:
   app registration on object ids: with names in the claim, a group created under the name of
   a mapped group, or under its object id as a name, matches that mapping. Groups a generic
   provider sends by name in the ID token are matched by that name, LDAP groups by their DN.
+  An LDAP directory entry signs in to one PegaProx account, whichever of its names the user
+  filter finds it under (account name, mail address, a second `uid`): the account is matched
+  by the entry's directory id (`objectGUID`, `entryUUID`, `nsUniqueId` or `ipaUniqueID`), and
+  by its DN until it has stored one. Where two accounts claim the same entry, the sign-in is
+  refused under every name until an administrator deletes one of them.
   Only an administrator who is not limited to a tenant or to specific clusters (by the role
   stored on the account, not a custom role or extra permission that carries
   `admin.settings`) can set the LDAP or OIDC default role to admin, name an admin group or
