@@ -411,15 +411,19 @@
         }
 
         // ── side nav (collapsible, grouped) ────────────────────────
-        // LW Dec 2026 - the pages of a cluster that only Proxmox VE (and XCP-ng) fill: an Incus cluster
-        // answers their routes with NOT_ON_INCUS (#542), so they are not offered while one is selected.
-        // Monitoring (health, metric servers) and the node scripts as well
+        // LW Dec 2026 - the pages of a cluster that only Proxmox VE (and XCP-ng) fill, not offered for a kind of cluster
+        // without those tools. Monitoring (health, metric servers) and the node scripts as well. An Incus cluster goes by
+        // the list of incus_admin.js instead (CLOUD_GLOBAL_PAGES below)
         const CLOUD_TOOL_PAGES = ['apps', 'datastores', 'storage', 'pools', 'ceph', 'networks', 'sdn', 'firewall', 'backups',
             'replication', 'siterecovery', 'snapshotpolicies', 'templates', 'mappings', 'ha', 'updates', 'whatif',
             'monitoring', 'scripts'];
-        // LW Dec 2026 - the pages an Incus cluster has while the gate serves their routes (#542, phase 4b): [page, view of
-        // incusViewShown]
-        const CLOUD_INCUS_VIEWS = [['topology', 'topology'], ['costs', 'costs'], ['cve', 'cve'], ['compliance', 'compliance'], ['drift', 'drift']];
+        // LW Dec 2026 - the pages of no cluster: the same whichever cluster is selected. Any other page is one of the
+        // selected cluster, and on an Incus cluster it is offered only where incus_admin.js lists it (incusViewShown,
+        // INCUS_VIEWS), so a page added for Proxmox VE stays off an Incus cluster until its routes are in the gate.
+        // The Backup Servers page lists every PBS server added to PegaProx (/api/pbs), of no cluster. The change plans
+        // (changes) are the selected cluster's and not offered on Incus, as in the Compliance tab of the other layouts
+        const CLOUD_GLOBAL_PAGES = ['overview', 'clusters', 'autoinstall', 'pbs', 'alerts', 'siem', 'plugins', 'users', 'settings'];
+        const cloudIncusPageShown = (c, page) => CLOUD_GLOBAL_PAGES.includes(page) || incusViewShown(c, page);
 
         function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle, hidden, incusPages }) {
             const { t } = useTranslation();
@@ -499,8 +503,9 @@
                     { id: 'settings', label: t('settings'), icon: 'Settings' },
                 ] });
             }
-            if (hidden && hidden.length) {
-                groups.forEach(g => { g.items = g.items.filter(it => !hidden.includes(it.id)); });
+            // hidden: whether a page is not offered with the cluster selected (pageHidden of CloudShell)
+            if (hidden) {
+                groups.forEach(g => { g.items = g.items.filter(it => !hidden(it.id)); });
                 for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].items.length) groups.splice(i, 1);
             }
             return (
@@ -2832,23 +2837,19 @@
             const crumbs = ['Cloud', sectionLabels[section] || 'Overview'];
             if (detailRes && (section === 'vms' || section === 'containers')) crumbs.push(detailRes.name || ('#' + detailRes.vmid));
 
-            // LW Dec 2026 - an Incus cluster keeps the storage and network pages as far as the gate serves them (#542)
+            // LW Dec 2026 - an Incus cluster has the pages of its cluster that incus_admin.js lists while their flags are
+            // there (storage, networks, updates, its healing, topology, costs, CVE scan, compliance, drift: #542), its own
+            // profiles and projects, and the pages of no cluster; a Proxmox VE cluster has none of those two and all of
+            // the others
             const incusHere = clusterKind(selectedCluster) === 'incus';
-            const incusPages = incusHere ? [...(incusCan(selectedCluster, 'storage') ? ['datastores', 'storage'] : []),
-                                            ...(incusCan(selectedCluster, 'networks') ? ['networks'] : []),
-                                            // LW Dec 2026 - phase 3a (A6): the update manager of its members (#542)
-                                            ...(incusCan(selectedCluster, 'updates') ? ['updates'] : []),
-                                            // phase 3b: the healing Incus does itself
-                                            ...(incusCan(selectedCluster, 'healing') ? ['ha'] : [])] : [];
-            // LW Dec 2026 - phase 4b: the pages on a route of its gate while the gate serves it (incusViewShown), and its own
-            // profiles and projects; a Proxmox VE cluster has none of those two and all of the others
             const incusAdmin = incusAdminPages(selectedCluster, isAdmin);
-            const incusGated = incusHere ? CLOUD_INCUS_VIEWS.filter(([, view]) => !incusViewShown(selectedCluster, view)).map(([page]) => page) : [];
-            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster)
-                ? [...CLOUD_TOOL_PAGES.filter(p => !incusPages.includes(p)), ...incusGated, ...['incusprofiles', 'incusprojects'].filter(p => !incusAdmin.includes(p.slice(5)))]
-                : ['incusprofiles', 'incusprojects'];
+            const pageHidden = incusHere
+                ? (p) => !cloudIncusPageShown(selectedCluster, p) || (['incusprofiles', 'incusprojects'].includes(p) && !incusAdmin.includes(p.slice(5)))
+                : selectedCluster && !clusterHasTools(selectedCluster)
+                    ? (p) => CLOUD_TOOL_PAGES.includes(p) || ['incusprofiles', 'incusprojects'].includes(p)
+                    : (p) => ['incusprofiles', 'incusprojects'].includes(p);
             let body;
-            if (hiddenPages && hiddenPages.includes(section)) {
+            if (pageHidden(section)) {
                 // picked on another cluster, then this one was selected
                 body = <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
             } else if (detailRes && (section === 'vms' || section === 'containers')) {
@@ -3036,7 +3037,7 @@
 
             return (
                 <div className="cloud-shell">
-                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} hidden={hiddenPages} incusPages={incusAdmin} />
+                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} hidden={pageHidden} incusPages={incusAdmin} />
                     <div className="cloud-content">
                         <CloudTopbar
                             crumbs={crumbs}

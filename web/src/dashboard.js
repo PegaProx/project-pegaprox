@@ -1569,7 +1569,9 @@
                                 cluster.connected === false ? 'animate-pulse' : hasOfflineNodes ? 'animate-pulse' : cluster.status === 'running' ? 'status-online' : ''
                             }`} />
                             <div className="min-w-0">
-                                <h3 className="font-medium text-sm truncate">{cluster.display_name || cluster.name}{cluster.cluster_type === 'xcpng' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-cyan-500/10 text-cyan-400">XCP-ng - Tech Preview</span>}{clusterKind(cluster) === 'incus' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-purple-500/10 text-purple-400" data-incus-badge="">{t('incusTechPreviewBadge')}</span>}</h3>
+                                <h3 className="font-medium text-sm truncate">{cluster.display_name || cluster.name}{cluster.cluster_type === 'xcpng' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-cyan-500/10 text-cyan-400">XCP-ng - Tech Preview</span>}</h3>
+                                {/* LW Dec 2026 - the badge of an Incus cluster on a line of its own: beside the name the card cut it short */}
+                                {clusterKind(cluster) === 'incus' && <div className="leading-none"><span className="inline-block max-w-full truncate whitespace-nowrap text-[9px] px-1 py-0.5 font-medium rounded bg-purple-500/10 text-purple-400" data-incus-badge="" title={t('incusTechPreviewBadge')}>{t('incusTechPreviewBadge')}</span></div>}
                                 <p className="text-xs text-gray-500 truncate">{cluster.host}</p>
                             </div>
                         </div>
@@ -2808,8 +2810,9 @@
                         </div>
                     )}
                     <div className="pt-4 border-t border-proxmox-border" data-incus-bal-excluded="">
-                        <h4 className="text-sm font-medium text-gray-400 mb-2">{t('excludedNodes') || 'Excluded Nodes'}</h4>
-                        <p className="text-xs text-gray-500 mb-3">{t('excludedNodesDesc')}</p>
+                        {/* LW Dec 2026 - the members of the Incus cluster, as the rest of the card names them */}
+                        <h4 className="text-sm font-medium text-gray-400 mb-2">{t('incusExcludedMembers')}</h4>
+                        <p className="text-xs text-gray-500 mb-3">{t('incusExcludedMembersDesc')}</p>
                         {(excl.state === 'unread' || excl.state === 'error') && <IncusReadFailed read={excl} id="excluded-nodes" />}
                         {excl.state === 'ok' && (excluded.length ? (
                             <div className="space-y-2 mb-3">
@@ -2820,12 +2823,12 @@
                                     </div>
                                 ))}
                             </div>
-                        ) : <div className="text-xs text-gray-600 mb-3 p-2 bg-proxmox-dark rounded-lg">{t('noExcludedNodes') || 'No nodes excluded'}</div>)}
+                        ) : <div className="text-xs text-gray-600 mb-3 p-2 bg-proxmox-dark rounded-lg">{t('incusNoExcludedMembers')}</div>)}
                         {may && excl.state === 'ok' && (
                             <div className="flex gap-2">
                                 <select value={addNode} onChange={e => setAddNode(e.target.value)} data-incus-bal-exclude-pick=""
-                                    className="flex-1 bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2 text-sm" aria-label={t('selectNodeToExclude')}>
-                                    <option value="">{t('selectNodeToExclude') || 'Select node to exclude...'}</option>
+                                    className="flex-1 bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2 text-sm" aria-label={t('incusPickMemberToExclude')}>
+                                    <option value="">{t('incusPickMemberToExclude')}</option>
                                     {(members || []).filter(n => !excluded.includes(n)).map(n => <option key={n} value={n}>{n}</option>)}
                                 </select>
                                 <button type="button" onClick={() => exclude(addNode, true)} disabled={!addNode} data-incus-bal-exclude=""
@@ -6673,7 +6676,8 @@
             const refresh = async () => {
                 setLoading(true);
                 try {
-                    const connected = (clusters || []).filter(c => c.connected);
+                    // LW Dec 2026 - an Incus cluster has no replication jobs, its gate refuses the read (incusViewShown)
+                    const connected = (clusters || []).filter(c => c.connected && incusViewShown(c, 'replication'));
                     // local repl per cluster — timeout each so a slow cluster can't wedge the tab (#594)
                     const loc = await Promise.all(connected.map(async (c) => {
                         try {
@@ -9672,7 +9676,8 @@
         // what Corporate Redesigned's table (CrTimeline, cr_nodemisc.js) needs to say the same as this list
         const TL_SHARED = Object.freeze({ kinds: TL_KINDS, ranges: TL_RANGES, views: TL_VIEWS, text: tlText, fill: tlFill });
 
-        function TimelineView({ clusterId, node, vmid, authFetch, t, compact, onOpenGuest, onOpenNode, onOpenTab, pick }) {
+        // member: the node is a member of an Incus cluster (LW Dec 2026), said so in the line under the title
+        function TimelineView({ clusterId, node, vmid, authFetch, t, compact, onOpenGuest, onOpenNode, onOpenTab, pick, member }) {
             const { isCorpRedesigned } = useLayout();
             const [hours, setHours] = React.useState(24);
             // LW Nov 2026 - pick: a kind and a severity to start with ({kind, severity, seq}), taken again when seq changes
@@ -9775,7 +9780,7 @@
                                 <span className="text-blue-400 flex-shrink-0"><Icons.Clock /></span>
                                 {t('tlTitle')}
                             </h3>
-                            <p className="text-xs text-gray-500 mt-1">{t(vmid != null ? 'tlDescGuest' : node ? 'tlDescNode' : 'tlDesc')}</p>
+                            <p className="text-xs text-gray-500 mt-1">{t(vmid != null ? 'tlDescGuest' : node ? (member ? 'incusTlDescMember' : 'tlDescNode') : 'tlDesc')}</p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <select value={hours} onChange={e => setHours(Number(e.target.value))} className={selectCls} data-tl-range aria-label={t('tlFilterRange')}>
@@ -17401,7 +17406,8 @@
             const [editingSchedule, setEditingSchedule] = useState(null);
             
             // NS: Automation Tab state - Jan 2026
-            const [automationSubTab, setAutomationSubTab] = useState('schedules');
+            // LW Dec 2026 - the sub tab picked; the one shown is automationSubTab below, one the cluster has
+            const [automationSubPicked, setAutomationSubTab] = useState('schedules');
             const [clusterAlerts, setClusterAlerts] = useState([]);
             const [showAlertModal, setShowAlertModal] = useState(false);
             // NS Apr 2026 #213 — channels loaded lazily when modal opens
@@ -17503,6 +17509,11 @@
             const reportSubIds = ['summary', 'cve', 'insights', 'costs', 'power', 'topology', 'whatif', 'api-health']
                 .filter(id => incusViewShown(selectedCluster, id));
             const reportSub = reportSubIds.includes(reportSubTab) ? reportSubTab : (reportSubIds[0] || '');
+            // LW Dec 2026 - and of Automation the sub tabs whose routes the gate of an Incus cluster serves; the hardening
+            // tab of Corporate Redesigned is the read-only check of a member there (hardenCheck)
+            const automationSubIds = ['schedules', 'tags', 'alerts', 'affinity', 'scripts', 'snapshots', 'replication', 'templates', 'apps', 'hardening']
+                .filter(id => incusViewShown(selectedCluster, id === 'hardening' && isCorpRedesigned ? 'hardenCheck' : id));
+            const automationSubTab = automationSubIds.includes(automationSubPicked) ? automationSubPicked : (automationSubIds[0] || '');
 
             // MK: CVE Scanner state
             const [cveResults, setCveResults] = useState(null);
@@ -18047,6 +18058,10 @@
                                 </span>
                             )}
                             <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
+                            {/* LW Dec 2026 - two Incus projects may each hold a guest of that name: the one outside default says its project */}
+                            {typeof vm.project === 'string' && vm.project && vm.project !== 'default' && (
+                                <span className="text-[10px] flex-shrink-0 truncate" data-tree-project={vm.project} style={{color: 'var(--corp-text-muted)', maxWidth: 80}}>{vm.project}</span>
+                            )}
                         </div>
                     );
                 };
@@ -20065,13 +20080,25 @@
             // datastores tab stays while it serves its pools (incusCan storage, phase 2)
             const toolsHere = !selectedCluster || clusterHasTools(selectedCluster);
             const incusAdminHere = incusAdminPages(selectedCluster, isAdmin).length > 0;
+            // LW Dec 2026 - the tabs of an Incus cluster fail closed as its sub tabs do (incus_admin.js INCUS_VIEWS): a
+            // tab nobody listed for Incus, one added for Proxmox VE later among them, is not offered there. Reports,
+            // Automation and Compliance are there while one of their sub tabs is, the profiles and projects by
+            // incusAdminPages, and the tab of a plugin as on any cluster (its routes are the plugin's, not the cluster's)
+            const incusTabShown = (id) => {
+                if (clusterKind(selectedCluster) !== 'incus') return true;
+                if (id === 'reports') return reportSubIds.length > 0;
+                if (id === 'automation') return automationSubIds.length > 0;
+                if (id === 'compliance') return complianceSubs.length > 0;
+                if (id === 'incus-admin' || String(id).startsWith('plugin:')) return true;
+                return incusViewShown(selectedCluster, id);
+            };
+            const incusTabHere = incusTabShown(activeTab);
             useEffect(() => {
-                if (!toolsHere && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)
-                    && !(activeTab === 'datastore' && incusCan(selectedCluster, 'storage'))
-                    && !(activeTab === 'compliance' && clusterKind(selectedCluster) === 'incus' && complianceSubs.length > 0)) setActiveTab('overview');
+                // a kind PegaProx has no tools for has no datastores page, site recovery or compliance
+                if (!toolsHere && clusterKind(selectedCluster) !== 'incus' && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)) setActiveTab('overview');
                 // LW Dec 2026 - the profiles and projects page belongs to an Incus cluster (phase 4b)
-                if (activeTab === 'incus-admin' && !incusAdminHere) setActiveTab('overview');
-            }, [toolsHere, activeTab, incusAdminHere]);
+                if (!incusTabHere || (activeTab === 'incus-admin' && !incusAdminHere)) setActiveTab('overview');
+            }, [toolsHere, activeTab, incusAdminHere, incusTabHere]);
             // the Timeline filters the alert strip picked hold for that one visit of that cluster
             const crPickCid = selectedCluster ? selectedCluster.id : null;
             useEffect(() => {
@@ -20137,13 +20164,18 @@
             // Load automation data when tab changes to automation OR cluster changes
             useEffect(() => {
                 if (activeTab === 'automation' && selectedCluster?.id) {
-                    loadClusterTags(selectedCluster.id);
-                    loadClusterAlerts(selectedCluster.id);
-                    loadActiveAlerts(selectedCluster.id);  // NS #501
-                    loadAlertMutes(selectedCluster.id);
-                    loadClusterAffinityRules(selectedCluster.id);
+                    // LW Dec 2026 - of an Incus cluster only what its sub tabs read (incusViewShown): no tags, affinity
+                    // rules or scripts, which its gate refuses
+                    const sub = (id) => incusViewShown(selectedCluster, id);
+                    if (sub('tags')) loadClusterTags(selectedCluster.id);
+                    if (sub('alerts')) {
+                        loadClusterAlerts(selectedCluster.id);
+                        loadActiveAlerts(selectedCluster.id);  // NS #501
+                        loadAlertMutes(selectedCluster.id);
+                    }
+                    if (sub('affinity')) loadClusterAffinityRules(selectedCluster.id);
                     // another site's scripts are kept at that site (fedKeptThere), which refuses them here
-                    if (!selectedCluster.fed) loadCustomScripts(selectedCluster.id);
+                    if (!selectedCluster.fed && sub('scripts')) loadCustomScripts(selectedCluster.id);
                 }
             }, [activeTab, selectedCluster?.id]);
             
@@ -23146,6 +23178,14 @@
 
             // NS May 2026 — backup status fetcher; called in parallel with resources
             const fetchVmsBackupStatus = async (clusterId) => {
+                // LW Dec 2026 - an Incus cluster has no backup jobs or PBS behind it: not asked (incusViewShown), and the
+                // guest list shows no backup state of it
+                const sel = selectedClusterRef.current;
+                const cl = sel && sel.id === clusterId ? sel : clusters.find(c => c && c.id === clusterId);
+                if (cl && !incusViewShown(cl, 'backupStatus')) {
+                    if (sel && sel.id === clusterId) { setVmsBackupStatus({}); setVmsBackupFor(null); }
+                    return;
+                }
                 try {
                     const r = await authFetch(`${API_URL}/clusters/${clusterId}/vms-backup-status`, { timeout: POLL_TIMEOUT_MS });
                     if (r && r.ok) {
@@ -25708,12 +25748,12 @@
                 // this site's own; for another site's cluster they live at that site
                 if (selectedCluster?.fed && (['site-recovery', 'plugins', 'settings'].includes(tab.id)
                     || (typeof tab.id === 'string' && tab.id.startsWith('plugin:')))) return false;
-                // LW Dec 2026 - an Incus cluster has no datastores page, site recovery or compliance yet (#542);
-                // the datastores page comes back with its pools (incusCan storage, phase 2)
-                if (selectedCluster && !clusterHasTools(selectedCluster) && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)
-                    && !(tab.id === 'datastore' && incusCan(selectedCluster, 'storage'))
-                    // LW Dec 2026 - and the compliance tab with its check or its drift (phase 4b)
-                    && !(tab.id === 'compliance' && clusterKind(selectedCluster) === 'incus' && complianceSubs.length > 0)) return false;
+                // a kind PegaProx has no tools for has no datastores page, site recovery or compliance
+                if (selectedCluster && !clusterHasTools(selectedCluster) && clusterKind(selectedCluster) !== 'incus'
+                    && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)) return false;
+                // LW Dec 2026 - an Incus cluster: the tabs incus_admin.js lists for it (#542), the datastores page while
+                // it serves its pools, Reports, Automation and Compliance while one of their sub tabs is there
+                if (!incusTabShown(tab.id)) return false;
                 // #390 - admin role always passes (matches backend has_permission shortcut).
                 if (tab.id === 'site-recovery') return can('site_recovery.view');
                 if (tab.id === 'plugins') return can('plugins.view');
@@ -26820,6 +26860,7 @@
                                             {clusterTabList.map(tab => (
                                                 <button
                                                     key={tab.id}
+                                                    data-cluster-tab={tab.id}
                                                     onClick={() => setActiveTab(tab.id)}
                                                     className={isCorporate
                                                         ? `flex items-center gap-1 ${activeTab === tab.id ? 'active' : ''}`
@@ -26873,7 +26914,7 @@
                                                 {/* LW: Mar 2026 - content header strip for corporate overview */}
                                                 {isCorporate && selectedCluster && (isCorpRedesigned ? (
                                                     <CrClusterHeader cluster={selectedCluster} status={allClusterMetrics[selectedCluster.id]?.data}
-                                                        healthBadge={selectedCluster.connected && <ClusterHealthBadge clusterId={selectedCluster.id} authFetch={authFetch} apiUrl={API_URL} />}
+                                                        healthBadge={selectedCluster.connected && incusViewShown(selectedCluster, 'health') && <ClusterHealthBadge clusterId={selectedCluster.id} authFetch={authFetch} apiUrl={API_URL} />}
                                                         onRefresh={() => { const cid = selectedCluster.id; fetchClusterMetrics(cid); fetchClusterResources(cid); fetchClusterDatastores(cid); fetchClusterNetworks(cid); fetchClusterPools(cid); fetchTasks(cid); }}
                                                         onRename={haReadOnly ? undefined : () => { setRenamingCluster(selectedCluster); setRenameValue(selectedCluster.display_name || selectedCluster.name || ''); }}
                                                         onReconfigure={!haReadOnly && isAdmin ? () => setReconfigureCluster(selectedCluster) : undefined}
@@ -26901,7 +26942,8 @@
                                                             }>
                                                                 {selectedCluster.connected ? t('online') : t('offline')}
                                                             </span>
-                                                            {selectedCluster.connected && (
+                                                            {/* LW Dec 2026 - the health score is Proxmox VE's: no read of an Incus cluster (incusViewShown) */}
+                                                            {selectedCluster.connected && incusViewShown(selectedCluster, 'health') && (
                                                                 <ClusterHealthBadge clusterId={selectedCluster.id} authFetch={authFetch} apiUrl={API_URL} />
                                                             )}
                                                         </div>
@@ -27014,6 +27056,9 @@
                                                     // (XCP-ng) keeps the guess it always had
                                                     const quorumUnread = !clusterStatus;
                                                     const isQuorate = clusterStatus?.quorate != null ? !!clusterStatus.quorate : onlineCount > (totalNodes || onlineCount) / 2;
+                                                    // LW Dec 2026 - an Incus cluster has no corosync quorum to guess from its members: not
+                                                    // applicable, as its Datacenter says (cr_datacenter.js)
+                                                    const quorumNa = clusterKind(selectedCluster) === 'incus';
                                                     return (
                                                         <div className="corp-services-bar">
                                                             <div className="corp-svc-item">
@@ -27026,6 +27071,8 @@
                                                                 <span className="corp-svc-label">{isStandalone ? 'Mode' : 'Quorum'}</span>
                                                                 {isStandalone ? (
                                                                     <span className="corp-badge" style={{background: 'rgba(56,139,253,0.12)', color: '#58a6ff', border: '1px solid rgba(56,139,253,0.25)', fontSize: 11, padding: '0 5px'}}>Standalone</span>
+                                                                ) : quorumNa ? (
+                                                                    <span className="corp-badge" data-corp-quorum="na" title={t('crDcQuorumIncusWhy')} style={{color: 'var(--corp-text-muted)', border: '1px solid var(--corp-border-medium)', fontSize: 11, padding: '0 5px'}}>{t('crDcNotApplicable')}</span>
                                                                 ) : quorumUnread ? (
                                                                     <span className="corp-badge corp-quorum-unread" style={{color: 'var(--corp-text-muted)', border: '1px solid var(--corp-border-medium)', fontSize: 11, padding: '0 5px'}}>-</span>
                                                                 ) : (
@@ -27306,7 +27353,7 @@
                                                                                 {topCpu.map((vm, i) => (
                                                                                     <div key={vm.vmid} className="corp-consumer-row">
                                                                                         <span className="corp-consumer-rank">{i + 1}.</span>
-                                                                                        <span className="corp-consumer-name" onClick={() => { setActiveTab('resources'); setResourcesSubTab('management'); setTimeout(() => setHighlightedVm(vm), 100); }} title={`${vm.name || vm.vmid} (${vm.node})`}>{vm.name || `VM ${vm.vmid}`}</span>
+                                                                                        <span className="corp-consumer-name" onClick={() => { setActiveTab('resources'); setResourcesSubTab('management'); setTimeout(() => setHighlightedVm(vm), 100); }} title={`${vm.name || vm.vmid} (${vm.node})`} data-consumer-name={vm.vmid}>{vm.project ? incusGuestName(vm) : (vm.name || `VM ${vm.vmid}`)}</span>
                                                                                         <div className="corp-consumer-bar">
                                                                                             <div className="corp-consumer-bar-fill" style={{width: `${Math.min(vm.cpu_percent || 0, 100)}%`, background: cpuColor(vm.cpu_percent || 0)}}></div>
                                                                                         </div>
@@ -27321,7 +27368,7 @@
                                                                                 {topMem.map((vm, i) => (
                                                                                     <div key={vm.vmid} className="corp-consumer-row">
                                                                                         <span className="corp-consumer-rank">{i + 1}.</span>
-                                                                                        <span className="corp-consumer-name" onClick={() => { setActiveTab('resources'); setResourcesSubTab('management'); setTimeout(() => setHighlightedVm(vm), 100); }} title={`${vm.name || vm.vmid} (${vm.node})`}>{vm.name || `VM ${vm.vmid}`}</span>
+                                                                                        <span className="corp-consumer-name" onClick={() => { setActiveTab('resources'); setResourcesSubTab('management'); setTimeout(() => setHighlightedVm(vm), 100); }} title={`${vm.name || vm.vmid} (${vm.node})`} data-consumer-name={vm.vmid}>{vm.project ? incusGuestName(vm) : (vm.name || `VM ${vm.vmid}`)}</span>
                                                                                         <div className="corp-consumer-bar">
                                                                                             <div className="corp-consumer-bar-fill" style={{width: `${Math.min((vm.mem / (vm.maxmem || 1)) * 100, 100)}%`, background: '#9b59b6'}}></div>
                                                                                         </div>
@@ -27368,7 +27415,7 @@
 
                                                 <div className={isCorporate ? 'space-y-3' : 'space-y-6'}>
                                                     {/* Cluster Health - with the Ceph status of a connected Proxmox cluster (#948) */}
-                                                    <ClusterHealth metrics={clusterMetrics} isCorporate={isCorporate} authFetch={authFetch}
+                                                    <ClusterHealth metrics={clusterMetrics} isCorporate={isCorporate} authFetch={authFetch} incus={clusterKind(selectedCluster) === 'incus'}
                                                         clusterId={selectedCluster && selectedCluster.connected && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? selectedCluster.id : null} />
 
                                                     {/* Migration History */}
@@ -27558,8 +27605,9 @@
                                                                 <Icons.Plus className={isCorporate ? 'w-3 h-3' : ''} />
                                                                 {t('createContainer')}
                                                             </button>
-                                                            {/* LW Nov 2026 (#1220) - Corporate Redesigned: a guest from a blueprint, picked on Automation > Blueprints & Images */}
-                                                            {isCorpRedesigned && siteCan('vm.create') && (
+                                                            {/* LW Nov 2026 (#1220) - Corporate Redesigned: a guest from a blueprint, picked on Automation > Blueprints & Images.
+                                                                LW Dec 2026 - not on an Incus cluster: a blueprint deploys to Proxmox VE only, and the sub tab is not there */}
+                                                            {isCorpRedesigned && siteCan('vm.create') && incusViewShown(selectedCluster, 'templates') && (
                                                                 <button type="button" onClick={() => crTaskNav.openBlueprints(selectedCluster.id)}
                                                                     className="corp-vm-btn corp-vm-btn-ghost" data-cr-bp-nav="resources">
                                                                     <Icons.Template className="w-3 h-3" />
@@ -28131,10 +28179,12 @@
                                                         { id: 'replication', label: t('replicationOverview') || 'Replication', icon: Icons.RefreshCw },
                                                         { id: 'templates', label: isCorpRedesigned ? t('crBpNavTab') : isCorporate ? (t('templateLibrary') || 'Templates') : t('bpNavTab'), icon: Icons.Package },
                                                         { id: 'apps', label: t('ociTabLabel'), icon: Icons.Container },
-                                                        { id: 'hardening', label: t('hardenNode') || 'Harden PVE Node', icon: Icons.Shield },
-                                                    ].map(sub => (
+                                                        // LW Dec 2026 - on an Incus cluster the read-only check of its members
+                                                        { id: 'hardening', label: clusterKind(selectedCluster) === 'incus' ? t('incusHardenTab') : (t('hardenNode') || 'Harden PVE Node'), icon: Icons.Shield },
+                                                    ].filter(sub => automationSubIds.includes(sub.id)).map(sub => (
                                                         <button
                                                             key={sub.id}
+                                                            data-automation-sub={sub.id}
                                                             onClick={() => setAutomationSubTab(sub.id)}
                                                             className={isCorporate
                                                                 ? `flex items-center gap-1 ${automationSubTab === sub.id ? 'active' : ''}`
@@ -29382,8 +29432,10 @@
                                                                         // a list or figure that was not read says so, it is no 0 and no empty list
                                                                         const unreadRow = [['-', 'Could not be read', '-']];
                                                                         const said = (v, unit = '') => v == null ? '-' : `${v}${unit}`;
-                                                                        const topCpuRows = Array.isArray(topVms) ? topVms.slice(0,10).map((vm,i) => [i+1, vm.name||vm.vmid, `${((vm.cpu||0)*100).toFixed(1)}%`]) : unreadRow;
-                                                                        const topMemRows = Array.isArray(topVmsMem) ? topVmsMem.slice(0,10).map((vm,i) => [i+1, vm.name||vm.vmid, `${(vm.mem_percent||0).toFixed(1)}%`]) : unreadRow;
+                                                                        // LW Dec 2026 - an Incus guest with its project where another project has the same name
+                                                                        const nameOf = (vm) => (clusterKind(selectedCluster) === 'incus' ? incusGuestName(vm, clusterResources) : vm.name || vm.vmid);
+                                                                        const topCpuRows = Array.isArray(topVms) ? topVms.slice(0,10).map((vm,i) => [i+1, nameOf(vm), `${((vm.cpu||0)*100).toFixed(1)}%`]) : unreadRow;
+                                                                        const topMemRows = Array.isArray(topVmsMem) ? topVmsMem.slice(0,10).map((vm,i) => [i+1, nameOf(vm), `${(vm.mem_percent||0).toFixed(1)}%`]) : unreadRow;
                                                                         generatePegaProxPDF({
                                                                             title: 'Cluster Report',
                                                                             subtitle: period,
@@ -29528,7 +29580,7 @@
                                                                                 <div key={idx} className="flex items-center gap-2 p-2 bg-proxmox-dark rounded-lg text-sm hover:bg-proxmox-hover transition-colors">
                                                                                     <span className="text-xs font-bold w-5 text-center" style={{color: barColor}}>{idx + 1}</span>
                                                                                     <Icons.Monitor className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
-                                                                                    <span className="flex-1 truncate text-gray-300">{vm.name || `VM ${vm.vmid}`}</span>
+                                                                                    <span className="flex-1 truncate text-gray-300" data-top-name={vm.vmid}>{clusterKind(selectedCluster) === 'incus' ? incusGuestName(vm, clusterResources) : (vm.name || `VM ${vm.vmid}`)}</span>
                                                                                     <span className="text-[10px] text-gray-600 hidden md:inline">{vm.node}</span>
                                                                                     <div className="w-20 h-2 bg-proxmox-hover rounded-full overflow-hidden flex-shrink-0">
                                                                                         <div className="h-full rounded-full transition-all" style={{ width: `${cpuPct}%`, background: barColor }} />
@@ -29557,7 +29609,7 @@
                                                                                 <div key={idx} className="flex items-center gap-2 p-2 bg-proxmox-dark rounded-lg text-sm hover:bg-proxmox-hover transition-colors">
                                                                                     <span className="text-xs font-bold w-5 text-center" style={{color: barColor}}>{idx + 1}</span>
                                                                                     <Icons.Monitor className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
-                                                                                    <span className="flex-1 truncate text-gray-300">{vm.name || `VM ${vm.vmid}`}</span>
+                                                                                    <span className="flex-1 truncate text-gray-300" data-top-name={vm.vmid}>{clusterKind(selectedCluster) === 'incus' ? incusGuestName(vm, clusterResources) : (vm.name || `VM ${vm.vmid}`)}</span>
                                                                                     <span className="text-[10px] text-gray-600 hidden md:inline">{vm.node}</span>
                                                                                     <div className="w-20 h-2 bg-proxmox-hover rounded-full overflow-hidden flex-shrink-0">
                                                                                         <div className="h-full rounded-full transition-all" style={{ width: `${memPct}%`, background: barColor }} />
@@ -30076,8 +30128,8 @@
 
                                                 {/* LW Oct 2026 - what-if simulator of the cluster; Corporate Redesigned draws its own
                                                     page on the same routes, with the capacity figures of Insights beside it */}
-                                                {/* LW Dec 2026 - never the first sub tab left after the gate's (reportSubIds): the one asked is the one shown */}
-                                                {reportSubTab === 'whatif' && selectedCluster?.id && (isCorpRedesigned
+                                                {/* LW Dec 2026 - the sub tab shown (reportSub): an Incus cluster has no what-if, its gate refuses the routes */}
+                                                {reportSub === 'whatif' && selectedCluster?.id && (isCorpRedesigned
                                                     ? <CrBoundary key={selectedCluster.id} id="whatif"><CrWhatIf cluster={selectedCluster} authFetch={authFetch} nav={crTaskNav} onSub={setReportSubTab} /></CrBoundary>
                                                     : <WhatIfTab clusterId={selectedCluster.id} authFetch={authFetch} />
                                                 )}

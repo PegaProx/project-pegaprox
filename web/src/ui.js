@@ -555,6 +555,18 @@
             );
         }
 
+        // LW Dec 2026 - the decimals the step between two ticks of an axis needs: a load of 0.2 or a rate of 0.5 KB/s read
+        // as 0 or 1, and two ticks came out the same; a step of 1 or more keeps whole numbers
+        function chartTickDecimals(ticks) {
+            const step = Array.isArray(ticks) && ticks.length > 1 ? Math.abs(ticks[1].value - ticks[0].value) : 0;
+            if (!(step > 0)) return 0;
+            for (let d = 0; d < 3; d++) {
+                const x = step * 10 ** d;
+                if (Math.abs(x - Math.round(x)) < 1e-6 * Math.max(1, x)) return d;
+            }
+            return 3;
+        }
+
         // Chart.js line chart component - uses canvas for interactive charts
         // LW Nov 2026 - options for the diagnostic charts of the preview, each left out by every other view:
         // tension (0 joins the samples with straight lines instead of a curve that overshoots them),
@@ -831,7 +843,8 @@
                     }
                 };
 
-                const unitStr = unit || '%';
+                // LW Dec 2026 - unit "" is a figure without one (the load average), not a percentage
+                const unitStr = unit == null ? '%' : unit;
                 const ctx = canvas.getContext('2d');
 
                 try {
@@ -895,10 +908,10 @@
                                     ticks: {
                                         color: document.body.dataset.corpTheme === 'light' ? '#888' : '#6b7280',
                                         font: { size: 10 },
-                                        callback: function(value) {
+                                        callback: function(value, i, ticks) {
                                             var fn = formatRef.current;
                                             if (fn) return fn(value) + (unitStr.trim() ? unitStr : '');
-                                            return value.toFixed(yMax && yMax <= 10 ? 1 : 0) + unitStr;
+                                            return value.toFixed(Math.max(yMax && yMax <= 10 ? 1 : 0, chartTickDecimals(ticks))) + unitStr;
                                         }
                                     },
                                     grid: { color: document.body.dataset.corpTheme === 'light' ? 'rgba(0,0,0,0.08)' : 'rgba(75, 85, 99, 0.3)' }

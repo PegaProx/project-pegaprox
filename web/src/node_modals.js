@@ -233,7 +233,7 @@
                         // First, try to get the node IP via API
                         let nodeIp = '';
                         try {
-                            term.write('Ermittle Node-IP...\r\n');
+                            term.write(`${t('nodeShellIpLookup')}\r\n`);
                             const ipResponse = await fetch(`${API_URL}/clusters/${clusterId}/nodes/${node}/ip`, { credentials: 'include', headers: { 'X-Session-ID': sessionId }
                             });
                             if (ipResponse.ok) {
@@ -242,7 +242,7 @@
                                 // address is unknown, and the shell does not open on it (#1143)
                                 nodeIp = /_fallback$/.test(ipData.source || '') ? '' : (ipData.ip || '');
                                 if (nodeIp) {
-                                    term.write(`Node-IP: ${nodeIp} (${ipData.source})\r\n`);
+                                    term.write(`${incusT(t, 'nodeShellIpFound', { ip: nodeIp, source: ipData.source })}\r\n`);
                                 }
                             }
                         } catch (e) {
@@ -4680,7 +4680,8 @@
                                 <div key={id} data-incus-fact={id}><span className="text-gray-400">{label}:</span><span className="ml-2 text-white">{value}</span></div>
                             ))}
                         </div>
-                        <p className="text-xs text-gray-500 mt-3">{t('incusNoRootFs')} {t('incusNodePreview')}</p>
+                        <p className="text-xs text-gray-500 mt-3">{t('incusNoRootFs')}</p>
+                        <IncusPreviewNote className="text-xs text-gray-500 mt-2" />
                     </div>
                 </div>
             );
@@ -6896,7 +6897,7 @@
                                     {activeTab === 'incus-hardware' && isIncus && <IncusMemberHardware clusterId={clusterId} node={node} />}
 
                                     {activeTab === 'timeline' && (
-                                        <TimelineView clusterId={clusterId} node={node} t={t}
+                                        <TimelineView clusterId={clusterId} node={node} t={t} member={isIncus}
                                             authFetch={(u, o = {}) => fetch(u, { ...o, credentials: 'include', headers: { ...(o.headers || {}), ...authHeaders } }).catch(() => null)} />
                                     )}
 

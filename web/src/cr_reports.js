@@ -520,7 +520,8 @@
                                         </div>
                                     )}
                                     <p>{t('crRpMoreStorage')}</p>
-                                    {onSub && <CrButton className="cr-btn-xs" onClick={() => onSub('insights')} data-cr-rp-insights="">{t('crRpOpenInsights')}</CrButton>}
+                                    {/* LW Dec 2026 - an Incus cluster has no Insights to open (incusViewShown) */}
+                                    {onSub && incusViewShown(cluster, 'insights') && <CrButton className="cr-btn-xs" onClick={() => onSub('insights')} data-cr-rp-insights="">{t('crRpOpenInsights')}</CrButton>}
                                 </div>
                             )}
                         </section>

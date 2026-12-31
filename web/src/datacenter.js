@@ -4071,16 +4071,18 @@
                                 <div className="grid grid-cols-2 gap-6">
                                     <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6">
                                         <h3 className="text-lg font-semibold mb-4 text-green-400">Status</h3>
-                                        {/* LW Dec 2026 - an Incus cluster has no corosync quorum (null): not known, not lost (#542) */}
+                                        {/* LW Dec 2026 - an Incus cluster has no corosync quorum (null): not applicable, as Corporate
+                                            Redesigned says it, never lost (#542) */}
                                         {dcIncusNoQuorum ? (<>
                                         <div className="flex items-center justify-center" data-dc-quorum="na">
-                                            <div className="w-20 h-20 rounded-full flex items-center justify-center text-3xl bg-gray-500/20 text-gray-400" title={t('crDcQuorumIncusWhy')}>
-                                                -
+                                            <div className="w-20 h-20 rounded-full flex items-center justify-center bg-gray-500/20 text-gray-400" title={t('crDcQuorumIncusWhy')}>
+                                                <Icons.Info />
                                             </div>
                                         </div>
-                                        <p className="text-center mt-4 text-sm text-gray-400" title={t('crDcQuorumIncusWhy')}>
-                                            {`${dcStatus.cluster?.name} | ${t('crDcQuorate')}: ${t('unavailable')}`}
+                                        <p className="text-center mt-4 text-sm text-gray-400" data-dc-quorum-line="">
+                                            {`${dcStatus.cluster?.name} | ${t('crDcQuorum')}: ${t('crDcNotApplicable')}`}
                                         </p>
+                                        <p className="text-center mt-1 text-xs text-gray-500">{t('crDcQuorumIncusWhy')}</p>
                                         </>) : (<>
                                         <div className="flex items-center justify-center">
                                             <div className={`w-20 h-20 rounded-full flex items-center justify-center text-3xl ${dcStatus.cluster?.standalone ? 'bg-blue-500/20 text-blue-400' : dcStatus.cluster?.quorate ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
@@ -4116,7 +4118,7 @@
                                             </div>
                                         </div>
                                         <div>
-                                            <h4 className="font-medium mb-3">LXC Container</h4>
+                                            <h4 className="font-medium mb-3">{dcStatus.cluster?.cluster_type === 'incus' ? t('containers') : 'LXC Container'}</h4>
                                             <div className="space-y-2 text-sm">
                                                 <div className="flex justify-between"><span className="text-green-400">● Running</span><span>{dcGuestCount(dcStatus.guests?.containers?.running)}</span></div>
                                                 <div className="flex justify-between"><span className="text-gray-400">○ Stopped</span><span>{dcGuestCount(dcStatus.guests?.containers?.stopped)}</span></div>

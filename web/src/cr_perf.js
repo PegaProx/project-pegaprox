@@ -15,6 +15,16 @@
         const CR_PF_XCP_DROP = ['iowait', 'swap', 'rootfs', 'loadavg', 'net_in', 'net_out'];
         // LW Dec 2026 - what an Incus member never reports (incus_metrics.py node_rrd sends gaps, #542)
         const CR_PF_INCUS_DROP = ['iowait', 'rootfs'];
+        // LW Dec 2026 - Incus keeps no RRD: PegaProx reads /1.0/metrics of each member every 10 s and averages it per step
+        // itself, the week and longer from the snapshots it stores (incus_metrics.py). On an Incus cluster the lines that
+        // say where a figure comes from say that; Proxmox VE keeps its own words
+        const CR_PF_INCUS_WORDS = { crPfBasisRrd: 'crPfIncusBasis', crPfBasisRangeRrd: 'crPfIncusRange', crPfSourceRrd: 'crPfIncusSource',
+                                    crPfGuestCpuTip: 'crPfIncusGuestCpuTip', crPfStaleWhy: 'crPfIncusStaleWhy', crPfTrailOne: 'crPfIncusTrailOne',
+                                    crPfTrail: 'crPfIncusTrail', crPfWindow: 'crPfIncusWindow', crPfCmpBasis: 'crPfIncusCmpBasis',
+                                    // and the member, as the views of an Incus cluster name it
+                                    crPfThisNode: 'crPfIncusThisMember', crPfBasisSummary: 'crPfIncusBasisSummary', crPfNodeOffline: 'crPfIncusMemberOffline',
+                                    crPfSwapNoneSub: 'crPfIncusSwapNone', crPfObsSwapNone: 'crPfIncusObsSwapNone', crPfMemFreeTip: 'crPfIncusMemFreeTip' };
+        const crPfWords = (t, kind) => (kind === 'incus' ? (k) => t(CR_PF_INCUS_WORDS[k] || k) : t);
         // the names of the interfaces of guests and of the firewall bridges on a Proxmox VE node
         const CR_PF_VIRT_IF = /^(?:tap|veth|fwbr|fwpr|fwln)\d/;
         // the year before a year is never stored (retention is 365 days at most, metrics.py)
@@ -659,7 +669,8 @@
         crSessionStore(() => { Object.keys(crPfRuleStore).forEach(k => { delete crPfRuleStore[k]; }); });
 
         function CrNodePerf({ node, clusterId, kind, live, summary, p, loading, range, onRange, onReload, zoom, authFetch }) {
-            const { t } = useTranslation();
+            const { t: tr } = useTranslation();
+            const t = useMemo(() => crPfWords(tr, kind), [tr, kind]);
             const now = crPfUseTick();
             const xcp = kind === 'xcpng';
             // LW Dec 2026 - an Incus member (#542): CPU and network are what its guests use, no IO wait, no root file
@@ -799,7 +810,8 @@
 
         // p: the answer of the view's read as crPfPrep made it; the guest route answers a failure with an error status
         function CrGuestPerf({ vm, clusterId, kind, isRunning, p, loading, failed, range, onRange, onReload, zoom, authFetch }) {
-            const { t } = useTranslation();
+            const { t: tr } = useTranslation();
+            const t = useMemo(() => crPfWords(tr, kind), [tr, kind]);
             const now = crPfUseTick();
             const xcp = kind === 'xcpng';
             const state = !isRunning ? 'empty' : failed && !loading ? 'error' : p == null ? 'loading'

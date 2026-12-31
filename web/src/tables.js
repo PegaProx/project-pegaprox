@@ -1517,7 +1517,8 @@
         }
 
         // the column picker of a guest list: what each column is, for the account's choice above
-        function GuestColumnPicker({ list, view, cols, corp }) {
+        // without: the ids of columns this list leaves out (the notes of an Incus cluster)
+        function GuestColumnPicker({ list, view, cols, corp, without }) {
             const { t } = useTranslation();
             const [open, setOpen] = useState(false);
             const ref = useRef(null);
@@ -1549,7 +1550,7 @@
                         <div className="absolute right-0 top-full mt-1 w-64 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl z-50 py-1" data-col-menu data-col-view={view}>
                             <div className="px-3 py-1.5 text-xs text-gray-500" data-col-heading>{heading[view]}</div>
                             <div className="overflow-y-auto" style={{ maxHeight: 'min(420px, 60vh)' }}>
-                                {(GUEST_LIST_COLUMNS[list] || []).map(c => (
+                                {(GUEST_LIST_COLUMNS[list] || []).filter(c => !(without || []).includes(c.id)).map(c => (
                                     <label key={c.id} data-col-toggle={c.id} className="flex items-start gap-2 px-3 py-2 text-sm text-gray-300 hover:bg-proxmox-hover cursor-pointer">
                                         <input type="checkbox" checked={!!cols.shown[c.id]} onChange={() => cols.toggle(c.id)} className="w-4 h-4 mt-0.5 rounded" />
                                         <span className="flex-1 min-w-0">
@@ -1735,7 +1736,13 @@
             // LW Dec 2026 - on the server now, apart for VMs and containers (#1225): the filter says which
             const colView = filter === 'vm' ? 'qemu' : filter === 'lxc' ? 'lxc' : 'all';
             const cols = useGuestListColumns('resources', colView, authFetch, user?.username);
-            const on = (k) => !!cols.shown[k];
+            // LW Dec 2026 - the notes come from the guest index of Proxmox VE, and the gate of an Incus cluster refuses
+            // guest-notes (#542): its list has no Notes column, whatever the account picked, and notes: counts its
+            // guests as not searched, as those of an XCP-ng pool
+            const clusterOf = (cid) => (cid === clusterId && tableCluster) || (clusters || []).find(c => c.id === cid);
+            const notesServed = (cid) => incusViewShown(clusterOf(cid), 'guestNotes');
+            const notesHere = notesServed(clusterId);
+            const on = (k) => !!cols.shown[k] && (k !== 'notes' || notesHere);
             const showAgent = on('agent');
             const showIo = on('diskio');
             const ioKey = (r) => `${r._clusterId || clusterId}:${r.vmid}`;
@@ -1918,6 +1925,7 @@
                     const ids = new Set();
                     let pending = 0, cut = 0, unsupported = 0, failed = false;
                     for (const cid of cids) {
+                        if (!notesServed(cid)) { unsupported++; continue; }
                         const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?q=${encodeURIComponent(notesQuery)}`);
                         const body = res && res.ok ? await res.json().catch(() => null) : null;
                         // an XCP-ng pool: its notes are not read, so not searched either
@@ -2248,7 +2256,7 @@
                 return groups;
             }, [filteredResources]);
 
-            const colPicker = (corp) => <GuestColumnPicker list="resources" view={colView} cols={cols} corp={corp} />;
+            const colPicker = (corp) => <GuestColumnPicker list="resources" view={colView} cols={cols} corp={corp} without={notesHere ? [] : ['notes']} />;
 
             // LW Dec 2026 - the notes of the guests of the page (#1225), from the server's guest index: one
             // request per cluster of the page, again when the page shows other guests and every minute,
@@ -2276,8 +2284,10 @@
                     (byCluster[cid] = byCluster[cid] || []).push(r);
                 });
                 Object.entries(byCluster).forEach(async ([cid, rows]) => {
-                    const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?vmids=${rows.map(r => r.vmid).join(',')}`);
-                    const body = res && res.ok ? await res.json().catch(() => null) : null;
+                    // a cluster without the notes (Incus) is not asked: its rows have none, as an XCP-ng pool's
+                    const served = notesServed(cid);
+                    const res = served ? await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?vmids=${rows.map(r => r.vmid).join(',')}`) : null;
+                    const body = !served ? { supported: false } : res && res.ok ? await res.json().catch(() => null) : null;
                     if (gone) return;
                     setNotesOf(prev => {
                         // the guests of this page only: what earlier pages brought goes

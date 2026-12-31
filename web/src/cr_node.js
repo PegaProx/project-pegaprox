@@ -2099,8 +2099,8 @@
                 m.hw.lmUnread ? t('crNsHwLmUnread') : '', m.hw.inbandUnread ? t('crNsHwInbandUnread') : '',
                 crNsAgo(t, m.hwAge)].filter(Boolean).join(', ');
             return (
-                <CrNcSection id="health" className="cr-ns" data-cr-ns="" data-cr-ns-overall={m.overall} aria-label={t('crNsTitle')}
-                    title={t('crNsTitle')} desc={t('crNcHealthDesc')}
+                <CrNcSection id="health" className="cr-ns" data-cr-ns="" data-cr-ns-overall={m.overall} aria-label={t(incus ? 'incusMemberHealth' : 'crNsTitle')}
+                    title={t(incus ? 'incusMemberHealth' : 'crNsTitle')} desc={t(incus ? 'incusMemberHealthDesc' : 'crNcHealthDesc')}
                     badge={(
                         <span data-cr-ns-badge="" title={m.overall === 'normal' ? t('crNsOvNormalHint') : undefined}>
                             <CrBadge tone={ov[0]} dot={ov[0] !== 'neutral'}>{t(ov[1])}</CrBadge>
@@ -2184,11 +2184,12 @@
             const count = (f) => String(list.filter(f).length);
             return (
                 <div className="cr-nc-cols cr-nc-sum-cols" data-cr-incus-member="">
-                    <CrNcSection id="incus" title={t('incusMember')} desc={t('incusNodePreview')} className="cr-nc-wide">
+                    <CrNcSection id="incus" title={t('incusMember')} className="cr-nc-wide"
+                        desc={<span data-incus-preview="">{t('incusPreviewHa')}</span>} badge={<CrBadge tone="info" dot={false}>Tech Preview</CrBadge>}>
                         <div className="cr-nc-groups">
                             <CrNcGroup id="incus-software" title={t('crNcGrpSoftware')}>
                                 <CrNcKv id="incus-software" rows={[
-                                    { k: 'node', label: t('crNcNodeName'), value: node, mono: true },
+                                    { k: 'node', label: t('incusMemberName'), value: node, mono: true },
                                     { k: 'incus', label: t('incusVersion'), value: s && s.incus_version, missing: miss },
                                     { k: 'os', label: 'OS', value: s && s.os, missing: miss },
                                     { k: 'kernel', label: t('kernelVersion'), value: s && s.kversion, mono: true, missing: miss },
