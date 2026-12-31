@@ -33,7 +33,7 @@ from pegaprox.utils.auth import (
 )
 from pegaprox.utils.audit import log_audit, get_client_ip, is_audit_pseudo_actor
 from pegaprox.utils.ldap import (get_ldap_settings, ldap_authenticate, ldap_provision_user,
-                                 ldap_build_user_row, LDAP_AUTH_SOURCES)
+                                 ldap_build_user_row, ldap_entry_account, LDAP_AUTH_SOURCES)
 from pegaprox.utils.oidc import (
     get_oidc_settings, get_oidc_endpoints, oidc_build_auth_url,
     oidc_exchange_code, oidc_decode_id_token, oidc_get_user_info, oidc_name_from_id_token,
@@ -1004,7 +1004,7 @@ def auth_login():
     
     # Helper function to record failed attempt (both IP and username)
     # MK: Mar 2026 - also logs to audit trail now (was missing, security audit finding)
-    def record_failed_attempt(target_username=None):
+    def record_failed_attempt(target_username=None, also=()):
         locked = False
         log_audit(target_username or 'unknown', 'auth.login_failed',
                   f"Failed login from {client_ip}" + (f" for user '{target_username}'" if target_username else ""))
@@ -1032,19 +1032,33 @@ def auth_login():
             locked = True
         
         # Track by username (if provided and valid)
-        if target_username:
-            if target_username not in login_attempts_by_user:
-                login_attempts_by_user[target_username] = {'attempts': [], 'locked_until': 0}
-            login_attempts_by_user[target_username]['attempts'].append(current_time)
-            recent_user = [t for t in login_attempts_by_user[target_username]['attempts'] 
+        # MK Dec 2026 - `also`: the other accounts a directory entry has, where it has several
+        for _name in ([target_username, *also] if target_username else []):
+            if _name not in login_attempts_by_user:
+                login_attempts_by_user[_name] = {'attempts': [], 'locked_until': 0}
+            login_attempts_by_user[_name]['attempts'].append(current_time)
+            recent_user = [t for t in login_attempts_by_user[_name]['attempts'] 
                           if current_time - t < attempt_window]
             # Use slightly higher threshold for username (10 attempts) to prevent username enumeration lockout
             if len(recent_user) >= max_attempts * 2:
-                login_attempts_by_user[target_username]['locked_until'] = current_time + lockout_time
-                logging.warning(f"User '{target_username}' locked out after {len(recent_user)} failed attempts")
+                login_attempts_by_user[_name]['locked_until'] = current_time + lockout_time
+                logging.warning(f"User '{_name}' locked out after {len(recent_user)} failed attempts")
                 locked = True
         
         return locked
+
+    def locked_out(names):
+        """The lockout answer while one of `names` is locked, else None. The check above
+        read the typed name; a directory sign-in can end on an account of another name."""
+        for _name in names:
+            locked_until = login_attempts_by_user.get(_name, {}).get('locked_until', 0)
+            if _name != username and locked_until > current_time:
+                remaining = int(locked_until - current_time)
+                logging.warning(f"Login attempt for locked user: {_name} from {client_ip}, {remaining}s remaining")
+                resp = jsonify({'error': 'Invalid credentials', 'locked': True, 'retry_after': remaining})
+                resp.headers['Retry-After'] = str(remaining)
+                return resp, 401
+        return None
     
     # Reload users in case they were updated
     # NS: had a bug where user changes werent reflected until restart
@@ -1065,10 +1079,28 @@ def auth_login():
         ldap_result = ldap_authenticate(username, password)
         
         if ldap_result.get('success'):
+            # MK Dec 2026 - the account follows from the directory entry, not from the typed
+            # name. A filter on the account name or the mail address gave each spelling an
+            # account of its own, and one went around the second factor, the disabled flag
+            # and the lockout of the other (ldap_entry_account). From here on username is
+            # the entry's account, for the standby branch and the provisioning as well.
+            ldap_name, refused, holders = ldap_entry_account(ldap_result, users_db, username)
+            locked = locked_out(holders)
+            if locked:
+                return locked
+            if refused == 'several':
+                return jsonify({'error': 'This directory user has more than one PegaProx account. '
+                                         'Contact an administrator.'}), 403
+            if refused:
+                return jsonify({'error': 'This directory user has a PegaProx account under another '
+                                         'name. Sign in with that name, or contact an administrator.'}), 403
+            if ldap_name != username:
+                logging.info(f"[LDAP] '{username}' signs in as '{ldap_name}', the account of its directory entry")
+                username = ldap_name
+            ldap_result['username'] = username
             # MK Nov 2026 - the background jobs write their audit entries under a few names,
             # and an account created under one would read those entries as its own. One that
             # exists already signs in as before.
-            ldap_name = str(ldap_result.get('username') or username).lower()
             if (ldap_config['auto_create_users'] and ldap_name not in users_db
                     and is_audit_pseudo_actor(ldap_name)):
                 logging.warning(f"[LDAP] Refused to create an account named '{ldap_name}': "
@@ -1113,6 +1145,21 @@ def auth_login():
             # NS: User not in LDAP - fall through to local auth
             logging.debug(f"[LDAP] User '{username}' not in LDAP, trying local auth")
         elif 'Invalid LDAP credentials' in ldap_result.get('error', ''):
+            # MK Dec 2026 - the wrong password is on the account of the entry the bind was
+            # tried on, however the name was spelled, and a locked one answers as locked
+            _, _, holders = ldap_entry_account(ldap_result, users_db, username)
+            locked = locked_out(holders)
+            if locked:
+                return locked
+            if holders:
+                _typed = '' if holders == [username] else f" (typed as '{username}')"
+                logging.warning(f"[LDAP] Failed login for LDAP user '{', '.join(holders)}'{_typed} from {client_ip}")
+                locked = record_failed_attempt(holders[0], also=holders[1:])
+                if locked:
+                    resp = jsonify({'error': 'Invalid credentials', 'locked': True, 'retry_after': lockout_time})
+                    resp.headers['Retry-After'] = str(lockout_time)
+                    return resp, 401
+                return jsonify({'error': 'Invalid credentials'}), 401
             # User found in LDAP but wrong password - check if also local user
             if username in users_db and users_db[username].get('auth_source') == 'ldap':
                 # Pure LDAP user - don't fall through to local auth

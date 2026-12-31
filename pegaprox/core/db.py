@@ -568,6 +568,10 @@ class PegaProxDB:
                 avatar_mime TEXT DEFAULT '',
                 avatar_data TEXT DEFAULT '',
                 ldap_dn TEXT DEFAULT '',
+                -- MK Dec 2026: the directory's own id of the entry (objectGUID, entryUUID,
+                -- ...), which a move or a rename leaves as it is; the login ties the entry
+                -- to its one account by it, by ldap_dn while it is empty
+                ldap_entry_id TEXT DEFAULT '',
                 last_ldap_sync TEXT DEFAULT '',
                 -- MK Sep 2026: what the directory itself last granted, so a sync can take
                 -- back its OWN grants without touching anything an admin set by hand. The
@@ -1591,7 +1595,8 @@ class PegaProxDB:
             
             for _col, _decl in (('ldap_permissions', "TEXT DEFAULT '[]'"),
                                 ('ldap_tenant', "TEXT DEFAULT ''"),
-                                ('ldap_tenant_permissions', "TEXT DEFAULT '{}'")):
+                                ('ldap_tenant_permissions', "TEXT DEFAULT '{}'"),
+                                ('ldap_entry_id', "TEXT DEFAULT ''")):
                 if _col not in columns:
                     try:
                         cursor.execute(f"ALTER TABLE users ADD COLUMN {_col} {_decl}")
@@ -6568,6 +6573,7 @@ class PegaProxDB:
                 'avatar_data': row_dict.get('avatar_data', ''),
                 'avatar_url': build_avatar_url(row_dict),
                 'ldap_dn': row_dict.get('ldap_dn', ''),
+                'ldap_entry_id': row_dict.get('ldap_entry_id') or '',
                 'last_ldap_sync': row_dict.get('last_ldap_sync', ''),
                 'ldap_permissions': json.loads(row_dict.get('ldap_permissions') or '[]'),
                 'ldap_tenant': row_dict.get('ldap_tenant', '') or '',
@@ -6641,6 +6647,7 @@ class PegaProxDB:
             'avatar_data': row_dict.get('avatar_data', ''),
             'avatar_url': build_avatar_url(row_dict),
             'ldap_dn': row_dict.get('ldap_dn', ''),
+            'ldap_entry_id': row_dict.get('ldap_entry_id') or '',
             'last_ldap_sync': row_dict.get('last_ldap_sync', ''),
             'ldap_permissions': json.loads(row_dict.get('ldap_permissions') or '[]'),
             'ldap_tenant': row_dict.get('ldap_tenant', '') or '',
@@ -6717,7 +6724,7 @@ class PegaProxDB:
              totp_secret_encrypted, totp_pending_secret_encrypted, totp_enabled, force_password_change,
             enabled, theme, language, ui_layout, taskbar_auto_expand,
              auth_source, display_name, email, avatar_mime, avatar_data, ldap_dn, last_ldap_sync,
-             ldap_permissions, ldap_tenant, ldap_tenant_permissions,
+             ldap_permissions, ldap_tenant, ldap_tenant_permissions, ldap_entry_id,
              tenant_permissions, denied_permissions, oidc_sub, last_oidc_sync,
              layout_chosen, portal_only, sidebar_show_vmid, user_folder,
              directory_groups, fed_home)
@@ -6727,7 +6734,7 @@ class PegaProxDB:
                     COALESCE(?, (SELECT password_changed_at FROM users WHERE username = ?)),
                     ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     COALESCE(?, (SELECT directory_groups FROM users WHERE username = ?), '[]'),
@@ -6764,6 +6771,7 @@ class PegaProxDB:
             json.dumps(list(data.get('ldap_permissions') or [])),
             data.get('ldap_tenant', '') or '',
             json.dumps(dict(data.get('ldap_tenant_permissions') or {})),
+            data.get('ldap_entry_id') or '',
             # NS: Feb 2026 - OIDC and tenant permission fields
             json.dumps(data.get('tenant_permissions', {})),
             json.dumps(data.get('denied_permissions', [])),

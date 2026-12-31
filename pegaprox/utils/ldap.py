@@ -10,6 +10,7 @@ import re
 import time
 import hashlib
 import base64
+import uuid
 from datetime import datetime
 
 from pegaprox.core.db import get_db
@@ -260,6 +261,73 @@ def ldap_referrals(conn):
 # else and must never be adopted by a directory login. MK Sep 2026
 LDAP_AUTH_SOURCES = ('ldap',)
 
+# MK Dec 2026 - the attributes that name a directory entry for good. A move to another OU
+# or a rename changes the DN, never these. In the order they are taken: Active Directory,
+# OpenLDAP (and 389 DS with its entryUUID plugin), 389 DS, FreeIPA
+LDAP_ENTRY_ID_ATTRIBUTES = ('objectGUID', 'entryUUID', 'nsUniqueId', 'ipaUniqueID')
+
+
+def ldap_entry_id_attributes(server):
+    """The id attributes the user search may ask `server` for.
+
+    ldap3 checks every requested name against the schema it read from the server and
+    raises on one it does not know, and AD has no entryUUID, OpenLDAP no objectGUID. So
+    only those the schema has; without a schema all of them, and the server leaves out
+    the ones it does not know (RFC 4511 4.5.1.8)."""
+    schema = getattr(server, 'schema', None)
+    known = getattr(schema, 'attribute_types', None) if schema is not None else None
+    if not known:
+        return list(LDAP_ENTRY_ID_ATTRIBUTES)
+    return [a for a in LDAP_ENTRY_ID_ATTRIBUTES if a in known]
+
+
+def _entry_id_value(attribute, raw):
+    """One id value as stored: objectGUID as the usual GUID string (it comes as 16 bytes,
+    the first three fields little-endian), the others as the text they are, lower case."""
+    if isinstance(raw, str):
+        raw = raw.encode('utf-8')
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > 128:
+        return ''
+    raw = bytes(raw)
+    if attribute == 'objectGUID' and len(raw) == 16:
+        return str(uuid.UUID(bytes_le=raw))
+    try:
+        return raw.decode('utf-8').strip().strip('{}').strip().lower()
+    except UnicodeDecodeError:
+        return raw.hex()
+
+
+def _raw_values(entry, attribute):
+    getter = getattr(entry, 'entry_raw_attribute', None)
+    if getter is None:
+        return []
+    try:
+        return list(getter(attribute) or [])
+    except Exception:
+        return []
+
+
+def ldap_entry_identity(entry, username_attribute):
+    """(ids, names) of a search result entry.
+
+    ids are 'attribute:value' for each id attribute the entry came with, in the order of
+    LDAP_ENTRY_ID_ATTRIBUTES; the first one is what an account stores (ldap_entry_id).
+    names are the values of the username attribute, lower case: more than one where the
+    attribute holds several (a uid with two values)."""
+    ids = []
+    for attribute in LDAP_ENTRY_ID_ATTRIBUTES:
+        values = _raw_values(entry, attribute)
+        value = _entry_id_value(attribute, values[0]) if values else ''
+        if value:
+            ids.append(f'{attribute}:{value}')
+    names = []
+    for raw in _raw_values(entry, username_attribute):
+        name = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
+        name = name.strip().lower()
+        if name and name not in names:
+            names.append(name)
+    return ids, names
+
 
 def ldap_authenticate(username: str, password: str) -> dict:
     """Authenticate user against LDAP/Active Directory
@@ -384,7 +452,9 @@ def ldap_authenticate(username: str, password: str) -> dict:
             # Issue #70 (abyss1): 'dn' is NOT a valid LDAP attribute -- AD rejects it.
             # entry_dn is always returned implicitly by ldap3.
         ]
-        
+        # MK Dec 2026 - and the id of the entry, which tells the login which account it has
+        attributes += [a for a in ldap_entry_id_attributes(server) if a not in attributes]
+
         conn.search(search_base, user_filter, search_scope=SUBTREE, attributes=attributes)
         
         if not conn.entries:
@@ -399,7 +469,12 @@ def ldap_authenticate(username: str, password: str) -> dict:
         
         user_entry = conn.entries[0]
         user_dn = str(user_entry.entry_dn)
-        
+        entry_ids, entry_names = ldap_entry_identity(user_entry, ldap_config['username_attribute'])
+        # a refused bind names the entry it was tried on as well: the login counts a wrong
+        # password against that entry's account, however the name was spelled
+        refused = {'error': 'Invalid LDAP credentials', 'username': username, 'user_dn': user_dn,
+                   'entry_ids': entry_ids, 'entry_names': entry_names}
+
         # Extract user attributes
         email = str(user_entry[ldap_config['email_attribute']]) if ldap_config['email_attribute'] in user_entry else ''
         display_name = str(user_entry[ldap_config['display_name_attribute']]) if ldap_config['display_name_attribute'] in user_entry else username
@@ -446,11 +521,11 @@ def ldap_authenticate(username: str, password: str) -> dict:
             if not user_conn.bind():
                 logging.info(f"[LDAP] Password verification failed for '{username}': "
                              f"the directory answered {ldap_bind_answer(user_conn)}")
-                return {'error': 'Invalid LDAP credentials'}
+                return refused
             user_conn.unbind()
         except Exception as bind_err:
             logging.info(f"[LDAP] Password verification failed for '{username}': {bind_err}")
-            return {'error': 'Invalid LDAP credentials'}
+            return refused
         
         # Step 4: If we also need to search for groups separately (not via memberOf)
         if not member_of and ldap_config['group_base_dn']:
@@ -531,6 +606,8 @@ def ldap_authenticate(username: str, password: str) -> dict:
             'tenant_permissions': tenant_permissions,
             'groups': member_of,
             'user_dn': user_dn,
+            'entry_ids': entry_ids,
+            'entry_names': entry_names,
             'auth_source': 'ldap'
         }
         
@@ -554,6 +631,88 @@ def ldap_authenticate(username: str, password: str) -> dict:
             return {'error': 'LDAP connection failed - TLS/certificate error.' + (' ' + hint if hint else '')}
         logging.error(f"[LDAP] Authentication error: {e}")
         return {'error': 'LDAP authentication failed'}  # MK: Don't leak internal error details
+
+
+def _owned_by_the_directory(row):
+    return (isinstance(row, dict) and row.get('auth_source', 'local') in LDAP_AUTH_SOURCES
+            and not row.get('fed_home'))
+
+
+def _same_text(value):
+    return str(value or '').strip().lower()
+
+
+def ldap_entry_account(ldap_result: dict, users: dict, typed: str = ''):
+    """Which account the directory entry behind `ldap_result` signs in to.
+
+    Returns (account, refused, holders). `ldap_result` is what ldap_authenticate() gave,
+    for a sign-in or for a refused bind, `users` the users table the caller loaded and
+    `typed` the name from the login form. Nothing is read or written here, so a standby
+    can ask as well.
+
+    MK Dec 2026 - the account was the typed name and nothing else. Where the user filter
+    finds one person under several values (account name or mail, a uid with two values),
+    each spelling got an account of its own, and the second factor, the disabled flag and
+    the lockout of one did not hold for the other. An account belongs to the entry now,
+    much as an OIDC account belongs to its subject. The accounts that hold the entry are
+    the directory's own (never local, OIDC, Entra or a federation mirror) that store its
+    id (ldap_entry_id), those without an id yet that store its DN, and the account of the
+    typed name:
+
+      * the typed name is an account the directory does not own: (typed, None, []), local
+        auth decides as before;
+      * one holder: (that account, None, [it]), however the name was spelled;
+      * several: (None, 'several', them). Nothing tells which is the right one, and
+        taking the typed one would leave the way around the other's second factor open;
+      * none, and an account of the directory carries the entry's own name (its username
+        attribute) but neither its id nor its DN: (None, 'untied', [that account]). It
+        is most likely this person's account from before a move, and a new account
+        under another spelling would have none of its second factor. Signing in once
+        under the account's name ties it to the entry;
+      * none at all: (typed, None, []), a first sign-in named as typed.
+
+    holders are the accounts whose lockout the sign-in answers to and a wrong password
+    counts against.
+    """
+    typed = str(ldap_result.get('username') or typed or '').lower()
+    if typed in users and not _owned_by_the_directory(users[typed]):
+        return typed, None, []
+    dn = _same_text(ldap_result.get('user_dn'))
+    ids = {_same_text(i) for i in (ldap_result.get('entry_ids') or []) if _same_text(i)}
+
+    held = set()
+    for name, row in users.items():
+        if not _owned_by_the_directory(row):
+            continue
+        stored = _same_text(row.get('ldap_entry_id'))
+        if stored:
+            if stored in ids:
+                held.add(name)
+        elif dn and _same_text(row.get('ldap_dn')) == dn:
+            held.add(name)
+    if typed in users:
+        held.add(typed)
+
+    if len(held) > 1:
+        holders = sorted(held)
+        logging.warning(f"[LDAP] '{typed}' was found as the directory entry '{ldap_result.get('user_dn')}', "
+                        f"which more than one account belongs to: {', '.join(holders)} - sign-in "
+                        f"refused under every name. Delete all of them but one.")
+        return None, 'several', holders
+    if held:
+        account = held.pop()
+        return account, None, [account]
+
+    untied = sorted({n for n in (ldap_result.get('entry_names') or [])
+                     if n != typed and n in users and _owned_by_the_directory(users[n])})
+    if untied:
+        logging.warning(f"[LDAP] '{typed}' was found as the directory entry '{ldap_result.get('user_dn')}', "
+                        f"whose own name is the account {', '.join(untied)}, stored with another "
+                        f"directory id or DN - no second account is made for it. A sign-in as "
+                        f"{untied[0]} ties that account to the entry, or delete it if it is "
+                        f"somebody else's.")
+        return None, 'untied', untied
+    return typed, None, []
 
 
 def ldap_build_user_row(ldap_result: dict, existing: dict = None):
@@ -604,6 +763,11 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
         user['role'] = ldap_result.get('role', user.get('role', ROLE_VIEWER))
         user['auth_source'] = 'ldap'
         user['ldap_dn'] = ldap_result.get('user_dn', '')
+        # MK Dec 2026 - the id the login matches the entry by (ldap_entry_account); a
+        # directory that gives none leaves the stored one as it is
+        entry_id = _entry_id_of(ldap_result)
+        if entry_id:
+            user['ldap_entry_id'] = entry_id
         user['last_ldap_sync'] = datetime.now().isoformat()
         
         # MK: Sync tenant assignment from LDAP group mapping
@@ -679,11 +843,20 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
             'language': '',
             'auth_source': 'ldap',
             'ldap_dn': ldap_result.get('user_dn', ''),
+            'ldap_entry_id': _entry_id_of(ldap_result),
             'last_ldap_sync': datetime.now().isoformat(),
             'created_at': datetime.now().isoformat(),
             'groups': _directory_groups_of(ldap_result),
         }
     return user
+
+
+def _entry_id_of(ldap_result):
+    """The id an account of this entry stores, '' for a directory that gives none."""
+    for i in ldap_result.get('entry_ids') or []:
+        if isinstance(i, str) and i.strip():
+            return i.strip()
+    return ''
 
 
 def _directory_groups_of(ldap_result):
