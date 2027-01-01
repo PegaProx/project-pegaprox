@@ -6444,7 +6444,10 @@
                                                             </div>
                                                         </td>
                                                         <td className="px-4 py-3 text-sm text-gray-400">
-                                                            {tenant.clusters.length === 0 ? 'All clusters' : tenant.clusters.length + ' clusters'}
+                                                            {/* LW Jan 2027 - '-' is no cluster: the default tenant keeps it once its last one is deleted (rbac.NO_CLUSTER) */}
+                                                            {tenant.clusters.length === 0 ? 'All clusters'
+                                                                : !tenant.clusters.some(c => c !== '-') ? 'No clusters'
+                                                                : tenant.clusters.filter(c => c !== '-').length + ' clusters'}
                                                             {(tenant.quota_max_vms > 0 || tenant.quota_max_cores > 0 || tenant.quota_max_memory_gb > 0 || tenant.quota_max_disk_gb > 0) && (
                                                                 <div className="text-xs text-gray-600 mt-0.5">
                                                                     {t('quota') || 'Quota'}: {tenant.quota_max_vms > 0 ? `${tenant.quota_max_vms} VMs ` : ''}{tenant.quota_max_cores > 0 ? `${tenant.quota_max_cores}c ` : ''}{tenant.quota_max_memory_gb > 0 ? `${tenant.quota_max_memory_gb}GB RAM ` : ''}{tenant.quota_max_disk_gb > 0 ? `${tenant.quota_max_disk_gb}GB disk` : ''}
@@ -6544,10 +6547,13 @@
                                                                         type="checkbox"
                                                                         checked={editingTenant.clusters?.includes(c.id)}
                                                                         onChange={e => {
+                                                                            // LW Jan 2027 - a box the admin ticks or clears drops that '-', so the
+                                                                            // default tenant can be emptied to every cluster again, as before
+                                                                            const kept = (editingTenant.clusters || []).filter(x => x !== '-');
                                                                             if(e.target.checked) {
-                                                                                setEditingTenant({...editingTenant, clusters: [...(editingTenant.clusters || []), c.id]});
+                                                                                setEditingTenant({...editingTenant, clusters: [...kept, c.id]});
                                                                             } else {
-                                                                                setEditingTenant({...editingTenant, clusters: (editingTenant.clusters || []).filter(x => x !== c.id)});
+                                                                                setEditingTenant({...editingTenant, clusters: kept.filter(x => x !== c.id)});
                                                                             }
                                                                         }}
                                                                         className="rounded border-gray-600"
