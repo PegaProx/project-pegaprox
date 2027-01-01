@@ -63,8 +63,10 @@ def test_a_wildcard_row_does_not_reach_across_it_either(estate):
     """'*' is the worst case: it names everybody in the installation."""
     estate(acl_users=('*',))
 
+    # MK Jan 2027 - a permission the inheriting row grants: the console one it asked for is no
+    # longer in that set, and the test would then pass with the tenant gate gone
     assert rbac.user_can_access_vmware_vm(
-        _user('mallory', clusters=['cluster_a']), SERVER, VM, 'vmware.vm.console') is False
+        _user('mallory', clusters=['cluster_a']), SERVER, VM, 'vmware.vm.power') is False
 
 
 def test_the_row_still_grants_inside_the_tenant(estate):

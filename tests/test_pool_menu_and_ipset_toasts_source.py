@@ -3,7 +3,8 @@
 The browser tests skip where Playwright is missing, CI among them, so these hold the two
 fixes there too:
 - the guest menu moves a guest into or out of a pool through the members routes, which ask
-  pool.assign; the pool edit (PUT with add_members / remove_members) asks admin.users;
+  pool.assign; the pool edit (PUT with add_members / remove_members) asks admin.users, and
+  for members what the members routes ask (MK Jan 2027, test_pool_edit_weighs_its_members);
 - IpsetEntries gets every prop it destructures: without addToast a refused entry threw
   "addToast is not defined" and said nothing.
 LW Nov 2026

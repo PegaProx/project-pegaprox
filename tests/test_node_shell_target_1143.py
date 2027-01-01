@@ -276,9 +276,9 @@ def test_the_shell_ends_with_the_session_the_token_was_minted_under(api, seed, d
     held = []
     real_hold = rt.hold_websocket
 
-    def hold(user, ws, sid=None, console=False):
+    def hold(user, ws, sid=None, console=False, token_id=None):
         held.append((ws, console))
-        return real_hold(user, ws, sid=sid, console=console)
+        return real_hold(user, ws, sid=sid, console=console, token_id=token_id)
     monkeypatch.setattr(vms, 'hold_websocket', hold)
     root = seed.user('root', role='admin')
     c = api.as_user(root)

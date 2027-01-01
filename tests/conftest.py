@@ -347,6 +347,7 @@ def _held_sockets_forgotten():
         with rtu._held_ws_lock:
             rtu._held_ws.clear()
             rtu._held_ws_sid.clear()
+            rtu._held_ws_token.clear()
             rtu._held_consoles.clear()
             rtu._held_bodies.clear()
         rtu._dropped_streams.clear()
