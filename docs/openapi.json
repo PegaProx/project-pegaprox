@@ -49800,7 +49800,7 @@
           }
         },
         "summary": "The boot screenshot a test failover took of one guest, as image/png.",
-        "description": "It is a picture of a console, so on top of what the event list asks the caller has\nto pass what the screenshot route asks: vm.console on the guest it shows, the plan's\nguest on the source and its test clone on the target.",
+        "description": "It is a picture of a console, so on top of what the event list asks the caller has\nto pass what the screenshot route asks: vm.console on the guest it shows, the plan's\nguest where it is now, on the target once it is failed over, and its test clone there.",
         "parameters": [
           {
             "name": "plan_id",
