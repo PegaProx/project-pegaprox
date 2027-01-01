@@ -738,7 +738,8 @@
             );
         }
 
-        function CrVmSparks({ isRunning, metrics }) {
+        // LW Dec 2026 - incus: the samples are PegaProx's own of an Incus guest, not Proxmox's (#542)
+        function CrVmSparks({ isRunning, metrics, incus }) {
             const { t } = useTranslation();
             const { data, loading, failed, range, onRange, onRetry } = metrics;
             // the hour the view loads on open; another range picked on Monitor hides it
@@ -758,13 +759,13 @@
                         ) : state === 'error' ? (
                             <div className="cr-vm-note cr-tone-text cr-tone-error" role="alert">{t('crPerfFailed')} <button type="button" className="cr-btn cr-btn-xs" onClick={onRetry} data-cr-vm-spark-retry="">{t('retry')}</button></div>
                         ) : state === 'loading' ? <p className="cr-vm-note" role="status"><span className="cr-spinner" aria-hidden="true" />{t('loading')}</p>
-                        : state === 'empty' ? <p className="cr-vm-note">{t('crVmSparkEmpty')}</p>
+                        : state === 'empty' ? <p className="cr-vm-note">{t(incus ? 'crVmSparkEmptyIncus' : 'crVmSparkEmpty')}</p>
                         : (
                             <div className="cr-vm-spark-grid">
                                 {CR_VM_SPARKS.map(s => <CrVmSpark key={s.id} spec={s} answer={data} t={t} />)}
                             </div>
                         )}
-                    {state === 'ready' && <p className="cr-vm-fine">{t('crVmSparkFoot')}</p>}
+                    {state === 'ready' && <p className="cr-vm-fine" data-cr-vm-spark-foot="">{t(incus ? 'crVmSparkFootIncus' : 'crVmSparkFoot')}</p>}
                 </CrPanel>
             );
         }
@@ -1255,9 +1256,9 @@
                         </dl>
                         {agentDown && <p className="cr-vm-note" data-cr-incus-agent="down">{t('incusAgentDown')}</p>}
                         {cfgFail && <p className="cr-vm-note" data-cr-incus-cfg={p.config.state}>{crVmReadText(p.config, t)}</p>}
-                        <p className="cr-vm-note">{t('incusGuestPreview')}</p>
+                        <IncusPreviewNote kit className="cr-vm-note" />
                     </CrPanel>
-                    <CrVmSparks isRunning={isRunning} metrics={p.metrics} />
+                    <CrVmSparks isRunning={isRunning} metrics={p.metrics} incus />
                     {isQemu && isRunning && <CrVmAgentInfo guestInfo={p.guestInfo} agentRead={p.agentRead} />}
                 </div>
             );

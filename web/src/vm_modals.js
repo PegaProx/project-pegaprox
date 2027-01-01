@@ -1783,6 +1783,20 @@
             );
         }
 
+        // LW Dec 2026 - the Tech Preview badge and the one line of safety under an Incus guest and member (#542): the HA
+        // of PegaProx does not run there, and the healing of Incus is off until it is switched on in the cluster settings,
+        // where its card says what it brings back. kit: the badge of Corporate Redesigned
+        function IncusPreviewNote({ kit, className }) {
+            const { t } = useTranslation();
+            return (
+                <p className={className} data-incus-preview="">
+                    {kit ? <CrBadge tone="info" dot={false}>Tech Preview</CrBadge>
+                        : <span className="px-1.5 py-0.5 mr-1 rounded text-[10px] font-medium bg-purple-500/10 text-purple-400">Tech Preview</span>}
+                    {' '}{t('incusPreviewHa')}
+                </p>
+            );
+        }
+
         // LW Dec 2026 - what Incus and the guest say of an instance (#542): the incus part of GET .../config, the
         // addresses and OS the guest reports (a VM only with incus-agent running), else the addresses of the list row
         function incusGuestFacts(vm, cfg, guestInfo, t) {
@@ -2294,7 +2308,7 @@
                                 {isQemu && vm.status === 'running' && !guestInfo && (
                                     <p className="text-xs text-yellow-400 mt-3" data-incus-agent="down">{t('incusAgentDown')}</p>
                                 )}
-                                <p className="text-xs text-gray-500 mt-3">{t('incusGuestPreview')}</p>
+                                <IncusPreviewNote className="text-xs text-gray-500 mt-3" />
                             </div>
                         </div>
                     )}
@@ -10535,7 +10549,8 @@
                 // NS: also fetch native Proxmox replication for each cluster in group
                 const fetchNative = async () => {
                     const result = {};
-                    await Promise.all(groupClusters.map(async (c) => {
+                    // LW Dec 2026 - not of an Incus cluster of the group: it has no replication jobs (incusViewShown)
+                    await Promise.all(groupClusters.filter(c => incusViewShown(c, 'replication')).map(async (c) => {
                         try {
                             const res = await authFetch(`${API_URL}/clusters/${c.id}/datacenter/replication`);
                             if (res?.ok) {
@@ -11513,7 +11528,7 @@
         // Cluster Health Widget
         // NS Oct 2026 - the score is the load of the nodes, and it said 'excellent' with Ceph in
         // HEALTH_ERR (#948). The Ceph factor of /health holds it down now and shows under it
-        function ClusterHealth({ metrics, isCorporate, clusterId, authFetch }) {
+        function ClusterHealth({ metrics, isCorporate, clusterId, authFetch, incus }) {
             const { t } = useTranslation();
             const { user } = useAuth();
             const who = user?.username || '';
@@ -11564,6 +11579,10 @@
                     <div data-cluster-health="" className="p-3" style={{background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)'}}>
                         <h3 className="text-[11px] font-semibold uppercase tracking-wider mb-2" style={{color: 'var(--corp-text-muted)'}}>{t('clusterHealth')}</h3>
                         <div className="flex items-center gap-4 flex-wrap">
+                            {/* LW Dec 2026 - an Incus cluster has no health score: the line its Datacenter shows (#542) */}
+                            {incus ? (
+                                <span className="text-[12px]" data-cluster-health-score="na" style={{color: 'var(--corp-text-muted)'}}>{t('crDcScoreIncus')}</span>
+                            ) : (
                             <div className="flex items-center gap-2">
                                 <div className="w-20 h-2 overflow-hidden" style={{background: 'var(--corp-bar-track)', borderRadius: '1px'}}>
                                     <div className="h-full" style={{width: `${healthScore}%`, backgroundColor: corpHealthColor, borderRadius: '1px'}}></div>
@@ -11571,6 +11590,7 @@
                                 <span className="text-[13px] font-medium" style={{color: 'var(--color-text)'}}>{healthScore.toFixed(0)}</span>
                                 <span className="text-[11px]" style={{color: 'var(--corp-text-muted)'}}>{healthLabel}</span>
                             </div>
+                            )}
                             <span className="text-[12px]" style={{color: 'var(--corp-text-secondary)'}}>{t('nodesOnline')}: <span style={{color: 'var(--color-text)'}}>{onlineNodes}/{nodes.length}</span></span>
                             <span className="text-[12px]" style={{color: 'var(--corp-text-secondary)'}}>CPU: <span style={{color: 'var(--color-text)'}}>{avgCpu.toFixed(1)}%</span></span>
                             <span className="text-[12px]" style={{color: 'var(--corp-text-secondary)'}}>RAM: <span style={{color: 'var(--color-text)'}}>{avgMem.toFixed(1)}%</span></span>

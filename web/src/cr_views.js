@@ -394,8 +394,9 @@
                         // LW Oct 2026 - the module pages of the cluster; compliance is navigation only, the health
                         // figure does not include it. It opens on Drift (three reads): the hardening sub tab asks
                         // every node over SSH as it opens
-                        { label: t('insights'), icon: <Icons.Zap className="w-3.5 h-3.5" />, onClick: go('reports', 'insights') },
-                        { label: t('whatifTitle'), icon: <Icons.Scale className="w-3.5 h-3.5" />, onClick: go('reports', 'whatif') },
+                        // LW Dec 2026 - and only those an Incus cluster has (incusViewShown): neither of these two
+                        ...(incusViewShown(x.c, 'insights') ? [{ label: t('insights'), icon: <Icons.Zap className="w-3.5 h-3.5" />, onClick: go('reports', 'insights') }] : []),
+                        ...(incusViewShown(x.c, 'whatif') ? [{ label: t('whatifTitle'), icon: <Icons.Scale className="w-3.5 h-3.5" />, onClick: go('reports', 'whatif') }] : []),
                         ...((holds('admin.audit') || holds('node.maintenance') || holds('changes.view'))
                             ? [{ label: t('compliance'), icon: <Icons.Lock className="w-3.5 h-3.5" />,
                                  onClick: go('compliance', holds('admin.audit') || holds('node.maintenance') ? 'drift' : 'changes') }] : []),

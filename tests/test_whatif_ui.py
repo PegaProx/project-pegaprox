@@ -115,7 +115,8 @@ def test_every_icon_exists(view):
 
 def test_both_layouts_and_the_cloud_mount_it(dash):
     assert "{ id: 'whatif', label: t('whatifTitle'), icon: Icons.Scale }," in dash
-    assert "{reportSubTab === 'whatif' && selectedCluster?.id && (" in dash
+    # LW Dec 2026 - the sub tab shown (reportSub): one an Incus cluster does not have is never drawn there
+    assert "{reportSub === 'whatif' && selectedCluster?.id && (" in dash
     cloud = _read('web', 'src', 'cloud.js')
     assert "{ id: 'whatif', label: t('whatifTitle'), icon: 'Scale' }," in cloud
     assert "case 'whatif':" in cloud and '<WhatIfTab clusterId={cid} authFetch={authFetch} />' in cloud

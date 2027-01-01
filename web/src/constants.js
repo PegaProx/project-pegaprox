@@ -124,6 +124,12 @@
             // goes with the digest of the read it was made on; resolv.conf only where no manager owns it, never the clock
             nodeSystem: ['nodes.get_node_dns_api', 'nodes.update_node_dns_api', 'nodes.get_node_hosts_api',
                          'nodes.update_node_hosts_api', 'nodes.get_node_time_api', 'nodes.update_node_time_api'],
+            // LW Dec 2026 - the alert rules of the cluster, what fired and the mutes: rows of our own database, the
+            // Alerts sub tab of Automation (incus_admin.js INCUS_VIEWS)
+            alerts: ['alerts.get_cluster_alerts', 'alerts.create_cluster_alert', 'alerts.update_cluster_alert',
+                     'alerts.delete_cluster_alert', 'alerts.get_active_alerts', 'alerts.ack_active_alert',
+                     'alerts.list_alert_mutes', 'alerts.create_alert_mute', 'alerts.delete_alert_mute',
+                     'alerts.list_cluster_alert_channels'],
         };
         const incusCan = (c, what) => clusterKind(c) === 'incus' && Object.prototype.hasOwnProperty.call(INCUS_FEATURES, what);
         // the kinds the create entries were there for, and an Incus cluster while its wizard is served

@@ -76,19 +76,45 @@
             return [...(incusCan(c, 'profiles') ? ['profiles'] : []), ...(isAdmin && incusCan(c, 'projectAdmin') ? ['projects'] : [])];
         }
 
-        // the views of dashboard.js and cloud.js on a route of the 4b gate: on an Incus cluster each is there while its
-        // flag is (constants.js INCUS_FEATURES), on any other kind and for any other view as before
+        // LW Dec 2026 - the views of the three layouts an Incus cluster has, by the flags of INCUS_FEATURES (constants.js)
+        // whose routes they ask: the tabs of a cluster, the sub tabs of Reports, Automation and Compliance and the cluster
+        // pages of Cloud. On an Incus cluster a view is there only while it is listed here and each of its flags is, so a
+        // view written for Proxmox VE that nobody listed stays off it. The same holds for a read a view makes beside its
+        // own (the backup status of the guest list, the health score of the cluster, the notes of the guests): one not
+        // listed is not sent to an Incus cluster. [] is a view of rows of PegaProx or of the guest and member lists every
+        // cluster has
+        const INCUS_VIEWS = {
+            // the tabs of a cluster in Modern and Corporate Redesigned (dashboard.js clusterTabList; timeline and updates
+            // below, as in Cloud). Reports, Automation and Compliance go by their sub tabs, the profiles and projects by
+            // incusAdminPages
+            overview: [], resources: [], datacenter: [], datastore: ['storage'], plugins: [], settings: [],
+            // Reports and Compliance
+            summary: ['reportSummary'], cve: ['cveScan'], costs: ['costs'], topology: ['topology'],
+            compliance: ['compliance'], drift: ['drift'],
+            // Automation: the scheduled actions are rows of PegaProx (/api/schedules), the alert rules the cluster's, and in
+            // Corporate Redesigned the read-only check of a member (CrHarden, GET .../hardening); the hardening of Modern
+            // applies and rolls back, which the gate refuses
+            schedules: [], alerts: ['alerts'], hardenCheck: ['compliance'],
+            // the cluster pages of Cloud by their id (cloud.js; the pages of no cluster are its CLOUD_GLOBAL_PAGES)
+            vms: [], containers: [], nodes: [], tasks: [], timeline: [],
+            datastores: ['storage'], storage: ['storage'], networks: ['networks'], updates: ['updates'], ha: ['healing'],
+            incusprofiles: ['profiles'], incusprojects: ['projectAdmin'],
+        };
         function incusViewShown(c, view) {
             if (clusterKind(c) !== 'incus') return true;
-            switch (view) {
-                case 'summary': return incusCan(c, 'reportSummary');
-                case 'cve': return incusCan(c, 'cveScan');
-                case 'costs': return incusCan(c, 'costs');
-                case 'topology': return incusCan(c, 'topology');
-                case 'compliance': return incusCan(c, 'compliance');
-                case 'drift': return incusCan(c, 'drift');
-                default: return true;
-            }
+            const need = incusAdmOwn(INCUS_VIEWS, view) ? INCUS_VIEWS[view] : null;
+            return !!need && need.every(f => incusCan(c, f));
+        }
+
+        // LW Dec 2026 - the name of a guest where a view shows no project: two Incus projects may each hold a "web1", so a
+        // guest outside the default project carries its project. g is a row of the guest list, or one of another read
+        // (the top lists) whose project the guest list has by vmid. A row without a project (any other kind) as before
+        function incusGuestName(g, guests) {
+            if (!g) return '';
+            const name = g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`;
+            const row = typeof g.project === 'string' ? g : (Array.isArray(guests) ? guests.find(x => x && x.vmid === g.vmid) : null);
+            const pj = row && typeof row.project === 'string' ? row.project : '';
+            return pj && pj !== 'default' ? `${name} (${pj})` : name;
         }
 
         // a device as the editor shows it, one key=value a line with the type first, and back ({dev} or {error})

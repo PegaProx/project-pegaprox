@@ -4,9 +4,11 @@ On an Incus cluster each view that reads a route of the 4b gate is there while i
 Reports > Summary (reportSummary), CVE Scanner (cveScan), Costs (costs) and Topology (topology); the Compliance tab
 with its check (compliance) and its drift (drift), no change plans; the re-pin of the SSH host keys in the cluster
 menu (repin); and in Cloud the pages Topology, Costs, CVE Scanner, Compliance and Config Drift. Without a flag the
-view is not offered and its route is not asked; the views of Reports outside phase 4b stay as they were. The CVE
-scan of an Incus member without debsecan says "not checked", never clean, and offers no install (PegaProx installs
-nothing on an Incus member). A Proxmox VE cluster keeps every view (counterproof).
+view is not offered and its route is not asked. The views of Reports outside phase 4b (Insights, Power & Carbon,
+What-if, API Health) are not offered on an Incus cluster at all, whose gate refuses their routes, and without any of
+the four sub tabs above there is no Reports tab (incus_admin.js INCUS_VIEWS). The CVE scan of an Incus member without
+debsecan says "not checked", never clean, and offers no install (PegaProx installs nothing on an Incus member). A
+Proxmox VE cluster keeps every view (counterproof).
 
 The built bundle in headless Chromium against the fake of tests/_incus_ui4b_admin.py. LW Dec 2026
 """
@@ -48,18 +50,29 @@ def test_runtime_reports_of_an_incus_cluster_follow_the_flags(open_app, layout):
     kind = 'modern' if layout == 'modern' else 'cr'
     app = open_app(layout=layout)
     page = _reports(app, kind)
-    assert _subs(page) == ALL_SUBS, _subs(page)
+    # LW Dec 2026 - only the sub tabs of its gate: no Insights, Power & Carbon, What-if or API Health
+    assert _subs(page) == GATED_SUBS, _subs(page)
     page.locator('[data-report-sub="costs"]').click()
     assert _wait(page, lambda: asked(app, 'GET', '/costs/summary'))
     page.locator('[data-report-sub="topology"]').click()
     assert _wait(page, lambda: asked(app, 'GET', '/topology'))
+    for part in ('/insights/', '/power/', '/whatif/', '/api-latency'):
+        assert not asked(app, 'GET', part), part
     assert not app.errors, app.errors
 
+    # without the four flags no sub tab is left, and no Reports tab
     bare = open_app(layout=layout, drop=PARITY)
-    page = _reports(bare, kind)
-    assert _subs(page) == [s for s in ALL_SUBS if s not in GATED_SUBS], _subs(page)
+    page = bare.page
+    if kind == 'modern':
+        _modern_cluster(bare)
+        assert 'Reports' not in _modern_tabs(page)
+    else:
+        page.locator('.corp-tree-item', has_text='Lab').first.click()
+        page.locator('[data-cr-tab="settings"]').first.wait_for(timeout=8000)
+        assert page.locator('[data-cr-tab="reports"]').count() == 0
     page.wait_for_timeout(500)
-    for part in ('/reports/summary', '/costs/', '/topology', '/reports/cve-scan'):
+    for part in ('/reports/summary', '/costs/', '/topology', '/reports/cve-scan', '/insights/', '/power/', '/whatif/',
+                 '/api-latency'):
         assert not [c for c in bare.server.calls if c[1].startswith('/api/clusters/i1/') and part in c[1]], part
     assert not bare.errors, bare.errors
 

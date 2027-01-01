@@ -405,8 +405,11 @@
                 if (live) jobs.push(crAlertsRead(authFetch, clusterId, withStatus));
                 if (live && healOn) jobs.push(crDcGet(authFetch, `${base}/ha/status`).then(mine(setHeal)));
                 if (live && canStatus) {
-                    jobs.push(readClusterHealth(clusterId, authFetch, API_URL, (user && user.username) || '')
-                        .then(mine(d => setScore({ body: d, at: Date.now() })), mine(() => setScore({ body: null, at: Date.now() }))));
+                    // LW Dec 2026 - the health score is Proxmox VE's, an Incus cluster is not asked for it (incusViewShown)
+                    if (incusViewShown(c, 'health')) {
+                        jobs.push(readClusterHealth(clusterId, authFetch, API_URL, (user && user.username) || '')
+                            .then(mine(d => setScore({ body: d, at: Date.now() })), mine(() => setScore({ body: null, at: Date.now() }))));
+                    }
                     if (withStatus) {
                         jobs.push(crDcGet(authFetch, `${base}/datacenter/status`).then(mine(r => setOwn({
                             cid: clusterId, code: r.state === 'ok' ? 200 : r.code, at: Date.now(), data: r.state === 'ok' ? r.body : null, msg: r.msg }))));
@@ -580,7 +583,7 @@
             const incCount = incRows ? { all: incRows.length, crit: incRows.filter(i => i.severity === 'critical').length } : null;
             const sb = score && score.body;
             // readClusterHealth turns a 503 into a score of 0 with no factors and no time: that is no measurement
-            const scoreLine = !canStatus || !live ? null : !score ? t('crDcScoreReading')
+            const scoreLine = !canStatus || !live ? null : !incusViewShown(c, 'health') ? t('crDcScoreIncus') : !score ? t('crDcScoreReading')
                 : !sb ? t('crDcScoreUnread')
                 : (!Array.isArray(sb.factors) || !sb.factors.length) ? (sb.computed_at === undefined && sb.score === 0 ? t('crDcScoreUnreachable') : t('crDcScoreNoBasis'))
                 : crFill(t('crDcScore'), { score: sb.score, band: sb.band || '-' });
@@ -763,7 +766,8 @@
                         {guestTile('vms', <Icons.Monitor />, t('virtualMachines'), 'vms', 'vms')}
                         {guestTile('cts', <Icons.Box />, t('containers'), 'cts', 'containers')}
                         {resTile('cpu', <Icons.Cpu />, t('cpu'), res.cpu, t('crDcCpuBasis'))}
-                        {resTile('mem', <Icons.MemoryStick />, t('ram'), res.memory, t('crDcMemBasis'))}
+                        {/* LW Dec 2026 - the memory of an Incus cluster is what Incus reports of its members */}
+                        {resTile('mem', <Icons.MemoryStick />, t('ram'), res.memory, t(kind === 'incus' ? 'crDcMemBasisIncus' : 'crDcMemBasis'))}
                         {resTile('storage', <Icons.HardDrive />, t('crDcStorage'), res.storage, t('crDcStorageBasis'))}
                     </section>
                     <section className="cr-panel cr-dc-nodes" data-cr-dc-nodes="" aria-label={t('crDcNodesTable')}>

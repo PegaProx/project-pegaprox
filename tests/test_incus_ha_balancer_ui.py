@@ -295,7 +295,8 @@ def test_runtime_an_exclusion_list_that_was_not_read_is_said(open_app):
     err = card.locator('[data-incus-read-error="excluded-nodes"]')
     err.wait_for(timeout=5000)
     assert 'could not be read' in err.inner_text()
-    assert say3a('noExcludedNodes') not in card.inner_text()
+    # LW Dec 2026 - the card names the members (incusNoExcludedMembers), and says none of them when nothing was read
+    assert say3a('incusNoExcludedMembers') not in card.inner_text() and say3a('noExcludedNodes') not in card.inner_text()
     assert card.locator('[data-incus-bal-exclude]').count() == 0
 
 
