@@ -1310,8 +1310,9 @@ def test_alert_channel(cid):
 # MK Jan 2027 - the keys of a rule's last evaluation that are the rule's own: what the loop
 # measured and what it decided. The rest is the installation's: how the alert went out (the
 # mail error names every refused recipient, the sender and the relay, the webhook text the
-# channels) and which clusters are loaded. A key added to the record later stays out until
-# it is listed here.
+# channels), which clusters are loaded and the text of what raised (`error`, where a failed
+# connection names the host and port). A key added to the record later stays out until it
+# is listed here.
 _OWN_EVAL = ('ts', 'alert_id', 'cluster_id', 'metric', 'target_type', 'target_id', 'current_value',
              'threshold', 'operator', 'triggered', 'severity', 'sent', 'muted', 'fired', 'firing',
              'fine', 'notices', 'reason')

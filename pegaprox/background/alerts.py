@@ -650,7 +650,10 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         target_name = res.get('name', target_id)
             except Exception as e:
                 logging.warning(f"[AlertCheck]   alert {alert_id} metric lookup raised: {e}")
-                _record_eval(alert_id, reason=f'metric lookup error: {e}',
+                # MK Jan 2027 - the error's text in a key of its own, like loaded_clusters: a
+                # connection error names the host and port the cluster is reached on, and the
+                # reason is read by a caller limited to some clusters too
+                _record_eval(alert_id, reason='metric lookup failed', error=str(e),
                              cluster_id=cluster_id, metric=metric, target_type=target_type)
                 continue
         

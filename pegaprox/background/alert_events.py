@@ -2833,8 +2833,10 @@ def check_event_alerts(now=None):
                 _evaluate(A, rule, cid, seen, mutes, settings, now)
             except Exception as e:
                 logging.warning(f"[AlertEvents] rule {rule.get('id')} on {cid}: {e}")
-                A._record_eval(rule.get('id'), reason=f'evaluation error: {e}', cluster_id=cid,
-                               metric=rule.get('metric'))
+                # the text in `error`, which only a settings admin of the installation reads
+                # (api/alerts._OWN_EVAL): what raised here may name a host, a path, a store
+                A._record_eval(rule.get('id'), reason='evaluation failed', error=str(e),
+                               cluster_id=cid, metric=rule.get('metric'))
         if snap_due and _seed_complete(cid, seen.get('guests') or {}, now):
             _snaps[cid]['next_eval'] = now + SNAPSHOT_EVAL_EVERY
 
