@@ -39,6 +39,7 @@ template. We record it for licensing and compliance review.
 - Review bots (CodeRabbit, CodeAnt, Qodo, Hacktron, Aikido) comment on every PR within minutes of
   each push. Go through their comments, and a maintainer's: fix each one, or reply in the thread with
   why it doesn't apply. **A PR with unanswered review comments is not merged.** Opening a PR means
-  following it up until it lands, not submitting it and moving on.
+  following it up until it lands, not submitting it and moving on. The PR template has a box for
+  this; a PR that leaves it unticked is closed automatically.
 
 Thanks for helping keep PegaProx healthy. 💙

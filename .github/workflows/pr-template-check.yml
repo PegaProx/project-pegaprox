@@ -13,6 +13,10 @@ name: PR checklist
 #   - it changes more than 20000 lines, or more than 1000 lines / 25 files without a linked
 #     issue (a few regular contributors skip this size brake).
 # synchronize is a trigger too, so a PR can't open small and grow afterwards.
+# NS Jan 2027 - and when the follow-up box (each review comment gets a fix or a reply) is not
+#   ticked, drafts too, no allowlist. GitHub fills a new PR from main's template, so a body that
+#   never had the box is only held to it once main's template has it, and only when the PR is
+#   opened; a PR from before that keeps going. Editing the box out closes it as well.
 # A maintainer keeps a PR open with the checklist-override label.
 #
 # Uses pull_request_target for the write token but NEVER checks out the PR head — the PR body is
@@ -156,6 +160,15 @@ jobs:
               problems.push('You ticked the AI-assist box — please also name the assistant/model on the "AI tool / model used:" line (it still says `none`). We record it for licensing/compliance review.');
             }
 
+            // NS Jan 2027 - the follow-up box: whoever opens a PR also answers its review comments.
+            // Read like the other boxes, outside the HTML comments, with any bullet.
+            const FOLLOW_UP_BOX = /(?:[-*+]|\d+[.)])\s*\[[ xX]\][^\n]*follow\s+(?:this\s+)?(?:PR\s+)?up\b/i;
+            const followUpBoxed = FOLLOW_UP_BOX.test(noComments);
+            const followUpTicked = /(?:[-*+]|\d+[.)])\s*\[[xX]\][^\n]*follow\s+(?:this\s+)?(?:PR\s+)?up\b/i.test(noComments);
+            if (followUpBoxed && !followUpTicked) {
+              problems.push('The box about following this PR up isn\'t ticked. We merge a PR once every review bot comment has a fix or a reply saying why it doesn\'t apply.');
+            }
+
             const repoUrl = (context.payload.repository && context.payload.repository.html_url) || '';
 
             // find our previous comment so we update one comment instead of spamming on edits.
@@ -219,6 +232,38 @@ jobs:
                 `through, so this PR is closed. If you go through it line by line, test it against current Testing ` +
                 `and tick the box, feel free to reopen it or open a new one.\n\n*Automated check.*`,
                 'AI tool named but the AI-assist box is not ticked - auto-closed.');
+              return;
+            }
+
+            // NS Jan 2027 - the follow-up box unticked closes the PR. A body without the box at all
+            // owes it only when an edit took it out, or when the PR is being opened and main's
+            // template (the one GitHub filled it from) has the box. Unreadable template: not owed.
+            let followUpOwed = followUpBoxed && !followUpTicked;
+            if (!override && !followUpBoxed) {
+              const changes = context.payload.changes;
+              const before = ((changes && changes.body && changes.body.from) || '')
+                .replace(/<!--(?:(?!<!--)[\s\S])*?-->/g, '');
+              if (context.payload.action === 'edited' && FOLLOW_UP_BOX.test(before)) {
+                followUpOwed = true;
+              } else if (context.payload.action === 'opened') {
+                try {
+                  const { data: tpl } = await github.rest.repos.getContent({
+                    owner: context.repo.owner, repo: context.repo.repo, path: '.github/PULL_REQUEST_TEMPLATE.md' });
+                  const text = Buffer.from((tpl && tpl.content) || '', 'base64').toString('utf8')
+                    .replace(/<!--(?:(?!<!--)[\s\S])*?-->/g, '');
+                  followUpOwed = FOLLOW_UP_BOX.test(text);
+                } catch (e) {
+                  core.warning(`could not read the PR template on the default branch (${e.status || e.message}), follow-up box not checked`);
+                }
+              }
+            }
+            if (!override && followUpOwed) {
+              await closeWith(`${MARKER}\nThanks for the PR. The checklist box about following it up isn't ticked ` +
+                `here, or was taken out. The review bots comment on every push, and we merge a PR only once each of ` +
+                `their comments has a fix or a reply saying why it doesn't apply, so we ask for that up front. This ` +
+                `PR is closed for now: tick the box (it is in the [PR template](${repoUrl}/blob/main/.github/` +
+                `PULL_REQUEST_TEMPLATE.md)) and reopen it, or open a new one.\n\n*Automated check.*`,
+                'Follow-up box not ticked - auto-closed.');
               return;
             }
 
