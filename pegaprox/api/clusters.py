@@ -5297,13 +5297,13 @@ def get_cluster_tasks(cluster_id):
     # MK Dec 2026 - an Incus create, clone, pull or import of the caller's own that has no vmid
     # yet stays in its list too, as its status and log routes answer it (api/nodes.py)
     owner = getattr(mgr, 'new_task_owner', None) if getattr(mgr, 'cluster_type', None) == 'incus' else None
-    me = request.session.get('user')
+    from pegaprox.api.helpers import started_incus_task
 
     def _own_new(t):
-        if not callable(owner) or not me:
+        if not callable(owner):
             return False
         new, starter = owner(t.get('upid'))
-        return bool(new) and starter == me
+        return bool(new) and started_incus_task(mgr, t.get('upid'), starter, authz)
 
     out = [t for t in tasks
            if ((_v := _task_vmid(t)) is not None and may_view(_v)) or (_v is None and _own_new(t))]
@@ -6552,7 +6552,8 @@ def cancel_task(cluster_id, node, upid):
         _new, _starter = mgr.new_task_owner(upid) if _tvmid is None else (False, None)
         if _new:
             from pegaprox.utils.rbac import acts_as_admin
-            if not (acts_as_admin(_u) or (_starter and _starter == request.session.get('user'))):
+            from pegaprox.api.helpers import started_incus_task
+            if not (acts_as_admin(_u) or started_incus_task(mgr, upid, _starter, _u)):
                 return jsonify({'error': 'Only the account that started this task, or an admin, cancels it'}), 403
             _starter_ok = True
         elif _tvmid is None:

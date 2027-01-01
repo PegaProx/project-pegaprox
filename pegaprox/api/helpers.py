@@ -1293,6 +1293,25 @@ def incus_create_members(cluster_id, user=None):
         return frozenset()
 
 
+def started_incus_task(mgr, upid, starter, user):
+    """Whether the caller started an Incus create, clone, pull or import of ours, whose
+    starter (new_task_owner, new_task_starter) is `starter`; user: the caller's authz user.
+
+    MK Jan 2027 - the account's name is also on an API token of it minted on a narrower
+    role, and the name alone let such a token cancel, read and list what its owner started.
+    The name counts for a session and a token on the account's own role; any other token
+    started only what it started itself, as a bulk run keeps its token (vms._may_cancel)."""
+    from flask import request
+    from pegaprox.utils.rbac import acts_as_account
+    if not (isinstance(starter, str) and starter and starter == request.session.get('user')):
+        return False
+    if acts_as_account(user):
+        return True
+    tid = request.session.get('token_id') if request.session.get('api_token') else None
+    read = getattr(mgr, 'new_task_token', None)
+    return tid is not None and callable(read) and read(upid) == tid
+
+
 def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
     """Filter a list of per-VM row dicts to the VMs the current caller may actually see.
 

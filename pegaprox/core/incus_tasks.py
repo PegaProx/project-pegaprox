@@ -40,7 +40,7 @@ from pegaprox.core.incus_client import (
     IncusCertChanged, IncusError, IncusNameError, api_path, instance_path, scrub, valid_instance_name,
     valid_member, valid_operation_id, valid_project,
 )
-from pegaprox.core.incus_guests import _epoch, _text
+from pegaprox.core.incus_guests import _epoch, _requesting_token, _text
 from pegaprox.core.incus_ha import HEAL_OP
 
 TASKS_KEPT = 500
@@ -170,7 +170,7 @@ class IncusTasksMixin:
                'description': _text(op.get('description'), 120), 'may_cancel': op.get('may_cancel') is True,
                'progress': progress_of(op.get('metadata')), 'source': 'pegaprox',
                '_action': action, '_ref': ref, '_new': new, '_extra': extra, '_ip': ip, '_followed': False,
-               '_done_at': None}
+               '_done_at': None, '_token': _requesting_token() if new is not None else None}
         with self._task_lock:
             self._ops[upid] = ent
             self._keep_ops()
@@ -678,6 +678,19 @@ class IncusTasksMixin:
             if ent is None or ent.get('_new') is None:
                 return None
             return ent.get('pegaprox_user') or None
+
+    def new_task_token(self, upid):
+        """The id of the API token whose request started an operation of ours that makes a
+        new guest, None for one a signed-in session or no request started, and for any other.
+        MK Jan 2027 - with new_task_starter it tells a token of the starter's own name that
+        started it from one that did not (api/helpers.started_incus_task)."""
+        if not valid_operation_id(upid):
+            return None
+        with self._task_lock:
+            ent = self._ops.get(upid)
+            if ent is None or ent.get('_new') is None:
+                return None
+            return ent.get('_token')
 
     def task_vmid(self, upid):
         """The vmid of the guest an operation acts on, None when it names none (or none

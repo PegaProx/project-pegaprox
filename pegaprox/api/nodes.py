@@ -1594,20 +1594,19 @@ def _scoped_task_denied(manager, cluster_id, upid, user, receipt=False):
     its starter reads how it ended once it has its vmid too, before the guest is in the pool
     its grant reaches; the log is the guest's from then on."""
     from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.api.helpers import started_incus_task
     vmid = _task_guest(manager, upid)
     incus = getattr(manager, 'cluster_type', None) == 'incus'
-    me = request.session.get('user')
     if vmid is not None and user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
         return False
     if receipt and incus and callable(getattr(manager, 'new_task_starter', None)):
         # MK Dec 2026 - the starter is asked apart from the vmid read above: a create that gets
         # its vmid between the two reads still answers the account that started it
-        starter = manager.new_task_starter(upid)
-        return not (isinstance(starter, str) and starter and starter == me)
+        return not started_incus_task(manager, upid, manager.new_task_starter(upid), user)
     if vmid is not None or not incus or not callable(getattr(manager, 'new_task_owner', None)):
         return True
     new, starter = manager.new_task_owner(upid)
-    return not (new and isinstance(starter, str) and starter and starter == me)
+    return not (new and started_incus_task(manager, upid, starter, user))
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/tasks/<path:upid>/log', methods=['GET'])

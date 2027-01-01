@@ -1177,12 +1177,14 @@ def _policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
     rewrote schedule and retention of an administrator's tag policy, and it went on running
     as the administrator over whatever got the tag next. So every route asks it now. The
     author is who a run is judged as (_execute_policy): the account, and for a policy written
-    through an API token that token's role. A token of the account's own role counts as the
-    account for a policy written in a session."""
+    through an API token that token's role. A session and a token of the account's own role
+    count as the account (rbac.acts_as_account), a token minted on a narrower role carries
+    the name too and counts only for a policy written through a token of that role."""
+    from pegaprox.utils.rbac import acts_as_account
     owner = policy.get('created_by') or ''
     written = policy.get('created_role') or ''
-    if owner and owner == _current_user() and \
-            _current_token_role() in ('', written or str(caller.get('role') or '')):
+    if owner and owner == _current_user() and (
+            acts_as_account(caller) or (written and _current_token_role() == written)):
         return True
     if str(policy.get('target_type') or '').lower() not in ('vm', 'vmid'):
         return False

@@ -937,6 +937,20 @@ def _requester():
         return None, None
 
 
+def _requesting_token():
+    """The id of the API token behind the request a call came with, None for a signed-in
+    session and outside a request. MK Jan 2027 - an operation that makes a new guest keeps
+    it: a token minted on a narrower role carries the starter's name, not its reach."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context():
+            return None
+        sess = getattr(request, 'session', None) or {}
+        return sess.get('token_id') if sess.get('api_token') else None
+    except Exception:
+        return None
+
+
 _NAN = float('nan')
 _EMPTY = {}
 
