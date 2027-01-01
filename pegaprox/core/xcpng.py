@@ -83,6 +83,71 @@ def _build_xapi_rrd_url(base_url: str, path: str) -> str:
     return urlunparse(parsed._replace(path=f"/{path}"))
 
 
+_REDIRECTS = (301, 302, 303, 307, 308)
+
+
+class XapiRedirectRefused(Exception):
+    """A pool answered one of its HTTP handlers with a redirect PegaProx does not follow."""
+
+
+def _pool_host_at(api, location):
+    """The netloc of `location` when it names a host of this pool as XAPI does when it sends
+    a request on (https on 443, an address host.get_address gives one of the pool's hosts),
+    '' otherwise. The pool writes that list as well, so an address infra_target_refusal
+    turns down (link-local, cloud metadata, loopback) is none of them."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    from pegaprox.utils.url_security import infra_target_refusal
+    try:
+        parts = urlsplit(location or '')
+        if parts.scheme != 'https' or parts.port not in (None, 443) or '@' in parts.netloc:
+            return ''
+        ip = ipaddress.ip_address(parts.hostname or '')
+    except ValueError:
+        return ''
+    if infra_target_refusal(str(ip), allow_loopback=False):
+        return ''
+    for ref in api.host.get_all():
+        try:
+            if ipaddress.ip_address(str(api.host.get_address(ref)).strip('[]')) == ip:
+                return f'[{ip}]' if ip.version == 6 else str(ip)
+        except ValueError:
+            continue
+    return ''
+
+
+def xapi_get(mgr, url, **kwargs):
+    """GET of an HTTP handler of the pool `mgr` talks to (export_raw_vdi, the RRDs), whose
+    redirects requests does not follow.
+
+    MK Jan 2027 - requests went after any 3xx of the pool, to any host and to plain http, and
+    what came back of an export became the disk of the new VM: a pool answering 302 with a
+    loopback service or the cloud metadata had PegaProx read it from its own place in the
+    network, for the owner of that VM. XAPI itself sends such a request on once, to the
+    pool host that holds the disk's storage or runs the VM. That hop is taken here, with
+    PegaProx's own path, query and options and only the host from the Location. Any other
+    redirect, or a second one, raises XapiRedirectRefused; it names the status, neither
+    the Location nor the session."""
+    import requests
+    from urllib.parse import urlsplit, urlunsplit
+    hop = ''
+    while True:
+        resp = requests.get(url, allow_redirects=False, **kwargs)
+        if resp.status_code not in _REDIRECTS:
+            return resp
+        code = resp.status_code
+        location = resp.headers.get('Location', '')
+        resp.close()
+        if hop:
+            raise XapiRedirectRefused(f'the pool host {hop} sent the request on again (HTTP {code})')
+        api = mgr._api() if mgr is not None else None
+        hop = _pool_host_at(api, location) if api is not None else ''
+        if not hop:
+            raise XapiRedirectRefused(f'the pool sent the request on (HTTP {code}) to a place that is no '
+                                      f'host of the pool')
+        url = urlunsplit(urlsplit(url)._replace(netloc=hop))
+
+
 # MK Oct 2026 - how add_disk and resize_vm_disk read a size, in one place: the tenant quota
 # (api/vms.py) counts the same number XAPI is then asked for.
 
@@ -2685,8 +2750,11 @@ class XcpngManager:
                 # HTTP PUT to import endpoint — URL built via defensive helper
                 url = _build_xapi_import_vdi_url(host_url, session_ref, vdi_uuid, "raw")
                 _ssl_verify = getattr(self.config, 'ssl_verification', False)
+                # MK Jan 2027 - no redirect: requests made a 302 a GET at whatever place the pool
+                # named, a 307 took the file there, and a 200 from there passed for a stored upload
                 resp = ha_transport.http('PUT', url, data=file_stream, verify=_ssl_verify,
-                                         headers={'Content-Type': 'application/octet-stream'})
+                                         headers={'Content-Type': 'application/octet-stream'},
+                                         allow_redirects=False)
                 if resp.status_code in (200, 204):
                     self.logger.info(f"Uploaded {filename} to {storage}")
                     return {'success': True, 'message': f'{filename} uploaded'}
@@ -2723,7 +2791,6 @@ class XcpngManager:
         # remote host. Even if we trust the cluster, an attacker who lands on
         # the network path could inject XXE/entity-expansion payloads. cheap fix.
         from defusedxml import ElementTree as ET
-        import requests as _req
 
         host_url = f"https://{self.host}"
         with self._session_lock:
@@ -2738,7 +2805,8 @@ class XcpngManager:
         try:
             url = _build_xapi_rrd_url(host_url, path)
             _ssl_verify = getattr(self.config, 'ssl_verification', False)
-            resp = _req.get(url, params=p, verify=_ssl_verify, timeout=15)
+            # one hop to the host a VM runs on, as XAPI sends it (xapi_get)
+            resp = xapi_get(self, url, params=p, verify=_ssl_verify, timeout=15)
             if resp.status_code != 200:
                 return None, None
             root = ET.fromstring(resp.text)

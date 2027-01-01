@@ -388,15 +388,21 @@ def _probe(vmware_mgr, pve_mgr, task):
 def _node_script(iso):
     """The node's half: `list` names the files of the driver folders, `put <cfg> <pin>` runs
     curl on a config of URLs and files. The ISO is loop-mounted read-only as the driver
-    injection mounts it, only for the length of one call."""
+    injection mounts it, only for the length of one call.
+
+    MK Jan 2027 - and as it does, it follows no link and opens no device node on the ISO: an
+    installer name that was a link to authkey.key went to the guest as that file."""
     from pegaprox.core.v2p import _VIRTIO_DRIVERS
+    from pegaprox.utils.ssh import NOLINKS_SH
     return (
         "#!/bin/bash\n"
         "set -u\n"
         f"ISO={shlex.quote(iso)}\n"
         "M=$(mktemp -d /run/v2p-guestprep-XXXXXXXXXX) || { echo 'V2P_GP_FAILED mktemp'; exit 2; }\n"
         "trap 'cd /; umount \"$M\" 2>/dev/null; rmdir \"$M\" 2>/dev/null' EXIT\n"
+        + NOLINKS_SH +
         "mount -t iso9660,udf -o ro,loop \"$ISO\" \"$M\" || { echo 'ISO_MOUNT_FAILED'; exit 3; }\n"
+        "nolinks \"$M\" ro || { echo 'NOSYMFOLLOW_FAILED: the ISO mount would follow symbolic links'; exit 3; }\n"
         "cd \"$M\" || exit 3\n"
         "if [ \"$1\" = list ]; then\n"
         "  shift\n"

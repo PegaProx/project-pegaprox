@@ -14617,7 +14617,8 @@ echo "AGENT_INSTALLED_OK"
             url = f"https://{host}:{self.api_port}/api2/json/nodes/{node_name.lower()}/network"
             resp = self._create_session().get(url, timeout=10)
             if resp.status_code == 200:
-                for iface_data in resp.json().get('data', []):
+                # without what is only staged in interfaces.new (_applied_interfaces)
+                for iface_data in PegaProxManager._applied_interfaces(resp.json()):
                     # PVE lists the IPv6 address apart, in address6/cidr6
                     for a_key, c_key in (('address', 'cidr'), ('address6', 'cidr6')):
                         addr = iface_data.get(a_key) or ''
@@ -15850,6 +15851,56 @@ echo "AGENT_INSTALLED_OK"
             self._register_node_failure(node_name)
         return ip
 
+    @staticmethod
+    def _applied_interfaces(answer) -> list:
+        """The rows of a GET /nodes/<node>/network answer without the addresses that are only
+        saved in interfaces.new.
+
+        MK Jan 2027 - PVE builds the list from interfaces.new when one is there, edits saved
+        and never applied included, and names them in 'changes' (a diff of the running file
+        against the new one). A node.network holder can save such an edit, and the node
+        listens on none of it: an address staged on vmbr0 was taken for the node and got its
+        SSH login. An address a '+' line of the diff adds is dropped from its row, unless a
+        '-' address line of the same diff removes it too: PVE writes the whole file anew, and
+        'address 10.0.0.2' with a netmask line comes back as 'address 10.0.0.2/24'. One that
+        cannot be compared while something is pending counts as staged. IPv4 and IPv6 apart,
+        the row itself stays."""
+        rows = answer.get('data') if isinstance(answer, dict) else None
+        rows = rows if isinstance(rows, list) else []
+        changes = answer.get('changes') if isinstance(answer, dict) else None
+        if not changes or not isinstance(changes, str):
+            return rows
+        added, had = set(), set()
+        for line in changes.splitlines():
+            words = line[1:].split()
+            if line.startswith('+') and not line.startswith('+++'):
+                into = added
+            elif line.startswith('-') and not line.startswith('---') and words[:1] == ['address']:
+                into = had
+            else:
+                continue
+            for word in words:
+                try:
+                    into.add(ipaddress.ip_interface(word).ip)
+                except ValueError:
+                    pass
+        staged = added - had
+
+        def _staged(value):
+            try:
+                return ipaddress.ip_interface(str(value).strip('[]')).ip in staged
+            except ValueError:
+                return True
+
+        kept = []
+        for row in rows:
+            if isinstance(row, dict):
+                for keys, mask in ((('address', 'address4', 'cidr'), 'netmask'), (('address6', 'cidr6'), 'netmask6')):
+                    if any(row.get(k) and _staged(row[k]) for k in keys):
+                        row = {k: v for k, v in row.items() if k not in keys and k != mask}
+            kept.append(row)
+        return kept
+
     def _get_node_ip_impl(self, node_name: str) -> Optional[str]:
         """Get the best REACHABLE management IP address for a node.
 
@@ -16017,7 +16068,7 @@ echo "AGENT_INSTALLED_OK"
                         net_url = f"https://{host}:{self.api_port}/api2/json/nodes/{current_node_name}/network"
                         net_resp = self._api_get(net_url)
                         if net_resp.status_code == 200:
-                            for net in net_resp.json().get('data', []):
+                            for net in PegaProxManager._applied_interfaces(net_resp.json()):
                                 addr, ci, nm = net.get('address') or '', net.get('cidr', ''), net.get('netmask', '')
                                 if primary_parsed is not None and primary_parsed.version == 6:
                                     # an IPv6 primary sits in address6/cidr6, as STEP 2 reads it
@@ -16085,7 +16136,8 @@ echo "AGENT_INSTALLED_OK"
             candidates = []
             
             if response.status_code == 200:
-                networks = response.json().get('data', [])
+                # what is only saved in interfaces.new is no address of the node (MK Jan 2027)
+                networks = PegaProxManager._applied_interfaces(response.json())
                 
                 for net in networks:
                     iface = net.get('iface', '')

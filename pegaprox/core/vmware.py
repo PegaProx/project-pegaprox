@@ -67,6 +67,20 @@ def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
     return infra_target_refusal(bare, allow_loopback=allow_loopback, label='ESXi host')
 
 
+def verified_key_pin(host, port=443):
+    """'sha256//<base64>' of the public key the ESXi host at host:port shows, for the
+    --pinnedpubkey of a curl on a Proxmox node. Read over a connection checked as the REST
+    calls below check theirs with ssl_verify on: requests' CA bundle (REQUESTS_CA_BUNDLE or
+    CURL_CA_BUNDLE where set) and the host name. Raises where that check fails.
+
+    MK Jan 2027 - the nodes hold none of the CAs PegaProx trusts; with the key pinned their
+    curl refuses any other peer, and nothing has to be installed there."""
+    from pegaprox.core.esxi_guestops import pinned_key
+    # what requests does with verify=True
+    ca = os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE') or requests.certs.where()
+    return pinned_key(host, port, verify=ca)
+
+
 # the guest families of the REST guest identity, as the SOAP API names them
 _REST_GUEST_FAMILY = {'WINDOWS': 'windowsGuest', 'LINUX': 'linuxGuest', 'NETWARE': 'netwareGuest',
                       'SOLARIS': 'solarisGuest', 'DARWIN': 'darwinGuestFamily', 'OTHER': 'otherGuestFamily'}

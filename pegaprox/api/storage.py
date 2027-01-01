@@ -235,7 +235,13 @@ def connect_esxi_host(cluster_id):
         if cluster_id not in esxi_storages:
             esxi_storages[cluster_id] = {}
         
-        storage_id = hashlib.md5(host.encode()).hexdigest()[:8]
+        # MK Jan 2027 - the id is the row's name in esxi_storages, unique across every cluster, and
+        # save_esxi_config upserts by it. From the host alone, a second cluster registering the same
+        # address (or a name hashing alike) replaced the first cluster's row, and at the next
+        # start that cluster had lost the host. The id starts with the cluster now; a host this
+        # cluster holds already keeps its id, an earlier host-only one too, and is updated in place
+        storage_id = next((sid for sid, info in esxi_storages[cluster_id].items() if info.get('host') == host),
+                          None) or f"{cluster_id}-{hashlib.md5(host.encode()).hexdigest()[:8]}"
         esxi_storages[cluster_id][storage_id] = {
             'host': host,
             'username': username,

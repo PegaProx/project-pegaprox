@@ -1097,11 +1097,15 @@ def _sshfs_mount_cmd(mnt_path, opts, source, ssh_opts=''):
     ssh_opts: options for that ssh (SSHFS_LEGACY_SSH), inside the one quoted ssh_command.
     MK Nov 2026 - they sat unquoted in opts with a second ssh_command after them: the node's
     shell split them into options of sshfs, FUSE refused the algorithm names, and the one
-    attempt meant for an older ESXi never ran with them."""
+    attempt meant for an older ESXi never ran with them.
+
+    MK Jan 2027 - what lies on the datastore is up to the ESXi host and root opens it here:
+    the mount counts only once no symbolic link below it is followed (mount_without_links_cmd)."""
     return (
         f"mkdir -p {mnt_path} && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && {{ "
         f"sshfs -o password_stdin,{opts} "
-        f"-o \"ssh_command=ssh -E $_log{ssh_opts}\" {source} {mnt_path}; "
+        f"-o \"ssh_command=ssh -E $_log{ssh_opts}\" {source} {mnt_path} && "
+        f"{_ssh.mount_without_links_cmd(mnt_path)}; "
         f"_rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }}"
     )
 
@@ -3687,7 +3691,7 @@ def _virtio_not_injected(task, why):
 
 # what the node script prints right before it gives up (first one in the output wins)
 _VIRTIO_SCRIPT_FAILURES = (
-    'ISO_MOUNT_FAILED', 'NOT_A_BLOCK_DEVICE', 'RBD_PARSE_FAILED', 'RBD_MAP_FAILED',
+    'ISO_MOUNT_FAILED', 'NOSYMFOLLOW_FAILED', 'NOT_A_BLOCK_DEVICE', 'RBD_PARSE_FAILED', 'RBD_MAP_FAILED',
     'NOT_A_FILE', 'qemu-nbd missing', 'NBD_CONNECT_FAILED', 'UNSUPPORTED_STORAGE_TYPE',
     'LOSETUP_FAILED', 'NO_NTFS_FOUND', 'NTFS_MOUNT_FAILED', 'NTFS_NOT_RW', 'NO_WINDOWS_DIR',
     'NO_DRIVERS_COPIED', 'HIVEX_MERGE_FAILED',
@@ -3835,9 +3839,16 @@ def _inject_virtio_drivers(pve_mgr, task):
         "  rm -rf \"$TMP\"; "
         "}\n"
         "trap cleanup EXIT\n"
+        # MK Jan 2027 - the ISO may be a file the caller uploaded and the volume is the guest's,
+        # and root copies from the one into the other. A link in either was resolved against
+        # the node's files (a drivers/viostor.sys pointing at authorized_keys, a *.sys on the
+        # ISO pointing at authkey.key), a device node opened the node's device. Both mounts
+        # follow no link and open no device before anything below them is touched.
+        + _ssh.NOLINKS_SH +
         # NS Oct 2026 (#1090) - CD filesystems only: a disk image under an .iso name is
         # refused instead of handed to the kernel's other filesystem parsers as root
         "mount -t iso9660,udf -o ro,loop \"$ISO\" \"$ISO_MNT\" || { echo 'ISO_MOUNT_FAILED'; exit 3; }\n"
+        "nolinks \"$ISO_MNT\" ro || { echo 'NOSYMFOLLOW_FAILED: the ISO mount would follow symbolic links'; exit 3; }\n"
         # ── Expose target disk as a partitioned block device (BLK) ──
         "BLK=\"\"\n"
         "case \"$STYPE\" in\n"
@@ -3916,6 +3927,7 @@ def _inject_virtio_drivers(pve_mgr, task):
         # crash (ntfs-3g refuses it or mounts it read only) still goes through ntfsfix.
         "NTFS_FIX=''\n"
         "if mount -t ntfs-3g -o rw,norecover,remove_hiberfile \"$WIN_PART\" \"$WIN_MNT\" 2>\"$TMP/ntfs.err\"; then\n"
+        "  nolinks \"$WIN_MNT\" rw || { echo 'NOSYMFOLLOW_FAILED: the guest volume would follow symbolic links'; exit 6; }\n"
         "  if touch \"$WIN_MNT/.pegaprox-rw-test\" 2>/dev/null; then rm -f \"$WIN_MNT/.pegaprox-rw-test\"; "
         "else umount \"$WIN_MNT\"; NTFS_FIX=ro; fi\n"
         "else NTFS_FIX=refused; fi\n"
@@ -3924,6 +3936,7 @@ def _inject_virtio_drivers(pve_mgr, task):
         "  ntfsfix \"$WIN_PART\" >\"$TMP/ntfsfix.log\" 2>&1 || echo \"ntfsfix exit=$?\"\n"
         "  mount -t ntfs-3g -o rw,recover,remove_hiberfile \"$WIN_PART\" \"$WIN_MNT\" || "
         "{ echo 'NTFS_MOUNT_FAILED'; cat \"$TMP/ntfsfix.log\"; exit 6; }\n"
+        "  nolinks \"$WIN_MNT\" rw || { echo 'NOSYMFOLLOW_FAILED: the guest volume would follow symbolic links'; exit 6; }\n"
         "  echo \"NTFS_CHECK_SCHEDULED ${WHY:-ntfs-3g mounted it read only}\"\n"
         "else echo 'NTFS_CLEAN'; fi\n"
         # Sanity check that we actually got RW
@@ -8655,10 +8668,14 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                         desc_copy = _descriptor_copy(pve_mgr, task.target_node, desc_path)
                         import_path = desc_copy
 
+                raw_link = ''
                 if not import_path:
-                    raw_link = sshfs_path.replace('.vmdk', '.raw')
+                    # MK Jan 2027 - importdisk wants a .raw name, a link made for it. It stands
+                    # beside the mount: below it no link is followed (_sshfs_mount_cmd), and
+                    # inside it the link was a file left on the ESXi datastore
+                    raw_link = f"{mnt_path}-disk{di}.raw"
                     _pve_node_exec(pve_mgr, task.target_node,
-                        f"ln -sf {shlex.quote(sshfs_path)} {shlex.quote(raw_link)}", timeout=5)
+                        f"ln -sfT {shlex.quote(sshfs_path)} {shlex.quote(raw_link)}", timeout=5)
                     import_path = raw_link
 
                 old_vol = local_volumes[di][0] if di < len(local_volumes) else ''
@@ -8675,6 +8692,8 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 elapsed = time.time() - start_t
                 if desc_copy:
                     _pve_node_exec(pve_mgr, task.target_node, f"rm -f {shlex.quote(desc_copy)}", timeout=10)
+                if raw_link:
+                    _pve_node_exec(pve_mgr, task.target_node, f"rm -f {shlex.quote(raw_link)}", timeout=10)
                 out_str = str(out_imp or '').strip()
                 err_str = str(err_imp or '').strip()
 
@@ -9508,6 +9527,28 @@ def _copy_complete(task, how, output, copied, size):
 _DESCRIPTOR_ONLY_BELOW = 1024 * 1024
 
 
+def _esxi_curl_pin(task, esxi_host):
+    """What goes behind the -k of a curl the node runs against esxi_host: '' for a server
+    registered with ssl_verify off, ' --pinnedpubkey sha256//<key>' where it is on (or the
+    server is gone meanwhile), None where the key did not verify here.
+
+    MK Jan 2027 - the node's curl took any certificate whatever the server's "SSL
+    verification" says, and the -K file sends the login with the first request, before the
+    choice between HTTPS and ssh: whoever answered on 443 for the node got the ESXi root
+    password. The key is the one PegaProx verified itself (verified_key_pin), so the
+    node needs none of its CAs, and curl refuses any other peer before it sends a byte."""
+    mgr = vmware_managers.get(getattr(task, 'vmware_id', None))
+    if mgr is not None and not getattr(mgr, 'ssl_verify', False):
+        return ''
+    from pegaprox.core.vmware import verified_key_pin
+    try:
+        return f" --pinnedpubkey {shlex.quote(verified_key_pin(_ssh.bare_host(esxi_host)))}"
+    except Exception as e:
+        task.log(f"  The certificate of {esxi_host} did not verify here ({_first_lines(str(e))[:200]}): "
+                 f"nothing goes to it over HTTPS, the copy goes over ssh")
+        return None
+
+
 def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore, vm_dir, desc_file, disk_index):
     """Transfer a flat VMDK from ESXi to Proxmox storage.
 
@@ -9605,63 +9646,71 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
     # a curl config file written from stdin, so the password is on no command line, curl's
     # included, and a space in it is no word break.
     cookie_jar = f"/run/pegaprox-v2p-{task.id}-cookies-{disk_index}"
-    auth_file = _node_secret_file(pve_mgr, task, f"curl-{disk_index}",
-                                  _curl_login_config(esxi_user, esxi_pass))
-    curl_login = f"-K {auth_file}" if auth_file else ''
-    _pve_node_exec(pve_mgr, task.target_node, f"umask 077; : > {cookie_jar}", timeout=10)
+    # MK Jan 2027 - behind the -k of every curl below, see _esxi_curl_pin; None: no HTTPS call
+    # at all, so no login file either, and the copy goes over ssh
+    pin = _esxi_curl_pin(task, esxi_host)
+    auth_file, curl_login, test_bytes = None, '', 0
+    if pin is not None:
+        auth_file = _node_secret_file(pve_mgr, task, f"curl-{disk_index}",
+                                      _curl_login_config(esxi_user, esxi_pass))
+        curl_login = f"-K {auth_file}" if auth_file else ''
+        _pve_node_exec(pve_mgr, task.target_node, f"umask 077; : > {cookie_jar}", timeout=10)
 
-    # 7. Establish cookie session
-    task.log(f"  Establishing ESXi session...")
-    _pve_node_exec(pve_mgr, task.target_node,
-        f"curl -sk {curl_login} "
-        f"-c {cookie_jar} -o /dev/null "
-        f"'https://{esxi_host}/folder?dcPath=ha-datacenter&dsName={ds_param}' 2>/dev/null",
-        timeout=15)
-    
-    # 8. DIAGNOSTIC: Test 1MB download to temp file
-    test_file = f"/tmp/v2p-{task.id}-test-{disk_index}"
-    task.log(f"  Testing 1MB download...")
-    
-    # Try cookie+auth (most likely to work)
-    test_cmd = (
-        f"curl -sk -b {cookie_jar} {curl_login} -r 0-1048575 "
-        f"-o {test_file} -w 'HTTP=%{{http_code}} DL=%{{size_download}}' "
-        f"'{url}' 2>/dev/null && "
-        f"echo ' FSIZE='$(stat -c%s {test_file} 2>/dev/null || echo 0)"
-    )
-    rc_t, out_t, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd, timeout=30)
-    test_result = str(out_t or '').strip()
-    task.log(f"  Test result: {test_result}")
-    
-    # If failed, try cookie only
-    fsize_m = re.search(r'FSIZE=(\d+)', test_result)
-    test_bytes = int(fsize_m.group(1)) if fsize_m else 0
-    
-    if test_bytes == 0:
-        test_cmd2 = (
-            f"curl -sk -b {cookie_jar} -r 0-1048575 "
+        # 7. Establish cookie session
+        task.log(f"  Establishing ESXi session...")
+        _pve_node_exec(pve_mgr, task.target_node,
+            f"curl -sk{pin} {curl_login} "
+            f"-c {cookie_jar} -o /dev/null "
+            f"'https://{esxi_host}/folder?dcPath=ha-datacenter&dsName={ds_param}' 2>/dev/null",
+            timeout=15)
+
+        # 8. DIAGNOSTIC: Test 1MB download to temp file
+        test_file = f"/tmp/v2p-{task.id}-test-{disk_index}"
+        task.log(f"  Testing 1MB download...")
+
+        # Try cookie+auth (most likely to work)
+        test_cmd = (
+            f"curl -sk{pin} -b {cookie_jar} {curl_login} -r 0-1048575 "
             f"-o {test_file} -w 'HTTP=%{{http_code}} DL=%{{size_download}}' "
             f"'{url}' 2>/dev/null && "
             f"echo ' FSIZE='$(stat -c%s {test_file} 2>/dev/null || echo 0)"
         )
-        rc_t2, out_t2, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd2, timeout=30)
-        test_result2 = str(out_t2 or '').strip()
-        task.log(f"  Cookie-only test: {test_result2}")
-        fsize_m2 = re.search(r'FSIZE=(\d+)', test_result2)
-        test_bytes = int(fsize_m2.group(1)) if fsize_m2 else 0
-    
-    # If still 0, verbose diagnostic
-    if test_bytes == 0:
-        task.log(f"  0 bytes - running verbose curl diagnostic...")
-        diag_cmd = (
-            f"curl -vsk -b {cookie_jar} {curl_login} -r 0-1023 "
-            f"'{url}' 2>&1 | head -40"
-        )
-        rc_d, out_d, _ = _pve_node_exec(pve_mgr, task.target_node, diag_cmd, timeout=15)
-        diag = str(out_d or '').strip()
-        task.log(f"  Verbose: {diag[:600]}")
-    
-    _pve_node_exec(pve_mgr, task.target_node, f"rm -f {test_file}", timeout=5)
+        rc_t, out_t, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd, timeout=30)
+        test_result = str(out_t or '').strip()
+        task.log(f"  Test result: {test_result}")
+
+        # If failed, try cookie only
+        fsize_m = re.search(r'FSIZE=(\d+)', test_result)
+        test_bytes = int(fsize_m.group(1)) if fsize_m else 0
+
+        if test_bytes == 0:
+            test_cmd2 = (
+                f"curl -sk{pin} -b {cookie_jar} -r 0-1048575 "
+                f"-o {test_file} -w 'HTTP=%{{http_code}} DL=%{{size_download}}' "
+                f"'{url}' 2>/dev/null && "
+                f"echo ' FSIZE='$(stat -c%s {test_file} 2>/dev/null || echo 0)"
+            )
+            rc_t2, out_t2, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd2, timeout=30)
+            test_result2 = str(out_t2 or '').strip()
+            task.log(f"  Cookie-only test: {test_result2}")
+            fsize_m2 = re.search(r'FSIZE=(\d+)', test_result2)
+            test_bytes = int(fsize_m2.group(1)) if fsize_m2 else 0
+
+        # If still 0, verbose diagnostic
+        if test_bytes == 0:
+            task.log(f"  0 bytes - running verbose curl diagnostic...")
+            diag_cmd = (
+                f"curl -vsk{pin} -b {cookie_jar} {curl_login} -r 0-1023 "
+                f"'{url}' 2>&1 | head -40"
+            )
+            rc_d, out_d, _ = _pve_node_exec(pve_mgr, task.target_node, diag_cmd, timeout=15)
+            diag = str(out_d or '').strip()
+            task.log(f"  Verbose: {diag[:600]}")
+            if pin and 'pinned public key' in diag.lower():
+                task.log(f"  The node reached a TLS peer for {esxi_host} that does not show the key PegaProx "
+                         f"verified: curl sent it nothing")
+
+        _pve_node_exec(pve_mgr, task.target_node, f"rm -f {test_file}", timeout=5)
     
     downloaded = 0
     dl_success = False
@@ -9708,7 +9757,7 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
         dd_log = f"/tmp/v2p-{task.id}-dl-{disk_index}.log"
 
         dl_cmd = (
-            f"curl -sk -b {cookie_jar} {curl_login} "
+            f"curl -sk{pin} -b {cookie_jar} {curl_login} "
             f"--connect-timeout 30 --max-time 86400 "
             f"'{url}' 2>/dev/null "
             f"| dd of='{vol_path}' bs=4M status=progress 2>{dd_log}; "
@@ -9746,7 +9795,7 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
         # ================================================================
         if test_bytes > 0 and not over_ssh:
             dl_success = _https_full()
-        elif not over_ssh:
+        elif not over_ssh and pin is not None:
             # MK Nov 2026 - only when the test really got nothing: the switch to the dd pipe
             # above said "HTTPS test OK", and this line after it read as its contradiction
             task.log(f"  HTTPS test 0 bytes - skipping HTTPS full download")

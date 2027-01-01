@@ -15785,13 +15785,20 @@ def _pf_caller(user, cluster_id):
 
 
 def _bulk_preflight(cluster_id, mgr, vmids, target, online, local, mode, parallel, user, override,
-                    backups=False, busy=()):
+                    backups=False, busy=(), shared=False):
     """{vmid: preflight row} of a bulk migration that starts now, None when the preflight
     broke: nothing starts then. Going on "as before the preflight existed" meant no check at
-    all, the affinity check it replaced among them."""
+    all, the affinity check it replaced among them.
+
+    shared: MK Jan 2027 - the reasons become the notes of a run, whose rows go to every account
+    that may see their guest (_bulk_view), so they get the wording of a confined caller: no
+    other guest, no figures of a node. What is checked and each verdict stay the same."""
+    caller = _pf_caller(user, cluster_id)
+    if shared:
+        caller['scoped'] = True
     try:
         res = preflight.intra(cluster_id, mgr, vmids, target, online, local, mode, parallel, busy=busy,
-                              override=override, backups=backups, **_pf_caller(user, cluster_id))
+                              override=override, backups=backups, **caller)
     except Exception as e:
         logging.error(f"[PREFLIGHT] bulk migration to {target} on {cluster_id}: {e}", exc_info=True)
         return None
@@ -15867,8 +15874,10 @@ def _start_bulk_run(cluster_id, mgr, data):
             logging.error(f"[PREFLIGHT] dry run of a bulk migration to {target}: {e}", exc_info=True)
             return jsonify({'error': 'The migration preflight failed - see the PegaProx log'}), 500
         return jsonify({'dry_run': True, 'preflight': res, 'steps': res['steps']})
+    # the notes of the run: a block as the starter reads it told a customer with one guest in the
+    # run who else is in its HA rule and the memory of a node they may not see
     verdicts = _bulk_preflight(cluster_id, mgr, wanted, target, online, local, mode, parallel, user, override,
-                               busy=busy)
+                               busy=busy, shared=True)
     if verdicts is None:
         return jsonify({'error': 'The migration preflight failed - see the PegaProx log'}), 500
     rows = []

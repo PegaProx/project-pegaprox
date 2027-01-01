@@ -1086,26 +1086,44 @@ def _incus_to_pve(task):
     if task.cancel_event.is_set():
         return _fail(task, 'Cancelled')
 
+    # === CREATING ===
+    # MK Jan 2027 - the VM first, then its disk: the VM ID was held by nothing during the copy,
+    # and a guest made meanwhile got it with the copied volume listed as its own
+    task.set_phase('creating')
+    try:
+        refused, pve_name = _create_on_pve(task, tgt, spec, vm, mapped, new_vmid)
+    except Exception:
+        left = _pve_take_back(tgt, task, node, new_vmid)
+        task.log('The new VM was deleted again' if not left else f'Left on {node}: {left}')
+        raise
+    if refused:
+        return _fail(task, refused)
+    task.progress = 8
+
     # === TRANSFER ===
     task.set_phase('transfer')
+    said = []
     exp = src.xhm_export(vmid, 'qemu', caller=task.caller, name=own, cancel=task.cancel_event)
     if isinstance(exp, dict):
         left = f" ({exp['left']})" if exp.get('left') else ''
-        return _fail(task, f"{exp.get('error') or 'The export failed'}{left}")
+        return _fail(task, f"{exp.get('error') or 'The export failed'}{left}" + _shell_back(task, tgt, new_vmid))
     try:
-        vol_id = _copy_to_pve(task, tgt, exp)
+        vol_id = _copy_to_pve(task, tgt, exp, fail=lambda _t, text: said.append(text))
+    except Exception:
+        left = _pve_take_back(tgt, task, node, new_vmid)
+        task.log('The new VM was deleted again' if not left else f'Left on {node}: {left}')
+        raise
     finally:
         exp.close()
         if exp.left:
             task.log(exp.left)
     if not vol_id:
-        return
+        return _fail(task, (said[-1] if said else 'The copy failed') + _shell_back(task, tgt, new_vmid))
     task.progress = 80
 
-    # === CREATING ===
-    task.set_phase('creating')
+    # === ATTACHING ===
     try:
-        refused, remove = _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id)
+        refused, remove = _land_on_pve(task, tgt, new_vmid, vol_id, pve_name)
     except Exception:
         left = _pve_take_back(tgt, task, node, new_vmid, vol_id)
         task.log('The new VM was deleted again' if not left else f'Left on {node}: {left}')
@@ -1147,21 +1165,21 @@ def _delete_incus_source(task, src, vmid, uuid, own=None):
     return left is None
 
 
-def _copy_to_pve(task, tgt, exp):
+def _copy_to_pve(task, tgt, exp, fail=_fail):
     """Write the root disk of the export onto a new raw volume of the target node: its volume
-    id, or '' once the run failed (the partial volume freed)."""
+    id, or '' once it failed (the partial volume freed) and fail(task, why) was called."""
     node, new_vmid = task.target_node, task.target_vmid
     try:
         size, disk = exp.root_disk()
     except Exception as e:
-        _fail(task, f"The disk in the backup could not be read: {getattr(e, 'text', '') or type(e).__name__}")
+        fail(task, f"The disk in the backup could not be read: {getattr(e, 'text', '') or type(e).__name__}")
         return ''
     if task.cancel_event.is_set():
-        _fail(task, 'Cancelled')
+        fail(task, 'Cancelled')
         return ''
     fill = xhm._ocfs2_fill_refusal(tgt, task, size)
     if fill:
-        _fail(task, f'{fill} Nothing was created on the target.')
+        fail(task, fill)
         return ''
     task.log(f'Transferring the root disk ({size / (1 << 30):.1f} GB)')
     ssh = vol_id = None
@@ -1170,14 +1188,14 @@ def _copy_to_pve(task, tgt, exp):
         ssh = _pve_login_ssh(tgt, node)
         vol_id, why = xhm._alloc_raw_volume(ssh, task.target_storage, new_vmid, size)
         if not vol_id:
-            _fail(task, f'pvesm alloc failed: {why}')
+            fail(task, f'pvesm alloc failed: {why}')
             return ''
         task.log(f'  Allocated {vol_id}')
         _in, p_out, p_err = _exec(ssh, f'pvesm path {shlex.quote(vol_id)}', NODE_WAIT)
         path = p_out.read().decode('utf-8', errors='replace').strip()
         if p_out.channel.recv_exit_status() != 0 or not path or '\n' in path:
             left = xhm._free_partial(ssh, vol_id)
-            _fail(task, f'pvesm path of {vol_id} failed: {_said(p_err) or "no path"}'
+            fail(task, f'pvesm path of {vol_id} failed: {_said(p_err) or "no path"}'
                         + xhm._left_behind(task, vol_id, left))
             return ''
         path, rbd_dev = xhm._rbd_block_device(ssh, tgt, task, vol_id, path)
@@ -1208,7 +1226,7 @@ def _copy_to_pve(task, tgt, exp):
             broke = f'dd on {node} failed (exit {rc}): {said or "no reason said"}'
         if broke:
             left = xhm._free_partial(ssh, vol_id, rbd_dev)
-            _fail(task, broke + xhm._left_behind(task, vol_id, left))
+            fail(task, broke + xhm._left_behind(task, vol_id, left))
             return ''
         task.log(f'  Written {copied / (1 << 30):.1f} GB to {vol_id}')
         xhm._rbd_unmap(ssh, rbd_dev, task)
@@ -1218,7 +1236,7 @@ def _copy_to_pve(task, tgt, exp):
         left = ''
         if vol_id and ssh is not None:
             left = xhm._free_partial(ssh, vol_id, rbd_dev)
-        _fail(task, f'Transfer error: {type(e).__name__}: {str(e)[:200]}'
+        fail(task, f'Transfer error: {type(e).__name__}: {str(e)[:200]}'
                     + (xhm._left_behind(task, vol_id, left) if vol_id else ''))
         return ''
     finally:
@@ -1229,10 +1247,20 @@ def _copy_to_pve(task, tgt, exp):
                 pass
 
 
-def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
-    """Make the PVE VM with the copied volume, start it when asked and read it back: (None,
-    whether the source may go now), or (the text the run fails with, False) once what it
-    made was taken back."""
+def _shell_back(task, tgt, new_vmid):
+    """What a run that failed between the create of its VM and the attach of the disk adds to
+    its error once it took that VM back (_pve_take_back, the copy freed its volume)."""
+    left = _pve_take_back(tgt, task, task.target_node, new_vmid)
+    if left:
+        return f' - the source VM stays; left on {task.target_node}: {left}'
+    task.target_vmid = None
+    return f' - the VM made for the move on {task.target_node} was deleted again, the source VM stays'
+
+
+def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid):
+    """Make the PVE VM the copied volume goes to, before the copy (MK Jan 2027), and read it
+    back: (None, its name), or (the text the run fails with, None) once what it made was
+    taken back."""
     node = task.target_node
     pve_name = xhm._pve_vm_name(task, task.vm_name, new_vmid)
     create = {'vmid': new_vmid, 'name': pve_name, 'memory': max(16, int(spec.get('memory_mib') or 1024)),
@@ -1247,11 +1275,11 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
         create[f'net{i}'] = f'{model},bridge={bridge}'
 
     def back(text):
-        left = _pve_take_back(tgt, task, node, new_vmid, vol_id)
+        left = _pve_take_back(tgt, task, node, new_vmid)
         if left:
-            return f'{text} - the source VM stays; left on {node}: {left}', False
+            return f'{text} - the source VM stays; left on {node}: {left}', None
         task.target_vmid = None
-        return f'{text} - what the move made on {node} was deleted again, the source VM stays', False
+        return f'{text} - what the move made on {node} was deleted again, the source VM stays', None
 
     try:
         resp = tgt._api_post(_api(tgt, f'/nodes/{node}/qemu'), data=create)
@@ -1277,17 +1305,38 @@ def _create_on_pve(task, tgt, spec, vm, mapped, new_vmid, vol_id):
             # is not known, nothing is taken back (a read after it saw the lock and no mark)
             why = f"it still holds the lock {str(raw.get('lock'))[:32]}" if raw is not None else \
                 'its config could not be read'
-            return (f"The create of VM {new_vmid} did not end within {OP_WAIT} s ({why}) - the source VM stays; "
-                    f"left on {node}: VM {new_vmid} and the volume {vol_id}: look at them once the create ended, "
-                    f"then remove them"), False
+            return (f"The create of VM {new_vmid} did not end within {OP_WAIT} s ({why}) - nothing was copied, "
+                    f"the source VM stays; left on {node}: VM {new_vmid}: look at it once the create ended, "
+                    f"then remove it"), None
     raw, _why = _pve_raw(tgt, node, new_vmid)
     if raw is None or raw.get('name') != pve_name or _vm_marker(task) not in str(raw.get('description') or ''):
         return back(f'VM {new_vmid} is not on {node} after its create')
-    task.log(f'Created VM {new_vmid} on {node}')
+    task.log(f'Created VM {new_vmid} on {node}, its disk follows')
+    return None, pve_name
+
+
+def _land_on_pve(task, tgt, new_vmid, vol_id, pve_name):
+    """Attach the copied volume to the VM made for it, start it when asked and read it back:
+    (None, whether the source may go now), or (the text the run fails with, False) once what
+    it made was taken back."""
+    node = task.target_node
+
+    def back(text):
+        left = _pve_take_back(tgt, task, node, new_vmid, vol_id)
+        if left:
+            return f'{text} - the source VM stays; left on {node}: {left}', False
+        task.target_vmid = None
+        return f'{text} - what the move made on {node} was deleted again, the source VM stays', False
+
     task.progress = 85
 
     # === ATTACHING ===
     task.set_phase('attaching')
+    # MK Jan 2027 - still the VM of this move: one deleted during the copy freed the VM ID, and
+    # a guest made then gets no disk of the move (the take back leaves it as it is)
+    raw, _why = _pve_raw(tgt, node, new_vmid)
+    if raw is not None and _vm_marker(task) not in str(raw.get('description') or ''):
+        return back(f'VM {new_vmid} on {node} is no longer the VM this move made, it gets no disk')
     said = []
     if not xhm._attach_pve_volumes(tgt, _QuietTask(task, said), new_vmid, [{'vol_id': vol_id, 'index': 0}]):
         raw, _why = _pve_raw(tgt, node, new_vmid)

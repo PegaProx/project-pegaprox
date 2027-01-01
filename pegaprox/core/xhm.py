@@ -17,7 +17,7 @@ from datetime import datetime
 from pegaprox.globals import cluster_managers, _xhm_migrations
 from pegaprox.core import ha_transport
 from pegaprox.models.tasks import ssh_port_of
-from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, is_ipv6_literal, node_login
+from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, is_ipv6_literal, node_login, mount_without_links_cmd
 from pegaprox.utils.sanitization import validate_ssh_user, scrub_session_id
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.audit import log_audit
@@ -730,7 +730,7 @@ def _run_xcpng_to_pve(task):
     NS: this is the "easy" direction because XCP-ng has a clean HTTP export_raw_vdi
     endpoint and Proxmox qm importdisk handles format conversion.
     """
-    import requests as _req
+    from pegaprox.core.xcpng import xapi_get, XapiRedirectRefused
 
     try:
         src_mgr = cluster_managers.get(task.source_cluster)
@@ -811,6 +811,55 @@ def _run_xcpng_to_pve(task):
         if task.cancel_event.is_set():
             task.set_phase('failed', 'Cancelled by user')
             return
+
+        # === CREATING ===
+        # MK Jan 2027 - the VM first, from the record read above, then its disks: a VMID no
+        # VM holds went to the next guest made during the copy, the disks with it
+        # (_create_pve_shell)
+        task.set_phase('creating')
+        try:
+            platform = vm_rec.get('platform') or {}
+            is_win = str(platform.get('viridian', '')).lower() == 'true'
+            pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_win else _XCP_DEFAULT_OSTYPE
+            memory_mb = int(vm_rec.get('memory_static_max', 1073741824)) // (1024 * 1024)
+            vcpus = int(vm_rec.get('VCPUs_max', 1))
+            bios = _xcp_bios(vm_rec)
+
+            # empty VM shell
+            create_data = {
+                'vmid': new_vmid,
+                'name': _pve_vm_name(task, task.vm_name, new_vmid),
+                'memory': memory_mb,
+                'cores': vcpus,
+                'sockets': 1,
+                'ostype': pve_ostype,
+                'bios': bios,
+                'scsihw': 'virtio-scsi-single',
+                'boot': 'order=scsi0',
+                'description': 'Moved from XCP-ng by PegaProx',
+            }
+
+            # network: by the name of the source network, else by NIC index. A NIC whose
+            # network cannot be read keeps its place, it used to vanish past the first one
+            net_map = task.network_map or {}
+            vm_nets = vm_rec.get('VIFs') or []
+            for i, vif_ref in enumerate(vm_nets[:4]):  # max 4 NICs
+                src_net = ''
+                try:
+                    net_ref = api.VIF.get_record(vif_ref).get('network') or 'OpaqueRef:NULL'
+                    if net_ref != 'OpaqueRef:NULL':
+                        src_net = api.network.get_name_label(net_ref)
+                except Exception as e:
+                    task.log(f"NIC {i}: its XCP-ng network could not be read ({e}), mapped by index")
+                bridge = (net_map.get(src_net) if src_net else None) or net_map.get(str(i))
+                create_data[f'net{i}'] = f'virtio,bridge={bridge}' if bridge else 'virtio,bridge=vmbr0'
+        except Exception as e:
+            task.set_phase('failed', f'Reading the source VM for its new config failed: {e}')
+            return
+        new_vmid = _create_pve_shell(tgt_mgr, task, create_data)
+        if not new_vmid:
+            return
+        task.progress = 8
 
         # === TRANSFER ===
         task.set_phase('transfer')
@@ -914,9 +963,18 @@ def _run_xcpng_to_pve(task):
                     export_resp = None
                     try:
                         try:
-                            export_resp = _req.get(export_url, stream=True, verify=ssl_verify,
+                            # MK Jan 2027 - one hop to a host of the pool and no other redirect:
+                            # requests followed any, and the answer of the place it named
+                            # became the disk (xapi_get)
+                            export_resp = xapi_get(src_mgr, export_url, stream=True, verify=ssl_verify,
                                                    timeout=(30, 300), headers=headers)
                             export_resp.raise_for_status()
+                        except XapiRedirectRefused as e:
+                            # what the pool answered, not a link that dropped: asking again
+                            # changes nothing, the failure below frees the partial volume
+                            last_err = str(e)
+                            task.log(f"  export refused: {last_err}")
+                            break
                         except Exception as e:
                             last_err = f'export request failed: {type(e).__name__}: {str(e)[:160]}'
                             task.log(f"  export request failed: {last_err}")
@@ -1043,84 +1101,24 @@ def _run_xcpng_to_pve(task):
                 return
 
         if not imported_volumes:
-            task.set_phase('failed', 'No disks were imported')
+            task.set_phase('failed', 'No disks were imported' + _volumes_left(task, imported_volumes))
             return
 
         task.progress = 80
 
         if task.cancel_event.is_set():
-            # every disk is copied: the volumes stay for the user to look at or remove
+            # every disk is copied: the VM and its volumes stay for the user to look at or remove
             task.set_phase('failed', 'Cancelled' + _volumes_left(task, imported_volumes))
             return
 
-        # === CREATING ===
-        task.set_phase('creating')
-
-        # the copied volumes are on the target from here on, and a run that fails before its
-        # VM holds them says which they are
-        try:
-            vm_rec = api.VM.get_record(vm_ref)
-            platform = vm_rec.get('platform') or {}
-            is_win = str(platform.get('viridian', '')).lower() == 'true'
-            pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_win else _XCP_DEFAULT_OSTYPE
-            memory_mb = int(vm_rec.get('memory_static_max', 1073741824)) // (1024 * 1024)
-            vcpus = int(vm_rec.get('VCPUs_max', 1))
-            bios = _xcp_bios(vm_rec)
-
-            # create empty VM shell
-            create_data = {
-                'vmid': new_vmid,
-                'name': _pve_vm_name(task, task.vm_name, new_vmid),
-                'memory': memory_mb,
-                'cores': vcpus,
-                'sockets': 1,
-                'ostype': pve_ostype,
-                'bios': bios,
-                'scsihw': 'virtio-scsi-single',
-                'boot': f'order=scsi0',
-            }
-
-            # network: by the name of the source network, else by NIC index. A NIC whose
-            # network cannot be read keeps its place, it used to vanish past the first one
-            net_map = task.network_map or {}
-            vm_nets = vm_rec.get('VIFs') or []
-            for i, vif_ref in enumerate(vm_nets[:4]):  # max 4 NICs
-                src_net = ''
-                try:
-                    net_ref = api.VIF.get_record(vif_ref).get('network') or 'OpaqueRef:NULL'
-                    if net_ref != 'OpaqueRef:NULL':
-                        src_net = api.network.get_name_label(net_ref)
-                except Exception as e:
-                    task.log(f"NIC {i}: its XCP-ng network could not be read ({e}), mapped by index")
-                bridge = (net_map.get(src_net) if src_net else None) or net_map.get(str(i))
-                create_data[f'net{i}'] = f'virtio,bridge={bridge}' if bridge else 'virtio,bridge=vmbr0'
-        except Exception as e:
-            task.set_phase('failed', f'Reading the source VM for its new config failed: {e}'
-                           + _volumes_left(task, imported_volumes))
-            return
-
-        try:
-            resp = tgt_mgr._api_post(
-                f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu",
-                data=create_data
-            )
-            if resp.status_code not in (200, 201):
-                err_body = resp.json() if resp.headers.get('content-type', '').startswith('application/json') else {}
-                task.set_phase('failed', f"Failed to create VM: {err_body.get('errors', resp.text[:200])}"
-                               + _volumes_left(task, imported_volumes))
-                return
-        except Exception as e:
-            task.set_phase('failed', f'VM creation failed: {e}' + _volumes_left(task, imported_volumes))
-            return
-        if not _pve_create_done(tgt_mgr, task, resp, new_vmid, imported_volumes):
-            return
-
-        task.log(f"Created VM {new_vmid} on {task.target_node}")
         task.progress = 85
+
 
         # === ATTACHING ===
         task.set_phase('attaching')
 
+        if not _still_the_moves_vm(tgt_mgr, task, new_vmid, imported_volumes):
+            return
         if not _attach_pve_volumes(tgt_mgr, task, new_vmid, imported_volumes):
             return
 
@@ -1187,7 +1185,7 @@ def _run_xcpng_to_pve(task):
 
     except Exception as exc:
         logger.exception(f"[XHM:{task.id}] unhandled error")
-        task.set_phase('failed', str(exc))
+        task.set_phase('failed', str(exc) + _volumes_left(task, []))
 
 
 def _run_pve_to_xcpng(task):
@@ -1446,9 +1444,11 @@ def _run_pve_to_xcpng(task):
 
                 # an upload into the pool: the guard of an automatic group asks first and
                 # once its connection is up (#625)
+                # MK Jan 2027 - no redirect: requests made a 302 a GET at whatever place the
+                # pool named, and a 200 from there passed for a stored disk
                 resp = ha_transport.http('PUT', import_url, data=body, verify=ssl_verify,
                                          headers={'Content-Type': 'application/octet-stream'},
-                                         timeout=7200)
+                                         timeout=7200, allow_redirects=False)
                 copied = body._read
 
                 # read stderr in case dd had warnings
@@ -1680,20 +1680,126 @@ def _pve_said(resp):
     return ' '.join(' '.join(said).split())[:200]
 
 
-def _pve_create_done(tgt_mgr, task, resp, new_vmid, volumes):
-    """The create call answers with its task, and the VM is locked until that task is through: an
-    attach sent before is refused. False when it did not finish; the run has failed then."""
+_VMID_TRIES = 5          # creates under a new nextid after PVE refused one
+_READ_BACK_WAIT = 60     # seconds a create without an answer is read back for
+
+
+def _pve_marker(task):
+    """What the description of the VM a move makes names: only that VM counts as the move's."""
+    return f'(migration {task.id})'
+
+
+def _pve_shell_is_ours(tgt_mgr, task, vmid):
+    """Whether VM vmid on the target node is the one this move created, its create through:
+    read back for a while after a create that got no answer."""
+    url = f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu/{vmid}/config"
+    end = time.monotonic() + _READ_BACK_WAIT
+    while True:
+        try:
+            r = tgt_mgr._api_get(url)
+            raw = (r.json() or {}).get('data') if r.status_code == 200 else None
+        except Exception:
+            raw = None
+        if isinstance(raw, dict) and _pve_marker(task) in str(raw.get('description') or '') \
+                and not raw.get('lock'):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(5)
+
+
+def _still_the_moves_vm(tgt_mgr, task, vmid, volumes):
+    """Whether VM vmid is still the one this move made, read right before its disks go to it.
+
+    MK Jan 2027 - one deleted during the copy freed the number, and a guest made then would
+    get the copied disks attached. A VM whose notes do not name the move gets none: the
+    copied volumes are freed, no VM of the move holds them, and the run fails. A config
+    that cannot be read, or holds nothing that tells, is left to the attach."""
+    url = f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu/{vmid}/config"
     try:
-        upid = resp.json().get('data')
+        r = tgt_mgr._api_get(url)
+        raw = (r.json() or {}).get('data') if r.status_code == 200 else None
+    except Exception:
+        raw = None
+    if not isinstance(raw, dict) or _pve_marker(task) in str(raw.get('description') or '') \
+            or not any(raw.get(k) for k in ('smbios1', 'vmgenid', 'meta', 'name', 'description')):
+        return True
+    stays = []
+    for v in volumes:
+        try:
+            rc, _out, _err = _pve_node_exec(tgt_mgr, task.target_node, f"pvesm free {shlex.quote(v['vol_id'])}",
+                                            timeout=120)
+        except Exception:
+            rc = 1
+        if rc != 0:
+            stays.append(v['vol_id'])
+    left = (f"; the copied volumes {', '.join(stays)} could not be freed: remove each with 'pvesm free <volume>'"
+            if stays else '; the copied volumes were freed')
+    task.set_phase('failed', f"VM {vmid} on {task.target_node} is no longer the VM this move made, it gets no disk - "
+                             f"the source VM stays{left}")
+    return False
+
+
+def _create_pve_shell(tgt_mgr, task, create_data):
+    """Create the VM the copied disks go to, without a disk: its VMID once the create has
+    finished, None once the run failed (nothing of it is stored on the target then).
+
+    MK Jan 2027 - both legs onto Proxmox VE read /cluster/nextid, which reserves nothing,
+    stored every disk under that number, and created the VM last. For the hours of the copy
+    the number was free: a guest created meanwhile got it, and the copied disks showed as
+    its own volumes to whoever it belongs to; a run that failed left them there for the
+    next guest. The VM holds the number first now, as the ESXi import in v2p does, and its
+    description names the move. A create PVE refuses goes again under the next free number
+    while nextid gives another one, a few times; one without an answer is never sent again
+    (it may have gone through), the VM is read back instead."""
+    import requests
+    node = task.target_node
+    url = f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{node}/qemu"
+    data = dict(create_data)
+    data['description'] = f"{data.get('description') or 'Moved by PegaProx'} {_pve_marker(task)}"
+    resp = None
+    for attempt in range(_VMID_TRIES):
+        vmid = data['vmid']
+        try:
+            resp = tgt_mgr._api_post(url, data=dict(data))
+        except (requests.exceptions.RequestException, OSError) as e:
+            task.log(f"The create of VM {vmid} got no answer ({type(e).__name__}): reading it back")
+            if _pve_shell_is_ours(tgt_mgr, task, vmid):
+                resp = None
+                break
+            task.set_phase('failed', f"VM creation failed: {e} - nothing was copied, the source VM stays; should "
+                                     f"VM {vmid} show up on {node} with '{_pve_marker(task)}' in its notes, delete it")
+            return None
+        except Exception as e:
+            task.set_phase('failed', f'VM creation failed: {e} - nothing was copied, the source VM stays')
+            return None
+        if resp.status_code in (200, 201):
+            break
+        said = _pve_said(resp)
+        again = _next_pve_vmid(tgt_mgr) if attempt + 1 < _VMID_TRIES else None
+        if again and str(again) != str(vmid):
+            task.log(f"VM {vmid} could not be created ({said or f'HTTP {resp.status_code}'}), VM {again} is next")
+            if data.get('name') == f'vm-{vmid}':
+                data['name'] = f'vm-{again}'
+            data['vmid'] = task.target_vmid = again
+            continue
+        task.set_phase('failed', f"Failed to create VM {vmid}: {said or f'HTTP {resp.status_code}'} - nothing was "
+                                 f"copied, the source VM stays")
+        return None
+    vmid = data['vmid']
+    # the create answers with its task, and the VM is locked until that is through
+    try:
+        upid = resp.json().get('data') if resp is not None else None
     except (ValueError, AttributeError):
         upid = None
-    if not (isinstance(upid, str) and upid.startswith('UPID:')):
-        return True
-    if tgt_mgr._wait_for_task(task.target_node, upid, timeout=300):
-        return True
-    task.set_phase('failed', f"Creating VM {new_vmid} did not finish, the source VM stays; the volumes "
-                             f"({', '.join(v['vol_id'] for v in volumes)}) are left on {task.target_node}")
-    return False
+    if isinstance(upid, str) and upid.startswith('UPID:') and not tgt_mgr._wait_for_task(node, upid, timeout=300):
+        task.set_phase('failed', f"Creating VM {vmid} did not finish - nothing was copied, the source VM stays; once "
+                                 f"its create ended, delete VM {vmid} on {node}")
+        return None
+    task._pve_shell = vmid
+    task.target_vmid = vmid
+    task.log(f"Created VM {vmid} on {node}, its disks follow")
+    return vmid
 
 
 def _pve_target_runs(tgt_mgr, node, vmid, wait=60, poll=2):
@@ -1825,7 +1931,7 @@ def _pve_login(pve_mgr, host, node):
 
 
 def _resolve_pve_node_ip(pve_mgr, node_name):
-    """Get the SSH-reachable IP of a Proxmox node. Tries API, then cluster host.
+    """Get the SSH-reachable IP of a Proxmox node: the manager's answer, then the cluster's.
     Always the plain address, never '[addr]': it goes to paramiko and the host-key pin."""
     # the node's own addresses go into the manager's address book, for its password (#1136)
     from pegaprox.core import node_creds
@@ -1837,21 +1943,21 @@ def _resolve_pve_node_ip(pve_mgr, node_name):
     configured = in_map(node_name) if callable(in_map) else None
     if configured:
         return configured
+    # MK Jan 2027 - the first bridge address of /nodes/<node>/network came first here. That
+    # list holds what is saved in interfaces.new and never applied, which a node.network
+    # holder can write: 10.66.0.66 staged on vmbr0 got the cluster's root login offered at
+    # the next migration, and went into the address book with it. The manager places the
+    # node by name (STEP 2 of its resolver reads the list without what is only staged), the
+    # address the cluster gives it comes next, and the connected host stands in only on a
+    # cluster of that one node. It used to stand in for every node, and in a cluster of
+    # several the migration ran its commands on another node.
     try:
-        nr = pve_mgr._api_get(
-            f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{node_name}/network")
-        if nr.status_code == 200:
-            bridges = [i for i in nr.json().get('data', []) if i.get('type') == 'bridge']
-            # IPv4 first as before; a bridge with only an IPv6 address is an IPv6-only node
-            for key in ('address', 'address6'):
-                for iface in bridges:
-                    addr = bare_host(iface.get(key))
-                    if addr:
-                        node_creds.note_address(getattr(pve_mgr, 'id', None), node_name, addr)
-                        return addr
-    except:
+        resolve = getattr(pve_mgr, 'member_node_ip', None)
+        ip = resolve(node_name) if callable(resolve) else None
+        if ip:
+            return bare_host(ip)
+    except Exception:
         pass
-    # fallback: use cluster host if single-node or node matches
     members = {}
     try:
         if hasattr(pve_mgr, 'nodes') and pve_mgr.nodes:
@@ -1861,17 +1967,6 @@ def _resolve_pve_node_ip(pve_mgr, node_name):
                 node_creds.note_address(getattr(pve_mgr, 'id', None), node_name, node_info['ip'])
                 return bare_host(node_info['ip'])
     except:
-        pass
-    # MK Oct 2026 - the network read above needs Sys.Audit on the node, which a narrow API
-    # token lacks. Then the manager's own resolver places the node by name; the connected
-    # host stands in only on a cluster of that one node. It used to stand in for every node,
-    # and in a cluster of several the migration ran its commands on another node.
-    try:
-        resolve = getattr(pve_mgr, 'member_node_ip', None)
-        ip = resolve(node_name) if callable(resolve) else None
-        if ip:
-            return bare_host(ip)
-    except Exception:
         pass
     if len(members) == 1 and node_name in members:
         return bare_host(pve_mgr.host)
@@ -2014,11 +2109,18 @@ def _left_behind(task, vol_id, why):
 
 
 def _volumes_left(task, volumes):
-    """What a run that failed before its VM existed adds about the volumes it copied."""
+    """What a run that failed before its disks were attached adds about what it leaves: the
+    VM it made for them (_create_pve_shell), which holds the volumes it copied."""
     vols = [v['vol_id'] for v in volumes or () if v.get('vol_id')]
+    shell = getattr(task, '_pve_shell', None)
+    if vols:
+        logger.warning(f"[XHM:{task.id}] copied volumes left on {task.target_node}: {', '.join(vols)}")
+    if shell:
+        held = f"holds the copied volumes ({', '.join(vols)})" if vols else 'has no disk yet'
+        return (f" - the source VM stays; VM {shell} on {task.target_node}, made for this move, {held}: "
+                f"delete it with its disks to remove what the move made")
     if not vols:
         return ''
-    logger.warning(f"[XHM:{task.id}] copied volumes left on {task.target_node}: {', '.join(vols)}")
     return (f" - the source VM stays; the copied volumes ({', '.join(vols)}) are left on "
             f"{task.target_storage} of {task.target_node}: remove each with 'pvesm free <volume>'")
 
@@ -2530,9 +2632,6 @@ def _run_esxi_to_pve(task):
 
         task.progress = 5
 
-        # === TRANSFER ===
-        task.set_phase('transfer')
-
         esxi_host = src_mgr.host
         esxi_user = getattr(src_mgr.config, 'ssh_user', 'root')
         esxi_pass = getattr(src_mgr.config, 'pass_', '')
@@ -2541,6 +2640,28 @@ def _run_esxi_to_pve(task):
             task.set_phase('failed', 'The SSH user of the ESXi source is not a valid user name')
             return
         pve_user, pve_pass, pve_key, pve_port = _pve_login(tgt_mgr, pve_host, task.target_node)
+
+        # === CREATING ===
+        # MK Jan 2027 - the VM first, then its disks, as the XCP-ng leg (_create_pve_shell)
+        task.set_phase('creating')
+        new_vmid = _create_pve_shell(tgt_mgr, task, {
+            'vmid': new_vmid,
+            'name': _pve_vm_name(task, task.vm_name or data.get('name'), new_vmid),
+            'memory': memory_mb,
+            'cores': cpu_count,
+            'sockets': 1,
+            'ostype': pve_ostype,
+            'bios': 'seabios',
+            'scsihw': 'virtio-scsi-single',
+            'boot': 'order=scsi0',
+            'net0': 'virtio,bridge=vmbr0',
+            'description': 'Moved from ESXi by PegaProx',
+        })
+        if not new_vmid:
+            return
+
+        # === TRANSFER ===
+        task.set_phase('transfer')
 
         imported_volumes = []
         mount_base = f"{task.scratch}/mnt"
@@ -2626,11 +2747,14 @@ def _run_esxi_to_pve(task):
                     (f"mkdir -m 700 -p {_q_local(task.scratch)}", None),
                     (f"mkdir -m 700 -p {_q_local(mount_dir)}", None),
                     # the password goes to sshfs on stdin like the scp fallback's below; as a
-                    # here-string it sat on the node shell's command line while the mount ran
+                    # here-string it sat on the node shell's command line while the mount ran.
+                    # MK Jan 2027 - what lies on the datastore is up to the ESXi host and root
+                    # reads it here: the mount counts only once no link below it is followed
                     (f"sshfs -o StrictHostKeyChecking={_hk},password_stdin "
                      f"{_q_local(esxi_user + '@' + _scp_host(esxi_host) + ':/vmfs/volumes/' + datastore_name)} "
-                     f"{_q_local(mount_dir)}", (esxi_pass or '') + "\n"),
+                     f"{_q_local(mount_dir)} && {mount_without_links_cmd(mount_dir)}", (esxi_pass or '') + "\n"),
                 ]
+                mount_rc = 0
                 for cmd, feed in mount_cmds:
                     m_in, out, err = ssh_pve.exec_command(cmd, timeout=30)
                     if feed is not None:
@@ -2640,7 +2764,8 @@ def _run_esxi_to_pve(task):
                             m_in.channel.shutdown_write()
                         except Exception:
                             pass
-                    out.channel.recv_exit_status()
+                    # and a mount that failed, or was taken away again, goes to scp below
+                    mount_rc = out.channel.recv_exit_status() or mount_rc
 
                 # check mount worked
                 _, chk_out, _ = ssh_pve.exec_command(
@@ -2648,7 +2773,7 @@ def _run_esxi_to_pve(task):
                     timeout=10,
                 )
                 chk_out.channel.recv_exit_status()
-                if not chk_out.read().decode().strip():
+                if mount_rc != 0 or not chk_out.read().decode().strip():
                     # sshfs might not work, try NFS or direct copy fallback
                     task.log(f"  SSHFS mount failed, trying scp fallback")
                     # cleanup failed mount, waited for, so the fallback's copy does not
@@ -2815,48 +2940,15 @@ def _run_esxi_to_pve(task):
                 return
 
         if not imported_volumes:
-            task.set_phase('failed', 'No disks imported')
+            task.set_phase('failed', 'No disks imported' + _volumes_left(task, imported_volumes))
             return
 
-        task.progress = 80
-
-        # === CREATING ===
-        task.set_phase('creating')
-
-        create_data = {
-            'vmid': new_vmid,
-            'name': _pve_vm_name(task, task.vm_name or data.get('name'), new_vmid),
-            'memory': memory_mb,
-            'cores': cpu_count,
-            'sockets': 1,
-            'ostype': pve_ostype,
-            'bios': 'seabios',
-            'scsihw': 'virtio-scsi-single',
-            'boot': 'order=scsi0',
-            'net0': 'virtio,bridge=vmbr0',
-        }
-
-        try:
-            resp = tgt_mgr._api_post(
-                f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu",
-                data=create_data
-            )
-            if resp.status_code not in (200, 201):
-                err_body = resp.json() if 'json' in resp.headers.get('content-type', '') else {}
-                task.set_phase('failed', f"VM creation failed: {err_body.get('errors', resp.text[:200])}"
-                               + _volumes_left(task, imported_volumes))
-                return
-        except Exception as e:
-            task.set_phase('failed', f'VM creation failed: {e}' + _volumes_left(task, imported_volumes))
-            return
-        if not _pve_create_done(tgt_mgr, task, resp, new_vmid, imported_volumes):
-            return
-
-        task.log(f"Created VM {new_vmid}")
         task.progress = 85
 
         # === ATTACHING ===
         task.set_phase('attaching')
+        if not _still_the_moves_vm(tgt_mgr, task, new_vmid, imported_volumes):
+            return
         if not _attach_pve_volumes(tgt_mgr, task, new_vmid, imported_volumes):
             return
 
@@ -2866,7 +2958,7 @@ def _run_esxi_to_pve(task):
 
     except Exception as e:
         logger.error(f"[XHM:{task.id}] ESXi->PVE failed: {e}")
-        task.set_phase('failed', f'Migration error: {e}')
+        task.set_phase('failed', f'Migration error: {e}' + _volumes_left(task, []))
 
 
 def _run_esxi_to_xcpng(task):
@@ -3069,9 +3161,10 @@ def _run_esxi_to_xcpng(task):
                 with open(tmp_raw, 'rb') as f:
                     body = _StreamBody(f, cap,
                                        lambda n: task.update_progress(disk_key, n, cap))
+                    # no redirect, as the import of the PVE leg (MK Jan 2027)
                     resp = ha_transport.http('PUT', import_url, data=body, verify=ssl_verify,
                                              headers={'Content-Type': 'application/octet-stream'},
-                                             timeout=7200)
+                                             timeout=7200, allow_redirects=False)
                 os.remove(tmp_raw)
                 try:
                     os.rmdir(task.scratch)      # only when the last disk is done

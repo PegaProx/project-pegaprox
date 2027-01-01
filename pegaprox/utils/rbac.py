@@ -1128,11 +1128,14 @@ def config_footprint(cfg, kind='qemu', node_cores=None):
 def landing_adds(tenant_id, target_cluster, footprint, source_cluster=None, source_removed=False):
     """What a guest arriving on target_cluster (a migration, a replica) adds to the tenant: a
     guest of that footprint where the target is counted for it, nothing where the guest only
-    moves between clusters that are both counted (the source goes once the copy lands)."""
+    moves between clusters that are both counted (the source goes once the copy lands).
+    MK Jan 2027 - not from a standalone ESXi host: no ESXi leg removes the source, and the
+    tenant's count has no disk of it, so remove_source let a guest of any size land free."""
     from pegaprox.globals import cluster_managers
     if not tenant_counts_cluster(tenant_id, target_cluster):
         return None
-    if (source_removed and source_cluster in cluster_managers
+    src = cluster_managers.get(source_cluster) if source_cluster else None
+    if (source_removed and src is not None and getattr(src, 'cluster_type', '') != 'esxi'
             and tenant_counts_cluster(tenant_id, source_cluster)):
         return None
     return dict(footprint or {}, vms=1)

@@ -11,6 +11,7 @@ import threading
 import socket
 import ipaddress
 import re
+import shlex
 import hashlib
 
 from pegaprox.constants import SSH_MAX_CONCURRENT
@@ -198,6 +199,42 @@ def bare_host(host):
     if h.startswith('[') and h.endswith(']') and is_ipv6_literal(h[1:-1]):
         return h[1:-1]
     return h
+
+
+_NOLINKS_FAILED = ("the node cannot mount this without following symbolic links "
+                   "(mount option nosymfollow, Proxmox VE 8 or later)")
+
+
+def mount_without_links_cmd(mount_point):
+    """What a node runs right behind a mount of another host's files at `mount_point`
+    (sshfs on an ESXi datastore), so that the kernel follows no symbolic link below it.
+
+    MK Jan 2027 - root opens what lies below such a mount (dd, qemu-img, qemu-nbd, kvm), and
+    the node resolved a link found there against its own files: a disk file that was a link
+    to /etc/pve/priv/authkey.key came out as a disk of the new VM. A look before the read
+    races the far end; nosymfollow (Linux 5.10) is the kernel refusing for the whole mount.
+    A bind remount sets exactly the flags it names, hence nosuid and nodev, and -i keeps
+    mount from handing it to mount.fuse. A mount(8) older than the word passes it on and
+    succeeds without setting it, so the mount table has the last word. Where links are
+    still followed the mount is taken away again, lazily, and the command fails."""
+    mnt = shlex.quote(str(mount_point))
+    return (
+        f"{{ mount -i -o remount,bind,nosuid,nodev,nosymfollow {mnt} && "
+        f"findmnt -n -o VFS-OPTIONS -M {mnt} | tail -n 1 | grep -qw nosymfollow || {{ "
+        f"echo '{_NOLINKS_FAILED}' >&2; "
+        f"fusermount -u -z {mnt} 2>/dev/null || umount -l {mnt} 2>/dev/null; false; }}; }}"
+    )
+
+
+# The same for a node script whose mount point is a shell variable: `nolinks <dir> ro|rw`
+# right behind the mount, before anything reads or writes below it. The script's own
+# cleanup unmounts on the way out.
+NOLINKS_SH = (
+    "nolinks(){ "
+    "mount -i -o \"remount,bind,nosuid,nodev,nosymfollow,$2\" \"$1\" && "
+    "findmnt -n -o VFS-OPTIONS -M \"$1\" | tail -n 1 | grep -qw nosymfollow; "
+    "}\n"
+)
 
 
 def ssh_login_args(user, host):

@@ -1579,6 +1579,23 @@ def guest_size(manager, node, vm_type, vmid):
         except Exception as e:
             logging.debug(f"[quota] Incus footprint of {vmid} unreadable: {e}")
             return {}
+    if getattr(manager, 'cluster_type', '') == 'esxi':
+        # MK Jan 2027 - the adapter of a standalone ESXi host takes the id alone: the config read
+        # below raised a TypeError, and its live-view rows carry no disk size, so every ESXi
+        # source weighed 0 GB of disk. The read the ESXi legs size their volumes from
+        # (core/xhm.py), its disks with every byte; an error answer stays unread
+        try:
+            got = manager.get_vm_disks_for_export(str(vmid))
+        except Exception as e:
+            logging.warning(f"[quota] the disks of ESXi VM {vmid} were not read: {e}")
+            return {}
+        data = got.get('data') if isinstance(got, dict) and 'error' not in got else None
+        if not isinstance(data, dict):
+            return {}
+        disks = [d for d in (data.get('disks') or []) if isinstance(d, dict)]
+        return {'cores': int(data.get('cpu_count') or 0),
+                'memory_gb': float(data.get('memory_mb') or 0) / 1024.0,
+                'disk_gb': sum(float(d.get('capacity_bytes') or 0) for d in disks) / 1024.0 ** 3}
     row = None
     try:
         for g_ in (manager.get_vm_resources(max_age=30) or []):
@@ -1602,7 +1619,8 @@ def guest_size(manager, node, vm_type, vmid):
             else:
                 cfg = config_footprint(got, kind)
     except Exception as e:
-        logging.debug(f"[quota] config of {vmid} unreadable: {e}")
+        # a footprint not read opens the check: said where it is seen
+        logging.warning(f"[quota] config of {vmid} unreadable: {e}")
     if row is not None:
         fp = guest_footprint(row)
         if cfg:
