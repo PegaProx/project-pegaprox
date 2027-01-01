@@ -11889,6 +11889,10 @@ def _execute_replication_incremental(job):
     logging.info(f"[XCINCR] Job {job_id}: incremental {incr_type} repl VM {vmid}@{source_cid} -> {tgt_vmid}@{target_cid} "
                  f"({len(disks)} disk(s), base={last_snap or 'none/seed'})")
     src_ssh = tgt_ssh = None
+    # MK Jan 2027 - the seeds of a rebuild that still have the job's names, dropped by a run
+    # that breaks off with an exception too: full-size images, and only a later run of the
+    # same job would remove them
+    staged = []
     try:
         _src_ip = _xcincr_node_ip(source_mgr, source_node)
         _tgt_ip = _xcincr_node_ip(target_mgr, target_node)
@@ -11967,12 +11971,15 @@ def _execute_replication_incremental(job):
             last_snap = ''
         base_for_disk = None if rebuild else (last_snap or None)
         _dlog = lambda m: logging.info(f"[XCINCR] {job_id}: {m}")
-        replicated, staged, total = [], [], 0
+        replicated, total = [], 0
         for (key, storage, volume) in disks:
             tgt_vol = _tgt_vol(volume)
             tgt_name = _xcincr_staging_name(job_id, key) if rebuild else tgt_vol
             if incr_type == 'rbd':
                 where = _xcincr_rbd_pool(tgt_ssh, target_storage)
+                if rebuild:
+                    # listed before the copy: one that raises halfway leaves part of it there
+                    staged.append((key, where, tgt_name, tgt_vol))
                 res = rbd_replicate_disk(src_ssh, tgt_ssh,
                                          _xcincr_rbd_pool(src_ssh, storage), volume,
                                          where, tgt_name,
@@ -11980,10 +11987,10 @@ def _execute_replication_incremental(job):
             else:  # zfspool
                 src_ds = f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}"
                 where = _xcincr_zfs_pool(tgt_ssh, target_storage)
+                if rebuild:
+                    staged.append((key, where, tgt_name, tgt_vol))
                 res = zfs_replicate_dataset(src_ssh, tgt_ssh, src_ds, f"{where}/{tgt_name}", new_snap,
                                             base_snap=base_for_disk, log=_dlog)
-            if rebuild:
-                staged.append((key, where, tgt_name, tgt_vol))
             if not res['ok']:
                 if rebuild:
                     _xcincr_drop_staged(tgt_ssh, incr_type, staged)
@@ -12018,6 +12025,8 @@ def _execute_replication_incremental(job):
                     return True
                 _why = _xcincr_adopt_staged(target_mgr, target_node, tgt_vmid, cfg, staged, target_storage,
                                             tgt_ssh, incr_type)
+                # renamed to the disks of the replica, or dropped again with it
+                staged = []
                 if _why:
                     _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
                     _update_repl_status(db, job_id, 'error', _why)
@@ -12057,6 +12066,8 @@ def _execute_replication_incremental(job):
         return True
     except Exception as e:
         logging.error(f"[XCINCR] Job {job_id}: {e}")
+        if staged:
+            _xcincr_drop_staged(tgt_ssh, incr_type, staged)
         _update_repl_status(db, job_id, 'error', str(e))
         return True
     finally:

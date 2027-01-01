@@ -25,6 +25,7 @@ has ended, not before (drop_token_when_done).
 """
 
 import ipaddress
+import json
 import logging
 import shlex
 import threading
@@ -436,10 +437,133 @@ def _drop_token(target_mgr, token_name, what, logger, settle):
 
 # --- what a migration that takes its source away leaves on the VMID ---------------------
 
-def forget_when_moved(source_mgr, task_upid, vm_type, vmid):
+# MK Jan 2027 - the moves a follower is on, kept beyond its process: one row of the synced
+# table pegaprox_kv per source cluster, {upid: {'type', 'vmid', 'since'}}. The thread ends
+# with the process (a restart, and a new leader restarts as well), and the start of the
+# cluster's manager picks the row up again (resume_moves), on a promoted standby too.
+MOVES_KV = 'moved_guests:'
+_moves_lock = threading.Lock()
+_following = set()     # (cluster_id, upid) a thread of this process follows
+
+
+def _moves_kept(cluster_id):
+    """The moves kept for `cluster_id`, {} where there are none or the row cannot be read."""
+    from pegaprox.core.db import get_db
+    try:
+        row = get_db().conn.execute('SELECT v FROM pegaprox_kv WHERE k = ?',
+                                    (MOVES_KV + str(cluster_id),)).fetchone()
+        rec = json.loads(row[0]) if row and row[0] else {}
+    except Exception:
+        # no pegaprox_kv yet, or a value that is no JSON
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _keep_move(cluster_id, upid, entry):
+    """Writes `entry` as the move `upid` of `cluster_id`, None takes the move out. False
+    where the database did not take it; a row it cannot read is left as it is."""
+    from pegaprox.core.db import get_db
+    key = MOVES_KV + str(cluster_id)
+    with _moves_lock:
+        try:
+            conn = get_db().conn
+            conn.execute('CREATE TABLE IF NOT EXISTS pegaprox_kv (k TEXT PRIMARY KEY, v TEXT)')
+            row = conn.execute('SELECT v FROM pegaprox_kv WHERE k = ?', (key,)).fetchone()
+            rec = json.loads(row[0]) if row and row[0] else {}
+            if not isinstance(rec, dict):
+                rec = {}
+            if entry is None:
+                if rec.pop(upid, None) is None:
+                    return True
+            else:
+                rec[upid] = entry
+            if rec:
+                conn.execute('INSERT OR REPLACE INTO pegaprox_kv (k, v) VALUES (?, ?)', (key, json.dumps(rec)))
+            else:
+                conn.execute('DELETE FROM pegaprox_kv WHERE k = ?', (key,))
+            conn.commit()
+            return True
+        except Exception as e:
+            log.warning(f"[MIGRATION] the moves followed on cluster {cluster_id} not written: {e}")
+            return False
+
+
+def follow_move(source_mgr, task_upid, vm_type, vmid, since=None):
+    """Follow a remote migration that removes its source (forget_when_moved) in a thread of
+    its own, with the move kept in pegaprox_kv until the thread is done with it.
+    PegaProxManager._remote_migrate_started starts it for such a migration, resume_moves
+    for one whose follower ended with its process; `since` is then the time of the first
+    follow, so the limits count from there. False where this process follows it already."""
+    logger = getattr(source_mgr, 'logger', None) or log
+    cluster_id = getattr(source_mgr, 'id', None)
+    with _moves_lock:
+        if (cluster_id, task_upid) in _following:
+            return False
+        _following.add((cluster_id, task_upid))
+    try:
+        if since is None:
+            since = int(time.time())
+            if not _keep_move(cluster_id, task_upid, {'type': vm_type, 'vmid': int(vmid), 'since': since}):
+                logger.warning(f"[MIGRATION] A restart before {task_upid} ends leaves the grants on VMID "
+                               f"{vmid} of cluster {cluster_id}: the move is not kept")
+        logger.info(f"[MIGRATION] Following {task_upid} of {vm_type}/{vmid}: once the guest has left "
+                    f"cluster {cluster_id}, what is kept on VMID {vmid} goes")
+        threading.Thread(target=_follow_move, args=(source_mgr, task_upid, vm_type, vmid, since),
+                         daemon=True, name='moved-guest-grants').start()
+    except Exception:
+        with _moves_lock:
+            _following.discard((cluster_id, task_upid))
+        raise
+    return True
+
+
+def _follow_move(source_mgr, task_upid, vm_type, vmid, since):
+    cluster_id = getattr(source_mgr, 'id', None)
+    try:
+        forget_when_moved(source_mgr, task_upid, vm_type, vmid, waited=max(0, int(time.time()) - since))
+    finally:
+        # an end, or one given up on with its warning: nothing for a restart to pick up
+        _keep_move(cluster_id, task_upid, None)
+        with _moves_lock:
+            _following.discard((cluster_id, task_upid))
+
+
+def resume_moves(mgr):
+    """At the start of a manager: the moves away from its cluster whose follower ended with
+    its process, followed again where this instance acts (ha.when_active). A standby
+    leaves them to the instance that leads, which has the row as well. Never raises."""
+    logger = getattr(mgr, 'logger', None) or log
+    cluster_id = getattr(mgr, 'id', None)
+    kept = _moves_kept(cluster_id)
+    if not kept:
+        return
+
+    def again():
+        for upid, rec in kept.items():
+            rec = rec if isinstance(rec, dict) else {}
+            vm_type, vmid, since = rec.get('type'), rec.get('vmid'), rec.get('since')
+            if vm_type not in ('qemu', 'lxc') or type(vmid) is not int or type(since) is not int:
+                logger.warning(f"[MIGRATION] The move {upid} kept for cluster {cluster_id} is unreadable, "
+                               f"not followed: {rec}")
+                _keep_move(cluster_id, upid, None)
+                continue
+            try:
+                follow_move(mgr, upid, vm_type, vmid, since=since)
+            except Exception as e:
+                logger.error(f"[MIGRATION] {vm_type}/{vmid} was leaving cluster {cluster_id}, but its task "
+                             f"{upid} is not followed again, so the grants on VMID {vmid} stay: {e}")
+    try:
+        from pegaprox.core import ha
+        ha.when_active(again, 'moved-guest-grants')
+    except Exception as e:
+        logger.error(f"[MIGRATION] The moves kept for cluster {cluster_id} are not followed again: {e}")
+
+
+def forget_when_moved(source_mgr, task_upid, vm_type, vmid, waited=0):
     """Follow a remote migration that removes its source guest (delete=1) to its end, then
     drop what PegaProx keeps on the VMID it freed in the source cluster, as a delete does
-    (manager.guest_left). PegaProxManager.remote_migrate_vm starts it for such a migration.
+    (manager.guest_left). follow_move runs it for such a migration; `waited` is the time
+    since it was first followed, for one followed again after a restart.
 
     MK Jan 2027 - a VM ACL, a schedule and a favourite know a guest by cluster and VMID
     only, and PVE gives the lowest free id to the next guest, which inherited them. Only an
@@ -450,7 +574,7 @@ def forget_when_moved(source_mgr, task_upid, vm_type, vmid):
     logger = getattr(source_mgr, 'logger', None) or log
     cluster_id = getattr(source_mgr, 'id', None)
     what = f'{vm_type}/{vmid}'
-    waited = blind = 0
+    blind = 0
     end = None
     while waited < TOKEN_MAX_SECONDS and blind < TOKEN_BLIND_SECONDS:
         try:

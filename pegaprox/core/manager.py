@@ -17673,15 +17673,14 @@ echo "AGENT_INSTALLED_OK"
         source (delete=1) frees the VMID here once its task has gone through, and PVE gives
         the lowest free id to the next guest: what is keyed to the number goes then, as after
         a delete. This method answers while the task runs, so a thread of its own follows it
-        (transfer_net.forget_when_moved, task status reads and the DB only). Here, not in
-        the callers: the routes, the balancer, Site Recovery and replication all come
-        through this method."""
+        (transfer_net.follow_move, task status reads and the DB only), and the move is kept
+        until it ends, so the start after a restart follows it again. Here, not in the
+        callers: the routes, the balancer, Site Recovery and replication all come through
+        this method."""
         if delete_source and isinstance(result, dict) and result.get('success') and result.get('task'):
             try:
                 from pegaprox.core import transfer_net
-                threading.Thread(target=transfer_net.forget_when_moved,
-                                 args=(self, result['task'], vm_type, vmid),
-                                 daemon=True, name='moved-guest-grants').start()
+                transfer_net.follow_move(self, result['task'], vm_type, vmid)
             except Exception as e:
                 # the migration runs: a follower that did not start does not make it a failure
                 self.logger.error(f"[ERROR] {vm_type}/{vmid} leaves this cluster, but its task is not "
@@ -26989,6 +26988,10 @@ echo DONE""",
         # MK Oct 2026 - and a rolling update still open, before the daemon loop asks whose HA
         # rules stay off; one that was running is paused where this instance acts
         rolling_runs.restore(self)
+        # MK Jan 2027 - and the moves away from the cluster whose end a follower waited for
+        # when the process ended: what is kept on the VMIDs they free goes once they went
+        from pegaprox.core import transfer_net
+        transfer_net.resume_moves(self)
         self.stop_event.clear()
         self.thread = threading.Thread(target=self.daemon_loop)
         self.thread.daemon = True
