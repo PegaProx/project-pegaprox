@@ -341,6 +341,9 @@ def incremental(db, monkeypatch):
     monkeypatch.setattr(incr, 'rbd_replicate_disk', lambda *a, base_snap=None, **k:
                         seen['shipped'].append(base_snap) or {'ok': True, 'bytes': 1, 'mode': 'x'})
     monkeypatch.setattr(incr, 'rbd_prune_snapshots', lambda *a, **k: None)
+    # a rebuild seeds under the job's own names and renames them once it holds the VMID
+    monkeypatch.setattr(incr, 'rename_staged', lambda *a, **k: (True, None))
+    monkeypatch.setattr(incr, 'remove_staged', lambda *a, **k: (True, None))
 
     def go(status, last_snapshot):
         src = FakeMgr('192.0.2.1', 's1', [100], {'fast': 'rbd'},

@@ -763,7 +763,7 @@ def test_the_check_tests_each_transfer_address_from_one_node(chk):
     assert body['network'] == NET and body['port'] == 8006 and body['source_node'] == 'a1'
     (node, cmd), = chk.src.ran
     assert node == 'a1'
-    assert '/dev/tcp/10.20.0.11/8006' in cmd and '/dev/tcp/10.20.0.12/8006' in cmd
+    assert "_ 10.20.0.11 8006 " in cmd and "_ 10.20.0.12 8006 " in cmd
     assert '10.0.0.' not in cmd
     audit = _audit('cluster.transfer_network_check')
     assert len(audit) == 1 and '1 answer, 1 do not, 1 without an address' in audit[0]['details']

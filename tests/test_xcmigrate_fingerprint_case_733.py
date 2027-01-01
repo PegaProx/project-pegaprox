@@ -48,13 +48,21 @@ DOC_HOST = '192.0.2.14'
 DOC_HOST_ALT = '192.0.2.9'
 
 
-def _manager(monkeypatch, host=DOC_HOST):
-    """A stub self for the unbound method — it touches only these three attributes."""
+def _manager(monkeypatch, host=DOC_HOST, ssl_verify=False, contexts=None):
+    """A stub self for the unbound method, it touches only these attributes."""
     monkeypatch.setattr(socket, 'create_connection', lambda *a, **kw: _FakeTLSSocket())
-    monkeypatch.setattr(ssl, 'create_default_context', lambda *a, **kw: _FakeContext())
+
+    def _context(*a, **kw):
+        ctx = _FakeContext()
+        if contexts is not None:
+            contexts.append(ctx)
+        return ctx
+    monkeypatch.setattr(ssl, 'create_default_context', _context)
     return types.SimpleNamespace(
         is_connected=True,
-        config=types.SimpleNamespace(host=host),
+        api_port=8006,
+        _ssl_verify=ssl_verify,
+        config=types.SimpleNamespace(host=host, via_proxy=False),
         logger=types.SimpleNamespace(error=lambda *a, **kw: None),
     )
 
@@ -91,3 +99,20 @@ def test_host_is_reported_alongside(monkeypatch):
 
     assert result['host'] == DOC_HOST_ALT
     assert result['port'] == 8006
+
+
+# MK Jan 2027 - a cluster with ssl_verification on gets only a pin its API session would
+# accept: the chain and name check of the default context stay on
+def test_a_verified_cluster_keeps_the_check_of_the_default_context(monkeypatch):
+    contexts = []
+    result = PegaProxManager.get_cluster_fingerprint(_manager(monkeypatch, ssl_verify=True, contexts=contexts))
+
+    assert result['success'] is True
+    assert contexts and all(c.check_hostname is True and c.verify_mode is None for c in contexts)
+
+
+def test_an_unverified_cluster_reads_what_is_on_the_wire(monkeypatch):
+    contexts = []
+    PegaProxManager.get_cluster_fingerprint(_manager(monkeypatch, contexts=contexts))
+
+    assert contexts and all(c.check_hostname is False and c.verify_mode == ssl.CERT_NONE for c in contexts)

@@ -414,6 +414,7 @@ EXITS = {
     ('pegaprox/core/incremental_repl.py', 'rbd_image_exists', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/incremental_repl.py', 'rbd_prune_snapshots', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/incremental_repl.py', 'zfs_snap_exists', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/incremental_repl.py', 'zfs_dataset_exists', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/incremental_repl.py', '_ssh_run', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/ceph.py', '_rbd_cmd', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/ceph.py', '_rbd_batch', 'ssh-exec'): (1, 'client'),
@@ -586,13 +587,14 @@ def test_the_inventory_counts_what_the_report_says():
     # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
     # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
     # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
-    # 2026), and (Incus phase 4a) the streams of the VM and the container moves: 266 calls out of this
-    # process, 174 (function, kind) pairs in 159 functions; 46 of them guarded at the
-    # exit and 93 execs on a client from a guarded factory. No route relies on the write gate
+    # 2026), and (Incus phase 4a) the streams of the VM and the container moves, and whether a
+    # ZFS dataset is there before an incremental seed makes it (MK Jan 2027): 267 calls out of
+    # this process, 175 (function, kind) pairs in 160 functions; 46 of them guarded at the
+    # exit and 94 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 266 and len(EXITS) == 174
-    assert len({(f, q) for f, q, _k in EXITS}) == 159
-    assert by['guard'] == 46 and by['client'] == 93
+    assert sum(n for n, _v in EXITS.values()) == 267 and len(EXITS) == 175
+    assert len({(f, q) for f, q, _k in EXITS}) == 160
+    assert by['guard'] == 46 and by['client'] == 94
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
@@ -796,6 +798,9 @@ AUTOMATIONS = {
     ('pegaprox/core/transfer_net.py', '_spawn'): (1, 'read'),
     # the token delete after a Site Recovery or replication migration, a job of its own
     ('pegaprox/core/transfer_net.py', 'drop_token_when_done'): (1, 'job'),
+    # follows a migration that removes its source, then drops the grants on the freed VMID:
+    # task status reads and the local DB only
+    ('pegaprox/core/manager.py', 'PegaProxManager._remote_migrate_started'): (1, 'read'),
     ('pegaprox/api/groups.py', 'trigger_xclb_balance_now'): (1, 'confirm'),
     # a history report (power, costs, right-sizing) worked out in a greenlet of its own:
     # the metrics history and the guest list (an API GET), nothing else

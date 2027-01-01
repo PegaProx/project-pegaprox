@@ -69,7 +69,7 @@ class FakeMgr:
 
 @pytest.fixture
 def run(db, monkeypatch):
-    seen = {'status': [], 'cleanup': [], 'rbd': [], 'zfs': []}
+    seen = {'status': [], 'cleanup': [], 'rbd': [], 'zfs': [], 'renamed': [], 'removed': []}
     monkeypatch.setattr(vms, '_wait_for_task', lambda *a, **k: (True, 'OK'))
     monkeypatch.setattr(vms, '_update_repl_status', lambda _db, job_id, status, error='':
                         seen['status'].append((status, error)))
@@ -89,6 +89,11 @@ def run(db, monkeypatch):
     monkeypatch.setattr(incr, 'zfs_replicate_dataset', zfs)
     monkeypatch.setattr(incr, 'rbd_prune_snapshots', lambda *a, **k: None)
     monkeypatch.setattr(incr, 'zfs_prune_snapshots', lambda *a, **k: None)
+    # a rebuild seeds under the job's own names and renames them once it holds the VMID
+    monkeypatch.setattr(incr, 'rename_staged', lambda ssh, kind, where, old, new, **k:
+                        seen['renamed'].append((where, old, new)) or (True, None))
+    monkeypatch.setattr(incr, 'remove_staged', lambda ssh, kind, where, name, **k:
+                        seen['removed'].append((where, name)) or (True, None))
 
     def go(target_tags, kind='rbd', target_vms=(100,), last_snapshot=BASE, resources_status=200):
         src = FakeMgr('192.0.2.1', 's1', [100], {'fast': kind if kind == 'rbd' else 'zfspool'},

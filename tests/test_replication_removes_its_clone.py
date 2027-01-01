@@ -226,6 +226,8 @@ def run(db, monkeypatch, caplog):
     monkeypatch.setattr(vms, '_update_repl_status', lambda _db, job_id, status, error='': said.append((status, error)))
     monkeypatch.setattr(transfer_net, 'migration_route', lambda mgr, node=None: None)
     monkeypatch.setattr(transfer_net, 'drop_token_when_done', pve.follow)
+    # the clone leaves its VMID: the thread that follows its task for that would poll on
+    monkeypatch.setattr(transfer_net, 'forget_when_moved', lambda *a, **k: None)
     monkeypatch.setitem(ppglobals.cluster_managers, 'src', _source(pve))
     monkeypatch.setitem(ppglobals.cluster_managers, 'tgt', tgt)
 

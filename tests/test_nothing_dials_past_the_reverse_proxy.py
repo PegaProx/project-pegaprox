@@ -158,15 +158,30 @@ def test_the_ha_look_for_the_quorate_side_stays_at_the_proxy(door, monkeypatch):
 
 # --- a remote migration into a cluster behind the proxy ------------------------------------
 
-@pytest.mark.parametrize('via_proxy, port', [(True, 18443), (False, 8006)], ids=['behind-proxy', 'direct'])
-def test_the_target_fingerprint_is_read_where_the_endpoint_points(door, monkeypatch, via_proxy, port):
+# MK Jan 2027 - a direct cluster on another port is read there too, where the token is made:
+# 8006 of the host is only kept when it shows the same certificate (the same server)
+@pytest.mark.parametrize('via_proxy, on_8006, read_at, port', [
+    (True, None, [18443], 18443),
+    (False, 'AA:BB', [18443, 8006], 8006),
+    (False, 'CC:DD', [18443, 8006], 18443),
+    (False, OSError('refused'), [18443, 8006], 18443),
+], ids=['behind-proxy', 'direct-same-server-on-8006', 'direct-another-server-on-8006', 'direct-8006-closed'])
+def test_the_target_fingerprint_is_read_where_the_endpoint_points(door, monkeypatch, via_proxy, on_8006,
+                                                                   read_at, port):
     read = []
-    monkeypatch.setattr(PegaProxManager, 'tls_fingerprint',
-                        staticmethod(lambda host, p, timeout=None: read.append((host, p)) or 'AA:BB'))
+
+    def tls(host, p, timeout=None, verify=False):
+        read.append((host, p))
+        if p == 8006:
+            if isinstance(on_8006, Exception):
+                raise on_8006
+            return on_8006
+        return 'AA:BB'
+    monkeypatch.setattr(PegaProxManager, 'tls_fingerprint', staticmethod(tls))
     m = _mgr(door, via_proxy, api_port=18443)
     m.is_connected = True
     got = m.get_cluster_fingerprint()
-    assert read == [(NAME, port)]
+    assert read == [(NAME, p) for p in read_at]
     assert got == {'success': True, 'fingerprint': 'AA:BB', 'host': NAME, 'port': port}
 
 

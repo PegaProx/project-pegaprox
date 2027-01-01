@@ -152,6 +152,14 @@ def node(clock):
     return _Node(clock)
 
 
+@pytest.fixture(autouse=True)
+def _no_follower(monkeypatch):
+    """A move that removes its source has its task followed in a thread of its own, for
+    what is kept on the VMID it frees (test_a_moved_guest_leaves_nothing_on_its_vmid.py).
+    Its reads of the node would turn up among the reads counted here."""
+    monkeypatch.setattr(transfer_net, 'forget_when_moved', lambda *a, **k: None)
+
+
 def _migrate(node, vmid=VMID, vm_type='qemu'):
     return _manager(node).remote_migrate_vm('pve1', vmid, vm_type, ENDPOINT, 'local-lvm:far', 'vmbr0', vmid,
                                             True, True)

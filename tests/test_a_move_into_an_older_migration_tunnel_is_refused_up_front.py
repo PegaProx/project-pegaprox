@@ -488,9 +488,11 @@ def _keep(packages, vm_type='qemu', delete_source=False):
     return data
 
 
-def test_a_kept_source_lets_the_copy_get_a_new_uid_where_the_node_knows_it():
+def test_a_kept_source_lets_the_copy_get_a_new_uid_where_the_node_knows_it(monkeypatch):
     """The copy of a guest that stays is a second guest: a target that has its uid (an
     earlier copy) refuses it unless the move allows a new one."""
+    # the last move below removes its source, and the thread that follows its task would poll on
+    monkeypatch.setattr('pegaprox.core.transfer_net.forget_when_moved', lambda *a, **k: None)
     assert _keep(NEW)['allow-new-uid'] == 1 and 'delete' not in _keep(NEW)
     assert _keep(NEW, 'lxc')['allow-new-uid'] == 1
     # an older node refuses a parameter it does not know
