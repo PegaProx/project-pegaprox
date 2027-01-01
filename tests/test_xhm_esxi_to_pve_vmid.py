@@ -8,6 +8,8 @@ task the API creates, so the `or` always evaluated it. The whole outer body sits
 completed. The XCP-ng -> PVE leg had the same lookup inline behind a bare `except` that
 silently fell back to VMID 100; it uses the shared helper now. MK
 """
+import types
+
 import pytest
 
 import pegaprox.core.xhm as xhm
@@ -82,6 +84,10 @@ def test_the_esxi_leg_no_longer_dies_before_it_starts(monkeypatch):
     class _TgtMgr(_SrcMgr):
         api_port = 8006
         host = '10.0.0.9'
+
+        def _api_post(self, url, data=None, **kw):
+            # the VM the disks go to is made before them (MK Jan 2027), without a task here
+            return types.SimpleNamespace(status_code=200, headers={}, text='', json=lambda: {'data': None})
 
     def _stop(*a, **kw):
         reached['vmid'] = True

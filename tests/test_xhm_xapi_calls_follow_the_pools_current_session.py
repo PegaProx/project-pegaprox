@@ -173,14 +173,16 @@ def _xcpng_to_pve(monkeypatch, how):
 
 
 @pytest.mark.parametrize('how', ['keepalive', 'reconfigure'])
-def test_the_vm_is_made_under_the_login_the_pool_has_after_the_copy(monkeypatch, how):
+def test_the_vm_is_made_before_the_copy_under_the_login_of_that_moment(monkeypatch, how):
+    # MK Jan 2027 - the VM comes before its disks (xhm._create_pve_shell), from the record the
+    # planning read: only its NICs' networks are read for it, under the login before the copy
     task, pool, pve, exports = _xcpng_to_pve(monkeypatch, how)
     assert task.phase == 'completed', (task.error, task.log_lines[-6:])
     assert pool.logins == [LOGIN_1, LOGIN_2] and pool.live == {LOGIN_2}
     creating = pool.calls_in('creating')
-    assert [n for n, _ in creating] == ['VM.get_record', 'VIF.get_record', 'network.get_name_label',
+    assert [n for n, _ in creating] == ['VIF.get_record', 'network.get_name_label',
                                         'VIF.get_record', 'network.get_name_label'], creating
-    assert all(p[0] == LOGIN_2 for _, p in creating), creating
+    assert all(p[0] == LOGIN_1 for _, p in creating), creating
     assert pve.created and pve.attached == [{'scsi0': 'san-lvm:vm-900-disk-0'}]
 
 

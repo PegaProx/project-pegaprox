@@ -415,7 +415,10 @@ def test_an_esxi_alloc_pvesm_refuses_says_why_and_stops_before_the_convert(monke
 def test_an_xcpng_alloc_pvesm_refuses_says_why(monkeypatch):
     node = _Node('lvm-thick', alloc=OFFLINE)
     task = _xcpng_to_pve(monkeypatch, node, _Pve())
-    assert task.phase == 'failed' and task.error == "pvesm alloc failed: storage 'san-lvm' is not online"
+    assert task.phase == 'failed' and task.error.startswith("pvesm alloc failed: storage 'san-lvm' is not online"), \
+        task.error
+    # MK Jan 2027 - the VM was made first and stays, without a disk, named (_create_pve_shell)
+    assert f'VM {VMID} on pve-a, made for this move, has no disk yet' in task.error, task.error
     assert _writes(node) == []
 
 
@@ -472,7 +475,8 @@ def test_an_rbd_image_that_cannot_be_mapped_gets_no_byte_and_goes(monkeypatch, s
     assert 'ceph-common' in task.error
     assert _writes(node) == [] and node.landed == {}, node.calls
     assert f'pvesm free {node.raw}' in node.calls and 'stays on' not in task.error
-    assert pve.created == []
+    # the VM made before the copy holds nothing now, and the error names it
+    assert len(pve.created) == 1 and f'VM {VMID} on pve-a, made for this move, has no disk yet' in task.error
 
 
 @pytest.mark.parametrize('leg', ['xcpng', 'esxi'])
@@ -484,7 +488,7 @@ def test_a_device_the_map_names_but_the_node_has_not_gets_no_byte(monkeypatch, l
     assert task.phase == 'failed', task.phase
     assert 'was mapped as /dev/rbd0, but the node has no block device there' in task.error, task.error
     assert [c for c in node.calls if c == 'test -b /dev/rbd0'] == ['test -b /dev/rbd0'] * 5
-    assert _writes(node) == [] and node.phantoms == [] and pve.created == []
+    assert _writes(node) == [] and node.phantoms == [] and len(pve.created) == 1
     assert node.calls.index('rbd unmap /dev/rbd0') < node.calls.index(f'pvesm free {node.raw}')
 
 
@@ -501,28 +505,31 @@ def test_a_failed_copy_into_an_rbd_image_unmaps_it_before_it_frees_it(monkeypatc
 
 # --- a run that fails or stops once a disk is copied ------------------------------------------
 
-def test_a_refused_create_names_the_copied_volumes(monkeypatch):
+# MK Jan 2027 - the VM is made before its disks (_create_pve_shell): a refused create stops the
+# run before anything is stored, and the source is read once, in the planning
+
+def test_a_refused_create_stops_before_any_disk(monkeypatch):
     node, pve = _Node('lvm-thick'), _Pve(create_status=400)
     task = _xcpng_to_pve(monkeypatch, node, pve)
-    assert task.phase == 'failed' and 'creating' in task.phase_times
-    assert node.raw in task.error and "pvesm free <volume>" in task.error, task.error
-    assert 'source VM stays' in task.error
-    assert pve.attached == []
+    assert task.phase == 'failed' and 'creating' in task.phase_times and 'transfer' not in task.phase_times
+    assert 'nothing was copied, the source VM stays' in task.error, task.error
+    assert _allocs(node) == [] and _writes(node) == [] and pve.attached == []
 
 
-def test_a_source_that_cannot_be_read_any_more_names_the_copied_volumes(monkeypatch):
-    """The planning read the VM once; the read for its new config fails after the copy."""
+def test_the_new_config_comes_from_the_planning_read_of_the_source(monkeypatch):
+    """A second read of the VM after the copy is gone: a pool master that goes away then
+    changes nothing for the VM that is made."""
     node, pve = _Node('lvm-thick'), _Pve()
     task = _xcpng_to_pve(monkeypatch, node, pve, fail_record_after=1)
-    assert task.phase == 'failed', task.phase
-    assert 'the pool master went away' in task.error and node.raw in task.error, task.error
-    assert pve.created == [] and pve.attached == []
+    assert task.phase == 'completed', task.error
+    assert len(pve.created) == 1 and pve.attached
 
 
-def test_the_esxi_leg_names_the_copied_volumes_when_the_create_is_refused(monkeypatch):
+def test_the_esxi_leg_stops_before_any_disk_when_the_create_is_refused(monkeypatch):
     node, pve = _Node('lvm-thin'), _Pve(create_status=400)
     task = _esxi_to_pve(monkeypatch, node, pve)
-    assert task.phase == 'failed' and node.raw in task.error and 'pvesm free' in task.error, task.error
+    assert task.phase == 'failed' and 'nothing was copied' in task.error, task.error
+    assert _allocs(node) == [] and _writes(node) == []
 
 
 def _cancel_after(disk):
@@ -538,8 +545,9 @@ def test_a_cancel_once_a_disk_is_copied_names_its_volume(monkeypatch, disks):
     rec = _xcp_vm(VBDs=[f'OpaqueRef:vbd-{n}' for n in range(disks)])
     task = _xcpng_to_pve(monkeypatch, node, pve, rec=rec, then=_cancel_after(1))
     assert task.phase == 'failed' and task.error.startswith('Cancelled'), task.error
-    assert 'san-lvm:vm-900-disk-0' in task.error and 'pvesm free <volume>' in task.error, task.error
-    assert len(_allocs(node)) == 1 and pve.created == []
+    assert f'VM {VMID} on pve-a, made for this move, holds the copied volumes (san-lvm:vm-900-disk-0)' \
+        in task.error, task.error
+    assert len(_allocs(node)) == 1 and len(pve.created) == 1 and pve.attached == []
 
 
 def test_a_later_xcpng_disk_pvesm_refuses_names_the_one_copied_before(monkeypatch):

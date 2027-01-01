@@ -66,10 +66,13 @@ class _World:
         monkeypatch.setattr(v2p, '_monitor_disk_write', lambda *a, **k: None)
         monkeypatch.setattr(v2p, '_rbd_map_sink', lambda task: [])
         monkeypatch.setattr(v2p, '_setup_temp_ssh_key', lambda *a, **k: None)
+        # the ESXi server of the run, registered with certificate checks off
+        monkeypatch.setitem(v2p.vmware_managers, 'vw1', SimpleNamespace(ssl_verify=False))
 
     def copy(self):
         recorded = []
-        task = SimpleNamespace(id='t1', target_node='pve1', target_storage='store', proxmox_vmid=100, vm_id='vm-1',
+        task = SimpleNamespace(id='t1', vmware_id='vw1', target_node='pve1', target_storage='store',
+                               proxmox_vmid=100, vm_id='vm-1',
                                log=self.logs.append, config={}, record_disk_volume=lambda i, v: recorded.append(v),
                                disk_target=lambda i: 'store')
         got = v2p._ssh_pipe_transfer(SimpleNamespace(), task, 'esxi', 'root', 'x', 'ds1', 'web01', 'web01.vmdk', 0)

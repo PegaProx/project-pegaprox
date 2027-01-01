@@ -8,7 +8,7 @@ none of that reached `rbd map` either. The failure was one log line under COMPLE
 
 These tests do not grep the source. _inject_virtio_drivers runs as it does in a
 migration, every command it sends to the node goes through bash, and the node's pvesm,
-pvesh, rbd, mount and losetup are fakes on PATH. The fake rbd reads its arguments the way
+pvesh, rbd, mount, findmnt and losetup are fakes on PATH. The fake rbd reads its arguments the way
 the real CLI does (-p/--namespace/-c/-m/--id/--keyring, and a pool/ns/image spec overrides
 -p) and only maps images its cluster has. losetup always refuses, so each run stops
 right after the rbd branch has handed over its block device.
@@ -163,6 +163,8 @@ class _Node:
         self._fake('pvesh', _FAKE_PVESH)
         for name in ('apt-get', 'mount', 'umount', 'sync', 'lvchange', 'modprobe'):
             self._fake(name, f'#!/bin/sh\necho "{name} $*" >> "$FAKE_CMD_LOG"\n')
+        # the mount table of a node whose ISO mount follows no links
+        self._fake('findmnt', '#!/bin/sh\necho ro,nosuid,nodev,relatime,nosymfollow\n')
         # refuses every time: the run ends right after the storage branch
         self._fake('losetup', '#!/bin/sh\necho "losetup $*" >> "$FAKE_CMD_LOG"\n'
                               'echo "losetup: refused by the test"\nexit 1\n')

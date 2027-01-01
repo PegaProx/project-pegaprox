@@ -449,6 +449,8 @@ class Run:
 # the recording held the run that copied nothing and attached the empty volumes; it cancels the
 # disk's job, copies every disk from ESXi with the guest running, gives the guest 5 minutes to
 # shut down and brings each copy up to the source by block checksums before it is attached.
+# Then the SSHFS mount with the remount that follows no symbolic link below it: only the
+# mount step changed.
 LEGACY_SCENARIOS = {
     'offline': dict(mode='offline'),
     'vmkfstools_clone': dict(mode='vmkfstools_clone'),

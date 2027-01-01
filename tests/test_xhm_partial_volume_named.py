@@ -77,6 +77,16 @@ class _Node:
         self.closed += 1
 
 
+class _Created:
+    """PVE's answer to the create of a VM, without a task to wait for."""
+    status_code = 200
+    headers = {}
+    text = ''
+
+    def json(self):
+        return {'data': None}
+
+
 class _Mgr:
     is_connected = True
     host = '10.0.0.9'
@@ -84,6 +94,10 @@ class _Mgr:
 
     class config:
         ssh_user, pass_, ssh_key, ssh_port = 'root', 'pw', '', 22
+
+    def _api_post(self, url, data=None, **kw):
+        # MK Jan 2027 - the create of the VM the disks go to comes before them: taken, no task
+        return _Created()
 
     def get_vm_disks_for_export(self, vmid):
         return {'data': {'name': 'web01', 'guest_os': 'ubuntu64Guest', 'memory_mb': 2048,

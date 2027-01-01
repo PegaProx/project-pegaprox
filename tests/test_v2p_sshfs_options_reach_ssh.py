@@ -20,13 +20,17 @@ for a in "$@"; do printf '%s\n' "$a" >> "$ARGV_LOG"; done
 printf -- '--\n' >> "$ARGV_LOG"
 exit 0
 '''
+# and the remount behind it, on a node that follows no link below the mount
+FAKE_REMOUNT = {'mount': '#!/bin/sh\nexit 0\n',
+                'findmnt': '#!/bin/sh\necho rw,nosuid,nodev,relatime,nosymfollow\n'}
 
 
 def _argvs(tmp_path, cmd):
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir(exist_ok=True)
-    (bin_dir / 'sshfs').write_text(ARGV_SSHFS)
-    (bin_dir / 'sshfs').chmod(0o755)
+    for name, body in dict(FAKE_REMOUNT, sshfs=ARGV_SSHFS).items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
     log = tmp_path / 'argv.log'
     run = nc._on_this_machine(cmd, tmp_path)
     rc, _out, err = nc._bash(f'export ARGV_LOG={log}; ' + run, path=str(bin_dir))

@@ -54,10 +54,20 @@ def test_text_that_is_no_key_offers_nothing(tried):
     assert tried == []
 
 
+class _Answer:
+    status_code = 200
+    headers = {}
+    text = ''
+
+    def json(self):
+        return {'data': None}
+
+
 class _Cluster:
     """A connected cluster with a key stored, SSH switched off or on."""
     is_connected = True
     host = '10.0.0.9'
+    api_port = 8006
 
     def __init__(self, off):
         self.config = type('cfg', (), {'ssh_disabled': off, 'ssh_key': _key_text(),
@@ -65,6 +75,10 @@ class _Cluster:
 
     def _api(self):
         return None
+
+    def _api_post(self, url, data=None, **kw):
+        # the VM the disks go to is made before the login on the node (MK Jan 2027)
+        return _Answer()
 
     def get_vm_config(self, node, vmid, kind):
         return {'success': False, 'error': 'stopped by the test'}

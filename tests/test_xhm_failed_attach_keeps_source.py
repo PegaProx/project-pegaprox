@@ -5,6 +5,7 @@ a target that had no disk. The volumes were only left behind on the storage.
 
 On Proxmox the attach is the synchronous PUT: a POST answers 200 with a task that can still fail. The create
 call answers with its task too, and until that task is through the new VM is locked, so the attach waits for it.
+The create comes before the disks (MK Jan 2027), so nothing is copied under a VMID no VM holds.
 """
 import ast
 import inspect
@@ -93,27 +94,30 @@ def test_the_message_names_what_is_left():
 # -- the create task -------------------------------------------------------------------------------
 
 def _created(body, finished=True):
+    # MK Jan 2027 - the create comes before the disks now (xhm._create_pve_shell)
     waited, phases = [], []
-    mgr = SimpleNamespace(_wait_for_task=lambda node, upid, timeout=600: waited.append((node, upid)) or finished)
-    task = SimpleNamespace(target_node='pve1', set_phase=lambda *a: phases.append(a))
-    return xhm._pve_create_done(mgr, task, _Answer(200, body), 200, VOLS), waited, phases
+    mgr = SimpleNamespace(host='pve', api_port=8006, _api_post=lambda url, data=None, **kw: _Answer(200, body),
+                          _wait_for_task=lambda node, upid, timeout=600: waited.append((node, upid)) or finished)
+    task = SimpleNamespace(id='t1', target_node='pve1', target_vmid=200, log=lambda *a: None,
+                           set_phase=lambda *a: phases.append(a))
+    return xhm._create_pve_shell(mgr, task, {'vmid': 200, 'name': 'web'}), waited, phases
 
 
 def test_the_create_task_is_waited_for_on_its_node():
     done, waited, phases = _created({'data': UPID})
-    assert done is True and waited == [('pve1', UPID)] and phases == []
+    assert done == 200 and waited == [('pve1', UPID)] and phases == []
 
 
 def test_a_create_task_that_did_not_finish_fails_the_run():
     done, _, phases = _created({'data': UPID}, finished=False)
-    assert done is False and phases[0][0] == 'failed'
-    assert 'source VM stays' in phases[0][1] and all(v['vol_id'] in phases[0][1] for v in VOLS), phases
+    assert done is None and phases[0][0] == 'failed'
+    assert 'source VM stays' in phases[0][1] and 'nothing was copied' in phases[0][1], phases
 
 
 @pytest.mark.parametrize('body', [{'data': None}, {'data': 'done'}, ['UPID:x']])
 def test_an_answer_without_a_task_is_not_waited_for(body):
     done, waited, phases = _created(body)
-    assert done is True and waited == [] and phases == []
+    assert done == 200 and waited == [] and phases == []
 
 
 # -- the legs --------------------------------------------------------------------------------------
@@ -133,9 +137,18 @@ def _guard(fn, helper):
 
 @pytest.mark.parametrize('fn', [xhm._run_xcpng_to_pve, xhm._run_esxi_to_pve])
 def test_the_paths_to_proxmox_stop_on_it(fn):
-    created = _guard(fn, '_pve_create_done')
+    # the VM is made before any volume and stops the run when it was not (MK Jan 2027)
+    tree = ast.parse(inspect.getsource(fn))
+    calls = lambda name: [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                          and getattr(n.func, 'id', None) == name]
+    make, = calls('_create_pve_shell')
+    created = make.lineno
+    stop = [n for n in ast.walk(tree) if isinstance(n, ast.If) and n.lineno > created
+            and ast.unparse(n.test) == 'not new_vmid' and isinstance(n.body[0], ast.Return)]
+    assert stop and stop[0].lineno == make.end_lineno + 1, [n.lineno for n in stop]
+    allocs = [n.lineno for n in calls('_alloc_raw_volume')]
     attached = _guard(fn, '_attach_pve_volumes')
-    assert created.lineno < attached.lineno
+    assert created < min(allocs) and max(allocs) < attached.lineno
 
 
 # ESXi to Proxmox, driven: a node shell that imports one disk, a Proxmox API that records what it is asked

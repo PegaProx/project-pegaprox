@@ -83,6 +83,8 @@ class Machine:
         monkeypatch.setattr(v2p, '_node_hkc', lambda: 'accept-new')
         monkeypatch.setattr(v2p, 'broadcast_sse', lambda *a, **k: None)
         monkeypatch.setattr(v2p, 'log_audit', lambda *a, **k: None)
+        # the ESXi server of the run, registered with certificate checks off
+        monkeypatch.setitem(v2p.vmware_managers, 'vw1', SimpleNamespace(ssl_verify=False))
 
     def local(self, cmd):
         cmd = (cmd.replace('/run/', f'{self.tmp}/run/')

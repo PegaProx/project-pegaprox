@@ -213,8 +213,10 @@ class _FakeSSH:
 def test_esxi_to_pve_reads_the_flat_extent_as_raw(db, monkeypatch, mounted):
     ssh = _FakeSSH(mounted)
     monkeypatch.setitem(ppglobals.cluster_managers, ESXI, _esxi_mgr())
+    # the VM the disks go to is made before them (MK Jan 2027), the create answers without a task
+    created = types.SimpleNamespace(status_code=200, headers={}, text='', json=lambda: {'data': None})
     monkeypatch.setitem(ppglobals.cluster_managers, TGT, types.SimpleNamespace(
-        is_connected=True, host='pve', api_port=8006,
+        is_connected=True, host='pve', api_port=8006, _api_post=lambda url, data=None, **kw: created,
         config=types.SimpleNamespace(ssh_user='root', ssh_key='', ssh_port=22)))
     monkeypatch.setattr(xhm_core, '_resolve_pve_node_ip', lambda m, n: '10.0.0.9')
     monkeypatch.setattr(xhm_core, '_next_pve_vmid', lambda m: 9001)

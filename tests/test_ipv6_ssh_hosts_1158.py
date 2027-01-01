@@ -432,28 +432,36 @@ def test_the_deep_rescan_dials_plain_and_guesses_only_from_a_name(api, admin, mo
 # --- the migration engine ----------------------------------------------------------------
 
 class _Net:
-    def __init__(self, ifaces, nodes=None):
+    def __init__(self, ifaces, nodes=None, placed=None):
         self.host, self.api_port = BRACKETED, 8006
         self.nodes = nodes or {}
         self._ifaces = ifaces
+        self._placed = placed
 
     def _api_get(self, url):
         return types.SimpleNamespace(status_code=200, json=lambda: {'data': self._ifaces})
 
+    def member_node_ip(self, name):
+        return self._placed
 
-@pytest.mark.parametrize('ifaces,nodes,want', [
-    ([{'type': 'bridge', 'iface': 'vmbr0', 'address6': '2001:db8::21'}], None, '2001:db8::21'),
-    # IPv4 first, as it always was
-    ([{'type': 'bridge', 'address': '10.0.0.21', 'address6': '2001:db8::21'}], None, '10.0.0.21'),
-    ([{'type': 'bridge', 'address6': '2001:db8::21'}, {'type': 'bridge', 'address': '10.0.0.22'}],
-     None, '10.0.0.22'),
-    ([], {'pve-a': {'ip': '[2001:db8::24]'}}, '2001:db8::24'),
-    # no bridge address and no resolver: the connected host stands in only on a one-node cluster
-    ([{'type': 'eth', 'address6': '2001:db8::23'}], {'pve-a': {}}, V6),
+
+BRIDGE6 = [{'type': 'bridge', 'iface': 'vmbr0', 'address6': '2001:db8::21'}]
+
+
+# MK Jan 2027 - the bridge addresses of the node's network list are not read here any more:
+# the list holds edits saved and never applied (tests/test_a_staged_address_is_no_node_address.py)
+@pytest.mark.parametrize('ifaces,nodes,placed,want', [
+    # the manager's answer for the node, bracketed or not
+    (BRIDGE6, {'pve-a': {}, 'pve-b': {}}, '[2001:db8::22]', '2001:db8::22'),
+    (BRIDGE6, {'pve-a': {}, 'pve-b': {}}, '2001:db8::22', '2001:db8::22'),
+    ([], {'pve-a': {'ip': '[2001:db8::24]'}}, None, '2001:db8::24'),
+    # nobody places the node: the connected host stands in only on a one-node cluster
+    (BRIDGE6, {'pve-a': {}, 'pve-b': {}}, None, None),
+    (BRIDGE6, {'pve-a': {}}, None, V6),
 ])
-def test_the_migration_engine_finds_an_ipv6_node_plain(ifaces, nodes, want):
+def test_the_migration_engine_finds_an_ipv6_node_plain(ifaces, nodes, placed, want):
     from pegaprox.core import xhm
-    assert xhm._resolve_pve_node_ip(_Net(ifaces, nodes), 'pve-a') == want
+    assert xhm._resolve_pve_node_ip(_Net(ifaces, nodes, placed), 'pve-a') == want
 
 
 @pytest.mark.parametrize('same_key', [False, True], ids=['other-key', 'pinned-key'])
@@ -519,7 +527,12 @@ class _NodeShell:
 class _Esxi:
     is_connected = True
     host = V6
+    api_port = 8006
     config = types.SimpleNamespace(ssh_user='root', pass_='pw', ssh_key='', ssh_port=22)
+
+    def _api_post(self, url, data=None, **kw):
+        # as the target: the VM the disks go to is made before them (MK Jan 2027)
+        return types.SimpleNamespace(status_code=200, headers={}, text='', json=lambda: {'data': None})
 
     def get_vm_disks_for_export(self, vmid):
         return {'data': {'name': 'web01', 'guest_os': 'ubuntu64Guest', 'memory_mb': 2048,

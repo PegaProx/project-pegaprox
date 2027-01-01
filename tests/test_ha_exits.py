@@ -330,8 +330,9 @@ EXITS = {
     ('pegaprox/core/xcpng.py', 'XcpngManager._ssh_exec', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xcpng.py', 'XcpngManager._perform_node_update', 'ssh-exec'): (3, 'client'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.node_reboot_look', 'socket'): (1, 'read'),
-    # the HTTP side of XAPI: RRD reads, and uploads into an SR
-    ('pegaprox/core/xcpng.py', 'XcpngManager._rrd_fetch', 'http-direct'): (1, 'read'),
+    # the HTTP side of XAPI: RRD reads and the disk export, one hop inside the pool (xapi_get),
+    # and uploads into an SR
+    ('pegaprox/core/xcpng.py', 'xapi_get', 'http-direct'): (1, 'read'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.upload_to_storage', 'http-guarded'): (1, 'guard'),
     ('pegaprox/core/xhm.py', '_run_esxi_to_xcpng', 'http-guarded'): (1, 'guard'),
     ('pegaprox/core/xhm.py', '_run_pve_to_xcpng', 'http-guarded'): (1, 'guard'),
@@ -339,7 +340,6 @@ EXITS = {
     # once its connection is up (requests.request itself outside an automatic group)
     ('pegaprox/core/ha_transport.py', 'http', 'http-direct'): (1, 'guard'),
     ('pegaprox/core/ha_transport.py', 'http', 'http-session'): (1, 'guard'),
-    ('pegaprox/core/xhm.py', '_run_xcpng_to_pve', 'http-direct'): (1, 'read'),
     # PBS: the probes of a route that adds one
     ('pegaprox/api/pbs.py', 'probe_pbs_fingerprint', 'socket'): (1, 'read'),
     ('pegaprox/api/pbs.py', 'auto_attach_pbs_to_clusters', 'socket'): (1, 'read'),
@@ -588,11 +588,12 @@ def test_the_inventory_counts_what_the_report_says():
     # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
     # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
     # 2026), and (Incus phase 4a) the streams of the VM and the container moves, and whether a
-    # ZFS dataset is there before an incremental seed makes it (MK Jan 2027): 267 calls out of
-    # this process, 175 (function, kind) pairs in 160 functions; 46 of them guarded at the
-    # exit and 94 execs on a client from a guarded factory. No route relies on the write gate
-    # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 267 and len(EXITS) == 175
+    # ZFS dataset is there before an incremental seed makes it (MK Jan 2027), less the disk
+    # export and the chart read of an XCP-ng pool, in one helper now that takes no redirect out
+    # of the pool: 266 calls out of this process, 174 (function, kind) pairs in 160 functions;
+    # 46 of them guarded at the exit and 94 execs on a client from a guarded factory. No route
+    # relies on the write gate alone any more
+    assert sum(n for n, _v in EXITS.values()) == 266 and len(EXITS) == 174
     assert len({(f, q) for f, q, _k in EXITS}) == 160
     assert by['guard'] == 46 and by['client'] == 94
 

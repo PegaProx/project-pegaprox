@@ -5,7 +5,8 @@ not move: a running VM, a VM with an attached volume, a container. The run reads
 of a temporary backup (incus_transfer.xhm_export), writes it with dd onto a raw volume of the
 target node and makes a VM of it: scsi0 on virtio-scsi-single, the mapped bridges, a new MAC
 unless the source goes. The temporary backup is deleted on every exit; a failed or cancelled
-copy frees the partial volume, a VM that cannot take its disk is deleted again.
+copy frees the partial volume, a VM that cannot take its disk is deleted again. The VM is made
+before the copy (MK Jan 2027), so nothing lies under a VM ID no VM holds.
 
 On the lab fake with real 7.0.2 tarballs and the PVE stub of tests/_incus_fake_xhm.py.
 MK Dec 2026
@@ -226,9 +227,11 @@ def test_a_cancel_during_the_copy_frees_the_volume_and_deletes_the_backup(inc, l
     monkeypatch.setattr(task, 'update_progress', progress)
     xvm.run_incus_to_pve(task)
     assert task.status == 'failed' and task.error.startswith('Cancelled'), task.error
-    # the copy stopped there: dd got less than the disk, no VM was ever asked for
+    # the copy stopped there: dd got less than the disk, and the VM made before it (MK Jan 2027)
+    # was deleted again
     [dd] = [r for r in pve.runs if r.argv and r.argv[0] == 'dd']
-    assert dd.stdin < 8 * MIB and not [c for c in pve.calls if c[0] == 'POST' and c[1] == '/nodes/pve3/qemu']
+    assert dd.stdin < 8 * MIB and len([c for c in pve.calls if c[0] == 'POST' and c[1] == '/nodes/pve3/qemu']) == 1
+    assert 'deleted again' in task.error, task.error
     assert _volumes(pve) == [] and _new(pve) == {} and lab.instance('vm1')['_backups'] == {}
     assert ('default', 'vm1') in lab.instances
 
@@ -283,25 +286,28 @@ def test_a_lost_answer_of_the_create_is_read_back_and_never_sent_again(inc, lab,
     assert len(sent) == 1 and len(_new(pve)) == 1
 
 
-def test_a_vm_made_with_the_free_vmid_during_the_copy_is_left_as_it_is(inc, lab, pve, monkeypatch):
-    """The VM ID was free when the move began and is held by nothing while the disk copies: a VM
-    made meanwhile took it, the create was refused, and the take back destroyed that VM."""
+def test_the_vmid_is_held_by_the_moves_vm_while_the_disk_copies(inc, lab, pve, monkeypatch):
+    """MK Jan 2027 - the VM ID was free when the move began and held by nothing while the disk
+    copied: a VM made meanwhile took it, with the copied volume listed as its own. The move's
+    VM is made first now, and a guest made during the copy gets the next number."""
     _stopped(lab, inc)
-    real, taken = xvm._copy_to_pve, []
+    real, theirs = xvm._copy_to_pve, []
 
-    def copy_and_meanwhile(task, tgt, exp):
-        vol = real(task, tgt, exp)
-        taken.append(task.target_vmid)
-        pve.add_vm(task.target_vmid, node='pve3', name='theirs', disk=Block(MIB, seed=b'theirs'))
-        return vol
+    def copy_and_meanwhile(task, tgt, exp, **kw):
+        ours = pve.guests.get(int(task.target_vmid))
+        assert ours and xvm._vm_marker(task) in ours['config'].get('description', ''), ours
+        theirs.append(int(xhm._next_pve_vmid(pve)))
+        pve.add_vm(theirs[0], node='pve3', name='theirs', disk=Block(MIB, seed=b'theirs'))
+        return real(task, tgt, exp, **kw)
     monkeypatch.setattr(xvm, '_copy_to_pve', copy_and_meanwhile)
     task = _task(inc)
     xvm.run_incus_to_pve(task)
-    assert task.status == 'failed' and 'already exists' in task.error, task.error
-    (vmid, g), = _new(pve).items()
-    assert vmid == taken[0] and g['config']['name'] == 'theirs' and g['status'] == 'stopped'
-    assert _volumes(pve) == [g['config']['scsi0'].split(',')[0]]
-    assert ('default', 'vm1') in lab.instances
+    assert task.status == 'completed', (task.error, task.log_lines[-6:])
+    assert theirs[0] != int(task.target_vmid)
+    guests = _new(pve)
+    assert guests[theirs[0]]['config']['name'] == 'theirs'
+    ours = guests[int(task.target_vmid)]['config']['scsi0'].split(',')[0]
+    assert ours.startswith(f'local-lvm:vm-{task.target_vmid}-') and ours not in str(guests[theirs[0]]['config'])
 
 
 def test_a_lost_create_answer_waits_for_the_create_that_still_holds_its_lock(inc, lab, pve, monkeypatch):
@@ -327,7 +333,8 @@ def test_a_lost_create_answer_waits_for_the_create_that_still_holds_its_lock(inc
 
 def test_a_volume_pvesm_cannot_look_up_is_said_to_stay(inc, lab, pve, monkeypatch):
     _stopped(lab, inc)
-    pve.fail(r'/nodes/pve3/qemu$', status=500, message='unable to create VM - no such storage', method='POST')
+    # the VM comes before the copy (MK Jan 2027): the disk it does not take is what is taken back
+    pve.fail(r'/qemu/\d+/config$', status=500, message='unable to create VM - no such storage', method='PUT')
     real = xhm._pve_node_exec
 
     def node_exec(mgr, node, cmd, **kw):
@@ -367,7 +374,7 @@ def test_the_volume_of_a_vm_the_take_back_cannot_read_stays_with_it(inc, lab, pv
 
 def test_a_storage_pvesm_does_not_know_is_no_volume_that_is_gone(inc, lab, pve, monkeypatch):
     _stopped(lab, inc)
-    pve.fail(r'/nodes/pve3/qemu$', status=500, message='unable to create VM - no such storage', method='POST')
+    pve.fail(r'/qemu/\d+/config$', status=500, message='unable to create VM - no such storage', method='PUT')
     real = xhm._pve_node_exec
 
     def node_exec(mgr, node, cmd, **kw):
@@ -399,19 +406,24 @@ def test_a_create_that_still_holds_its_lock_at_the_deadline_is_left_and_named(in
     xvm.run_incus_to_pve(task)
     (vmid, g), = _new(pve).items()
     assert task.status == 'failed' and 'still holds the lock create' in task.error, task.error
-    assert any(f'VM {vmid} and the volume {v}' in task.error for v in _volumes(pve)), (task.error, _volumes(pve))
+    # before the copy now (MK Jan 2027): the VM is named, no disk was copied
+    assert f'VM {vmid}: look at it once the create ended' in task.error and 'nothing was copied' in task.error
+    assert not [r for r in pve.runs if r.argv and r.argv[0] == 'dd'], pve.runs
     assert g['config'] == {'lock': 'create'} and not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
     assert ('default', 'vm1') in lab.instances
 
 
 def test_a_vm_of_another_at_that_id_that_names_the_volume_keeps_it(inc, lab, pve, monkeypatch):
-    """A VM made meanwhile under the free VM ID is left alone, and the volume of the move was freed
-    even when that VM had it (a rescan lists it as unused0, or someone attached it)."""
+    """A VM made at the VM ID once the move's own was deleted during the copy is left alone and gets
+    no disk, and the volume of the move stays when that VM has it (a rescan lists it as unused0, or
+    someone attached it)."""
     _stopped(lab, inc)
     real = xvm._copy_to_pve
 
-    def copy_and_meanwhile(task, tgt, exp):
-        vol = real(task, tgt, exp)
+    def copy_and_meanwhile(task, tgt, exp, **kw):
+        vol = real(task, tgt, exp, **kw)
+        # the move's VM deleted during the copy (MK Jan 2027), and another made at its ID
+        pve.guests.pop(int(task.target_vmid))
         pve.add_vm(task.target_vmid, node='pve3', name='theirs', disk=Block(MIB, seed=b'theirs'),
                    extra={'unused0': vol})
         return vol
@@ -460,7 +472,7 @@ def test_a_create_not_read_until_the_deadline_is_left_and_named(inc, lab, pve, m
     xvm.run_incus_to_pve(task)
     (vmid, g), = _new(pve).items()
     assert task.status == 'failed' and 'its config could not be read' in task.error, task.error
-    assert f'VM {vmid} and the volume' in task.error and g['config'] == {'lock': 'create'}
+    assert f'VM {vmid}: look at it' in task.error and g['config'] == {'lock': 'create'}
     assert not [r for r in pve.runs if r.argv[:2] == ['pvesm', 'free']]
 
 

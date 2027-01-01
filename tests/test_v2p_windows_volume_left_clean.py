@@ -16,6 +16,7 @@ import textwrap
 
 import pytest
 
+from pegaprox.utils.ssh import NOLINKS_SH
 from test_virtio_injection_node_prereqs_824 import _injection_node_script
 from test_v2p_windows_auto import Win, _injection_out
 
@@ -32,7 +33,9 @@ def _ntfs_section():
 
 _FAKES = {
     # each fake counts its calls, logs its arguments and answers what the case asks for
+    # the remount that switches links off is logged apart and not counted
     'mount': '''
+        case "$*" in *remount*) echo "remount $*" >> "$STATE/calls"; exit 0 ;; esac
         n=$(( $(cat "$STATE/mount" 2>/dev/null || echo 0) + 1 )); echo $n > "$STATE/mount"
         echo "mount $*" >> "$STATE/calls"
         eval rc=\\${MOUNT_RC$n:-0}; eval err=\\${MOUNT_ERR$n:-}
@@ -44,6 +47,7 @@ _FAKES = {
         eval rc=\\${TOUCH_RC$n:-0}
         exit $rc''',
     'umount': 'echo "umount $*" >> "$STATE/calls"',
+    'findmnt': 'echo "${FINDMNT_OPTS-rw,nosuid,nodev,relatime,nosymfollow}"',
     'ntfsfix': 'echo "ntfsfix $*" >> "$STATE/calls"',
 }
 
@@ -62,7 +66,7 @@ def node(tmp_path):
     script = tmp_path / 'ntfs.sh'
     script.write_text('set -u\n'
                       f'TMP={tmp_path}; WIN_MNT={tmp_path}/win; WIN_PART=/dev/loop9p3\n'
-                      + _ntfs_section() + 'echo REACHED_WINDOWS_DIR\n')
+                      + NOLINKS_SH + _ntfs_section() + 'echo REACHED_WINDOWS_DIR\n')
 
     def run(**env):
         e = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}', STATE=str(state))

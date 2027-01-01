@@ -52,6 +52,9 @@ def test_the_manager_answer_goes_out_without_brackets():
     assert xhm._resolve_pve_node_ip(_mgr(TWO, {'pve2': '[2001:db8::2]'}), 'pve2') == '2001:db8::2'
 
 
-def test_the_network_read_still_comes_first():
+def test_the_network_list_places_no_node():
+    # MK Jan 2027 - the list holds what is saved in interfaces.new and never applied: the
+    # manager's answer is the node's, and without one a bridge address there is not it either
     net = [{'type': 'bridge', 'address': '10.0.0.22'}]
-    assert xhm._resolve_pve_node_ip(_mgr(TWO, {'pve2': '10.0.0.2'}, network=net), 'pve2') == '10.0.0.22'
+    assert xhm._resolve_pve_node_ip(_mgr(TWO, {'pve2': '10.0.0.2'}, network=net), 'pve2') == '10.0.0.2'
+    assert xhm._resolve_pve_node_ip(_mgr(TWO, network=net), 'pve2') is None
