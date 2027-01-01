@@ -22865,6 +22865,7 @@
             // older than 75 s not current and leave the cluster out of their sums
             const REMOTE_GUESTS_MS = 80000;
             const remoteOverviewRef = useRef({});
+            const overviewOrder = useRef(0);
 
             const fetchClusters = async () => {
                 try {
@@ -22890,6 +22891,16 @@
                         // stalled every cluster behind it and made the whole overview lag.
                         // Run the clusters concurrently (each still does its two reads in order).
                         const readOne = async (cluster) => {
+                            // Order by request, not completion. Two polls may start in the same millisecond.
+                            const order = ++overviewOrder.current;
+                            const saveReading = (key, value) => {
+                                setAllClusterMetrics(prev => {
+                                    const old = prev[cluster.id] || {};
+                                    if (old.statusOrder >= order || old[key]?.order >= order) return prev;
+                                    const reading = { ...value, at: started, order };
+                                    return { ...prev, [cluster.id]: { ...old, [key]: reading } };
+                                });
+                            };
                             const started = Date.now();
                             // NS May 2026 — skip clusters that recently 503'd/timed out until cooldown
                             const failState = clusterFailureRef.current[cluster.id];
@@ -22908,13 +22919,16 @@
                                 const statusResp = await authFetch(`${API_URL}/clusters/${cluster.id}/datacenter/status`, { timeout: POLL_TIMEOUT_MS });
                                 if (statusResp && statusResp.ok) {
                                     const statusData = await statusResp.json();
-                                    setAllClusterMetrics(prev => ({
-                                        ...prev,
-                                        [cluster.id]: {
-                                            data: statusData,
-                                            lastUpdate: new Date()
+                                    const lastUpdate = new Date(started);
+                                    setAllClusterMetrics(prev => {
+                                        const old = prev[cluster.id];
+                                        if (old?.statusOrder >= order) return prev;
+                                        const next = { data: statusData, lastUpdate, statusOrder: order };
+                                        for (const key of ['guestRead', 'nodeRead']) {
+                                            if (old?.[key]?.order > order) next[key] = old[key];
                                         }
-                                    }));
+                                        return { ...prev, [cluster.id]: next };
+                                    });
                                     // success — clear failure state
                                     delete clusterFailureRef.current[cluster.id];
                                 } else if (!statusResp || statusResp.status === 503 || statusResp.status === 504 || statusResp.status === 502) {
@@ -22958,10 +22972,7 @@
                                             part.total++;
                                             if (g.status === 'running' || g.status === 'stopped') part[g.status]++;
                                         }
-                                        const guestRead = { at: started, guests: counts };
-                                        setAllClusterMetrics(prev => ({
-                                            ...prev, [cluster.id]: { ...prev[cluster.id], guestRead }
-                                        }));
+                                        saveReading('guestRead', { guests: counts });
                                     }
                                     guests.forEach(g => allGuests.push(g));
                                     if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: started, guests };
@@ -22970,16 +22981,16 @@
                                     // /nodes may return a stale or HA cache with HTTP 200.
                                     if (!cluster.fed && isPveCluster(cluster) && can('node.view') &&
                                             (!statusResp || [503, 504].includes(statusResp.status))) {
-                                        const r = await authFetch(`${API_URL}/clusters/${cluster.id}/nodes`, { timeout: POLL_TIMEOUT_MS });
-                                        const nodes = r?.ok && await r.json();
-                                        if (Array.isArray(nodes) && nodes.length && nodes.every(n => n?.node &&
-                                                !n.connection_status && ['online', 'offline'].includes(n.status))) {
+                                        // Do not hold up the other clusters or the top-guests table.
+                                        const readNodes = async () => {
+                                            const r = await authFetch(`${API_URL}/clusters/${cluster.id}/nodes`, { timeout: POLL_TIMEOUT_MS });
+                                            const nodes = r?.ok && await r.json();
+                                            if (!Array.isArray(nodes) || !nodes.length || !nodes.every(n => n?.node &&
+                                                    !n.connection_status && ['online', 'offline'].includes(n.status))) return;
                                             const online = nodes.filter(n => n.status === 'online').length;
-                                            const nodeRead = { at: started, nodes: { online, offline: nodes.length - online, total: nodes.length } };
-                                            setAllClusterMetrics(prev => ({
-                                                ...prev, [cluster.id]: { ...prev[cluster.id], nodeRead }
-                                            }));
-                                        }
+                                            saveReading('nodeRead', { nodes: { online, offline: nodes.length - online, total: nodes.length } });
+                                        };
+                                        readNodes().catch(e => console.warn('Overview node read failed', cluster.id, e));
                                     }
                                 }
                             } catch (e) {

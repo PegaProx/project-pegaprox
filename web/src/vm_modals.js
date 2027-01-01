@@ -7325,12 +7325,14 @@
                 row.status = statusAt ? entry.data : null;
                 row.guests = row.status?.guests;
                 const nodes = entry?.nodeRead;
-                if (!row.nodes && nodes && nodes.at > statusAt && now - nodes.at <= CR_AL.stale) {
+                const newer = read => read && now - read.at <= CR_AL.stale &&
+                    (entry.statusOrder != null ? read.order > entry.statusOrder : read.at > statusAt);
+                if (newer(nodes)) {
                     row.nodes = nodes.nodes;
                     expires = Math.min(expires, nodes.at + CR_AL.stale);
                 }
                 const guests = entry?.guestRead;
-                if (guests && guests.at > statusAt && now - guests.at <= CR_AL.stale) {
+                if (newer(guests)) {
                     row.guests = guests.guests;
                     expires = Math.min(expires, guests.at + CR_AL.stale);
                 }

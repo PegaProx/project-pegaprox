@@ -509,6 +509,22 @@ def test_overview_counts_visible_guests_when_only_status_fails(open_app, answers
     assert not app.errors, app.errors
 
 
+def test_overview_prefers_newer_offline_node_read(open_app, answers):
+    nodes = ('GET', '/api/clusters/c1/nodes')
+    app = open_app({'c1': answers['ok']}, layout='modern', clock=True,
+                   also={nodes: (200, [{'node': 'a', 'status': 'offline'}]),
+                         ('GET', '/api/clusters/c1/resources'): (200, [])})
+    grid = app.page.locator('[data-overview-totals]')
+    grid.get_by_text('2/2', exact=True).wait_for(timeout=5000)
+    app.server.extra[_dc('c1')] = (503, {})
+    app.page.clock.run_for(31000)
+    grid.get_by_text('0/1', exact=True).wait_for(timeout=5000)
+    app.server.extra[_dc('c1')] = answers['ok']
+    app.page.clock.run_for(31000)
+    grid.get_by_text('2/2', exact=True).wait_for(timeout=5000)
+    assert not app.errors, app.errors
+
+
 def test_overview_expires_status_and_guest_counts_independently(open_app, answers):
     resources = ('GET', '/api/clusters/c1/resources')
     app = open_app({'c1': answers['ok']}, layout='modern', clock=True, also={resources: (200, [])})
