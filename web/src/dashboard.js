@@ -22958,7 +22958,7 @@
                                             part.total++;
                                             if (g.status === 'running' || g.status === 'stopped') part[g.status]++;
                                         }
-                                        const guestRead = { at: Date.now(), guests: counts };
+                                        const guestRead = { at: started, guests: counts };
                                         setAllClusterMetrics(prev => ({
                                             ...prev, [cluster.id]: { ...prev[cluster.id], guestRead }
                                         }));
@@ -22975,7 +22975,7 @@
                                         if (Array.isArray(nodes) && nodes.length && nodes.every(n => n?.node &&
                                                 !n.connection_status && ['online', 'offline'].includes(n.status))) {
                                             const online = nodes.filter(n => n.status === 'online').length;
-                                            const nodeRead = { at: Date.now(), nodes: { online, total: nodes.length } };
+                                            const nodeRead = { at: started, nodes: { online, offline: nodes.length - online, total: nodes.length } };
                                             setAllClusterMetrics(prev => ({
                                                 ...prev, [cluster.id]: { ...prev[cluster.id], nodeRead }
                                             }));

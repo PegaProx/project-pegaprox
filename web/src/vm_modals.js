@@ -7325,7 +7325,7 @@
                 row.status = statusAt ? entry.data : null;
                 row.guests = row.status?.guests;
                 const nodes = entry?.nodeRead;
-                if (!row.nodes && nodes && now - nodes.at <= CR_AL.stale) {
+                if (!row.nodes && nodes && nodes.at > statusAt && now - nodes.at <= CR_AL.stale) {
                     row.nodes = nodes.nodes;
                     expires = Math.min(expires, nodes.at + CR_AL.stale);
                 }
@@ -7375,7 +7375,7 @@
                 <div className="text-center text-sm text-gray-400">
                     <div>{reading?.state === 'stale' ? t('crDashStaleBadge') : t('noDataAvailable')}</div>
                     {reading?.nodes && <div>{t('nodesOnline')} {cluster.onlineNodes}/{cluster.nodeCount}</div>}
-                    {reading?.guests && <div>{crFill(t('crWiRankGuests'), {
+                    {reading?.guests && <div>{crFill(t('crDashGuestSummary'), {
                         total: cluster.totalVms, running: cluster.runningVms, stopped: cluster.stoppedVms
                     })}</div>}
                 </div>
