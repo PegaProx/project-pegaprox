@@ -138,7 +138,9 @@ def test_offline_the_guest_starts_at_home_only_after_authority_came_back(two, mo
 
 def test_the_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, monkeypatch):
     """The failback deletes the stale copy at home: the caller needs vm.delete on it,
-    confined to a pool or an ACL row or not (site_recovery.failover alone deletes nothing)."""
+    confined to a pool or an ACL row on the DR site or not (site_recovery.failover alone
+    deletes nothing). A caller confined at home is refused the failback before that, it
+    lands the guests there (test_a_failback_lands_only_where_the_caller_is_not_confined)."""
     db, a, b, clock, admin = two
     _failed_over(db, a, b)
     import pegaprox.api.helpers as helpers
@@ -152,7 +154,8 @@ def test_the_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, monkeypa
     confined = {'on': True}
     real_scoped = helpers.caller_is_scoped
     monkeypatch.setattr(helpers, 'caller_is_scoped',
-                        lambda u, cid: confined['on'] and u.get('username') == 'dr_op' or real_scoped(u, cid))
+                        lambda u, cid: confined['on'] and u.get('username') == 'dr_op' and cid == 'site_b'
+                        or real_scoped(u, cid))
     client = api.as_user(user)
     for on in (True, False):
         confined['on'] = on
