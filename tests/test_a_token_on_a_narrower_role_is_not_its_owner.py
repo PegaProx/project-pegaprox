@@ -6,13 +6,15 @@ minted on one tenant's custom role rewrote and deleted the admin's blueprints, w
 tenant deploys, and published new ones as the admin's; it changed and deleted the admin's
 custom images, read the admin's audit rows of every tenant, saw and cancelled the admin's
 ESXi bulk runs, bulk migrations and batch restores, and read and closed the admin's change
-plans. A viewer token of any account listed its owner's push endpoints and, through the
-test push, had them dropped.
+plans, and it edited, deleted, ran and read the log of the owner's snapshot policies whose
+guests had left them. A viewer token of any account listed its owner's push endpoints and,
+through the test push, had them dropped.
 
 The name counts together with rbac.acts_as_account now: a session, or a token minted on its
 account's own role. A run keeps the token it was started with, so such a token still has
-the runs it started itself. The push list and the test push refuse every token, as the
-subscribe and the inbox do. MK Jan 2027
+the runs it started itself, and a snapshot policy written through a token of its role stays
+its own, as the policy runs as that token. The push list and the test push refuse every
+token, as the subscribe and the inbox do. MK Jan 2027
 """
 import types
 
@@ -20,6 +22,7 @@ import pytest
 
 import pegaprox.api.templates_lib as tpl
 from pegaprox.utils import rbac
+from tests.test_guest_paths_low_oct2026 import _policy_cluster, _vm
 from tests.test_vm_blueprints_1220 import GOOD, admin, no_thread  # noqa: F401
 from tests.test_vm_blueprints_templates_1220 import _maps, lab  # noqa: F401
 
@@ -202,6 +205,56 @@ def test_a_run_keeps_the_token_it_was_started_with():
     batch = BatchRun('c1', 'lab', 'root', _session(), '198.51.100.9', 'pbs', 'restore', 'pve1', 'local-lvm',
                      'new', 1, [])
     assert bulk._session['token_id'] == 7 and batch._session['token_id'] == 7
+
+
+# --- snapshot policies ------------------------------------------------------------------------
+
+SNAP = '/api/clusters/cluster_1/snapshot-policies'
+
+
+def _snap_policy(db, pid, created_role=''):
+    """A policy of boss whose tag matches no guest right now, written in a session or through
+    a token of created_role."""
+    db.conn.execute("INSERT INTO snapshot_policies (id, cluster_id, name, target_type, target_value, "
+                    "schedule, created_by, created_role, created_at) VALUES (?, 'cluster_1', ?, 'tag', "
+                    "'secretdb', 'daily', 'boss', ?, '2026-12-01')", (pid, f'policy {pid}', created_role))
+    db.conn.execute("INSERT INTO snapshot_runs (policy_id, started_at, status, log, summary) VALUES "
+                    "(?, '2026-12-02', 'ok', '  + qemu/200@n1: auto-snap created', '1 ok')", (pid,))
+    db.conn.commit()
+
+
+def _snap_stored(db, pid):
+    row = db.conn.execute('SELECT enabled FROM snapshot_policies WHERE id=?', (pid,)).fetchone()
+    return tuple(row) if row else None
+
+
+def test_the_token_of_a_narrower_role_has_no_empty_snapshot_policy_of_its_owner(api, seed, db, monkeypatch):
+    import pegaprox.api.snapshots as snaps
+    runs = []
+    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False: runs.append(pid))
+    seed.user('boss', role='admin')
+    seed.vm_acl('cluster_1', 100, ['boss'])   # the 'user' token of this admin reaches guest 100 only
+    _policy_cluster(api, [_vm(100)])
+    _snap_policy(db, 'boss1')
+    lower, anon = _bearer('boss', 'user'), api.anon()
+    r = anon.get(SNAP, headers=lower)
+    assert r.status_code == 200 and r.get_json()['policies'] == [], r.get_data(as_text=True)[:200]
+    r = anon.get(f'{SNAP}/boss1/runs', headers=lower)
+    assert r.status_code == 403 and 'qemu/200' not in r.get_data(as_text=True)
+    assert anon.put(f'{SNAP}/boss1', headers=lower, json={'enabled': 0}).status_code == 403
+    assert anon.post(f'{SNAP}/boss1/run', headers=lower).status_code == 403
+    assert anon.delete(f'{SNAP}/boss1', headers=lower).status_code == 403
+    assert _snap_stored(db, 'boss1') == (1,) and runs == []
+    # one written through a token of that role is that token's: its runs act as it
+    _snap_policy(db, 'tok1', created_role='user')
+    assert [p['id'] for p in anon.get(SNAP, headers=lower).get_json()['policies']] == ['tok1']
+    assert anon.get(f'{SNAP}/tok1/runs', headers=lower).status_code == 200
+    assert anon.put(f'{SNAP}/tok1', headers=lower, json={'enabled': 0}).status_code == 200
+    assert anon.post(f'{SNAP}/tok1/run', headers=lower).status_code == 200 and runs == ['tok1']
+    assert anon.delete(f'{SNAP}/tok1', headers=lower).status_code == 200 and _snap_stored(db, 'tok1') is None
+    # boss's own session still manages his
+    boss = api.as_user(seed.db.get_user('boss') | {'username': 'boss'})
+    assert boss.put(f'{SNAP}/boss1', json={'enabled': 0}).status_code == 200
 
 
 # --- push --------------------------------------------------------------------------------------
