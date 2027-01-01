@@ -262,12 +262,14 @@ def test_update_custom_role_cannot_grant_perms_beyond_own(api, seed):
 
 def test_update_custom_role_allows_granting_held_perm(api, seed):
     save_custom_roles({'global': {}, 'tenants': {'acme': {
-        'acme_ra': {'name': 'Role Admin', 'permissions': ['admin.roles', 'vm.console']},
+        'acme_ra': {'name': 'Role Admin', 'permissions': ['admin.roles', 'vm.console', 'vm.view']},
         'acme_sub': {'name': 'Sub', 'permissions': ['vm.view']},
     }}})
     invalidate_roles_cache()
     seed.tenant('acme', clusters=[])
-    bob = seed.user('bob', role='acme_ra', tenant_id='acme')     # holds admin.roles + vm.console
+    # holds admin.roles + vm.console, and the vm.view acme_sub grants before the edit: a role is
+    # rewritten only by a caller that could hand out what it grants now (MK Jan 2027)
+    bob = seed.user('bob', role='acme_ra', tenant_id='acme')
 
     # grant acme_sub a perm bob holds (vm.console) — allowed
     r = api.as_user(bob).put('/api/roles/acme_sub', json={'permissions': ['vm.console']})

@@ -22,6 +22,7 @@ import os
 import socket
 import ssl
 import threading
+import time
 
 import pytest
 
@@ -109,14 +110,19 @@ class FakeDirectory:
     password included, so a test can tell whether one reached it at all. With `refer` it
     answers every search with a referral to that URL instead, and `bind_answers` maps the
     number of a bind (0 for the first one it reads) to the result code it gets. Without
-    `nested` it finds nothing for the AD nested group lookup, as a directory without it."""
+    `nested` it finds nothing for the AD nested group lookup, as a directory without it.
+    MK Jan 2027 - `search_answers` gives a result code to 'nested' (that lookup) or 'group'
+    (the search for the groups a DN is a member of): such a search gets the code and no
+    entries. `nested_delay` holds the answer to the nested lookup back that many seconds,
+    and with `ad` the root DSE names Active Directory among its capabilities."""
 
     def __init__(self, cert, key, ldaps, user='jdoe', groups=(ADMINS,), refer=None, bind_answers=None,
-                 nested=True):
+                 nested=True, search_answers=None, nested_delay=0, ad=False):
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(cert, key)
         self.ldaps, self.user, self.groups, self.refer = ldaps, user, groups, refer
         self.bind_answers, self.nested = dict(bind_answers or {}), nested
+        self.search_answers, self.nested_delay, self.ad = dict(search_answers or {}), nested_delay, ad
         self.binds = []
         self.plain_binds = []
         self.sock = socket.socket()
@@ -162,6 +168,20 @@ class FakeDirectory:
                     f = conn.makefile('rb')
                     secure = True
                 elif op == 0x63:        # search
+                    n = rest[1] & 0x7f if rest[1] & 0x80 else 0
+                    if self.ad and rest[2 + n:4 + n] == b'\x04\x00':      # the root DSE
+                        caps = _tlv(0x30, _str('supportedCapabilities')
+                                    + _tlv(0x31, _str('1.2.840.113556.1.4.800')))
+                        conn.sendall(_message(msgid, _tlv(0x64, _str('') + _tlv(0x30, caps))))
+                        conn.sendall(_message(msgid, _result(0x65)))
+                        continue
+                    kind = ('nested' if b'1.2.840.113556.1.4.1941' in rest
+                            else 'group' if b'\x04\x06member' in rest else None)
+                    if kind == 'nested' and self.nested_delay:
+                        time.sleep(self.nested_delay)
+                    if kind in self.search_answers:
+                        conn.sendall(_message(msgid, _result(0x65, code=self.search_answers[kind])))
+                        continue
                     if self.refer:
                         conn.sendall(_message(msgid, _result(0x65, code=10, extra=_tlv(0xa3, _str(self.refer)))))
                         continue

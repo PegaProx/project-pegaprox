@@ -269,6 +269,8 @@ def lockout_estate(api, seed):
 def _expired_by(client, monkeypatch):
     saved = {}
     monkeypatch.setattr(usersapi, 'save_users', lambda users: saved.update(users))
+    # MK Jan 2027 - the route writes the rows it changed, one by one
+    monkeypatch.setattr(usersapi, 'save_single_user', lambda name, rec: saved.update({name: rec}))
     r = client.post('/api/security/password-expiry/reset-all', json={'include_admins': True})
     assert r.status_code == 200, r.get_json()
     old = (datetime.now().year - 20)
