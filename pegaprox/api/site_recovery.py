@@ -204,6 +204,23 @@ def _approved_vmids(plan):
     return [v.get('vmid') for v in _get_plan_vms(plan['id'])]
 
 
+def _where_guest_is(plan, vm):
+    """(cluster, VMID) a plan guest is asked about under: the source and its own VMID while
+    it is at home, the target and the VMID its failover gave it there once it is marked
+    failed over, the copy the failback fetches (_dr_vmid_of).
+
+    MK Jan 2027 - the gates asked about the source and the guest's own VMID after a failover
+    too. A planned failover frees that VMID at the source and Proxmox hands it to the next
+    guest made there, so whoever was granted that one opened the moved guest's plan, and its
+    owner, who holds it on the target, was refused. An emergency mark from before
+    failed_over_vmid stays on the source: that copy is still there, and the guest's own VMID
+    on the target may be another guest."""
+    from pegaprox.background.site_recovery import _dr_vmid_of, _mark_before_the_vmid
+    if vm.get('failed_over') and not _mark_before_the_vmid(vm):
+        return plan['target_cluster'], _dr_vmid_of(vm)
+    return plan['source_cluster'], int(vm['vmid'])
+
+
 def _authz_plan_vms(plan, starts_vms=False):
     """Every VM in the plan has to be one the caller may touch.
 
@@ -244,14 +261,14 @@ def _authz_plan_vms(plan, starts_vms=False):
 
     for vm in _vms:
         try:
-            vmid = int(vm['vmid'])
+            where, vmid = _where_guest_is(plan, vm)
         except (ValueError, TypeError, KeyError):
             # can't derive the vmid → deny for scoped users
             return False, (jsonify({'error': 'Access denied: unresolved VM in plan'}), 403)
-        if not user_can_access_vm(user, plan['source_cluster'], vmid, perm, vm.get('vm_type', 'qemu')):
+        if not user_can_access_vm(user, where, vmid, perm, vm.get('vm_type', 'qemu')):
             return False, (jsonify({'error': 'Access denied: you do not have permission for every VM in this plan'}), 403)
 
-    # MK Sep 2026 - and the TARGET. Every check above asks about the source cluster, but a
+    # MK Sep 2026 - and the TARGET. The checks above ask about a guest at home, but a
     # failover starts these guests on the target: it consumes that cluster's CPU, memory and
     # storage and puts a running workload there. A caller confined on the target has no
     # standing to place one, however well they own the source side.
@@ -272,9 +289,10 @@ def _console_vmids(plan):
     for vm in _get_plan_vms(plan['id']):
         try:
             vmid = int(vm['vmid'])
+            where, there = _where_guest_is(plan, vm)
         except (ValueError, TypeError, KeyError):
             continue
-        if user_can_access_vm(user, plan['source_cluster'], vmid, 'vm.console', vm.get('vm_type', 'qemu')):
+        if user_can_access_vm(user, where, there, 'vm.console', vm.get('vm_type', 'qemu')):
             out.append(vmid)
     return out
 
@@ -565,6 +583,37 @@ def _incus_plan_refusal(plan):
     return incus_side_refusal((plan.get('source_cluster'), plan.get('target_cluster')), _SR_NOT_ON_INCUS)
 
 
+def _mapping_refusal(plan, data, stored=None):
+    """The 403 for a caller confined on either cluster of the plan who sets its network or
+    storage mappings to anything but what is stored, or None. stored is the plan as it is,
+    None on the create.
+
+    MK Jan 2027 - the mappings pick the bridge and the storage a failover and a failback put
+    the guests on, whoever runs them. A caller held to single guests on one of the clusters
+    pointed them at another customer's bridge and storage there, for an operator's next run.
+    The mappings sent back unchanged are no change."""
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import caller_is_scoped
+    keys = [k for k in ('network_mappings', 'storage_mappings') if k in data] if isinstance(data, dict) else []
+    if not keys:
+        return None
+    user = build_authz_user(request.session['user'], request.session)
+    if not any(c and caller_is_scoped(user, c)
+               for c in (plan.get('source_cluster'), plan.get('target_cluster'))):
+        return None
+    for k in keys:
+        new = data[k]
+        if isinstance(new, str):
+            try:
+                new = json.loads(new or '{}')
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if new != ((stored or {}).get(k) or {}):
+            return jsonify({'error': 'Access denied: only an operator of both clusters may change '
+                                     'the network and storage mappings of a plan'}), 403
+    return None
+
+
 @bp.route('/api/site-recovery/plans', methods=['GET'])
 @require_auth(perms=['site_recovery.view'])
 def list_plans():
@@ -588,12 +637,14 @@ def list_plans():
         # (= all) for a default-tenant VM-ACL user, so they saw every plan in the install; and a
         # pool-scoped caller saw plans the detail route (_authz_plan_vms) refuses to open. Confine
         # a genuinely scoped caller to the plans whose VMs they may all view.
-        if caller_is_scoped(_user, p.get('source_cluster') or ''):
+        # MK Jan 2027 - scoped on the target too: a guest failed over is asked about there now
+        if caller_is_scoped(_user, p.get('source_cluster') or '') or \
+                caller_is_scoped(_user, p.get('target_cluster') or ''):
             _ok, _ = _authz_plan_vms(p)
             if not _ok:
                 continue
         # a list view has no use for the failover webhooks, and those URLs are bearer secrets —
-        # get_plan_detail (properly gated) still serves them.
+        # get_plan_detail serves them to a holder of site_recovery.manage only.
         p.pop('pre_failover_webhook', None)
         p.pop('post_failover_webhook', None)
         for k in ('network_mappings', 'storage_mappings'):
@@ -658,6 +709,9 @@ def create_plan():
     refused = _incus_plan_refusal(data)
     if refused:
         return refused
+    refused = _mapping_refusal(data, data)
+    if refused:
+        return refused
 
     _perr, provider_kind, provider_id = _resolved_provider(data)
     if _perr:
@@ -713,6 +767,15 @@ def get_plan_detail(plan_id):
     if not ok:
         return err
 
+    # MK Jan 2027 - the webhook URLs are bearer secrets, and setting them takes
+    # site_recovery.manage. A viewer who may open the plan got them as they were stored; now
+    # only who may set them reads them, asked of the identity the PUT asks it of.
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import has_permission
+    if not has_permission(build_authz_user(request.session.get('user', ''), request.session),
+                          'site_recovery.manage'):
+        plan.pop('pre_failover_webhook', None)
+        plan.pop('post_failover_webhook', None)
     return jsonify(_plan_with_vms(plan))
 
 
@@ -741,6 +804,9 @@ def update_plan(plan_id):
         return refused
 
     data = request.json or {}
+    refused = _mapping_refusal(plan, data, stored=plan)
+    if refused:
+        return refused
     switches = False
     if 'replication_provider' in data or 'provider_id' in data:
         _perr, provider_kind, provider_id = _resolved_provider(data, plan)
@@ -1543,6 +1609,15 @@ def execute_failback(plan_id):
     ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
+    # MK Jan 2027 - and the SOURCE, where a failback lands the guests and whatever their
+    # mappings point at. The loop above asks about a failed-over guest on the target, so
+    # nothing asked a caller confined on the source. Such a caller may not place a workload
+    # there, the rule the failover and the cross-cluster migration apply to where they land.
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import caller_is_scoped
+    if caller_is_scoped(build_authz_user(request.session['user'], request.session), plan['source_cluster']):
+        return jsonify({'error': 'Access denied: you are not authorized to place '
+                                 'workloads on the source cluster'}), 403
     refused = _incus_plan_refusal(plan)
     if refused:
         return refused
@@ -2178,7 +2253,7 @@ def get_event_screenshot(plan_id, event_id, vmid):
 
     It is a picture of a console, so on top of what the event list asks the caller has
     to pass what the screenshot route asks: vm.console on the guest it shows, the plan's
-    guest on the source and its test clone on the target."""
+    guest where it is now, on the target once it is failed over, and its test clone there."""
     plan = _get_plan(plan_id)
     if not plan:
         return jsonify({'error': 'Plan not found'}), 404
@@ -2202,7 +2277,13 @@ def get_event_screenshot(plan_id, event_id, vmid):
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.utils.rbac import user_can_access_vm
     user = build_authz_user(request.session['user'], request.session)
-    if not (user_can_access_vm(user, plan['source_cluster'], vmid, 'vm.console', 'qemu')
+    # a guest taken out of the plan since the test has no row left and is asked about at home
+    row = next((v for v in _get_plan_vms(plan_id) if str(v.get('vmid')) == str(vmid)), None)
+    try:
+        where, there = _where_guest_is(plan, row) if row else (plan['source_cluster'], vmid)
+    except (ValueError, TypeError, KeyError):
+        return jsonify({'error': 'Permission denied: vm.console'}), 403
+    if not (user_can_access_vm(user, where, there, 'vm.console', 'qemu')
             and user_can_access_vm(user, plan['target_cluster'], int(test_vmid or 0), 'vm.console', 'qemu')):
         return jsonify({'error': 'Permission denied: vm.console'}), 403
     resp = Response(png, mimetype='image/png')

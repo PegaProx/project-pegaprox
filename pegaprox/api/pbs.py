@@ -4005,6 +4005,13 @@ def auto_attach_pbs_to_clusters(pbs_id):
     ok, err = check_pbs_access(pbs_id)
     if not ok:
         return err
+    # MK Jan 2027 - the checks below ask about the cluster the entry goes to. What is written
+    # there is the server's own login and the first datastore it lists, and that login reads
+    # every tenant's datastores on the server. Handing it out acts on the whole server, so it
+    # passes the same gate as GC and prune.
+    _wide = require_pbs_wide(pbs_id, 'attaching it with its stored credentials')
+    if _wide:
+        return _wide
     if pbs_id not in pbs_managers:
         return jsonify({'error': 'PBS not found'}), 404
     pbs_mgr = pbs_managers[pbs_id]
@@ -4021,7 +4028,8 @@ def auto_attach_pbs_to_clusters(pbs_id):
     # NS Oct 2026 (#980) - the credentials go only where the server is linked. The tenant check
     # below takes any cluster the caller's tenant owns, so reaching the server through one
     # linked cluster was enough to plant its credentials on another. A global admin may still
-    # attach it anywhere, and a server linked to nothing is open to everybody anyway.
+    # attach it anywhere. A server linked to nothing got past require_pbs_wide above only for
+    # a caller who holds every cluster, so it may go to any of them.
     _linked = list(pbs_mgr.linked_clusters or [])
     if _linked and not caller_acts_as_admin():
         _off = [c for c in cluster_ids if c not in _linked]
@@ -4613,8 +4621,14 @@ def run_backup_job_now(cluster_id, job_id):
     # targets VMs outside their scope. Re-use the create/update selection gate: all=1/pool/
     # exclude/empty selection is admin-only, explicit vmids are re-checked per-VM. The job's
     # own selection fields (all/pool/exclude/vmid) map straight onto that helper's expectations.
-    from pegaprox.api.storage import _authz_backup_targets
+    from pegaprox.api.storage import _authz_backup_targets, _backup_host_refusal
     _aerr = _authz_backup_targets(cluster_id, job)
+    if _aerr:
+        return _aerr
+    # MK Jan 2027 - the job goes to vzdump as it is stored, on the cluster's login. A hook
+    # script or a host path put there before the job routes refused them to a confined
+    # caller is not fired by one either
+    _aerr = _backup_host_refusal(cluster_id, job, {}, 'running a backup job with {}')
     if _aerr:
         return _aerr
 

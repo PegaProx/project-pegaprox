@@ -94,6 +94,7 @@ def _row_to_policy(r):
         'last_run_status': r['last_run_status'] or '',
         'notes': r['notes'] or '',
         'created_by': r['created_by'] or '',
+        'created_role': (r['created_role'] or '') if 'created_role' in r.keys() else '',
         'created_at': r['created_at'],
     }
 
@@ -983,8 +984,12 @@ def update_policy(cluster_id, pid):
     denied = []
     from pegaprox.api.helpers import caller_is_scoped
     _scoped = caller_is_scoped(creator, cluster_id)
+    # MK Jan 2027 - the policy as stored has to be the caller's, whatever it matches right
+    # now. A new target of a retarget may match nothing yet, that one is only walked
+    if _scoped and not _policy_is_callers(creator, cluster_id, cur):
+        denied.append("<not the caller's policy>")
     _walk = [(tt, tv)] + ([(cur['target_type'], cur['target_value'])] if retarget else [])
-    for _i, (_tt, _tvv) in enumerate(_walk):
+    for _tt, _tvv in _walk:
         if mgr:
             try:
                 _targets = _resolve_targets(mgr, {
@@ -993,11 +998,6 @@ def update_policy(cluster_id, pid):
                            if not user_can_access_vm(creator, cluster_id, v, 'vm.snapshot', t)]
             except Exception as e:
                 return jsonify({'error': f'failed to resolve targets: {e}'}), 400
-            # the stored target is walked last. A new target may match nothing yet, the
-            # stored one matching nothing does not make the policy the caller's
-            if not _targets and _i == len(_walk) - 1:
-                if _scoped and not _empty_policy_is_callers(creator, cluster_id, cur):
-                    denied.append('<no current target>')
         else:
             _tv = str(_tvv).strip()
             if str(_tt).lower() in ('vm', 'vmid') and _tv.lstrip('-').isdigit():
@@ -1095,8 +1095,8 @@ def delete_policy(cluster_id, pid):
                   if not user_can_access_vm(caller, cluster_id, v, 'vm.snapshot', t)]
     except Exception as e:
         return jsonify({'error': f'failed to resolve targets: {e}'}), 400
-    if not _targets and _scoped and not _empty_policy_is_callers(caller, cluster_id, _pol):
-        denied = ['<no current target>']
+    if _scoped and not _policy_is_callers(caller, cluster_id, _pol):
+        denied = ["<not the caller's policy>"]
     if denied:
         # don't echo the specific out-of-scope VM identifiers back — that would disclose the
         # existence/ids of VMs the caller has no access to (info leak). Log server-side only.
@@ -1147,9 +1147,9 @@ def run_policy_now(cluster_id, pid):
                   if not user_can_access_vm(caller, cluster_id, v, 'vm.snapshot', t)]
     except Exception as e:
         return jsonify({'error': f'failed to resolve targets: {e}'}), 400
-    # a policy that matches nothing right now: same rule as for its run log
-    if not _targets and _scoped and not _empty_policy_is_callers(caller, cluster_id, _pol):
-        denied = ['<no current target>']
+    # is the policy the caller's: the same rule as for its run log
+    if _scoped and not _policy_is_callers(caller, cluster_id, _pol):
+        denied = ["<not the caller's policy>"]
     if denied:
         # don't echo the specific out-of-scope VM identifiers back — that would disclose the
         # existence/ids of VMs the caller has no access to (info leak). Log server-side only.
@@ -1164,15 +1164,25 @@ def run_policy_now(cluster_id, pid):
     return jsonify({'ok': True, 'message': 'policy run started'})
 
 
-def _empty_policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
-    """A policy whose targets resolve to nothing right now: may this scoped caller have it?
+def _policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
+    """Is the policy this scoped caller's to have, apart from what its targets resolve to?
 
-    MK Oct 2026 - the walks over the resolved targets had nothing to deny on such a policy,
-    so a confined caller read the run log of a policy whose guests had left it, and could
-    edit, delete or run it. Now it is theirs when they made it, or when it names guests by
-    vmid and they may reach each of them. A tag no longer says which guests it had."""
+    MK Oct 2026 - the walks over the resolved targets had nothing to deny on a policy that
+    matched nothing, so a confined caller read the run log of a policy whose guests had left
+    it, and could edit, delete or run it. Now it is theirs when they made it, or when it names
+    guests by vmid and they may reach each of them. A tag no longer says which guests it had.
+
+    MK Jan 2027 - nor which it will have: vm.config on a guest of one's own puts a tag there.
+    Asked only of a policy that matched nothing, a confined caller tagged their own guest,
+    rewrote schedule and retention of an administrator's tag policy, and it went on running
+    as the administrator over whatever got the tag next. So every route asks it now. The
+    author is who a run is judged as (_execute_policy): the account, and for a policy written
+    through an API token that token's role. A token of the account's own role counts as the
+    account for a policy written in a session."""
     owner = policy.get('created_by') or ''
-    if owner and owner == _current_user():
+    written = policy.get('created_role') or ''
+    if owner and owner == _current_user() and \
+            _current_token_role() in ('', written or str(caller.get('role') or '')):
         return True
     if str(policy.get('target_type') or '').lower() not in ('vm', 'vmid'):
         return False
@@ -1181,23 +1191,26 @@ def _empty_policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
                              for i in ids)
 
 
-def _policy_targets_authorized(cluster_id, policy, perm='vm.snapshot'):
+def _policy_targets_authorized(cluster_id, policy, perm='vm.snapshot', owned=False):
     """sec (private disclosure Sep 2026 — audit): may the caller see/act on this policy's target
     VMs? Admins and plain cluster-wide operators always may; a scoped caller must be able to reach
     every target. snapshot_runs rows carry no vmid (the VM identities are in the free-text log and
     summary), so the run history has to be gated on the POLICY, the way update/delete already are.
     Offline cluster: a direct-VM target is authorized by its vmid, anything we cannot expand fails
-    closed for a scoped caller."""
+    closed for a scoped caller. owned: the policy has to be the caller's as well
+    (_policy_is_callers), what the run log asks, as it names the guests of past runs too."""
     from pegaprox.api.helpers import caller_is_scoped
     creator = build_authz_user(request.session.get('user', ''), request.session)
     if not caller_is_scoped(creator, cluster_id):
         return True
+    if owned and not _policy_is_callers(creator, cluster_id, policy, perm):
+        return False
     mgr = cluster_managers.get(cluster_id)
     if mgr:
         try:
             _targets = _resolve_targets(mgr, policy)
             if not _targets:
-                return _empty_policy_is_callers(creator, cluster_id, policy, perm)
+                return _policy_is_callers(creator, cluster_id, policy, perm)
             for _n, _v, _t in _targets:
                 if not user_can_access_vm(creator, cluster_id, _v, perm, _t):
                     return False
@@ -1221,7 +1234,7 @@ def list_runs(cluster_id, pid):
         _prow = c.fetchone()
         if not _prow:
             return jsonify({'error': 'not found'}), 404
-        if not _policy_targets_authorized(cluster_id, _row_to_policy(_prow)):
+        if not _policy_targets_authorized(cluster_id, _row_to_policy(_prow), owned=True):
             return jsonify({'error': "Permission denied: this policy's target VMs are outside your scope"}), 403
         c.execute('''SELECT * FROM snapshot_runs WHERE policy_id=?
                      ORDER BY started_at DESC LIMIT 50''', (pid,))

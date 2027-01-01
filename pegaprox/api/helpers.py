@@ -1338,6 +1338,16 @@ def require_unconfined(cluster_id, user=None):
     return None
 
 
+def confined_root_refusal(what):
+    """The 403 for a caller confined on the cluster who asks for a change Proxmox keeps for
+    root@pam (#1102). MK Jan 2027 - moved here from api/vms.py, the backup jobs answer with
+    it too."""
+    from flask import jsonify
+    return jsonify({'error': f'{what[:1].upper()}{what[1:]} is a change Proxmox keeps for root@pam. '
+                             'It reaches the host, so it needs access to the whole cluster.',
+                    'code': 'PVE_ROOT_CLUSTER_WIDE'}), 403
+
+
 def caller_unconfined():
     """Whether the caller of this request sees every cluster and no tenant override lowers
     them where they live: the bar of the banners, the interface lock and the HA routes

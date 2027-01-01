@@ -1149,17 +1149,19 @@ def _sse_may_see_object_frame(username, update_type, data, effective_role=None):
         # site_recovery: mirror _authz_plan_vms — every VM in the plan must be visible
         from pegaprox.core.db import get_db
         from pegaprox.utils.rbac import user_can_access_vm
+        # MK Jan 2027 - where the guest is now, as the routes ask: a failed-over one on the target
+        from pegaprox.api.site_recovery import _where_guest_is
         db = get_db()
-        plan = db.query_one('SELECT source_cluster FROM site_recovery_plans WHERE id = ?',
+        plan = db.query_one('SELECT source_cluster, target_cluster FROM site_recovery_plans WHERE id = ?',
                             (data.get('plan_id'),))
         if not plan:
             return False
-        cid = dict(plan).get('source_cluster')
-        vms = db.query('SELECT vmid, vm_type FROM site_recovery_vms WHERE plan_id = ?',
-                       (data.get('plan_id'),)) or []
-        if not cid or not vms:
+        plan = dict(plan)
+        vms = db.query('SELECT vmid, vm_type, failed_over, failed_over_vmid FROM site_recovery_vms '
+                       'WHERE plan_id = ?', (data.get('plan_id'),)) or []
+        if not plan.get('source_cluster') or not vms:
             return False
-        return all(user_can_access_vm(user, cid, int(dict(v)['vmid']), 'vm.view',
+        return all(user_can_access_vm(user, *_where_guest_is(plan, dict(v)), 'vm.view',
                                       dict(v).get('vm_type', 'qemu')) for v in vms)
     except Exception:
         return False

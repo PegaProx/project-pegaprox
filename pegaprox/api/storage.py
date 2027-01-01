@@ -3352,6 +3352,42 @@ def _authz_backup_targets(cluster_id, data):
     return None
 
 
+# MK Jan 2027 - vzdump options Proxmox VE takes from root@pam alone (stop ends every backup
+# running on the node). A job body went to /cluster/backup whole, on the cluster's login, so on
+# a cluster PegaProx reaches with root@pam's password a caller confined to one guest ran a
+# script of their own as root on the node. The answer is the one the guest config gives (#1102).
+_BACKUP_HOST_OPTIONS = ('script', 'dumpdir', 'tmpdir', 'job-id', 'stop')
+
+
+def _backup_host_option(data, stored=None):
+    """The first of _BACKUP_HOST_OPTIONS a job body sets to something other than the stored
+    job has, or names in its delete list, else None. stored is None on a create. The delete
+    list is split where Proxmox VE splits it, each item of a JSON list on its own."""
+    if not isinstance(data, dict):
+        return None
+    for k in _BACKUP_HOST_OPTIONS:
+        v = data.get(k)
+        if v is None or v == '':
+            continue
+        if stored is None or str(v).strip() != str((stored or {}).get(k, '')).strip():
+            return k
+    items = data.get('delete')
+    items = items if isinstance(items, (list, tuple)) else [items]
+    named = {n for it in items for n in re.split(r'[,;\s]+', str(it if it is not None else '')) if n}
+    return next((k for k in _BACKUP_HOST_OPTIONS if k in named), None)
+
+
+def _backup_host_refusal(cluster_id, data, stored=None, what='setting {} on a backup job'):
+    """The #1102 refusal for a caller confined on the cluster whose job body touches one of
+    _BACKUP_HOST_OPTIONS, else None. Admins and whole-cluster operators keep them."""
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import caller_is_scoped, confined_root_refusal
+    key = _backup_host_option(data, stored)
+    if key and caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id):
+        return confined_root_refusal(what.format(key))
+    return None
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/backup', methods=['POST'])
 @require_auth(perms=['backup.schedule'])
 def create_backup_job(cluster_id):
@@ -3366,7 +3402,7 @@ def create_backup_job(cluster_id):
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/cluster/backup"
         data = request.json or {}
-        _aerr = _authz_backup_targets(cluster_id, data)
+        _aerr = _authz_backup_targets(cluster_id, data) or _backup_host_refusal(cluster_id, data)
         if _aerr:
             return _aerr
         # NS May 2026 — PVE backup-job create can take >10s when it has to
@@ -3425,7 +3461,9 @@ def update_backup_job(cluster_id, job_id):
                 _read_ok = False
             if not _read_ok:
                 return jsonify({'error': 'Cannot verify backup job ownership right now'}), 503
-            _serr = _authz_backup_targets(cluster_id, _stored)
+            # the raw body, before the empty values and read-only keys go: a value the stored
+            # job has passes, so the edit dialog can send an admin's job back whole
+            _serr = _authz_backup_targets(cluster_id, _stored) or _backup_host_refusal(cluster_id, data, _stored)
             if _serr:
                 return _serr
 

@@ -115,6 +115,7 @@ from pegaprox.api.helpers import pve_read_failed, pve_unreachable, _checkbox
 from pegaprox.api.helpers import (is_incus, incus_caller, incus_method, incus_missing, incus_failed, IncusMissing,
                                   incus_read as _incus_read)
 from pegaprox.api.helpers import incus_member_refusal, unread_failure, incus_side_refusal
+from pegaprox.api.helpers import confined_root_refusal as _confined_root_refusal
 from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
@@ -1376,9 +1377,6 @@ def delete_datastore_content(cluster_id, storage_name, volid):
     _dc_user = build_authz_user(request.session.get('user', ''), request.session)
     if caller_is_scoped(_dc_user, cluster_id):
         _dc_scoped = True
-        import re as _re
-        _seg = str(volid).split(':', 1)[-1]
-        _parts = _seg.split('/')
         # A disk name only belongs to a guest when it sits at the root of the storage
         # (local-lvm:vm-100-disk-0) or under that guest's own numeric directory
         # (local:100/vm-100-disk-0.qcow2). Under any other directory it is just a filename that
@@ -1388,15 +1386,15 @@ def delete_datastore_content(cluster_id, storage_name, volid):
         # anything under 100/, and a linked clone 99/base-99-disk-0.qcow2/100/<name> belong to
         # guest 100, whatever the rest of the name says (#1066). On ZFS, LVM-thin and RBD a
         # linked clone is base-99-disk-0/vm-100-disk-1, the guest named last
-        _m = (_re.search(r'/(?:vm|ct)/(\d+)/', volid)
-              or _re.search(r'(?:^|/)vzdump-(?:qemu|lxc|openvz)-(\d+)-', _seg)
-              or (_re.match(r'(?:vm|base|basevol|subvol)-(\d+)-', _parts[-1])
-                  if len(_parts) == 1 or (len(_parts) == 2 and _re.match(r'(?:base|basevol)-\d+-', _parts[0]))
-                  else None)
-              or (_re.fullmatch(r'(\d+)', _parts[0]) if len(_parts) == 2 else None)
-              or (_re.fullmatch(r'(\d+)', _parts[2])
-                  if len(_parts) == 4 and _parts[0].isdigit() else None))
-        _src = int(_m.group(1)) if _m else None
+        # MK Jan 2027 - the whole name decides. A backup is one only in the shape PVE hands out
+        # (backup_volid_guest), the rest goes by the disk rules above (core.manager._volume_owner).
+        # A search for vzdump-lxc-<id>- or /ct/<id>/ anywhere in it read
+        # 1/vzdump-lxc-100-.raw/200/vm-200-disk-0.raw as guest 100's, and PVE deletes guest 200's disk
+        from pegaprox.api.helpers import backup_volid_guest
+        from pegaprox.core.manager import _volume_owner as _disk_owner
+        _full = volid if ':' in str(volid) else f'{storage_name}:{volid}'
+        _bk = backup_volid_guest(_full)
+        _src = _bk[0] if _bk else _disk_owner(_full)
         if _src is not None and not user_can_access_vm(_dc_user, cluster_id, _src, 'vm.view'):
             return jsonify({'error': 'Access denied to this volume'}), 403
     manager, error = get_connected_manager(cluster_id)
@@ -8268,12 +8266,6 @@ def _root_refusal(access, what):
                     'code': 'PVE_ROOT_REQUIRED', 'reason': access.get('reason')}), 403
 
 
-def _confined_root_refusal(what):
-    return jsonify({'error': f'{what[:1].upper()}{what[1:]} is a change Proxmox keeps for root@pam. '
-                             'It reaches the host, so it needs access to the whole cluster.',
-                    'code': 'PVE_ROOT_CLUSTER_WIDE'}), 403
-
-
 def _session_as_root(manager, cluster_id, access, what):
     """(session, owned, refusal) for a root@pam change: the cluster session when it is
     root@pam's own password login, else a session on a fresh root@pam ticket, which the
@@ -11725,6 +11717,27 @@ def _execute_replication_incremental(job):
             disks.append((k, storage, volume))
     if not disks:
         return False
+    # MK Jan 2027 - a target volume is named after the source one with the guest's VMID
+    # swapped for the replica's. A name without the guest's VMID (the disk of a clone put on
+    # the guest) kept its name, and the seed removed and re-imported the target volume so
+    # called, some other guest's disk. A name on two storages would land in one target
+    # volume. The full path lets PVE name the copies.
+    _own = re.compile(rf'vm-{vmid}-[A-Za-z0-9._-]+')
+    _alien = [f'{k} ({v})' for k, _, v in disks if not _own.fullmatch(v)]
+    if _alien or len({v for _, _, v in disks}) != len(disks):
+        logging.info(f"[XCINCR] Job {job_id}: "
+                     + (f"{_sl(', '.join(_alien))} not a volume of VM {vmid}" if _alien
+                        else "one volume name on two disks") + " - full path")
+        return False
+    # the TPM state is a volume the relay does not copy, and the replica took its name as it
+    # was: whatever the target keeps under that name
+    _tpm = cfg.get('tpmstate0')
+    if isinstance(_tpm, str) and _tpm.strip() and not _on_host_path(_tpm):
+        logging.info(f"[XCINCR] Job {job_id}: TPM state is a volume - full path")
+        return False
+
+    def _tgt_vol(volume):
+        return f"vm-{tgt_vmid}-" + volume[len(f"vm-{vmid}-"):]
 
     # eligibility: every source storage + the target storage must be rbd
     try:
@@ -11822,7 +11835,7 @@ def _execute_replication_incremental(job):
         _dlog = lambda m: logging.info(f"[XCINCR] {job_id}: {m}")
         replicated, total = [], 0
         for (key, storage, volume) in disks:
-            tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
+            tgt_vol = _tgt_vol(volume)
             if incr_type == 'rbd':
                 res = rbd_replicate_disk(src_ssh, tgt_ssh,
                                          _xcincr_rbd_pool(src_ssh, storage), volume,
@@ -11862,7 +11875,7 @@ def _execute_replication_incremental(job):
             if last_snap:
                 _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
             for (key, storage, volume) in disks:
-                tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
+                tgt_vol = _tgt_vol(volume)
                 try:
                     if incr_type == 'rbd':
                         rbd_prune_snapshots(src_ssh, _xcincr_rbd_pool(src_ssh, storage), volume, {new_snap}, 'xcincr-')
