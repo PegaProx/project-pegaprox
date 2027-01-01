@@ -1505,6 +1505,16 @@ def _mark_guest(vm, kind, send=False, dr_vmid=None, **cols):
                + extra + ' WHERE id = ?',
                (kind, datetime.utcnow().isoformat() if kind else '', (dr_vmid or vm['vmid']) if kind else None,
                 *vals, vm['id']))
+    if not kind:
+        # MK Jan 2027 - home again: the guest on its VMID at the source is the plan's guest, and
+        # its replication jobs take it as theirs from now (api/vms.py xcrepl_source_refusal). The
+        # failover may have left the number free there for a while
+        try:
+            db.execute('UPDATE cross_cluster_replications SET source_since = ? WHERE id = ? OR (vmid = ? AND '
+                       'source_cluster = (SELECT source_cluster FROM site_recovery_plans WHERE id = ?))',
+                       (time.time(), vm.get('replication_job_id') or '', int(vm['vmid']), vm.get('plan_id') or ''))
+        except Exception as e:
+            logger.warning(f"[SR] replication jobs of guest {vm.get('vmid')} not taken back to it: {e}")
     # MK Nov 2026 - on disk before anything goes on: the guest's replication job holds off by
     # it (HELD_JOB_SQL) and the failback goes by it, and under synchronous=NORMAL a power cut
     # takes the last commits

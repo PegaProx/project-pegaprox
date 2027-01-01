@@ -186,7 +186,8 @@ def _xcrepl_loop():
     _xcrepl_running = True
 
     # NS: lazy import to avoid circular dependency at module load time
-    from pegaprox.api.vms import _execute_replication, _execute_local_replication
+    from pegaprox.api.vms import (_execute_replication, _execute_local_replication, _update_repl_status,
+                                  xcrepl_creator_refusal, xcrepl_source_refusal)
     from pegaprox.background.site_recovery import HELD_JOB_SQL, replay_failover_state
 
     while _xcrepl_running:
@@ -279,6 +280,28 @@ def _xcrepl_loop():
                         if not ha.confirm_step(f"replication job {job['id']}"):
                             _release_job(job['id'])
                             break
+                        # MK Jan 2027 - the guest on the VMID is another one than the job was
+                        # made for: switched off, whoever made it. And a run goes in the name
+                        # of the job's creator, an account or an API token, asked before each
+                        # one: a refusal is the job's turn, the next turn asks anew
+                        gone, for_good = xcrepl_source_refusal(job)
+                        if gone:
+                            _release_job(job['id'])
+                            logger.warning(f"[XCREPL] Job {job['id']} (VM {job['vmid']}): {gone}")
+                            if for_good:
+                                try:
+                                    db.execute("UPDATE cross_cluster_replications SET enabled = 0 WHERE id = ?",
+                                               (job['id'],))
+                                except Exception as e:
+                                    logger.error(f"[XCREPL] Job {job['id']} not switched off: {e}")
+                            _update_repl_status(db, job['id'], 'error', gone)
+                            continue
+                        why = xcrepl_creator_refusal(job)
+                        if why:
+                            _release_job(job['id'])
+                            logger.warning(f"[XCREPL] Job {job['id']} (VM {job['vmid']}): {why}")
+                            _update_repl_status(db, job['id'], 'error', why)
+                            continue
                         try:
                             # run in own thread so one slow job doesn't block others; its
                             # many SSH and API steps ask for the lease at their exit

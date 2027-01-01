@@ -208,7 +208,35 @@ TOKEN_EXPIRE_MARGIN = 120
 # the management token under a policy that wants an expire and names no lifetime
 MANAGEMENT_TOKEN_LIFETIME = 365 * 86400
 _MANAGEMENT_TOKEN_RE = re.compile(r'pegaprox_[0-9]{6}')
+# MK Jan 2027 - a token a header cannot carry (CR, LF, above U+00FF): the error of requests or
+# http.client would quote the whole 'PVEAPIToken=id=secret' into connection_error
+_NO_HEADER_VALUE_RE = re.compile(r'[\r\n]|[^\x00-\xff]')
 _POLICY_WORDS = {'true': 1, 'yes': 1, 'on': 1, 'false': 0, 'no': 0, 'off': 0}
+
+
+def _note_vacated_vmids(mgr, resources):
+    """A VMID of the last guest list `mgr` read that is gone from this one, or holds a guest of
+    the other type now, lost its guest: noted with the time (db.note_vmid_vacated), however the
+    guest went (deleted in PVE, migrated away). Backups, replication jobs and library builds of
+    the number made before are not those of the next guest on it. Never raises: the list read
+    stands whatever happens here. MK Jan 2027"""
+    try:
+        cluster_id = getattr(mgr, 'id', None)
+        if not isinstance(cluster_id, str) or not cluster_id:
+            return
+        now = {int(r.get('vmid')): r.get('type') for r in resources
+               if isinstance(r, dict) and r.get('vmid') is not None}
+        before = getattr(mgr, '_vmid_types_seen', None)
+        mgr._vmid_types_seen = now
+        gone = [v for v, t in (before or {}).items() if now.get(v) != t]
+        if not gone or not ha.is_active():
+            return
+        db = get_db()
+        for vmid in gone:
+            db.note_vmid_vacated(cluster_id, vmid, commit=False)
+        db.conn.commit()
+    except Exception as e:
+        logging.warning(f"[guests] the VMIDs that lost their guest could not be noted: {e}")
 
 
 def token_policy_of(resp):
@@ -3480,6 +3508,12 @@ class PegaProxManager:
                             self._api_token = f"{self.config.user}={self.config.pass_}"
                         self._ticket = None
                         self._csrf_token = None
+                        if _NO_HEADER_VALUE_RE.search(self._api_token or ''):
+                            # the same token for every host, none of them would take it
+                            self.is_connected = False
+                            self.connection_error = ("API token ID or secret holds a line break or "
+                                                     "a character outside Latin-1, enter it again")
+                            return False
 
                         # Test the token by making a simple API call
                         test_url = f"https://{self._bracket_ipv6(host)}:{self.api_port}/api2/json/version"
@@ -4482,6 +4516,7 @@ class PegaProxManager:
 
             # refill the short read-cache for max_age>0 pollers (see method head)
             self._vm_resources_cache = (time.time(), resources)
+            _note_vacated_vmids(self, resources)
             return resources
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
             # LW: don't immediately mark disconnected, use failure counter

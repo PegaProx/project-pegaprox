@@ -3134,6 +3134,11 @@ def get_node_storage_content(cluster_id, node, storage):
                          if isinstance(r, dict) and r.get('vmid') is not None])}
             data = [r for r in data if not (isinstance(r, dict) and r.get('vmid') is not None)
                     or r.get('vmid') in _ok_vmids]
+            # MK Jan 2027 - and of the backups left, those of the guest on the number today
+            from pegaprox.api.helpers import backups_of_guests_now
+            from pegaprox.utils.auth import build_authz_user
+            data = backups_of_guests_now(cluster_id, build_authz_user(
+                request.session.get('user', ''), request.session), data)
             return jsonify(data)
         else:
             return jsonify([])

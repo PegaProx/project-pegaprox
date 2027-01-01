@@ -739,6 +739,95 @@ def backup_volid_guest(volid):
     return None
 
 
+# MK Jan 2027 - a VMID stands for one guest only while that guest exists. Its backups stay
+# when it goes, and PVE gives the number to the next guest made, maybe another customer's: a
+# grant on that one answered for every backup the number ever had, to list, browse, restore
+# into the caller's VM and delete. So a backup is asked whether it was taken after the number
+# last lost its guest (db.vmid_vacated_at), for a caller confined on the cluster; admins and
+# operators of the whole cluster keep every backup.
+WHOLE_GROUP = 'group'
+
+
+def _vzdump_taken(cluster_id, node, volid, vmid):
+    """Epoch at which the vzdump file `volid` was written, as the node's storage listing says
+    (the file name has the node's wall clock only), None when nobody can say."""
+    storage = str(volid).partition(':')[0]
+    cm = cluster_managers.get(cluster_id)
+    if cm is None or not node or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,63}', storage):
+        return None
+    r = cm._api_get(f"https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{storage}/content",
+                    params={'content': 'backup', 'vmid': int(vmid)}, timeout=30)
+    if r.status_code != 200:
+        return None
+    return next((b.get('ctime') for b in (r.json().get('data') or [])
+                 if isinstance(b, dict) and b.get('volid') == volid), None)
+
+
+def _guest_node(cluster_id, vmid):
+    cm = cluster_managers.get(cluster_id)
+    if cm is None:
+        return None
+    row = next((g for g in cm.get_vm_resources(max_age=5) or [] if str(g.get('vmid')) == str(vmid)), None)
+    return (row or {}).get('node')
+
+
+def backup_of_earlier_guest(cluster_id, user, volid=None, taken=None, seen=None, guest=None):
+    """True when the backup was left by a guest that held its VMID before the one there now,
+    and `user` is confined on the cluster (caller_is_scoped): the grant they hold is on the
+    guest of today. Comes after the VMID check a route makes, it does not replace it.
+
+    The backup is `volid` (its guest from the name, backup_volid_guest) or `guest`, (vmid,
+    kind), where a route has the two without a volid (a PBS snapshot). `taken` is its epoch
+    where a listing has one; else the time in a PBS snapshot's name, or of a vzdump file the
+    node's listing. WHOLE_GROUP stands for every backup of the number at once. A number that
+    lost its guest and a backup of unknown time, or a state that cannot be read, count as the
+    earlier guest's. `seen` is a dict a listing passes for all its rows."""
+    seen = {} if seen is None else seen
+    if guest is None:
+        guest = backup_volid_guest(volid)
+        if guest is None:
+            return False
+    vmid = int(guest[0])
+    if ('confined', cluster_id) not in seen:
+        seen[('confined', cluster_id)] = bool(caller_is_scoped(user, cluster_id))
+    if not seen[('confined', cluster_id)]:
+        return False
+    key = ('vacated', cluster_id, vmid)
+    try:
+        if key not in seen:
+            seen[key] = get_db().vmid_vacated_at(cluster_id, vmid)
+        vacated = seen[key]
+        if not vacated:
+            return False
+        if taken == WHOLE_GROUP:
+            return True
+        if isinstance(taken, str) and taken.isdigit():
+            taken = int(taken)
+        if isinstance(taken, bool) or not isinstance(taken, (int, float)) or taken <= 0:
+            from pegaprox.core.recovery import backup_time
+            taken = None
+            if volid and ':backup/' in str(volid) and re.search(r'/\d{4}-\d{2}-\d{2}T', str(volid)):
+                taken = backup_time(volid)
+            elif volid:
+                taken = _vzdump_taken(cluster_id, _guest_node(cluster_id, vmid), volid, vmid)
+        return not isinstance(taken, (int, float)) or taken <= vacated
+    except Exception as e:
+        logging.warning(f"[BACKUP] which guest of {cluster_id}/{vmid} a backup is of cannot be told, "
+                        f"refusing it: {type(e).__name__}: {e}")
+        seen[key] = float('inf')
+        return True
+
+
+def backups_of_guests_now(cluster_id, user, rows):
+    """The rows of a backup listing or of a storage's content without the backups
+    backup_of_earlier_guest refuses, each judged by the ctime of its row. Rows of other
+    content (disk images, ISOs) stay as they are."""
+    seen = {}
+    return [r for r in rows or []
+            if not (isinstance(r, dict) and r.get('volid') and r.get('content', 'backup') == 'backup'
+                    and backup_of_earlier_guest(cluster_id, user, r['volid'], r.get('ctime'), seen))]
+
+
 def caller_is_scoped(user, cluster_id):
     """True when this caller is confined to specific resources in `cluster_id`.
 

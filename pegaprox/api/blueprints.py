@@ -603,16 +603,35 @@ def _shared_storages(mgr):
     return set()
 
 
+def _build_outlived(db, cluster_id, row):
+    """True when the VMID of a library build lost its guest after the build ended, or when
+    that cannot be told."""
+    try:
+        vacated = db.vmid_vacated_at(cluster_id, int(row['vmid']))
+    except Exception:
+        return True
+    if not vacated:
+        return False
+    try:
+        return vacated >= datetime.fromisoformat(str(row['finished_at'])).timestamp()
+    except (TypeError, ValueError):
+        return True
+
+
 def find_template(mgr, cluster_id, template_id, node, storage=None):
     """The template the library built from `template_id` on this cluster that a full
     clone onto `node` can start from: one on that node, else one on shared storage if the
     clone goes into shared `storage` as well (PVE clones onto another node into shared
     storage only). None when there is none, then the deploy builds one on the node first."""
-    rows = get_db().conn.execute('''
-        SELECT vmid, node, storage FROM cloud_init_deployments
+    db = get_db()
+    rows = db.conn.execute('''
+        SELECT vmid, node, storage, finished_at FROM cloud_init_deployments
         WHERE cluster_id = ? AND template_id = ? AND status = 'completed' AND vmid IS NOT NULL
         ORDER BY finished_at DESC
     ''', (cluster_id, template_id)).fetchall()
+    # MK Jan 2027 - a build whose VMID lost its guest after the build is not the template on it
+    # now, whichever template took the number since (db.vmid_vacated_at)
+    rows = [r for r in rows if not _build_outlived(db, cluster_id, r)]
     if not rows:
         return None
     live = {}

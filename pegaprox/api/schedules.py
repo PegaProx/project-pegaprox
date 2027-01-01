@@ -77,9 +77,23 @@ def _creator(row):
     NS Oct 2026 - a schedule acts with the cluster's own credentials long after the request
     that made it. Its creator may since have been demoted, moved to another tenant, lost the
     VM grant or been removed (#1093), so every run asks again. Read by the account's own row:
-    one that is gone, unreadable or switched off acts for nobody."""
-    from pegaprox.utils.auth import resolve_authz_user
-    user = resolve_authz_user({'user': row.get('created_by') or ''})
+    one that is gone, unreadable or switched off acts for nobody.
+
+    MK Jan 2027 - a row may also name the API token it was made with (created_token,
+    created_role). created_by is then only the token's owner, who may be allowed much more:
+    the row acts for the token, for nobody once it is revoked or expired or its state cannot
+    be read, else for the owner capped at the token's role, as build_authz_user saw the
+    request that stored it."""
+    from pegaprox.utils.auth import resolve_authz_user, api_token_alive
+    auth = {'user': row.get('created_by') or ''}
+    token_id, token_role = row.get('created_token'), row.get('created_role') or ''
+    if token_id is not None or token_role:
+        # a role without an id: a token relayed from another site, nothing to look up here,
+        # the role cap holds all the same
+        if token_id is not None and api_token_alive(token_id) is not True:
+            return None
+        auth.update(api_token=True, role=token_role)
+    user = resolve_authz_user(auth)
     if not user or not user.get('enabled', True):
         return None
     return user

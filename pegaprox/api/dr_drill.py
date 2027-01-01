@@ -126,6 +126,11 @@ def _execute_drill(drill_id):
 
     c.execute('SELECT * FROM site_recovery_vms WHERE plan_id = ? ORDER BY boot_group, vmid', (plan_id,))
     vms = [dict(r) for r in c.fetchall()]
+    # MK Jan 2027 - the guests the checks below are about, kept with the drill before the first
+    # one: a reader is asked about these (_may_read_drill), whatever the plan holds later
+    c.execute('UPDATE dr_drills SET vms = ? WHERE id = ?',
+              (json.dumps([[v['vmid'], v.get('vm_type') or 'qemu'] for v in vms]), drill_id))
+    db.conn.commit()
 
     runner = _Runner(drill_id)
     src_mgr = cluster_managers.get(plan['source_cluster'])
@@ -454,13 +459,13 @@ def _execute_drill(drill_id):
     except Exception:
         logging.exception('[dr-drill] finalize failed')
 
+    # MK Jan 2027 - written with no cluster, as dr.drill_started and the site_recovery.* rows
+    # are: the plan's name and how its drill ended are for a caller who reaches both clusters
+    # (_require_plan_access). Filed under the target, the row was in that cluster's audit trail
+    # for another tenant that shares the target alone.
     try:
-        cluster_label = ''
-        if tgt_mgr and hasattr(tgt_mgr, 'config'):
-            cluster_label = getattr(tgt_mgr.config, 'name', plan['target_cluster'])
         log_audit(drill.get('started_by') or 'system', 'dr.drill_completed',
-                  f"plan='{plan.get('name')}' result={status}: {summary}",
-                  cluster=cluster_label, cluster_id=plan['target_cluster'] if cluster_label else None)
+                  f"plan='{plan.get('name')}' result={status}: {summary}")
     except Exception:
         pass
 
@@ -534,6 +539,20 @@ def start_drill(plan_id):
     return jsonify({'drill_id': drill_id, 'status': 'running'})
 
 
+def _may_read_drill(plan, noted):
+    """True when the caller may view each guest the drill checked. _require_plan_access asks
+    about the plan's guests of today, the check rows of a drill are about the guests of the
+    day it ran, one taken out of the plan since among them. noted is the vms column of the
+    drill; a drill without a list there (older than the column, or one whose job has not
+    written it yet) is for a caller not confined on the plan's clusters only. MK Jan 2027"""
+    from pegaprox.api.site_recovery import _may_view_guests
+    try:
+        guests = [(vmid, vm_type) for vmid, vm_type in json.loads(noted)] if noted else None
+    except (TypeError, ValueError):
+        guests = None
+    return _may_view_guests(plan, guests)
+
+
 @bp.route('/api/dr-drills/<drill_id>', methods=['GET'])
 @require_auth(perms=['site_recovery.view'])
 def get_drill(drill_id):
@@ -544,11 +563,13 @@ def get_drill(drill_id):
         if not drow:
             return jsonify({'error': 'not found'}), 404
         c.execute('SELECT id, source_cluster, target_cluster FROM site_recovery_plans WHERE id = ?', (drow['plan_id'],))
-        if _require_plan_access(c.fetchone()):
+        plan = c.fetchone()
+        if _require_plan_access(plan) or not _may_read_drill(plan, drow['vms']):
             return jsonify({'error': 'not found'}), 404   # 404, not 403 — don't confirm existence
         c.execute('SELECT * FROM dr_drill_checks WHERE drill_id = ? ORDER BY sequence ASC', (drill_id,))
         checks = [dict(r) for r in c.fetchall()]
         d = dict(drow)
+        d.pop('vms', None)
         d['checks'] = checks
         return jsonify(d)
     except Exception:
@@ -562,14 +583,17 @@ def list_drills(plan_id):
     try:
         c = get_db().conn.cursor()
         c.execute('SELECT id, source_cluster, target_cluster FROM site_recovery_plans WHERE id = ?', (plan_id,))
-        if _require_plan_access(c.fetchone()):
+        plan = c.fetchone()
+        if _require_plan_access(plan):
             return jsonify({'error': 'not found'}), 404   # 404, not 403 — don't confirm existence
         c.execute('''SELECT id, started_at, finished_at, status, summary,
                      pass_count, warn_count, fail_count, started_by,
-                     rpo_breach_seconds, estimated_rto_seconds
+                     rpo_breach_seconds, estimated_rto_seconds, vms
                      FROM dr_drills WHERE plan_id = ? ORDER BY started_at DESC LIMIT 50''',
                   (plan_id,))
         rows = [dict(r) for r in c.fetchall()]
+        # the drills get_drill opens, without the guest list itself
+        rows = [r for r in rows if _may_read_drill(plan, r.pop('vms'))]
         return jsonify({'drills': rows})
     except Exception:
         logging.exception('list drills failed')

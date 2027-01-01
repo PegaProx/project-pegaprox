@@ -1028,8 +1028,10 @@ def property_string(value, default_key, aliases=()):
     """(value of the default key, {other key: value}) of a property string: 'x,ssd=1',
     'ssd=1,x' and 'file=x,ssd=1' are the same drive. MK Dec 2026 - as parse_property_string
     reads it: a part without '=' is the default key's wherever it stands, not only first, and
-    an alias (a drive's volume= for file=) is that key too. Where PVE refuses a string for
-    two of them, the first one counts here."""
+    an alias (a drive's volume= for file=) is that key too. The first one counts here. PVE
+    refuses most strings that name two of them, but keeps a volume= written after a bare or
+    file= volume: the config route turns every value that names its volume twice down before
+    it is read here (MK Jan 2027)."""
     main, opts = None, {}
     for part in str(value if value is not None else '').split(','):
         if '=' in part:

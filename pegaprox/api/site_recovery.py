@@ -278,6 +278,59 @@ def _authz_plan_vms(plan, starts_vms=False):
     return True, None
 
 
+def _may_view_guests(plan, guests):
+    """True when the caller may view each guest a past run of the plan recorded, guests as
+    [(vmid, vm_type or None), ...]. _authz_plan_vms asked about the plan's guests of today
+    (where each is now) before this; a recorded guest that left the plan since is asked about
+    on the source, under its own VMID. None is a run that recorded no guests: only for a
+    caller who is not confined on either cluster of the plan. MK Jan 2027"""
+    from flask import g
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.api.helpers import caller_is_scoped
+    user = build_authz_user(request.session['user'], request.session)
+    _src = plan['source_cluster'] or ''
+    if guests is None:
+        _tgt = plan['target_cluster'] or ''
+        return not (caller_is_scoped(user, _src) or (_tgt and caller_is_scoped(user, _tgt)))
+    checked = getattr(g, '_sr_checked_vmids', {}).get(plan['id'])
+    if checked is None:
+        checked = [v.get('vmid') for v in _get_plan_vms(plan['id'])]
+    in_plan = set()
+    for v in checked:
+        try:
+            in_plan.add(int(v))
+        except (TypeError, ValueError):
+            pass
+    # a list of runs names the same few guests again and again: each is asked once a request
+    if not hasattr(g, '_sr_guest_view'):
+        g._sr_guest_view = {}
+    for vmid, vm_type in guests:
+        try:
+            vmid = int(vmid)
+        except (TypeError, ValueError):
+            return False
+        if vmid in in_plan:
+            continue
+        key = (_src, vmid, vm_type or None)
+        if key not in g._sr_guest_view:
+            g._sr_guest_view[key] = user_can_access_vm(user, _src, vmid, 'vm.view', vm_type or None)
+        if not g._sr_guest_view[key]:
+            return False
+    return True
+
+
+def _event_guests(details):
+    """The guests an event's details name, as _may_view_guests takes them. A failover or a
+    discard stores {vmid: result}, a test failover {'results': {vmid: result}, ...}; the
+    other keys (a pre-flight abort, the mode, counts) are no guests. The type is not kept."""
+    if not isinstance(details, dict):
+        return []
+    results = details.get('results')
+    named = list(details) + (list(results) if isinstance(results, dict) else [])
+    return [(vmid, None) for vmid in named if str(vmid).isdigit()]
+
+
 def _console_vmids(plan):
     """The plan's guests the caller may open the console of, the question the screenshot
     route asks (api/vms.py get_vm_screenshot). A test failover takes its boot screenshots
@@ -2241,6 +2294,9 @@ def get_plan_events(plan_id):
         # the reader's: how many are left is enough here
         if isinstance(ev['details'], dict) and 'provider_handles' in ev['details']:
             ev['details']['provider_handles'] = len(ev['details'].get('provider_handles') or [])
+        # MK Jan 2027 - the plan may have lost a guest since: asked about the ones it names
+        if not _may_view_guests(plan, _event_guests(ev['details'])):
+            continue
         events.append(ev)
     return jsonify(events)
 

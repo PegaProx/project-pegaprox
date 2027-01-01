@@ -122,6 +122,19 @@ def _refuse_redirects(session):
     return session
 
 
+# MK Jan 2027 - what a header value cannot carry: a CR or LF stops requests, a character above
+# U+00FF stops http.client, and the error of either repeats the value it stopped
+_NO_HEADER_VALUE_RE = re.compile(r'[\r\n]|[^\x00-\xff]')
+
+
+def _without_secrets(text, *secrets):
+    """`text` with each non-empty secret in it replaced by ***."""
+    for s in secrets:
+        if s and isinstance(s, str):
+            text = text.replace(s, '***')
+    return text
+
+
 class PBSManager:
     """Manages connection to a Proxmox Backup Server instance
     
@@ -231,8 +244,22 @@ class PBSManager:
                     warn(f"[PBS:{self.name}] {self.last_error}")
                     self.connected = False
                     return False
+                # MK Jan 2027 - the id can come from the caller and the secret from the file (the
+                # test route fills '********' from the stored server). A pair that cannot go out
+                # as a header is turned down here with a text of our own: the one of the
+                # exception quoted the whole 'PBSAPIToken=id:secret', and last_error goes into
+                # the answers of the test and edit routes and into GET /api/pbs. It never goes
+                # on the session either, where api_get and the others would raise the same way.
+                token_header = f"PBSAPIToken={self._token_id}:{self._token_secret}"
+                if _NO_HEADER_VALUE_RE.search(token_header):
+                    self.last_error = ("API token ID or secret holds a line break or a character "
+                                       "outside Latin-1, enter it again")
+                    self._auth_refused = True
+                    warn(f"[PBS:{self.name}] {self.last_error}")
+                    self.connected = False
+                    return False
                 # API Token auth - just verify it works
-                self._session.headers['Authorization'] = f"PBSAPIToken={self._token_id}:{self._token_secret}"
+                self._session.headers['Authorization'] = token_header
                 resp = self._session.get(f"{self.base_url}/version", timeout=10)
                 if resp.status_code == 200:
                     self.connected = True
@@ -283,8 +310,10 @@ class PBSManager:
             self.connected = False
             return False
         except Exception as e:
-            self.last_error = str(e)
-            error(f"[PBS:{self.name}] Connect error: {e}")
+            # a text that still holds a secret shows *** in its place
+            self.last_error = _without_secrets(str(e), self.password, self.api_token_secret,
+                                               self._token_secret)
+            error(f"[PBS:{self.name}] Connect error: {self.last_error}")
             self.connected = False
             return False
     

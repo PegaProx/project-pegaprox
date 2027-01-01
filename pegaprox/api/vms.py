@@ -1314,6 +1314,10 @@ def get_datastore_content(cluster_id, storage_name):
                          if isinstance(r, dict) and r.get('vmid') is not None])}
             content = [r for r in content if not (isinstance(r, dict) and r.get('vmid') is not None)
                        or r.get('vmid') in _ok_vmids]
+            # MK Jan 2027 - and of the backups left, those of the guest on the number today
+            from pegaprox.api.helpers import backups_of_guests_now
+            content = backups_of_guests_now(cluster_id, build_authz_user(
+                request.session.get('user', ''), request.session), content)
             return jsonify(content)
         # MK Nov 2026 - a read PVE refused answered 200 [] and the storage showed as empty
         return pve_read_failed(response.status_code, response.text,
@@ -1396,6 +1400,10 @@ def delete_datastore_content(cluster_id, storage_name, volid):
         _bk = backup_volid_guest(_full)
         _src = _bk[0] if _bk else _disk_owner(_full)
         if _src is not None and not user_can_access_vm(_dc_user, cluster_id, _src, 'vm.view'):
+            return jsonify({'error': 'Access denied to this volume'}), 403
+        # a backup of the number has to be of the guest holding it today (MK Jan 2027)
+        from pegaprox.api.helpers import backup_of_earlier_guest
+        if _bk and backup_of_earlier_guest(cluster_id, _dc_user, _full):
             return jsonify({'error': 'Access denied to this volume'}), 403
     manager, error = get_connected_manager(cluster_id)
     if error:
@@ -2060,7 +2068,13 @@ def get_vm_backups(cluster_id, node, vm_type, vmid):
                         'format': item.get('format', 'unknown'),
                         'notes': item.get('notes', '')
                     })
-        
+
+        # MK Jan 2027 - these are the backups of the number, and only those taken since it last
+        # lost its guest are this guest's: a confined caller gets those (backup_of_earlier_guest)
+        from pegaprox.api.helpers import backups_of_guests_now
+        backups = backups_of_guests_now(cluster_id, build_authz_user(
+            request.session.get('user', ''), request.session), backups)
+
         # sort by creation time, newest first
         backups.sort(key=lambda x: x.get('ctime', 0), reverse=True)
         
@@ -2256,9 +2270,12 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     _authz_user = build_authz_user(request.session.get('user', ''), request.session)
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_authz_user):
-        from pegaprox.api.helpers import backup_volid_guest
+        from pegaprox.api.helpers import backup_volid_guest, backup_of_earlier_guest
         _src = backup_volid_guest(volid)
         if _src is None or not user_can_access_vm(_authz_user, cluster_id, _src[0], 'vm.backup', _src[1]):
+            return jsonify({'error': 'Permission denied for source backup'}), 403
+        # MK Jan 2027 - and of the guest on the number today, not of one that held it before
+        if backup_of_earlier_guest(cluster_id, _authz_user, volid):
             return jsonify({'error': 'Permission denied for source backup'}), 403
         # another VMID makes this a new guest, which keeps to what the PBS twin asks of one
         # (restore_backup, mode 'new'): the tenant's VMID range, and for a confined caller a
@@ -2309,8 +2326,8 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
         }
         _iwarn = {}
         if restore_params['force'] and data.get('allow_identity_mismatch') is True:
-            from pegaprox.core.batch_restore import identity_override_withheld
-            _why = identity_override_withheld(manager, node)
+            from pegaprox.core.batch_restore import identity_override_withheld, identity_override_refused
+            _why = identity_override_refused(_authz_user, cluster_id) or identity_override_withheld(manager, node)
             if _why:
                 _iwarn['identity_warning'] = _why
             else:
@@ -2396,13 +2413,16 @@ def _vzdump_refusal(volid):
 def _backup_source_refusal(user, cluster_id, volid):
     """403 unless the caller may back up the guest the backup was taken of, as
     restore_vm_backup asks. An admin passes; for anyone else the volid has to name its
-    guest plainly, storage:backup/(vm|ct)/<vmid>/<time> and nothing more (#1139)."""
+    guest plainly, storage:backup/(vm|ct)/<vmid>/<time> and nothing more (#1139), and be of the
+    guest on that VMID today (backup_of_earlier_guest, MK Jan 2027)."""
     from pegaprox.utils.rbac import acts_as_admin
+    from pegaprox.api.helpers import backup_of_earlier_guest
     if acts_as_admin(user):
         return None
     m = re.fullmatch(r'[^:]*:backup/(vm|ct)/(\d+)/[^/]+', volid)
-    if m and user_can_access_vm(user, cluster_id, int(m.group(2)), 'vm.backup',
-                                'lxc' if m.group(1) == 'ct' else 'qemu'):
+    if (m and user_can_access_vm(user, cluster_id, int(m.group(2)), 'vm.backup',
+                                 'lxc' if m.group(1) == 'ct' else 'qemu')
+            and not backup_of_earlier_guest(cluster_id, user, volid)):
         return None
     return jsonify({'error': 'Permission denied for source backup'}), 403
 
@@ -2724,9 +2744,12 @@ def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
     _authz_user = build_authz_user(request.session.get('user', ''), request.session)
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_authz_user):
-        from pegaprox.api.helpers import backup_volid_guest
+        from pegaprox.api.helpers import backup_volid_guest, backup_of_earlier_guest
         _src = backup_volid_guest(volid)
         if _src is None or not user_can_access_vm(_authz_user, cluster_id, _src[0], 'vm.backup', _src[1]):
+            return jsonify({'error': 'Permission denied for source backup'}), 403
+        # nor one the guest that held the VMID before left behind (MK Jan 2027)
+        if backup_of_earlier_guest(cluster_id, _authz_user, volid):
             return jsonify({'error': 'Permission denied for source backup'}), 403
     manager, error = get_connected_manager(cluster_id)
     if error:
@@ -6868,8 +6891,9 @@ def get_vm_config_api(cluster_id, node, vm_type, vmid):
 _PENDING_MASKED = ('cipassword',)
 
 # the config keys of the qemu-server and pve-container schemas whose value is a secret:
-# the cloud-init password, and the root password a container is created with
-_SECRET_CONFIG_KEYS = frozenset({'cipassword', 'password'})
+# the cloud-init password, the root password a container is created with, and a container's
+# environment (an OCI image reads its passwords from there, MK Jan 2027)
+_SECRET_CONFIG_KEYS = frozenset({'cipassword', 'password', 'env'})
 
 
 def _subclusters_said(result):
@@ -7596,6 +7620,10 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
         # the one checked below. Every PVE config value is a string or a number (#1102)
         if any(isinstance(v, (list, dict)) for v in config_updates.values()):
             return jsonify({'error': 'Config values are strings or numbers'}), 400
+        # and a drive with its volume written twice gets the one the checks below do not read
+        twice = _volume_named_twice(config_updates)
+        if twice:
+            return jsonify({'error': f'{twice} names its volume more than once'}), 400
         # a cluster connected with root@pam's own password takes QEMU args, a hookscript or
         # a host device from us where PVE refuses every token (#1102)
         if caller_is_scoped(user, cluster_id):
@@ -8313,6 +8341,22 @@ def _drive_volumes(value):
 def _on_host_path(value):
     """Whether a drive or mount point names a path of the host rather than a volume"""
     return any(vol.startswith('/') for _key, vol in _drive_volumes(value))
+
+
+def _volume_named_twice(values):
+    """The first drive or mount point key of `values` whose value names its volume more than
+    once (bare, file=, volume=; import-from is the source, not the volume), else None.
+    MK Jan 2027 - PVE keeps a volume= written after a bare or file= volume, while the quota,
+    the create's storage check and the OCFS2 fill check read the first one: 'vm-100-disk-0,
+    volume=local-lvm:500' counted an existing disk and got a new 500 GB one. No client of
+    ours writes a volume twice."""
+    for key, value in (values or {}).items():
+        key = str(key)
+        if not (_QEMU_DRIVE_KEY_RE.fullmatch(key) or _LXC_VOLUME_KEY_RE.fullmatch(key)):
+            continue
+        if len([v for how, v in _drive_volumes(value) if how != 'import-from']) > 1:
+            return key
+    return None
 
 
 # a new volume (store:size, a bare size for the default storage, store:cloudinit), and the
@@ -13026,8 +13070,8 @@ def create_cross_cluster_replication():
         INSERT INTO cross_cluster_replications
         (id, source_cluster, target_cluster, vmid, vm_type, schedule, retention,
          target_storage, target_bridge, target_node, target_vmid, delete_target,
-         mode, enabled, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+         mode, enabled, created_by, created_token, created_role, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
     ''', (
         job_id,
         source_cluster,
@@ -13043,6 +13087,9 @@ def create_cross_cluster_replication():
         delete_target,
         mode,
         getattr(request, 'session', {}).get('user', 'system'),
+        # for an API token the name above is its owner: the token's id and role go beside
+        # it, a scheduled run answers to the token (xcrepl_creator_refusal)
+        *_xcrepl_token(getattr(request, 'session', {})),
         now, now,
     ))
 
@@ -13060,6 +13107,77 @@ def create_cross_cluster_replication():
 
     return jsonify({'success': True, 'id': job_id, **({'quota_warning': _qwarn} if _qwarn else {}),
                     **({'warnings': [_fwarn]} if _fwarn else {})})
+
+
+def _xcrepl_token(session):
+    """(id, role) of the API token `session` stands for, (None, '') for someone signed in.
+    A token relayed from another site has its role here and no id."""
+    if not session.get('api_token'):
+        return None, ''
+    return session.get('token_id'), str(session.get('role') or '')
+
+
+def xcrepl_creator_refusal(job):
+    """Why the scheduler may not start `job` for its creator now, '' when it may.
+
+    MK Jan 2027 - a run copies a guest to another cluster with the clusters' own
+    credentials, long after the request that saved the job: the gates of
+    create_cross_cluster_replication are asked again before each scheduled run, as a
+    scheduled action asks (schedules._creator, #1093). A job saved with an API token is
+    that token's, gone with it and held to its role. A row that names no creator, or the
+    system, runs as before; a run started by hand is its caller's (run_cross_cluster_replication)."""
+    from pegaprox.api.schedules import _creator
+    from pegaprox.utils.rbac import has_permission
+    name = job.get('created_by') or ''
+    if not name or name == 'system':
+        return ''
+    try:
+        creator = _creator(job)
+        if not creator:
+            if job.get('created_token') is not None:
+                return (f"Not run: the API token of {name!r} it was made with is revoked or expired, "
+                        "or its owner no longer exists or is disabled")
+            return f"Not run: its creator {name!r} no longer exists or is disabled"
+        if not has_permission(creator, 'cluster.config'):
+            return f"Not run: its creator {name!r} no longer holds cluster.config"
+        if not user_can_access_vm(creator, job.get('source_cluster') or '', int(job.get('vmid')), 'vm.migrate'):
+            return f"Not run: its creator {name!r} may no longer migrate the source guest"
+        if caller_is_scoped(creator, job.get('target_cluster') or ''):
+            return f"Not run: its creator {name!r} may no longer replicate to the target cluster"
+    except Exception as e:
+        # an answer that could not be had is a no, for this job alone; the reason is shown on
+        # the job, so it names the kind of error and not its text
+        return f"Not run: its creator {name!r} could not be checked ({type(e).__name__})"
+    return ''
+
+
+def _job_epoch(value):
+    """An ISO time of a job row as an epoch, 0.0 when it is none."""
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def xcrepl_source_refusal(job):
+    """(why, for good) when `job` may not run now, ('', False) when it may. For good: the
+    VMID it copies lost its guest after the job was made for that guest (db.vmid_vacated_at),
+    so the guest on it now is another one, whoever owns it, and the job is switched off. A
+    number whose state cannot be read refuses this run only. MK Jan 2027 - the job found
+    its guest by the number alone. A failback that brings the guest home takes it as the
+    job's own again (source_since)."""
+    try:
+        vacated = get_db().vmid_vacated_at(job.get('source_cluster') or '', int(job.get('vmid')))
+    except Exception as e:
+        return (f"Not run: whether VM {job.get('vmid')} is still the job's guest could not be read "
+                f"({type(e).__name__})"), False
+    if not vacated:
+        return '', False
+    since = max(_job_epoch(job.get('created_at')), float(job.get('source_since') or 0))
+    if vacated < since:
+        return '', False
+    return (f"VM {job.get('vmid')} left {job.get('source_cluster')} after this job was made for it: the guest "
+            f"on that VM ID now is another one, the job is switched off"), True
 
 
 def _delete_replica_target(job):
@@ -13277,6 +13395,10 @@ def run_cross_cluster_replication(job_id):
         return jsonify({'error': 'This guest is failed over by a site recovery plan. Its replica on the '
                                  'target is the running guest now: fail it back before replicating it again.',
                         'code': 'SR_FAILED_OVER'}), 409
+    # MK Jan 2027 - the VMID holds another guest than the one the job was made for
+    _gone, _ = xcrepl_source_refusal(_job)
+    if _gone:
+        return jsonify({'error': _gone, 'code': 'XCREPL_SOURCE_CHANGED'}), 409
 
     # MK May 2026 (#455) — block duplicate triggers while a previous run is still
     # in-flight. The scheduler uses the same _claim_job() guard.

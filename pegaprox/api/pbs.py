@@ -15,7 +15,7 @@ from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.sanitization import bounded_list
 from pegaprox.api.helpers import safe_error, check_pbs_access, check_cluster_access, scope_vm_rows, require_unconfined, bounded_limit, acts_as_admin, caller_acts_as_admin
-from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped
+from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped, WHOLE_GROUP
 from pegaprox.utils.sanitization import valid_pbs_upid
 from pegaprox.core.pbs import (PBSManager, load_pbs_servers, save_pbs_server, pbs_config_from_row,
                                 pbs_target_refusal, _url_host, reconnect_soon)
@@ -836,7 +836,7 @@ def pbs_prune(pbs_id, store):
     # backup-id) stays a datastore-level op gated by pbs.datastore.prune.
     if data.get('backup_id'):
         ok, err = _authz_pbs_backup(mgr, data.get('backup_type'), data.get('backup_id'),
-                                    store=store, ns=data.get('ns'))
+                                    store=store, ns=data.get('ns'), taken=WHOLE_GROUP)
         if not ok:
             return err
     result = mgr.prune_datastore(
@@ -879,7 +879,7 @@ def _scope_pbs_rows(mgr, rows, type_key='backup-type', id_key='backup-id',
     if not scoped:
         return rows                      # plain cluster-wide operator — unchanged
     owners = owners or _BackupOwners(mgr)
-    out = []
+    out, earlier = [], {}
     for r in rows or []:
         bt, bid = key_fn(r) if key_fn else (r.get(type_key), r.get(id_key))
         r_store, r_ns = where_fn(r) if where_fn else (r.get('_datastore', store),
@@ -887,8 +887,12 @@ def _scope_pbs_rows(mgr, rows, type_key='backup-type', id_key='backup-id',
         # hand down both the identity and the confinement answer — a datastore listing is the
         # whole install's inventory, and each of those costs a users-table read or a pool and
         # ACL enumeration per row otherwise
+        # MK Jan 2027 - a snapshot goes by its time, a group by its latest backup, a task by
+        # its start: one from before the number last lost its guest is the earlier guest's
+        taken = r.get('backup-time', r.get('last-backup', r.get('starttime'))) if isinstance(r, dict) else None
         ok, _ = _authz_pbs_backup(mgr, bt, bid, permission, user=user, scoped=scoped,
-                                  store=r_store, ns=r_ns, owners=owners)
+                                  store=r_store, ns=r_ns, owners=owners,
+                                  taken=taken if taken is not None else 0, earlier=earlier)
         if ok:
             out.append(r)
     return out
@@ -914,6 +918,14 @@ def _pbs_upid_guest(upid):
     import re
     m = re.search(r'(?:^|[:/])(vm|ct)/(\d+)(?:[:/]|$)', str(upid or ''))
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def _pbs_upid_started(upid):
+    """The start of a PBS task, as an epoch, out of its UPID (hex field 5), 0 when it has none."""
+    try:
+        return int(str(upid).split(':')[5], 16)
+    except (IndexError, ValueError):
+        return 0
 
 
 def _pbs_task_store(text):
@@ -1150,7 +1162,7 @@ def require_pbs_unconfined(pbs_id):
 
 
 def _authz_pbs_backup(mgr, backup_type, backup_id, permission='vm.backup', user=None, scoped=None,
-                      store=None, ns=None, owners=None):
+                      store=None, ns=None, owners=None, taken=None, earlier=None):
     """NS Aug 2026 (sec-report, BOLA/CWE-639) — object-level scope for PBS backup ops.
 
     check_pbs_access only proves the caller reaches ONE of the PBS's linked clusters; it
@@ -1179,7 +1191,13 @@ def _authz_pbs_backup(mgr, backup_type, backup_id, permission='vm.backup', user=
     store/ns say where the backup lives, and the guest has to be the caller's on every cluster
     that may own that place (_BackupOwners) - not on any linked cluster that happens to use the
     same VMID (#1083). Leaving store out asks about all of them. `owners` is shared the same way
-    as `user`."""
+    as `user`.
+
+    MK Jan 2027 - taken: the backup-time of the one snapshot a route works on (0 when it is
+    unknown), WHOLE_GROUP for a route on the whole backup group. On each of those clusters it
+    has to come from the guest on the VMID today, not from one that held it before
+    (helpers.backup_of_earlier_guest); None asks nothing of the kind (a task). `earlier` is
+    the dict a listing hands down for all of its rows."""
     from pegaprox.utils.rbac import user_can_access_vm
     if user is None:
         from pegaprox.utils.auth import build_authz_user
@@ -1207,6 +1225,11 @@ def _authz_pbs_backup(mgr, backup_type, backup_id, permission='vm.backup', user=
     cluster_ids = (owners or _BackupOwners(mgr)).of(store, ns)
     if cluster_ids and all(user_can_access_vm(user, cid, vmid, permission, vm_type)
                            for cid in cluster_ids):
+        if taken is not None:
+            from pegaprox.api.helpers import backup_of_earlier_guest
+            if any(backup_of_earlier_guest(cid, user, None, taken, earlier, (vmid, vm_type))
+                   for cid in cluster_ids):
+                return _deny()
         return True, None
     return _deny()
 
@@ -1233,7 +1256,7 @@ def pbs_delete_snapshot(pbs_id, store):
     # NS Aug 2026 (sec-report, BOLA) — per-backup scope: the owning VMID must be one the
     # caller can access; check_pbs_access above only proves server/tenant reach.
     _ok, _err = _authz_pbs_backup(mgr, data['backup_type'], data['backup_id'], 'vm.backup',
-                                  store=store, ns=data.get('ns'))
+                                  store=store, ns=data.get('ns'), taken=data['backup_time'])
     if not _ok:
         return _err
 
@@ -1285,7 +1308,8 @@ def get_pbs_task_detail(pbs_id, upid):
         return jsonify({'error': 'Invalid task id'}), 400
     # sec (audit) — the log names the archives and the guest it backed up
     _bt, _bid = _pbs_upid_guest(upid)
-    ok, err = _authz_pbs_backup(mgr, _bt, _bid, 'vm.view', store=_pbs_task_store(upid), ns='')
+    ok, err = _authz_pbs_backup(mgr, _bt, _bid, 'vm.view', store=_pbs_task_store(upid), ns='',
+                                taken=_pbs_upid_started(upid))
     if not ok:
         return err
     status = mgr.get_task_status(upid)
@@ -1481,7 +1505,7 @@ def get_pbs_snapshot_notes(pbs_id, store):
         return jsonify({'error': 'Missing backup-type, backup-id, or backup-time'}), 400
     # sec (audit) — same per-backup owner check the PUT twin below carries. A datastore spans
     # every guest on every linked cluster, so reading is as much a boundary as writing.
-    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='')
+    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='', taken=btime)
     if not ok:
         return err
     result = mgr.get_snapshot_notes(store, bt, bid, int(btime))
@@ -1510,7 +1534,7 @@ def set_pbs_snapshot_notes(pbs_id, store):
         return jsonify({'error': 'Missing backup-type, backup-id, or backup-time'}), 400
     # NS Aug 2026 (audit) — per-backup owner check (delete/browse/download all carry it); a shared
     # datastore spans tenants, so without this a scoped user could rewrite another tenant's backup.
-    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='')
+    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='', taken=btime)
     if not ok:
         return err
     result = mgr.set_snapshot_notes(store, bt, bid, int(btime), notes)
@@ -1533,7 +1557,7 @@ def get_pbs_group_notes(pbs_id, store):
     bid = request.args.get('backup-id')
     if not all([bt, bid]):
         return jsonify({'error': 'Missing backup-type or backup-id'}), 400
-    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='')   # sec (audit), as above
+    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='', taken=WHOLE_GROUP)   # sec (audit), as above
     if not ok:
         return err
     result = mgr.get_group_notes(store, bt, bid)
@@ -1560,7 +1584,7 @@ def set_pbs_group_notes(pbs_id, store):
     if not all([bt, bid]):
         return jsonify({'error': 'Missing backup-type or backup-id'}), 400
     # NS Aug 2026 (audit) — per-backup owner check; a shared datastore spans tenants.
-    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='')
+    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='', taken=WHOLE_GROUP)
     if not ok:
         return err
     result = mgr.set_group_notes(store, bt, bid, notes)
@@ -1591,7 +1615,7 @@ def set_pbs_snapshot_protected(pbs_id, store):
         return jsonify({'error': 'Missing backup-type, backup-id, or backup-time'}), 400
     # NS Aug 2026 (audit) — per-backup owner check; protect-flag tamper on a shared datastore
     # (clear→enables a later prune to delete a co-tenant's backup; set→blocks their pruning).
-    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='')
+    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='', taken=btime)
     if not ok:
         return err
     result = mgr.set_snapshot_protected(store, bt, bid, int(btime), protected)
@@ -1721,7 +1745,7 @@ def browse_pbs_catalog(pbs_id, store):
     if not all([bt, bid, btime]):
         return jsonify({'error': 'Missing backup-type, backup-id, or backup-time'}), 400
     # NS Aug 2026 (sec-report, BOLA) — per-backup scope on top of the server/tenant gate
-    _ok, _err = _authz_pbs_backup(mgr, bt, bid, 'vm.backup', store=store, ns='')
+    _ok, _err = _authz_pbs_backup(mgr, bt, bid, 'vm.backup', store=store, ns='', taken=btime)
     if not _ok:
         return _err
     result = mgr.browse_catalog(store, bt, bid, int(btime), filepath)
@@ -1748,7 +1772,7 @@ def download_pbs_file(pbs_id, store):
         return jsonify({'error': 'Missing parameters'}), 400
     # NS Aug 2026 (sec-report, BOLA) — per-backup scope: only stream files from a backup
     # whose owning VMID the caller can access, not any backup on a reachable datastore.
-    _ok, _err = _authz_pbs_backup(mgr, bt, bid, 'vm.backup', store=store, ns='')
+    _ok, _err = _authz_pbs_backup(mgr, bt, bid, 'vm.backup', store=store, ns='', taken=btime)
     if not _ok:
         return _err
     try:
@@ -2898,6 +2922,11 @@ def start_backup_verification(cluster_id):
     # foreign archive in an odd format and the bind is skipped. MK Nov 2026 - the whole volid
     # has the shape of a backup, a path with /ct/<id>/ somewhere in it is none
     if _volid and (not _src or _src[0] != _vmid):
+        return jsonify({'error': 'Access denied: backup_volid does not belong to the given VM'}), 403
+    # MK Jan 2027 - nor does one the guest that held the number before left behind
+    from pegaprox.api.helpers import backup_of_earlier_guest
+    if backup_of_earlier_guest(cluster_id, build_authz_user(request.session.get('user', ''), request.session),
+                               _volid):
         return jsonify({'error': 'Access denied: backup_volid does not belong to the given VM'}), 403
     # MK Oct 2026 - the number, not the text: "100" and " 100" each passed the one-at-a-time
     # check of the guest, and each started a copy of it
@@ -4752,10 +4781,15 @@ def restore_backup(cluster_id):
 
     # qmrestore or pct restore by the backup (pbs:backup/vm/100/... vs pbs:backup/ct/100/...);
     # a batch restore hands each of its backups through here too
-    from pegaprox.core.batch_restore import start_restore, identity_refusal_in_task, IDENTITY_MISMATCH
+    from pegaprox.core.batch_restore import (start_restore, identity_refusal_in_task, IDENTITY_MISMATCH,
+                                             identity_override_refused)
+    # MK Jan 2027 - the override is for who reaches the whole cluster only
+    _noid = identity_override_refused(_caller, cluster_id) if body.get('allow_identity_mismatch') is True else ''
     try:
         got = start_restore(cm, volid, target_node, target_vmid, target_storage, mode == 'overwrite',
-                            allow_identity_mismatch=body.get('allow_identity_mismatch') is True)
+                            allow_identity_mismatch=body.get('allow_identity_mismatch') is True and not _noid)
+        if _noid and mode == 'overwrite':
+            got.setdefault('identity_warning', _noid)
         _iwarn = {'identity_warning': got['identity_warning']} if got.get('identity_warning') else {}
         if 'upid' in got:
             # MK Nov 2026 - over a guest that is there and without the override, PVE 9.3 may
@@ -4809,9 +4843,12 @@ def _restore_refusal(cluster_id, user, volid, target_node, target_vmid, mode, no
     # vm.backup holder scoped to their own VM could otherwise restore/boot ANOTHER VM's backup and
     # read its contents. Resolve the backup's owning VMID from the volid and require access to it.
     if not acts_as_admin(user):
-        from pegaprox.api.helpers import backup_volid_guest
+        from pegaprox.api.helpers import backup_volid_guest, backup_of_earlier_guest
         _src = backup_volid_guest(volid)
         if _src is None or not user_can_access_vm(user, cluster_id, _src[0], 'vm.backup', _src[1]):
+            return jsonify({'error': 'Permission denied for source backup'}), 403
+        # MK Jan 2027 - the number is not the guest: what its earlier holder left is not the caller's
+        if backup_of_earlier_guest(cluster_id, user, volid):
             return jsonify({'error': 'Permission denied for source backup'}), 403
 
     # MK Sep 2026 - mode='new' creates a guest, so it has to respect the same boundaries the
@@ -5054,9 +5091,12 @@ def restore_backup_batch(cluster_id):
 
     usr = request.session.get('user', 'system')
     from pegaprox.utils.audit import get_client_ip
+    # MK Jan 2027 - the override is for who reaches the whole cluster only
+    _noid = (batch.identity_override_refused(user, cluster_id)
+             if body.get('allow_identity_mismatch') is True else '')
     run = batch.BatchRun(cluster_id, cm.config.name, usr, request.session, get_client_ip(), storage,
                          body['mode'], target_node, target_storage, how, parallel, rows,
-                         allow_identity_mismatch=body.get('allow_identity_mismatch') is True)
+                         allow_identity_mismatch=body.get('allow_identity_mismatch') is True and not _noid)
     try:
         batch.register(run)
     except batch.TooMany as e:
@@ -5071,7 +5111,8 @@ def restore_backup_batch(cluster_id):
     quota_hold_alive(alive=lambda: run.state == 'running')
     batch.launch(run)
     return jsonify({'run': run.view(run.rows_copy(), me=usr),
-                    **({'quota_warning': _qwarn} if _qwarn else {})}), 202
+                    **({'quota_warning': _qwarn} if _qwarn else {}),
+                    **({'identity_warning': _noid} if _noid else {})}), 202
 
 
 def _batch_view(run, with_rows=True):
@@ -5221,6 +5262,12 @@ def diff_pbs_backups(pbs_id):
     sa, sb = _find(ts_a), _find(ts_b)
     if not sa: return jsonify({'error': f'snapshot a not found: {ts_a}'}), 404
     if not sb: return jsonify({'error': f'snapshot b not found: {ts_b}'}), 404
+    # MK Jan 2027 - both of the guest on the number today (helpers.backup_of_earlier_guest)
+    for _snap in (sa, sb):
+        ok, err = _authz_pbs_backup(pbs, btype, bid, 'vm.view', store=store, ns='',
+                                    taken=_snap.get('backup-time') or 0)
+        if not ok:
+            return err
 
     files_a = {f.get('filename', '?'): f for f in (sa.get('files') or [])}
     files_b = {f.get('filename', '?'): f for f in (sb.get('files') or [])}

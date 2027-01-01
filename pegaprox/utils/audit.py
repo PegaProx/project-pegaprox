@@ -230,6 +230,10 @@ def log_audit(user: str, action: str, details: str = None, ip_address: str = Non
 # signed, the routes that hand rows out mask it with these. The password may contain
 # ", " or " [" itself, so the rest of the change list goes with it; the cluster stays.
 _CLEAR_CIPASSWORD = re.compile(r'(\bcipassword=)(?!\*\*\*(?:,|\s|$))[\s\S]*')
+# MK Jan 2027 - and a container's "env=<its environment>" in a config change line, which
+# named it with *** only from this release on
+_CONFIG_LINE = ' config updated: '
+_CLEAR_ENV = re.compile(r'((?:: |, )env=)(?!\*\*\*(?:,|\s|$))[\s\S]*')
 
 # The ISO download by URL wrote the first 50 characters of the URL and '...' before its
 # line named the host only, a mirror login (user:pass@) in them included. The login runs
@@ -269,17 +273,20 @@ def _mask_old_download(details):
 
 
 def masked_details(details, cluster=''):
-    """The details of an audit row with a cloud-init password in clear replaced by ***,
-    and the URL of an older download row without its login."""
+    """The details of an audit row with a cloud-init password or a container's environment
+    in clear replaced by ***, and the URL of an older download row without its login."""
     if not isinstance(details, str):
         return details
     if _DOWNLOAD_LEAD in details:
         details = _mask_old_download(details)
-    if 'cipassword=' not in details:
+    env = _CONFIG_LINE in details and 'env=' in details
+    if 'cipassword=' not in details and not env:
         return details
     tail = f' [{cluster}]' if cluster and details.endswith(f' [{cluster}]') else ''
-    body = details[:len(details) - len(tail)]
-    return _CLEAR_CIPASSWORD.sub(r'\g<1>***', body, count=1) + tail
+    body = _CLEAR_CIPASSWORD.sub(r'\g<1>***', details[:len(details) - len(tail)], count=1)
+    if env:
+        body = _CLEAR_ENV.sub(r'\g<1>***', body, count=1)
+    return body + tail
 
 
 def masked_rows(rows):

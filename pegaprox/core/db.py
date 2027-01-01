@@ -696,6 +696,18 @@ class PegaProxDB:
         except Exception as _ae:
             logging.error(f"vm_acls member_groups column migration failed: {_ae}")
 
+        # MK Jan 2027 - the last time each VMID lost its guest (note_vmid_vacated). Backups, a
+        # replication job and a library build carry the number only: what was made before that
+        # moment is the removed guest's, not that of the guest holding the number now
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS vmid_vacated (
+                cluster_id TEXT NOT NULL,
+                vmid INTEGER NOT NULL,
+                vacated_at REAL NOT NULL,
+                PRIMARY KEY (cluster_id, vmid)
+            )
+        ''')
+
         # Affinity rules table
         # MK: added enforce column Feb 2026 - was losing this value on every restart lol
         cursor.execute('''
@@ -2129,6 +2141,16 @@ class PegaProxDB:
                 cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_onboot INTEGER")
             if 'source_ha' not in cols:
                 cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_ha TEXT DEFAULT ''")
+            # MK Jan 2027 - the API token a job was made with and the role it carried (NULL and
+            # '' for a session): created_by is only the token's owner, and a scheduled run
+            # answers to the token. source_since: when the guest on the source VMID was last
+            # taken as the job's own (a failback brings it home), created_at before that
+            if 'created_token' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN created_token INTEGER")
+            if 'created_role' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN created_role TEXT DEFAULT ''")
+            if 'source_since' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_since REAL")
         except Exception:
             pass
 
@@ -2897,9 +2919,17 @@ class PegaProxDB:
                     warn_count INTEGER DEFAULT 0,
                     fail_count INTEGER DEFAULT 0,
                     rpo_breach_seconds INTEGER DEFAULT 0,
-                    estimated_rto_seconds INTEGER DEFAULT 0
+                    estimated_rto_seconds INTEGER DEFAULT 0,
+                    vms TEXT
                 )
             ''')
+            # MK Jan 2027 - vms: the plan's guests the drill checked, [[vmid, vm_type], ...]. A
+            # reader is asked about those, not about what the plan holds by now. No default:
+            # NULL is a drill from before the column, which wrote no list
+            drill_cols = [row[1] for row in cursor.execute("PRAGMA table_info(dr_drills)").fetchall()]
+            if 'vms' not in drill_cols:
+                cursor.execute("ALTER TABLE dr_drills ADD COLUMN vms TEXT")
+                logging.info("Added vms column to dr_drills")
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_dr_drills_plan ON dr_drills(plan_id, started_at DESC)')
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS dr_drill_checks (
@@ -6895,6 +6925,53 @@ class PegaProxDB:
         """
         removed = {'vm_acls': 0, 'scheduled_actions': 0, 'favorites': 0}
         cursor = self.conn.cursor()
+        # MK Jan 2027 - the number is free from now on (note_vmid_vacated), and the rest of what
+        # knows its guest by the number ends here too: tags, efficient snapshots and scheduled
+        # tasks of the guest, the library's record of a template it built, and its replication
+        # jobs, which are switched off and kept (the one record of where the replica is). A job
+        # a recovery plan holds is the plan's to bring back (HELD_JOB_SQL)
+        self.note_vmid_vacated(cluster_id, vmid, commit=False)
+        more = {}
+        for table in ('vm_tags', 'efficient_snapshots'):
+            try:
+                cursor.execute(f'DELETE FROM {table} WHERE cluster_id = ? AND vmid = ?', (cluster_id, int(vmid)))
+                more[table] = cursor.rowcount or 0
+            except Exception as e:
+                logging.error(f"Failed to purge {table} for {cluster_id}/{vmid}: {e}")
+        try:
+            gone = []
+            for row in cursor.execute('SELECT id, config FROM scheduled_tasks WHERE cluster_id = ?',
+                                      (cluster_id,)).fetchall():
+                try:
+                    blob = json.loads(row[1] or '{}')
+                    if (isinstance(blob, dict) and 'action' in blob and blob.get('target_type', 'vm') != 'node'
+                            and int(blob.get('target_id')) == int(vmid)):
+                        gone.append(row[0])
+                except (TypeError, ValueError):
+                    continue
+            for task_id in gone:
+                cursor.execute('DELETE FROM scheduled_tasks WHERE id = ?', (task_id,))
+            more['scheduled_tasks'] = len(gone)
+        except Exception as e:
+            logging.error(f"Failed to purge scheduled tasks for {cluster_id}/{vmid}: {e}")
+        try:
+            cursor.execute('UPDATE cloud_init_deployments SET vmid = NULL WHERE cluster_id = ? AND vmid = ?',
+                           (cluster_id, int(vmid)))
+            more['library_builds'] = cursor.rowcount or 0
+        except Exception as e:
+            logging.error(f"Failed to release the library builds of {cluster_id}/{vmid}: {e}")
+        try:
+            from pegaprox.background.site_recovery import HELD_JOB_SQL
+            cursor.execute("UPDATE cross_cluster_replications AS r SET enabled = 0, last_status = 'error', "
+                           "last_error = ?, updated_at = ? WHERE source_cluster = ? AND vmid = ? "
+                           f"AND enabled = 1 AND NOT {HELD_JOB_SQL}",
+                           (f'VM {int(vmid)} was removed from the source cluster, the job is switched off',
+                            datetime.now().isoformat(), cluster_id, int(vmid)))
+            more['replications'] = cursor.rowcount or 0
+        except Exception as e:
+            logging.error(f"Failed to switch off the replication jobs of {cluster_id}/{vmid}: {e}")
+        if any(more.values()):
+            logging.info(f"removed VM {cluster_id}/{vmid}: {more}")
         try:
             cursor.execute('DELETE FROM vm_acls WHERE cluster_id = ? AND vmid = ?',
                            (cluster_id, str(vmid)))
@@ -6923,6 +7000,32 @@ class PegaProxDB:
             except Exception:
                 pass
         return removed
+
+    def note_vmid_vacated(self, cluster_id: str, vmid, at=None, commit=True):
+        """Record that `vmid` on `cluster_id` lost its guest at `at` (now). The stored time
+        is never lowered. purge_vm_grants calls it for a delete through PegaProx, the guest
+        list read (manager.get_vm_resources) for a number gone or of another type there."""
+        at = time.time() if at is None else float(at)
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute('INSERT OR IGNORE INTO vmid_vacated (cluster_id, vmid, vacated_at) VALUES (?, ?, ?)',
+                           (cluster_id, int(vmid), at))
+            cursor.execute('UPDATE vmid_vacated SET vacated_at = ? WHERE cluster_id = ? AND vmid = ? '
+                           'AND vacated_at < ?', (at, cluster_id, int(vmid), at))
+            if commit:
+                self.conn.commit()
+        except Exception as e:
+            logging.error(f"Failed to note that {cluster_id}/{vmid} lost its guest: {e}")
+
+    def vmid_vacated_at(self, cluster_id: str, vmid) -> float:
+        """Epoch of the last time this VMID lost its guest (note_vmid_vacated), 0.0 when it was
+        never seen to. A read that fails raises: whoever decides on the answer has to tell the
+        two apart."""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT vacated_at FROM vmid_vacated WHERE cluster_id = ? AND vmid = ?',
+                       (cluster_id, int(vmid)))
+        row = cursor.fetchone()
+        return float(row[0]) if row else 0.0
 
     def delete_user(self, username: str):
         """Delete user"""

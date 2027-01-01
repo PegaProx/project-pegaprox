@@ -61,6 +61,19 @@ def identity_override_withheld(mgr, node):
     return ''
 
 
+def identity_override_refused(user, cluster_id):
+    """Why `user` is not sent allow-identity-mismatch on this cluster, '' when they may be.
+    MK Jan 2027 - PVE's check stops a backup of another guest from overwriting this one, the
+    very thing a caller confined to some guests must not do: only an admin or an operator of
+    the whole cluster lifts it."""
+    from pegaprox.utils.rbac import acts_as_admin
+    from pegaprox.api.helpers import caller_is_scoped
+    if acts_as_admin(user) or not caller_is_scoped(user, cluster_id):
+        return ''
+    return ("allow-identity-mismatch was not sent: an account confined to some guests of this cluster "
+            "may not overwrite a guest with the backup of another one")
+
+
 def identity_refused(text):
     """Whether Proxmox refused a restore because the backup belongs to another guest"""
     text = str(text or '')
@@ -350,6 +363,10 @@ def _may(run, row):
     if not u:
         return 'Permission denied: the account that started it is gone or disabled'
     if not acts_as_admin(u) and not user_can_access_vm(u, run.cluster_id, row['vmid'], 'vm.backup', row['type']):
+        return 'Permission denied for source backup'
+    # MK Jan 2027 - of the guest on that VMID today, not of one that held it before
+    from pegaprox.api.helpers import backup_of_earlier_guest
+    if not acts_as_admin(u) and backup_of_earlier_guest(run.cluster_id, u, row['volid']):
         return 'Permission denied for source backup'
     if run.mode == 'overwrite' and not row.get('creates'):
         if not user_can_access_vm(u, run.cluster_id, row['target_vmid'], 'vm.backup', row['type']):

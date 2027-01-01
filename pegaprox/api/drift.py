@@ -73,17 +73,46 @@ _CSV_NORMALIZE_KEYS = {'content', 'tags', 'nodes'}
 # the value itself — only whether it CHANGED — so store a digest instead. Diffs stay accurate
 # (a new password produces a new digest) and there is no secret left to leak. Storage state runs
 # through the same helper, which also covers a CIFS password and a Ceph keyring.
-_SECRET_KEYS = {'cipassword', 'password', 'smbpassword', 'keyring', 'encryption-key'}
+# MK Jan 2027 - a container's env too: an OCI image reads its passwords from there
+# (POSTGRES_PASSWORD=...), and the OCI deploy that writes it keeps it out of its audit line
+_SECRET_KEYS = {'cipassword', 'password', 'smbpassword', 'keyring', 'encryption-key', 'env'}
+_REDACTED = re.compile(r'<redacted:[0-9a-f]{16}>')
+# the keys whose value is a URL that may carry a login (http://user:password@host:port/ of
+# datacenter.cfg): the login becomes a digest, the host stays readable
+_URL_LOGIN_KEYS = {'http_proxy'}
 
 
 def _redact_secret(value):
     """Stable stand-in for a secret: same value in, same marker out, so a change is still a
-    change. Existing baselines hold the old cleartext, so the first scan after an upgrade
-    reports one drift event per affected VM — acknowledge and it settles."""
-    if value in (None, ''):
+    change. A marker comes back as it is, so a stored snapshot or diff may pass here again
+    (_redact_stored)."""
+    if value in (None, '') or (isinstance(value, str) and _REDACTED.fullmatch(value)):
         return value
     digest = hashlib.sha256(str(value).encode('utf-8', 'replace')).hexdigest()
     return f"<redacted:{digest[:16]}>"
+
+
+def _redact_url_login(value):
+    """A URL with the user:password in front of its last '@' as a digest (a password may hold
+    an '@' itself); one without a login as it is."""
+    if not isinstance(value, str) or '@' not in value:
+        return value
+    head, _, rest = value.rpartition('@')
+    scheme, sep, login = head.partition('://')
+    if not sep:
+        scheme, login = '', head
+    return f"{scheme}{sep}{_redact_secret(login)}@{rest}"
+
+
+def _redact_lxc_environment(rows):
+    """The `lxc` key of a container config, its raw lxc.* lines as [[key, value], ...], with
+    the value of each lxc.environment line as a digest. The other lines stay as read."""
+    if not isinstance(rows, list):
+        return rows
+    return [[row[0], _redact_secret(row[1])]
+            if isinstance(row, (list, tuple)) and len(row) == 2
+            and str(row[0]).strip().startswith('lxc.environment') else row
+            for row in rows]
 
 
 # MK Oct 2026 - comma lists of the new kinds that come back in no fixed order
@@ -98,11 +127,46 @@ def _strip_volatile(d, volatile_keys, csv_keys=_CSV_NORMALIZE_KEYS):
         if k in _SECRET_KEYS:
             out[k] = _redact_secret(v)
             continue
+        if k in _URL_LOGIN_KEYS:
+            out[k] = _redact_url_login(v)
+            continue
+        if k == 'lxc':
+            v = _redact_lxc_environment(v)
         if k in csv_keys and isinstance(v, str) and ',' in v:
             parts = [p.strip() for p in v.split(',') if p.strip()]
             v = ','.join(sorted(parts))
         out[k] = v
     return out
+
+
+# the kinds whose snapshot is the config itself, keyed by the option names of PVE (and so by
+# any _SECRET_KEYS key); the others are keyed by names somebody chose
+_SECRET_KINDS = ('vm_config', 'storage', 'cluster_options')
+
+
+def _redact_stored(kind, snap):
+    """A snapshot read back from the database, redacted by today's rules. One an older
+    release stored may hold a value in clear that is a secret now: diffed as it is, the next
+    scan would copy it into a new event as `before`, and a removed guest its whole config."""
+    if kind not in _SECRET_KINDS:
+        return snap
+    return _strip_volatile(snap, set(), set())
+
+
+def _redact_stored_diff(kind, diffs):
+    """The diff of an event already in the database, redacted on its way out. An entry is
+    the value of one key, under '*' (guest removed, node offline) the whole snapshot."""
+    if kind not in _SECRET_KINDS or not isinstance(diffs, list):
+        return diffs
+
+    def clean(path, value):
+        if path == '*':
+            return _redact_stored(kind, value)
+        return _redact_stored(kind, {str(path): value})[str(path)]
+
+    return [dict(d, before=clean(d.get('path'), d.get('before')),
+                 after=clean(d.get('path'), d.get('after')))
+            if isinstance(d, dict) else d for d in diffs]
 
 
 class _State(list):
@@ -162,7 +226,8 @@ def _fetch_state(mgr, cluster_id):
         r = mgr._api_get(f"https://{host}:{port}/api2/json/cluster/options")
         if r is not None and getattr(r, 'status_code', 0) == 200:
             data = r.json().get('data') or {}
-            out.append(('cluster_options', 'global', data))
+            # an http_proxy login goes in as a digest, the rest as read (MK Jan 2027)
+            out.append(('cluster_options', 'global', _strip_volatile(data, set(), set())))
             out.read_kinds.add('cluster_options')
         else:
             out.unread_kinds.add('cluster_options')
@@ -616,7 +681,7 @@ def _read_baselines(c, cluster_id):
     out = {}
     for r in c.fetchall():
         try:
-            snap = json.loads(r['snapshot'])
+            snap = _redact_stored(r['kind'], json.loads(r['snapshot']))
         except Exception:
             snap = {}
         out[(r['kind'], r['scope'])] = {
@@ -1708,6 +1773,8 @@ def list_events(cluster_id):
                 d['diff'] = json.loads(d['diff'])
             except Exception:
                 pass
+            # MK Jan 2027 - a row from before a key became a secret hands it out as a digest
+            d['diff'] = _redact_stored_diff(d['kind'], d['diff'])
             out.append(d)
         # NS Oct 2026 - a deviation planned under an approved change names it
         named = changes.titles(e.get('change_id') for e in out)

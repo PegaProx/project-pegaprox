@@ -425,6 +425,9 @@ SYNC_TABLES = (
     # the cetrafs datastores PegaProx added: a standby that takes over refuses their generic
     # delete and keeps them out of the HA heartbeat too
     'cetrafs_datastores',
+    # when each VMID last lost its guest: a standby that takes over keeps the older backups,
+    # replication jobs and library builds of a number away from the guest holding it now
+    'vmid_vacated',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',
