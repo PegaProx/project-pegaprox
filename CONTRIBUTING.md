@@ -36,5 +36,9 @@ template. We record it for licensing and compliance review.
 - Every PR runs the test suite, and a maintainer reviews it before merge. A clean, focused, tested
   PR against a discussed issue merges quickly. An unfocused PR, or unreviewed AI output, will be
   asked to be reworked — or closed.
+- Review bots (CodeRabbit, CodeAnt, Qodo, Hacktron, Aikido) comment on every PR within minutes of
+  each push. Go through their comments, and a maintainer's: fix each one, or reply in the thread with
+  why it doesn't apply. **A PR with unanswered review comments is not merged.** Opening a PR means
+  following it up until it lands, not submitting it and moving on.
 
 Thanks for helping keep PegaProx healthy. 💙

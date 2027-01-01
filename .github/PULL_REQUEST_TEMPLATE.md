@@ -25,6 +25,8 @@ approach before writing a lot of code — large unsolicited PRs are the ones mos
 - [ ] There's a linked issue and the approach was discussed — or this is a small, obvious fix.
 - [ ] The test suite passes locally, and I added/updated tests for this change.
 - [ ] It's scoped to the title and doesn't touch unrelated files.
+- [ ] I'll follow this PR up: every review bot comment gets a fix or a reply saying why it doesn't
+      apply. PRs with unanswered review comments are not merged.
 - [ ] If I used an AI assistant, **I have read, understood and tested every line myself** (this is
       not unreviewed generated output), **and I've named the assistant/model below** — we record it
       for licensing & compliance review.
