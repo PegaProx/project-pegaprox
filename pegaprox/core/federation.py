@@ -3677,9 +3677,11 @@ def fetch_field_keys(statuses=None):
 #
 # Tenants and roles do not travel, and nothing a home names resolves by name here: a tenant
 # id or a custom role name reaches a local one only through a mapping an admin of this
-# instance made (federation_identity_map). A mirror whose tenant or role is not mapped is
-# stored quarantined - disabled, in a tenant nobody holds, with a role that grants nothing -
-# until it is. The builtin roles (admin, user, viewer) are code and pass by name.
+# instance made (federation_identity_map). MK Jan 2027 - the tenant in a row is the one the
+# account acts in at its home, which need not be the one it is stored in there
+# (_say_acting_tenants). A mirror whose tenant or role is not mapped is stored quarantined -
+# disabled, in a tenant nobody holds, with a role that grants nothing - until it is. The
+# builtin roles (admin, user, viewer) are code and pass by name.
 #
 # The columns are an allowlist: what a user is and may do travels, the workbench (theme,
 # layout, avatar, last_login, a pending TOTP enrolment) stays where it is set, and nothing a
@@ -3751,7 +3753,86 @@ def identity_rows(table, home=None):
             if isinstance(row.get(c), (bytes, bytearray, memoryview)):
                 row[c] = base64.b64encode(bytes(row[c])).decode()
         out.append(row)
+    if home is None:
+        _say_acting_tenants(table, out)
     return out
+
+
+def _home_tenant(value):
+    """The tenant id a home's row means: the default tenant's when it gives none."""
+    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+    return value if isinstance(value, str) and value else DEFAULT_TENANT_ID
+
+
+def _acting_tenant(owner, token_role=None):
+    """The tenant the account of the user row `owner` acts in at this home, asked of
+    rbac.acting_tenant: the tenant it is stored in, or, for an account of the default
+    tenant, the tenant whose custom role it holds. An administrator stays in the stored
+    tenant; QUARANTINE is the answer when no single tenant can be named. Given a
+    `token_role`, the answer is for an API token of that account carrying that role."""
+    from pegaprox.utils.auth import apply_token_role
+    from pegaprox.utils.rbac import UNRESOLVED_TENANT, acting_tenant
+    stored = _home_tenant(owner.get('tenant'))
+    user = {'role': owner.get('role'), 'tenant_id': stored,
+            'tenant_permissions': _json_of(owner.get('tenant_permissions'), dict)}
+    if token_role is not None:
+        user = apply_token_role(user, token_role)
+    tid = acting_tenant(user)
+    if tid is None:
+        return stored
+    return QUARANTINE if tid == UNRESOLVED_TENANT else tid
+
+
+def _say_acting_tenants(table, rows):
+    """Rewrite the rows homed here, in place, so that each names the tenant its account
+    acts in rather than the one it is stored in.
+
+    MK Jan 2027 - a custom role that one tenant defines confines a default-tenant holder to
+    that tenant (rbac._tenant_defining_role), and only this instance knows it: custom roles
+    stay at home, so a member given the stored tenant maps the account as one of the default
+    tenant, onto a role that confines it to nothing.
+
+    A user row leaves as an account of its acting tenant, and the override keyed by its
+    stored tenant is re-keyed along with it, since that is the override in force where it
+    acts. The tenant is QUARANTINE, which no member ever maps, in two cases: the role is
+    defined by no tenant or by more than one, or the account carries an override for the
+    acting tenant - dormant here, it would come alive once the account belongs to that
+    tenant. A token row gains the tenant it acts in: an administrator may give a token the
+    role of a tenant that is not their own, while a member keeps a token in its owner's
+    tenant only.
+
+    Raises FederationError when the custom roles cannot be read: no holder of one could be
+    placed then, and every member would quarantine them all."""
+    if table not in ('users', 'api_tokens') or not rows:
+        return
+    from pegaprox.utils.rbac import get_custom_roles, store_unavailable
+    if store_unavailable(get_custom_roles()):
+        raise FederationError('The custom roles cannot be read for the snapshot')
+    if table == 'api_tokens':
+        try:
+            owners = {r['username']: dict(r) for r in _identities_conn().execute(
+                "SELECT username, role, tenant, tenant_permissions FROM users "
+                "WHERE fed_home = ''").fetchall()}
+        except Exception as e:
+            raise FederationError(f'The users table cannot be read for the snapshot: {e}')
+        for row in rows:
+            owner = owners.get(row.get('username'))
+            if owner is not None:
+                row['tenant'] = _acting_tenant(owner, row.get('role') or '')
+        return
+    for row in rows:
+        stored = _home_tenant(row.get('tenant'))
+        tid = _acting_tenant(row)
+        if tid == stored:
+            continue
+        overrides = _json_of(row.get('tenant_permissions'), dict)
+        if tid in overrides:
+            tid = QUARANTINE
+        row['tenant'] = tid
+        if tid != QUARANTINE and stored in overrides:
+            overrides[tid] = overrides.pop(stored)
+            row['tenant_permissions'] = json.dumps(overrides, sort_keys=True,
+                                                   separators=(',', ':'))
 
 
 def identity_snapshot_body():
@@ -3940,12 +4021,15 @@ def _resolve_user(row, maps, scope):
 
     No override is ever dropped to make a row fit: an override can lower an admin in their
     own tenant, and leaving it out would widen them."""
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
     tenants = scope[0]
     named, why = set(), []
 
     def tenant_of(value):
-        value = value if isinstance(value, str) and value else DEFAULT_TENANT_ID
+        value = _home_tenant(value)
+        if value == QUARANTINE:
+            # the home's word that no single tenant holds the account there
+            # (_say_acting_tenants): never put up for a mapping, never resolved by one
+            return value, ''
         named.add(('tenant', value))
         local = maps.get(('tenant', value), ('', 0))[0]
         return value, (local if local and local in tenants else '')
@@ -4348,6 +4432,15 @@ def _apply_users(conn, home, incoming, maps, scope, seen, report, changes, raise
         keep.add(kv)
         label = _label(table, row)
         new = _comparable(values)
+        if held is not None and held.get('created_at') and new.get('created_at') != held['created_at']:
+            # MK Jan 2027 - a snapshot says what the home holds now, not what happened there:
+            # between two pulls this account was deleted and another took its name (created_at
+            # is written once, no save changes it). The old mirror goes as a deleted one does,
+            # its grants, favorites and sessions with it, and the new one comes in as added
+            if _drop_row(conn, table, keys, kv, home, ended):
+                report['deleted'] += 1
+                changes.append(('user', label, '-', 'deleted, made anew at its home'))
+            held = None
         if held is None:
             _write_row(conn, table, keys, kv, values, None, home)
             report['applied'] += 1
@@ -4392,15 +4485,19 @@ def _apply_users(conn, home, incoming, maps, scope, seen, report, changes, raise
             changes.append(('user', _label(table, {'username': name}), '-', 'deleted'))
 
 
-def _apply_credentials(conn, home, table, incoming, maps, scope, seen, report, changes,
-                       raised):
+def _apply_credentials(conn, home, table, incoming, users, maps, scope, seen, report,
+                       changes, raised):
     """Tokens and passkeys of the home's users. One belongs here only when the user it
     names is a mirror of that same home - a local account, another member's mirror or a
-    user nobody holds is a conflict, and a held copy of such a row goes with the diff."""
+    user nobody holds is a conflict, and a held copy of such a row goes with the diff.
+    `users` is the list of user rows that came in the same snapshot."""
     keys = IDENTITY_KEYS[table]
     kind = IDENTITY_KIND[table]
     owners = {r['username']: (r['tenant'] or '') for r in conn.execute(
         'SELECT username, tenant FROM users WHERE fed_home = ?', (home,)).fetchall()}
+    # where each owner acts at the home, in the home's tenant names, from its own row
+    at_home = {u['username']: _home_tenant(u.get('tenant')) for u in users
+               if isinstance(u, dict) and isinstance(u.get('username'), str)}
     held_rows = _held_rows(conn, table, keys, incoming)
     keep = set()
     for row in incoming:
@@ -4432,6 +4529,13 @@ def _apply_credentials(conn, home, table, incoming, maps, scope, seen, report, c
                               f'{home[:8]} here - not mirrored')
             continue
         if table == 'api_tokens':
+            if 'tenant' in row and _home_tenant(row['tenant']) != at_home.get(username):
+                # MK Jan 2027 - its role belongs to a tenant its owner is not in (an
+                # administrator may draw such a token): the home holds it to that tenant,
+                # this instance would let it act wherever the owner does
+                _conflict(report, f'{label} acts in another tenant than its owner at its '
+                                  f'home - not mirrored')
+                continue
             role, named = _resolve_token_role(row.get('role'), owners[username], maps, scope)
             if named:
                 seen[named] += 0
@@ -4554,8 +4658,8 @@ def _apply_snapshot_rows(home, body, tables, dr, report, changes, raised, ended,
         _apply_users(conn, home, tables['users'], maps, scope, seen, report, changes,
                      raised, ended)
         for table in ('api_tokens', 'webauthn_credentials'):
-            _apply_credentials(conn, home, table, tables[table], maps, scope, seen, report,
-                               changes, raised)
+            _apply_credentials(conn, home, table, tables[table], tables['users'], maps,
+                               scope, seen, report, changes, raised)
         _note_unmapped(conn, home, held_map, seen)
         # the clusters the home leads become mirrors in the same transaction - one
         # snapshot, one commit, and the etag below only says 'pulled' when both went in

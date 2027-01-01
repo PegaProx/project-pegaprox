@@ -557,7 +557,7 @@ def pve_opener(context=None):
     """
     return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirectHandler)
 
-from pegaprox.constants import (SSH_MAX_CONCURRENT, LOG_DIR,
+from pegaprox.constants import (SSH_MAX_CONCURRENT, LOG_DIR, CONFIG_DIR, PLUGINS_DIR,
                                HA_MIGRATE_SETTLE_SECONDS, HA_MIGRATE_SETTLE_POLL)
 from pegaprox import globals as _g
 from pegaprox.globals import (
@@ -2696,6 +2696,11 @@ class PegaProxManager:
         'suspending': 'VM is being suspended',
         'copy': 'Copy operation in progress',
     }
+
+    # MK Jan 2027 (#1136) - the nodes whose own root password this manager offers nowhere,
+    # True for all of them: a re-configure sets it on the manager whose login tests the new
+    # place, under the cluster's id while the passwords are still stored (_own_password_at)
+    withhold_node_passwords = frozenset()
 
     def __init__(self, cluster_id: str, config: PegaProxConfig):
         self.id = cluster_id
@@ -13212,6 +13217,10 @@ fi
         Returns the mount path or empty string if none found
         """
         storages = self._ha_discover_shared_storages()
+        # MK Jan 2027 - the cluster names these paths; one that is a directory of PegaProx
+        # itself on this host is no storage to write to (_ha_own_directory)
+        storages = [s for s in storages or []
+                    if not (s.get('path') and PegaProxManager._ha_own_directory(s['path']))]
         
         if not storages:
             self.logger.warning("[HA] No shared filesystem storages found!")
@@ -13896,6 +13905,10 @@ echo "AGENT_INSTALLED_OK"
         if not storage_path:
             self.logger.warning("[HA] Storage heartbeat enabled but no path configured!")
             return
+        if PegaProxManager._ha_own_directory(storage_path):
+            self.logger.error(f"[HA] {storage_path} is a directory of PegaProx itself, not a shared "
+                              "storage - no storage heartbeat")
+            return
         
         # Create .pegaprox directory on shared storage
         heartbeat_dir = os.path.join(storage_path, '.pegaprox')
@@ -13916,6 +13929,25 @@ echo "AGENT_INSTALLED_OK"
         self.ha_heartbeat_thread.start()
         self.logger.info("[HA] Storage heartbeat writer started")
     
+    @staticmethod
+    def _ha_own_directory(storage_path):
+        """Which of PegaProx's own directories <storage_path>/.pegaprox ends up in once
+        links and dots are resolved, or None when it is outside all of them: the
+        application directory (its static/, web/ and images/ go out to any browser), the
+        configuration, the logs and the plugins.
+
+        MK Jan 2027 - the storage heartbeat path names a place on this very host as well.
+        Anyone who may configure HA for one cluster enters it, or that cluster's API
+        reports it, and PegaProx creates .pegaprox below it and writes its heartbeat,
+        poison pills and recovery locks there under its own account."""
+        real = os.path.realpath(os.path.join(storage_path, '.pegaprox'))
+        app_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        for own in (app_dir, CONFIG_DIR, LOG_DIR, PLUGINS_DIR):
+            own = os.path.realpath(own)
+            if os.path.commonpath([own, real]) == own:
+                return own
+        return None
+
     def _ha_storage_heartbeat_writer(self):
         """Background thread that writes heartbeats to shared storage"""
         storage_path = self.ha_config.get('storage_heartbeat_path')
@@ -14008,6 +14040,15 @@ echo "AGENT_INSTALLED_OK"
         
         storage_path = self.ha_config.get('storage_heartbeat_path')
         if not storage_path:
+            return False
+        # MK Jan 2027 - what the cluster calls its node ends up as a file name below: only a
+        # plain node name will do, the rule the recovery lock holds it to
+        if not PegaProxManager._LOCK_NODE_RE.fullmatch(target_node or ''):
+            self.logger.error(f"[HA] No poison pill: not a node name: {target_node!r}")
+            return False
+        if PegaProxManager._ha_own_directory(storage_path):
+            self.logger.error(f"[HA] No poison pill: {storage_path} is a directory of PegaProx itself, "
+                              "not a shared storage")
             return False
         
         heartbeat_dir = os.path.join(storage_path, '.pegaprox')
@@ -14169,6 +14210,8 @@ echo "AGENT_INSTALLED_OK"
             return None
         if not self._LOCK_NODE_RE.match(failed_node or ''):
             raise ValueError(f'not a node name: {failed_node!r}')
+        if PegaProxManager._ha_own_directory(storage_path):
+            raise ValueError(f'{storage_path} is a directory of PegaProx itself, not a shared storage')
         heartbeat_dir = os.path.join(storage_path, '.pegaprox')
         if not os.path.isdir(heartbeat_dir):
             # the shared storage is not mounted here; never make the path ourselves
@@ -15846,7 +15889,11 @@ echo "AGENT_INSTALLED_OK"
         ip = self._get_node_ip_impl(node_name)
         if ip:
             self._reset_node_failures(node_name)
-            node_creds.note_address(getattr(self, 'id', None), node_name, ip, primary=True)
+            # not kept for a node whose password this manager withholds: the address is
+            # the word of the new place a re-configure tests, which may never take over
+            withheld = self.withhold_node_passwords
+            node_creds.note_address(getattr(self, 'id', None), node_name, ip,
+                                    primary=withheld is not True and node_name not in withheld)
         else:
             self._register_node_failure(node_name)
         return ip
@@ -16424,12 +16471,16 @@ echo "AGENT_INSTALLED_OK"
 
     def _own_password_at(self, host, node=None, kind='ssh_port'):
         """The root password of the node at `host` where it has one of its own, else ''.
-        `node` and `kind` as for node_for_address."""
+        `node` and `kind` as for node_for_address. '' for a node withhold_node_passwords
+        names."""
+        withheld = self.withhold_node_passwords
+        if withheld is True:
+            return ''
         own = node_creds.secrets_of(getattr(self, 'id', None))
         if not own or not host:
             return ''
         found = self.node_for_address(host, node, kind)
-        return own.get(found, '') if found else ''
+        return own.get(found, '') if found and found not in withheld else ''
 
     def ssh_password_to_offer(self, host=None, node=None):
         """The SSH password to offer this cluster's nodes, '' for none (token secret, SSH off).
@@ -17856,7 +17907,10 @@ echo "AGENT_INSTALLED_OK"
         port = self.api_port
         verify = bool(getattr(self, '_ssl_verify', False))
         try:
-            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, port, verify=verify)
+            # MK Jan 2027 - bounded: a host that trickles its handshake held the caller (the
+            # one balancer thread, a migration request) for as long as it liked
+            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, port, timeout=10,
+                                                                    verify=verify)
             if not _behind_proxy(self) and int(port) != 8006:
                 try:
                     if PegaProxManager.tls_fingerprint(self.config.host, 8006, timeout=10,

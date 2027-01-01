@@ -2,6 +2,7 @@
 """cluster groups & rename routes - NS jan 2026"""
 
 import logging
+import re
 import uuid
 from datetime import datetime
 from flask import Blueprint, jsonify, request
@@ -16,7 +17,7 @@ from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117): group_id from URL path goes into the logger below.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
 from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, UNRESOLVED_TENANT, acting_tenant, get_user_clusters,
-                                 load_tenants, store_unavailable)
+                                 has_permission, load_tenants, store_unavailable)
 from pegaprox.api.helpers import (load_server_settings, save_server_settings, check_cluster_access, require_unconfined,
                                   caller_guest_nodes, scope_vm_rows)
 from pegaprox.api.helpers import is_incus, incus_member_refusal, incus_read, incus_missing, incus_failed
@@ -63,6 +64,99 @@ def _group_denied_as_missing(group, user):
 
 
 _GROUP_MISSING = ({'error': 'Group not found'}, 404)
+
+
+def _confined_in_member(group_id, user, also=()):
+    """The 403 of require_unconfined for the first cluster of the group (and of `also`) that
+    confines `user` to some of its guests, else None.
+
+    MK Jan 2027 - the tenant check settles whose group it is, not what the caller may touch
+    in its clusters, and a write to the group reaches them whole: balance-now and the
+    balancer settings move any guest of a member, a delete ungroups them all. The members
+    are read as the balancer reads them."""
+    members = get_db().query('SELECT id FROM clusters WHERE group_id = ?', (group_id,)) or []
+    for cid in [m['id'] for m in members] + [c for c in also if c]:
+        _cerr = require_unconfined(cid, user=user)
+        if _cerr:
+            return _cerr
+    return None
+
+
+# MK Jan 2027 - the cross-cluster balancer of a group runs on a timer and knows no caller:
+# with the clusters' own credentials it moves a running guest of one member to another
+# cluster and deletes it at the source. Asked for directly that is vm.migrate and vm.delete
+# (POST /api/cross-cluster-migrate), one run of it or the balancer of a single cluster is
+# cluster.config. Setting it takes all three, admin.groups alone names and colors a folder
+_XCLB_PERMS = ('cluster.config', 'vm.migrate', 'vm.delete')
+# (default, lowest, highest) of its numbers: what the dialog offers, with room either side
+_XCLB_BOUNDS = {'cross_cluster_threshold': (30, 1, 100),
+                'cross_cluster_interval': (600, 60, 86400),
+                'cross_cluster_max_migrations': (1, 1, 100)}
+
+
+def _whole(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r'\s*-?[0-9]{1,9}\s*', value):
+        return int(value)
+    return None
+
+
+def _xclb_settings(data, group):
+    """The eight balancer values in the column order of the UPDATE: from the body, else from
+    the group, normalised as they are stored and as the balancer reads them (1/0, int, an
+    empty bridge is vmbr0), so two of these compare as the rows they make. A number that is
+    none is None here, _xclb_bounds_error answers it."""
+    def num(key):
+        stored = group.get(key)
+        return _whole(data.get(key, _XCLB_BOUNDS[key][0] if stored is None else stored))
+    return (
+        1 if data.get('cross_cluster_lb_enabled', group.get('cross_cluster_lb_enabled', 0)) else 0,
+        num('cross_cluster_threshold'),
+        num('cross_cluster_interval'),
+        1 if data.get('cross_cluster_dry_run', group.get('cross_cluster_dry_run', 1)) else 0,
+        data.get('cross_cluster_target_storage', group.get('cross_cluster_target_storage', '')) or '',
+        data.get('cross_cluster_target_bridge', group.get('cross_cluster_target_bridge', 'vmbr0')) or 'vmbr0',
+        num('cross_cluster_max_migrations'),
+        1 if data.get('cross_cluster_include_containers', group.get('cross_cluster_include_containers', 0)) else 0,
+    )
+
+
+def _xclb_bounds_error(data, group):
+    """A 400 for a number of the body that is none, or one it changes to outside _XCLB_BOUNDS.
+    One stored from before passes as it is (the balancer holds it to the bounds)."""
+    for key, (default, low, high) in _XCLB_BOUNDS.items():
+        stored = group.get(key)
+        stored = default if stored is None else stored
+        value = _whole(data.get(key, stored))
+        if value is None or (value != stored and not low <= value <= high):
+            return jsonify({'error': f"'{key}' must be a whole number from {low} to {high}",
+                            'code': 'INVALID_FIELD', 'field': key}), 400
+    return None
+
+
+def _xclb_arms(new, old):
+    """Whether balancer settings `new` do more than `old` would: anything but switching the
+    balancer off or to dry run, which moves nothing and stays admin.groups'."""
+    if new == old:
+        return False
+    rest = [i for i in range(len(new)) if i not in (0, 3)]
+    return not (all(new[i] == old[i] for i in rest) and new[0] <= old[0] and new[3] >= old[3])
+
+
+def _xclb_refused(user, group_id, joining=None):
+    """None when `user` may let the balancer of the group loose on its members (and on
+    `joining`, a cluster about to join), else the 403: MISSING_PERMISSION as require_auth
+    answers it, or require_unconfined's for a member that confines the caller."""
+    for perm in _XCLB_PERMS:
+        if not has_permission(user, perm):
+            return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION', 'required': perm}), 403
+    return _confined_in_member(group_id, user, also=(joining,))
+
 
 def _is_admin(user) -> bool:
     from pegaprox.utils.rbac import acts_as_admin
@@ -217,6 +311,18 @@ def update_cluster_group(group_id):
         if _group_denied_as_missing(group, user):
             log_audit(usr, 'cluster_group.update_denied', f"Access denied to group '{group['name']}' (ID: {group_id}) - tenant mismatch", ip_address=ip)
             return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # MK Jan 2027 - both dialogs send the balancer fields with every save, a rename too: what
+    # counts is whether the row would balance more than it does, and the tuple checked here
+    # is the one written below
+    xclb = _xclb_settings(data, group)
+    if _xclb_arms(xclb, _xclb_settings({}, group)):
+        _perr = _xclb_refused(user, group_id)
+        if _perr:
+            log_audit(usr, 'cluster_group.update_denied', f"Access denied to change the cross-cluster balancer of group '{group['name']}' (ID: {group_id}) - a permission is missing or the account is confined in a member cluster", ip_address=ip)
+            return _perr
+    _verr = _xclb_bounds_error(data, group)
+    if _verr:
+        return _verr
     
     # Non-admins cannot change tenant_id
     tenant_id = data.get('tenant_id', group['tenant_id'])
@@ -255,14 +361,7 @@ def update_cluster_group(group_id):
         tenant_id,
         data.get('sort_order', group['sort_order']),
         1 if data.get('collapsed') else 0,
-        1 if data.get('cross_cluster_lb_enabled', group.get('cross_cluster_lb_enabled', 0)) else 0,
-        int(data.get('cross_cluster_threshold', group.get('cross_cluster_threshold', 30))),
-        int(data.get('cross_cluster_interval', group.get('cross_cluster_interval', 600))),
-        1 if data.get('cross_cluster_dry_run', group.get('cross_cluster_dry_run', 1)) else 0,
-        data.get('cross_cluster_target_storage', group.get('cross_cluster_target_storage', '')),
-        data.get('cross_cluster_target_bridge', group.get('cross_cluster_target_bridge', 'vmbr0')),
-        int(data.get('cross_cluster_max_migrations', group.get('cross_cluster_max_migrations', 1))),
-        1 if data.get('cross_cluster_include_containers', group.get('cross_cluster_include_containers', 0)) else 0,
+        *xclb,
         datetime.now().isoformat(),
         group_id
     ))
@@ -295,6 +394,12 @@ def delete_cluster_group(group_id):
         if _group_denied_as_missing(group, user):
             log_audit(usr, 'cluster_group.delete_denied', f"Access denied to delete group '{group['name']}' (ID: {group_id}) - tenant mismatch", ip_address=ip)
             return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # MK Jan 2027 - it ungroups every member at once, what assign_cluster_to_group refuses a
+    # confined caller for one of them. Asked while they are still members
+    _cerr = _confined_in_member(group_id, user)
+    if _cerr:
+        log_audit(usr, 'cluster_group.delete_denied', f"Access denied to delete group '{group['name']}' (ID: {group_id}) - the account is confined in a member cluster", ip_address=ip)
+        return _cerr
     
     # Count affected clusters for audit
     affected = db.query_one('SELECT COUNT(*) as cnt FROM clusters WHERE group_id = ?', (group_id,))
@@ -393,7 +498,8 @@ def assign_cluster_to_group(cluster_id):
 
     # Verify group exists and user has access to it
     if group_id:
-        group = db.query_one('SELECT name, tenant_id FROM cluster_groups WHERE id = ?', (group_id,))
+        group = db.query_one('SELECT name, tenant_id, cross_cluster_lb_enabled, cross_cluster_dry_run '
+                             'FROM cluster_groups WHERE id = ?', (group_id,))
         if not group:
             return jsonify({'error': 'Group not found'}), 404
         
@@ -410,6 +516,13 @@ def assign_cluster_to_group(cluster_id):
             if group['tenant_id'] and group['tenant_id'] != user_tenant:
                 log_audit(usr, 'cluster.group_assign_denied', f"Access denied to assign cluster {cluster_id} to group '{group['name']}' - tenant mismatch", ip_address=ip)
                 return jsonify({'error': 'Access denied - group belongs to different tenant'}), 403
+        # MK Jan 2027 - a group that balances for real takes this cluster's guests and sends the
+        # other members' guests onto it: no less than arming it. Off or in dry run it moves nothing
+        if group['cross_cluster_lb_enabled'] and not group['cross_cluster_dry_run']:
+            _perr = _xclb_refused(user, group_id, joining=cluster_id)
+            if _perr:
+                log_audit(usr, 'cluster.group_assign_denied', f"Access denied to assign cluster {cluster_id} to group '{group['name']}' - its cross-cluster balancer is live", ip_address=ip)
+                return _perr
         
         group_name = group['name']
     else:
@@ -620,11 +733,9 @@ def get_cluster_group_lb_history(group_id):
     # MK Dec 2026 - the tenant check passes every account of the default tenant. The rows
     # name guests and clusters of every member, so a caller confined to some guests on one
     # of them (or who does not reach one) is refused
-    members = db.query('SELECT id FROM clusters WHERE group_id = ?', (group_id,)) or []
-    for c in members:
-        _cerr = require_unconfined(c['id'], user=user)
-        if _cerr:
-            return _cerr
+    _cerr = _confined_in_member(group_id, user)
+    if _cerr:
+        return _cerr
 
     # a migration of this group says "(group:<id>)", which no other id and no guest name
     # matches (a bare substring of the id did). Not who ran it nor from where
@@ -661,6 +772,14 @@ def trigger_xclb_balance_now(group_id):
         log_audit(usr, 'xclb.manual_denied',
                   f"Denied cross-cluster balance on group {_sl(str(group.get('name', group_id)))} (tenant mismatch)")
         return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # MK Jan 2027 - the run spawned below knows no caller and moves whichever guest of the
+    # busiest member it picks: a caller confined in a member is stopped as trigger_balance_now
+    # stops one for a single cluster, balancer on or off
+    _cerr = _confined_in_member(group_id, _authz_caller())
+    if _cerr:
+        log_audit(usr, 'xclb.manual_denied',
+                  f"Denied cross-cluster balance on group {_sl(str(group.get('name', group_id)))} (confined in a member cluster)")
+        return _cerr
 
     if not group.get('cross_cluster_lb_enabled'):
         return jsonify({'error': 'Cross-cluster LB is not enabled for this group'}), 400

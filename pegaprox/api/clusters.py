@@ -1498,6 +1498,14 @@ def reconfigure_cluster(cluster_id):
     _uerr = _ssh_user_error(data)
     if _uerr:
         return _uerr
+    # MK Jan 2027 - the ports are judged before anything logs in: a value int() takes and
+    # that is no port (Infinity) raised only after the test login, short of the drop of
+    # the node passwords
+    _uerr = _ssh_port_error(data)
+    if _uerr:
+        return _uerr
+    if data.get('api_port') not in (None, '') and not _port_number(data['api_port']):
+        return jsonify({'error': 'api_port must be a port number'}), 400
 
     # MK Oct 2026 (#625) - the dialog sends the connection, never the HA settings, and
     # the new manager is built from this body alone: the agent token, the two-node
@@ -1542,11 +1550,26 @@ def reconfigure_cluster(cluster_id):
     if cluster_type == 'xcpng' and not XENAPI_AVAILABLE:
         return jsonify({'error': 'XenAPI library not installed'}), 400
     new_mgr = build_manager(cluster_id, new_config, cluster_type)
+    # MK Jan 2027 (#1136) - the test login runs under the cluster's id, where the nodes' own
+    # passwords are still stored and the address book holds what a host of this request
+    # reported for its nodes. A move gets none of them, an edit of node_endpoints none of
+    # the nodes whose entry it changes; they are dropped under the lock further down
+    moved = _moved_by_reconfigure(old_mgr.config, new_config, data, old_type, cluster_type)
+    new_mgr.withhold_node_passwords = True if moved else frozenset(_changed_endpoints(
+        getattr(old_cfg, 'node_endpoints', None) or {}, getattr(new_config, 'node_endpoints', None) or {}))
+
+    def _not_taken():
+        # what it noted came from where the request pointed it, and it does not take over
+        if new_mgr.withhold_node_passwords:
+            from pegaprox.core import node_creds
+            node_creds.forget_cluster(cluster_id)
     if cluster_type == 'xcpng':
         if not new_mgr.connect():
+            _not_taken()
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}'}), 400
     else:
         if not new_mgr.connect_to_proxmox():
+            _not_taken()
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
                             'error_code': getattr(new_mgr, 'connection_error_code', None)}), 400
 
@@ -1561,6 +1584,7 @@ def reconfigure_cluster(cluster_id):
         # (PUT and PATCH make that edit under this lock). Without the switch as before
         if now is not old_mgr or cluster_paused(old_mgr) or _proxy_moved(proxy_before, old_mgr.config):
             _drop_candidate(new_mgr)
+            _not_taken()
             if now is None:
                 return jsonify({'error': 'Cluster not found'}), 404
             return paused_refusal(now) or (jsonify({
@@ -1571,34 +1595,40 @@ def reconfigure_cluster(cluster_id):
             refused = _already_added_refusal(new_mgr, exclude=cluster_id)
             if refused:
                 _drop_candidate(new_mgr, token=False)
+                _not_taken()
                 return refused
 
         # MK Oct 2026 (#1136) - the dialog types the cluster's credential again, never the
         # nodes' own passwords. Where it points the cluster elsewhere those go, as in
-        # _config_edit_checks, before the new manager resolves a single node
+        # _config_edit_checks, before the new manager takes the cluster over. Judged again
+        # here, against the config as it is now: an edit may have moved it meanwhile
         cleared = []
         # MK Dec 2026 - a switch or a new proxy is stored before it runs, is answered or audited
         # (_store_proxy_edit), and the node passwords it clears come back when it is not
         staged = _Staged() if _proxy_moved(proxy_before, new_config) else None
-        if cluster_type == 'proxmox':
-            moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
-            if moved:
-                cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved, staged)
-            elif 'node_endpoints' in data:
-                cleared = _drop_moved_node_passwords(
-                    cluster_id, data.get('name') or cluster_id,
-                    getattr(old_mgr.config, 'node_endpoints', None) or {},
-                    getattr(new_config, 'node_endpoints', None) or {}, staged)
+        # MK Jan 2027 - whatever cluster_type the body names: the rows belong to the cluster
+        # id, which a re-configure keeps, and one as a pool left them for the next one
+        moved = _moved_by_reconfigure(old_mgr.config, new_config, data, old_type, cluster_type)
+        if moved:
+            cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved, staged)
+        elif 'node_endpoints' in data:
+            cleared = _drop_moved_node_passwords(
+                cluster_id, data.get('name') or cluster_id,
+                getattr(old_mgr.config, 'node_endpoints', None) or {},
+                getattr(new_config, 'node_endpoints', None) or {}, staged)
         if staged is not None:
             # in place for the write, which takes the running manager's; the old one back
             # (it still runs) when the row is not stored
             def _not_swapped():
                 cluster_managers[cluster_id] = old_mgr
                 _drop_candidate(new_mgr)
+                _not_taken()
             cluster_managers[cluster_id] = new_mgr
             refused = _store_proxy_edit(cluster_id, staged, _not_swapped, 'nothing was re-configured')
             if refused:
                 return refused
+        # a node password stored from now on was typed for where the cluster is now
+        new_mgr.withhold_node_passwords = frozenset()
 
         # Stop old manager, swap in new one
         try:
@@ -1843,11 +1873,12 @@ def _endpoints_moved(old_cfg, new, ssh, api):
     return False
 
 
-def _moved_by_reconfigure(old, new, data):
+def _moved_by_reconfigure(old, new, data, old_type='proxmox', new_type='proxmox'):
     """What of host, fallback_hosts, ssh_port and ssl_verification a re-configure moves,
     by the rule of _config_edit_checks: an address not among the old ones, another SSH
     port, verification switched off. The dialog sends no SSH port; the cluster keeps its
-    own then (#1322), no move."""
+    own then (#1322), no move. MK Jan 2027 - another cluster_type is one as well: what a
+    node's own password was typed for is no node of the other platform."""
     known = {_host_key(old.host)} | {_host_key(h) for h in (getattr(old, 'fallback_hosts', None) or [])}
     moved = []
     if _host_key(new.host) not in known:
@@ -1869,7 +1900,14 @@ def _moved_by_reconfigure(old, new, data):
     if 'node_endpoints' in data and _endpoints_moved(old, getattr(new, 'node_endpoints', None) or {},
                                                      port(new), int(getattr(new, 'api_port', 8006) or 8006)):
         moved.append('node_endpoints')
+    if old_type != new_type:
+        moved.append('cluster_type')
     return moved
+
+
+def _changed_endpoints(old_eps, new_eps):
+    """The nodes whose node_endpoints entry differs between two maps."""
+    return {n for n in set(old_eps) | set(new_eps) if (old_eps.get(n) or {}) != (new_eps.get(n) or {})}
 
 
 # --- pause and resume -------------------------------------------------------------------------
@@ -4440,7 +4478,7 @@ def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps, stage
     them again, so they go, as _drop_node_passwords does for a move of the cluster.
     Returns the nodes that lost theirs. `staged` as there."""
     from pegaprox.core import node_creds
-    changed = {n for n in set(old_eps) | set(new_eps) if (old_eps.get(n) or {}) != (new_eps.get(n) or {})}
+    changed = _changed_endpoints(old_eps, new_eps)
     if not changed:
         return []
     usr = getattr(request, 'session', {}).get('user', 'system')
@@ -6930,6 +6968,12 @@ def update_ha_config(cluster_id):
         if _shp and not PegaProxManager.HEARTBEAT_PATH_RE.fullmatch(_shp):
             return jsonify({'error': 'storage_heartbeat_path must be an absolute path '
                                      '(letters, digits and . _ @ + - / only)'}), 400
+        # MK Jan 2027 - the same path is used on this host too: PegaProx creates .pegaprox
+        # below it and puts its heartbeat, poison pills and recovery locks there under its
+        # own account, and its own directories are served to any browser or read at start
+        if _shp and PegaProxManager._ha_own_directory(_shp):
+            return jsonify({'error': 'storage_heartbeat_path is a directory of PegaProx itself, '
+                                     'not a shared storage'}), 400
         manager.ha_config['storage_heartbeat_path'] = _shp
         
         # Auto-enable storage heartbeat when path is provided

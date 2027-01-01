@@ -79,6 +79,45 @@ def _pick_node(manager, highest=True):
         return None
 
 
+# MK Jan 2027 - the columns of its group a check decides with, the member list aside
+_GROUP_SETTINGS = ('cross_cluster_threshold', 'cross_cluster_dry_run', 'cross_cluster_target_storage',
+                   'cross_cluster_target_bridge', 'cross_cluster_include_containers')
+
+
+def _withdrawn(group, members):
+    """Why a move a check settled on is no longer its group's, None while it is.
+
+    MK Jan 2027 - the group and its members are read once when a check starts, and the
+    members take as long over their answers as they like: balancing switched off meanwhile,
+    a setting changed, a cluster of the move taken out of the group, deleted, paused or
+    connected anew calls the move off. The next interval decides again.
+    members: cluster id -> the manager the check holds, for the two clusters of the move."""
+    db = get_db()
+    row = db.query_one('SELECT * FROM cluster_groups WHERE id = ?', (group['id'],))
+    now = dict(row) if row else {}
+    if not now.get('cross_cluster_lb_enabled'):
+        return 'balancing is off for the group'
+    changed = [k for k in _GROUP_SETTINGS if now.get(k) != group.get(k)]
+    if changed:
+        return f"the group's {', '.join(changed)} changed"
+    in_group = {r['id'] for r in db.query('SELECT id FROM clusters WHERE group_id = ?', (group['id'],)) or []}
+    for cid, mgr in members.items():
+        if cid not in in_group:
+            return f'{cid} is no member of the group any more'
+        if cluster_managers.get(cid) is not mgr or getattr(mgr, 'running', True) is False:
+            return f'{cid} was removed, paused or connected anew'
+    return None
+
+
+def _bounded(value, default, low, high):
+    """A number of a group row as the balancer uses it: stored from before the route checked
+    it, a negative threshold moved a guest on every pass."""
+    try:
+        return min(max(int(value), low), high)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def run_cross_cluster_balance_check(group):
     """Core logic: compare cluster scores within a group, migrate if needed.
     NS: Intentionally conservative - one VM per cycle, dry_run default on.
@@ -93,7 +132,7 @@ def run_cross_cluster_balance_check(group):
     _fed_on = _fed.enabled()
     group_id = group['id']
     group_name = group.get('name', group_id)
-    threshold = group.get('cross_cluster_threshold', 30)
+    threshold = _bounded(group.get('cross_cluster_threshold', 30), 30, 1, 100)
     dry_run = bool(group.get('cross_cluster_dry_run', 1))
     target_storage = group.get('cross_cluster_target_storage', '') or 'local-lvm'
     target_bridge = group.get('cross_cluster_target_bridge', 'vmbr0') or 'vmbr0'
@@ -217,6 +256,13 @@ def run_cross_cluster_balance_check(group):
     # the fingerprint and the migration follow within the lease this confirms
     if not ha.confirm_step(f'cross-cluster balancing of {vmid}'):
         return
+    # and the group has its say again: what it wants was read before the members were
+    # asked. A cluster it let go of meanwhile gets no token
+    members = {hi_cid: hi_mgr, lo_cid: lo_mgr}
+    why = _withdrawn(group, members)
+    if why:
+        logger.warning(f"[XCLB] Group '{group_name}': {vm_type}/{vmid} stays on {hi_cid} - {why}")
+        return
 
     # 7. create temp API token on target cluster, one per migration: VMIDs repeat across
     # clusters and a guest still moving can be picked again, and a token of the same name
@@ -246,6 +292,14 @@ def run_cross_cluster_balance_check(group):
 
         # LW: same endpoint format as manual cross-cluster migration
         endpoint = transfer_net.endpoint(token, fp['host'], fp['fingerprint'], fp.get('port'))
+
+        # once more right before the order: the token, the route and the fingerprint were the
+        # target's to answer, and one that trickles them out holds the check as long as it likes
+        why = _withdrawn(group, members)
+        if why:
+            logger.warning(f"[XCLB] Group '{group_name}': {vm_type}/{vmid} stays on {hi_cid} - {why}")
+            lo_mgr.delete_api_token(token_name)
+            return
 
         logger.info(f"[XCLB] Migrating {vm_type}/{vmid} ({vm_name}): "
                      f"{hi_cid}/{source_node} -> {lo_cid}/{target_node}")
@@ -307,7 +361,7 @@ def cross_cluster_lb_loop():
                 for row in groups:
                     group = dict(row)
                     gid = group['id']
-                    interval = group.get('cross_cluster_interval', 600)
+                    interval = _bounded(group.get('cross_cluster_interval', 600), 600, 60, 86400)
                     if now - last_run_times.get(gid, 0) >= interval:
                         last_run_times[gid] = now
                         try:
