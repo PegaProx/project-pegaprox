@@ -176,9 +176,15 @@ def balancer(monkeypatch):
                                                     'token_value': 'secret'}
     lo.get_cluster_fingerprint.return_value = {'success': True, 'host': '10.0.0.11', 'fingerprint': 'AB:CD'}
 
+    group = {'id': 'g1', 'name': 'group', 'cross_cluster_threshold': 5, 'cross_cluster_dry_run': 0,
+             'cross_cluster_include_containers': 0, 'cross_cluster_lb_enabled': 1}
+
     class _DB:
         def query(self, *a, **kw):
             return [{'id': 'hi'}, {'id': 'lo'}]
+
+        def query_one(self, *a, **kw):
+            return dict(group)
 
         def execute(self, *a, **kw):
             pass
@@ -191,9 +197,7 @@ def balancer(monkeypatch):
 
     def start(status=None):
         """status: what the route answers by hand; the balancer answers nobody"""
-        xclb.run_cross_cluster_balance_check({
-            'id': 'g1', 'name': 'group', 'cross_cluster_threshold': 5, 'cross_cluster_dry_run': 0,
-            'cross_cluster_include_containers': 0})
+        xclb.run_cross_cluster_balance_check(dict(group))
         return _token_in(hi.remote_migrate_vm.call_args[1]['target_endpoint'])
     token = start()
     (job,) = kept

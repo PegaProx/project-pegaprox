@@ -94,11 +94,14 @@ def at(side):
     """Make `side` the instance the core acts for: its runtime and its database. What the
     side's runtime gathered comes back with it when the context ends."""
     from pegaprox.core import db as db_mod
+    from pegaprox.utils import rbac
     _db_of(side)
     saved_rt, saved_db = dict(federation._runtime), db_mod._db
     federation._runtime.clear()
     federation._runtime.update(side.runtime)
     db_mod._db = side.db
+    # rbac caches the custom roles for the whole process: each side is judged by its own
+    rbac.invalidate_roles_cache()
     try:
         yield side
     finally:
@@ -107,6 +110,7 @@ def at(side):
         federation._runtime.clear()
         federation._runtime.update(saved_rt)
         db_mod._db = saved_db
+        rbac.invalidate_roles_cache()
 
 
 at_db = at
@@ -2362,6 +2366,14 @@ def _add_local_user(side, username, hash_='h1', role='admin', tenant=None, **col
     conn.commit()
 
 
+def _add_role(side, name, tenant=''):
+    """Define the custom role `name` at `side`: for `tenant`, or globally without one."""
+    conn = _db_of(side).conn
+    conn.execute("INSERT OR REPLACE INTO custom_roles (name, permissions, tenant_id, fed_home) "
+                 "VALUES (?, '[\"vm.view\"]', ?, '')", (name, tenant))
+    conn.commit()
+
+
 def _set(side, username, **cols):
     conn = _db_of(side).conn
     for col, value in cols.items():
@@ -2684,6 +2696,7 @@ def test_a_custom_role_resolves_only_through_a_mapping(identity_sides):
     _db_of(b).conn.execute("INSERT INTO custom_roles (name, permissions, tenant_id, fed_home) "
                            "VALUES ('support', '[\"vm.delete\", \"node.reboot\"]', '', '')")
     _db_of(b).conn.commit()
+    _add_role(a, 'support')
     _add_local_user(a, 'sam', role='support')
     _add_local_user(a, 'uma', role='user')
     _paired_and_mapped(a, b)
@@ -2704,6 +2717,7 @@ def test_a_role_mapped_onto_another_tenants_role_does_not_resolve(identity_sides
     _db_of(b).conn.execute("INSERT INTO custom_roles (name, permissions, tenant_id, fed_home) "
                            "VALUES ('x-ops', '[\"vm.view\"]', 'x', '')")
     _db_of(b).conn.commit()
+    _add_role(a, 'support')
     _add_local_user(a, 'sam', role='support')
     _paired_and_mapped(a, b)
     _map(b, a, 'role', 'support', 'x-ops')
@@ -2761,6 +2775,7 @@ def test_a_mapping_needs_a_value_the_home_uses_and_a_local_target(identity_sides
 
 def test_a_token_with_an_unmapped_role_is_not_mirrored(identity_sides):
     a, b = identity_sides
+    _add_role(a, 'deployer')
     _add_local_user(a, 'tom', role='user')
     _add_token(a, 'pgx_tom_custom', 'tom', role='deployer')
     _add_token(a, 'pgx_tom_plain', 'tom', role='viewer')

@@ -428,13 +428,15 @@ def balance(monkeypatch):
         monkeypatch.setattr(xclb, 'cluster_managers', mgrs)
         monkeypatch.setattr(xclb, 'compute_cluster_score', lambda m: m.score)
         monkeypatch.setattr(xclb, '_pick_node', lambda m, highest: f'{m.id}1')
+        group = {'id': 'g1', 'name': 'group', 'cross_cluster_threshold': 5, 'cross_cluster_dry_run': 0,
+                 'cross_cluster_include_containers': 0, 'cross_cluster_lb_enabled': 1}
         monkeypatch.setattr(xclb, 'get_db', lambda: types.SimpleNamespace(
-            query=lambda *a, **k: [{'id': cid} for cid in clusters], execute=lambda *a, **k: None))
+            query=lambda *a, **k: [{'id': cid} for cid in clusters], query_one=lambda *a, **k: dict(group),
+            execute=lambda *a, **k: None))
         monkeypatch.setattr(xclb.ha, 'confirm_step', lambda *a, **k: True)
         monkeypatch.setattr(xclb.transfer_net, 'drop_token_when_done', lambda *a, **k: None)
         monkeypatch.setattr(xclb, 'log_audit', lambda *a, **k: None)
-        xclb.run_cross_cluster_balance_check({'id': 'g1', 'name': 'group', 'cross_cluster_threshold': 5,
-                                              'cross_cluster_dry_run': 0, 'cross_cluster_include_containers': 0})
+        xclb.run_cross_cluster_balance_check(dict(group))
         return mgrs
     return go
 
