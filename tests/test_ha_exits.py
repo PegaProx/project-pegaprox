@@ -502,6 +502,8 @@ EXITS = {
     ('pegaprox/core/incus_catalog.py', '_session', 'http-session'): (1, 'external'),
     ('pegaprox/api/siem.py', '_http_post', 'http-urllib'): (1, 'external'),
     ('pegaprox/api/push.py', '_send_one', 'http-urllib'): (1, 'external'),
+    # where that send opens its TCP connection: to the addresses its endpoint check vetted only
+    ('pegaprox/api/push.py', '_VettedHTTPSConnection._connect_vetted', 'socket'): (1, 'external'),
     ('pegaprox/app.py', 'download_static_files', 'http-urllib'): (3, 'external'),
     ('pegaprox/utils/email.py', 'send_email', 'smtp'): (2, 'external'),
     ('pegaprox/api/siem.py', '_send_syslog', 'socket'): (2, 'external'),
@@ -588,14 +590,15 @@ def test_the_inventory_counts_what_the_report_says():
     # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
     # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
     # 2026), and (Incus phase 4a) the streams of the VM and the container moves, whether a ZFS
-    # dataset is there before an incremental seed makes it, and the mktemp by which a node makes
-    # the file of a custom script before its text goes in (MK Jan 2027), less the disk export and
-    # the chart read of an XCP-ng pool, in one helper now that takes no redirect out of the pool:
-    # 267 calls out of this process, 174 (function, kind) pairs in 160 functions; 46 of them
-    # guarded at the exit and 95 execs on a client from a guarded factory. No route relies on the
-    # write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 267 and len(EXITS) == 174
-    assert len({(f, q) for f, q, _k in EXITS}) == 160
+    # dataset is there before an incremental seed makes it, the mktemp by which a node makes the
+    # file of a custom script before its text goes in, and the TCP connect of a Web Push send,
+    # which dials the addresses it vetted itself (MK Jan 2027), less the disk export and the chart
+    # read of an XCP-ng pool, in one helper now that takes no redirect out of the pool:
+    # 268 calls out of this process, 175 (function, kind) pairs in 161 functions; 46 of them
+    # guarded at the exit and 95 execs on a client from a guarded factory. No route relies on
+    # the write gate alone any more
+    assert sum(n for n, _v in EXITS.values()) == 268 and len(EXITS) == 175
+    assert len({(f, q) for f, q, _k in EXITS}) == 161
     assert by['guard'] == 46 and by['client'] == 95
 
 

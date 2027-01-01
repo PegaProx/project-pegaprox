@@ -17,6 +17,7 @@ MK Oct 2026
 import json
 import os
 import re
+import threading
 import time
 
 import pytest
@@ -47,6 +48,21 @@ class _Hw(_Pve):
 
     def get_cached_node_hardware(self, node, max_age=900):
         return self.hw.get(node)
+
+
+class _Scraped(_Hw):
+    """A cluster that answers nobody but the thread that made it. The app starts a drift
+    scanner that reads every registered cluster by itself, guest by guest, and it gets the
+    hub wherever a scrape gives a turn away."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.asks = threading.get_ident()
+
+    def _api_get(self, url, timeout=10, **kw):
+        if threading.get_ident() != self.asks:
+            raise ConnectionError('not the scrape')
+        return super()._api_get(url, timeout=timeout, **kw)
 
 
 def _rrd(*points):
@@ -272,7 +288,7 @@ def test_ten_thousand_guests_cost_no_extra_call(api):
                    'name': f'g{i}', 'status': 'running', 'tags': 'prod;web' if i % 2 else 'db',
                    'pressurecpusome': 1.0, 'pressureiosome': 0.5}
                   for i in range(n)]
-        return api.set_manager(cid, _Hw('Testi', guests, nodes=('pve1', 'pve2', 'pve3', 'pve4')))
+        return api.set_manager(cid, _Scraped('Testi', guests, nodes=('pve1', 'pve2', 'pve3', 'pve4')))
     small, big = estate('small', 2), estate('big', 10_000)
     body = _scrape(api)
     assert sorted(big.calls) == sorted(small.calls)

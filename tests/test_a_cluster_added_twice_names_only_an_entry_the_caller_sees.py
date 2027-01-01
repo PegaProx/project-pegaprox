@@ -27,6 +27,10 @@ DIALOG = {'current_password': ADMIN_PW, 'name': 'lab', 'host': '10.9.0.1', 'user
 @pytest.fixture
 def clusters(monkeypatch):
     ppglobals.cluster_managers.clear()
+    # the stand-in node listens on this host's loopback, which only a global admin may name as
+    # a cluster host; what is checked here is the 409, not the address
+    import pegaprox.api.clusters as clusters_api
+    monkeypatch.setattr(clusters_api, 'infra_target_refusal', lambda host, **kw: '')
     monkeypatch.setattr(PegaProxManager, 'start', lambda self: None)
     import pegaprox.core.node_creds as node_creds
     monkeypatch.setattr(node_creds, 'check_in_background', lambda cid: None)
