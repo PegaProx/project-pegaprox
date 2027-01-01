@@ -7308,6 +7308,80 @@
             );
         }
 
+        // #1477: use the same freshness rules as Corporate Redesigned. A recent
+        // guest list can still answer the guest counters, never the node count.
+        function useOverviewReadings(clusters, allMetrics) {
+            const [, recheck] = useState(0);
+            const now = Date.now();
+            const { sum, per } = crInventory(clusters, allMetrics, { now });
+            let expires = Infinity;
+            let nodesRead = 0, guestsRead = 0;
+            for (const { id } of clusters) {
+                const row = per[id];
+                if (!row) continue;
+                const entry = allMetrics[id];
+                const statusAt = crInvRead(row) ? new Date(entry.lastUpdate).getTime() : 0;
+                if (statusAt) expires = Math.min(expires, statusAt + CR_AL.stale);
+                row.status = statusAt ? entry.data : null;
+                row.guests = row.status?.guests;
+                const nodes = entry?.nodeRead;
+                if (!row.nodes && nodes && now - nodes.at <= CR_AL.stale) {
+                    row.nodes = nodes.nodes;
+                    expires = Math.min(expires, nodes.at + CR_AL.stale);
+                }
+                const guests = entry?.guestRead;
+                if (guests && guests.at > statusAt && now - guests.at <= CR_AL.stale) {
+                    row.guests = guests.guests;
+                    expires = Math.min(expires, guests.at + CR_AL.stale);
+                }
+                if (row.nodes) nodesRead++;
+                if (row.guests?.vms || row.guests?.containers) guestsRead++;
+            }
+            // A failed poll need not update React state. Expire old figures even then.
+            useEffect(() => {
+                if (!Number.isFinite(expires)) return;
+                const timer = setTimeout(() => recheck(n => n + 1), Math.max(1, expires - Date.now() + 1));
+                return () => clearTimeout(timer);
+            }, [expires]);
+            return { sum, per, nodesRead, guestsRead };
+        }
+
+        function OverviewCoverage({ sum, nodesRead, guestsRead }) {
+            const { t } = useTranslation();
+            if (!sum.counted) return null;
+            if (sum.nodesMissing || guestsRead < sum.counted) {
+                const missing = sum.uncounted.length;
+                return (
+                    <span role="status" className="text-xs text-yellow-400"
+                        title={sum.uncounted.join(', ') || t('crNodesUncountedHint')}>
+                        {missing > 0 && <span>{crFill(t('crDashNoStatusN'), { n: missing })}</span>}
+                        <span className="block">
+                            {t('clusters')} · {t('nodes')} {nodesRead}/{sum.counted} · {t('guests')} {guestsRead}/{sum.counted}
+                        </span>
+                    </span>
+                );
+            }
+            return (
+                <div data-overview-live className="flex items-center gap-2 px-3 py-1.5 bg-green-500/10 border border-green-500/30 rounded-full">
+                    <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
+                    <span className="text-xs text-green-400 font-medium">{t('live')}</span>
+                </div>
+            );
+        }
+
+        function OverviewMissingStatus({ cluster, reading }) {
+            const { t } = useTranslation();
+            return (
+                <div className="text-center text-sm text-gray-400">
+                    <div>{reading?.state === 'stale' ? t('crDashStaleBadge') : t('noDataAvailable')}</div>
+                    {reading?.nodes && <div>{t('nodesOnline')} {cluster.onlineNodes}/{cluster.nodeCount}</div>}
+                    {reading?.guests && <div>{crFill(t('crWiRankGuests'), {
+                        total: cluster.totalVms, running: cluster.runningVms, stopped: cluster.stoppedVms
+                    })}</div>}
+                </div>
+            );
+        }
+
         // MK: Group Overview - drills into a single cluster group
         // basically a scoped-down version of AllClustersOverview w/ LB stuff
         function GroupOverview({ group, clusters, allMetrics, clusterGroups = [], topGuests = [], onSelectCluster, onSelectVm, onOpenSettings, authFetch, API_URL }) {
@@ -7371,11 +7445,13 @@
             }, [group?.id]);
 
             // stats per cluster - same calc as AllClustersOverview
+            const { sum, per, nodesRead, guestsRead } = useOverviewReadings(groupClusters, allMetrics);
             const clusterStats = groupClusters.map(cluster => {
-                const status = allMetrics[cluster.id]?.data || {};
+                const reading = per[cluster.id];
+                const status = reading?.status || {};
                 const lastUpdate = allMetrics[cluster.id]?.lastUpdate;
-                const nodes = status.nodes || {};
-                const guests = status.guests || {};
+                const nodes = reading?.nodes || {};
+                const guests = reading?.guests || {};
                 const resources = status.resources || {};
 
                 const nodeCount = nodes.total || 0;
@@ -7395,7 +7471,7 @@
                     : (vmsRunning + vmsStopped);
 
                 // a status never read is no cluster at 0 %: no figures and no health for it
-                const hasMetrics = !!allMetrics[cluster.id]?.data;
+                const hasMetrics = !!reading?.status;
                 // health score - weighted average of metrics
                 const healthScore = !cluster.connected ? 0 : !hasMetrics ? null
                     : Math.max(0, 100 - (avgCpu * 0.3 + avgMem * 0.3 + avgStorage * 0.2 + (nodeCount > 0 ? (offlineNodes / nodeCount) * 100 * 0.2 : 0)));
@@ -7443,7 +7519,7 @@
             const withMetrics = clusterStats.filter(c => c.hasMetrics);
             const totals = {
                 clusters: groupClusters.length,
-                connectedClusters: groupClusters.filter(c => c.connected).length,
+                connectedClusters: sum.connected,
                 totalNodes: clusterStats.reduce((acc, c) => acc + c.nodeCount, 0),
                 onlineNodes: clusterStats.reduce((acc, c) => acc + c.onlineNodes, 0),
                 totalVms: clusterStats.reduce((acc, c) => acc + c.totalVms, 0),
@@ -7596,14 +7672,11 @@
                                             <span className="text-green-400">{cluster.runningVms}</span>
                                             <span className="text-gray-500 text-sm">/{cluster.totalVms}</span>
                                         </div>
-                                        <div className="text-[10px] text-gray-500 uppercase mt-1">{t('vms')}</div>
+                                        <div className="text-[10px] text-gray-500 uppercase mt-1">{t('guests')}</div>
                                     </div>
                                 </div>
                             ) : (
-                                <div className="flex items-center justify-center h-20 text-gray-500 text-sm">
-                                    <Icons.AlertTriangle className="w-4 h-4 mr-2" />
-                                    {t('noDataAvailable') || 'No data available'}
-                                </div>
+                                <OverviewMissingStatus cluster={cluster} reading={per[cluster.id]} />
                             )}
 
                             <div className="mt-4 pt-3 border-t border-proxmox-border/50 flex items-center justify-between">
@@ -7849,10 +7922,7 @@
                                 >
                                     <Icons.Settings className="w-5 h-5" />
                                 </button>
-                                <div className="flex items-center gap-2 px-3 py-1.5 bg-green-500/10 border border-green-500/30 rounded-full">
-                                    <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                                    <span className="text-xs text-green-400 font-medium">Live</span>
-                                </div>
+                                <OverviewCoverage sum={sum} nodesRead={nodesRead} guestsRead={guestsRead} />
                             </div>
                         </div>
                     </div>
@@ -7887,12 +7957,12 @@
                     )}
 
                     {/* Stats Grid - same 7-column layout */}
-                    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
+                    <div data-overview-totals className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
                         {[
                             { icon: Icons.Server, value: `${totals.connectedClusters}/${totals.clusters}`, label: t('clusters'), color: 'proxmox-orange', hoverColor: 'proxmox-orange' },
-                            { icon: Icons.Cpu, value: `${totals.onlineNodes}/${totals.totalNodes}`, label: t('nodesOnline') || 'Nodes', color: 'blue-400', hoverColor: 'blue-500' },
-                            { icon: Icons.Play, value: totals.runningVms, label: t('vmsRunning') || 'Running', color: 'green-400', hoverColor: 'green-500', valueColor: 'text-green-400' },
-                            { icon: Icons.Square, value: totals.stoppedVms, label: t('vmsStopped') || 'Stopped', color: 'gray-400', hoverColor: 'gray-500' },
+                            { icon: Icons.Cpu, value: nodesRead ? `${totals.onlineNodes}/${totals.totalNodes}` : '—', label: t('nodesOnline') || 'Nodes', color: 'blue-400', hoverColor: 'blue-500' },
+                            { icon: Icons.Play, value: guestsRead ? totals.runningVms : '—', label: t('guests') + ' · ' + t('running'), color: 'green-400', hoverColor: 'green-500', valueColor: 'text-green-400' },
+                            { icon: Icons.Square, value: guestsRead ? totals.stoppedVms : '—', label: t('guests') + ' · ' + t('stopped'), color: 'gray-400', hoverColor: 'gray-500' },
                         ].map((stat, i) => (
                             <div key={i} className={`bg-gradient-to-br from-proxmox-card to-proxmox-dark border border-proxmox-border rounded-xl p-4 hover:border-${stat.hoverColor}/30 transition-all group`}>
                                 <div className="flex items-center gap-3">
@@ -7915,7 +7985,7 @@
                         ].map((stat, i) => (
                             <div key={i} className="bg-gradient-to-br from-proxmox-card to-proxmox-dark border border-proxmox-border rounded-xl p-4 hover:border-proxmox-border transition-all">
                                 <div className="flex items-center gap-3">
-                                    <CircularProgress value={stat.value || 0} size={44} strokeWidth={4} color={stat.color} />
+                                    {sum.reporting ? <CircularProgress value={stat.value || 0} size={44} strokeWidth={4} color={stat.color} /> : '—'}
                                     <div>
                                         <div className="text-sm font-bold text-white">{stat.label}</div>
                                         <div className="text-xs text-gray-500">{t('average') || 'Avg'}</div>
@@ -9307,11 +9377,13 @@
             }, [allMetrics]);
             
             // stats per cluster
+            const { sum, per, nodesRead, guestsRead } = useOverviewReadings(clusters, allMetrics);
             const clusterStats = clusters.map(cluster => {
-                const status = allMetrics[cluster.id]?.data || {};
+                const reading = per[cluster.id];
+                const status = reading?.status || {};
                 const lastUpdate = allMetrics[cluster.id]?.lastUpdate;
-                const nodes = status.nodes || {};
-                const guests = status.guests || {};
+                const nodes = reading?.nodes || {};
+                const guests = reading?.guests || {};
                 const resources = status.resources || {};
                 
                 const nodeCount = nodes.total || 0;
@@ -9332,7 +9404,7 @@
                 
                 // only a status that was read has figures; before that (or while every read
                 // is refused) the card says so instead of 0/0 and a green 100 %
-                const hasMetrics = !!allMetrics[cluster.id]?.data;
+                const hasMetrics = !!reading?.status;
                 // health score calculation - cpu/ram/storage weighted
                 const healthScore = !cluster.connected ? 0 : !hasMetrics ? null
                     : Math.max(0, 100 - (avgCpu * 0.3 + avgMem * 0.3 + avgStorage * 0.2 + (nodeCount > 0 ? (offlineNodes / nodeCount) * 100 * 0.2 : 0)));
@@ -9393,7 +9465,7 @@
             // totals for the header cards
             const totals = {
                 clusters: clusters.length,
-                connectedClusters: clusters.filter(c => c.connected).length,
+                connectedClusters: sum.connected,
                 totalNodes: clusterStats.reduce((acc, c) => acc + c.nodeCount, 0),
                 onlineNodes: clusterStats.reduce((acc, c) => acc + c.onlineNodes, 0),
                 totalVms: clusterStats.reduce((acc, c) => acc + c.totalVms, 0),
@@ -9571,14 +9643,11 @@
                                             <span className="text-green-400">{cluster.runningVms}</span>
                                             <span className="text-gray-500 text-sm">/{cluster.totalVms}</span>
                                         </div>
-                                        <div className="text-[10px] text-gray-500 uppercase mt-1">{t('vms')}</div>
+                                        <div className="text-[10px] text-gray-500 uppercase mt-1">{t('guests')}</div>
                                     </div>
                                 </div>
                             ) : (
-                                <div className="flex items-center justify-center h-20 text-gray-500 text-sm">
-                                    <Icons.AlertTriangle className="w-4 h-4 mr-2" />
-                                    {t('noDataAvailable') || 'No data available'}
-                                </div>
+                                <OverviewMissingStatus cluster={cluster} reading={per[cluster.id]} />
                             )}
                             
                             {/* Footer */}
@@ -10064,21 +10133,18 @@
                                 )}
 
                                 {/* Live indicator */}
-                                <div className="flex items-center gap-2 px-3 py-1.5 bg-green-500/10 border border-green-500/30 rounded-full">
-                                    <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                                    <span className="text-xs text-green-400 font-medium">Live</span>
-                                </div>
+                                <OverviewCoverage sum={sum} nodesRead={nodesRead} guestsRead={guestsRead} />
                             </div>
                         </div>
                     </div>
 
                     {/* Stats Grid */}
-                    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
+                    <div data-overview-totals className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
                         {[
                             { icon: Icons.Server, value: `${totals.connectedClusters}/${totals.clusters}`, label: t('clusters'), color: 'proxmox-orange', hoverColor: 'proxmox-orange' },
-                            { icon: Icons.Cpu, value: `${totals.onlineNodes}/${totals.totalNodes}`, label: t('nodesOnline') || 'Nodes', color: 'blue-400', hoverColor: 'blue-500' },
-                            { icon: Icons.Play, value: totals.runningVms, label: t('vmsRunning') || 'Running', color: 'green-400', hoverColor: 'green-500', valueColor: 'text-green-400' },
-                            { icon: Icons.Square, value: totals.stoppedVms, label: t('vmsStopped') || 'Stopped', color: 'gray-400', hoverColor: 'gray-500' },
+                            { icon: Icons.Cpu, value: nodesRead ? `${totals.onlineNodes}/${totals.totalNodes}` : '—', label: t('nodesOnline') || 'Nodes', color: 'blue-400', hoverColor: 'blue-500' },
+                            { icon: Icons.Play, value: guestsRead ? totals.runningVms : '—', label: t('guests') + ' · ' + t('running'), color: 'green-400', hoverColor: 'green-500', valueColor: 'text-green-400' },
+                            { icon: Icons.Square, value: guestsRead ? totals.stoppedVms : '—', label: t('guests') + ' · ' + t('stopped'), color: 'gray-400', hoverColor: 'gray-500' },
                         ].map((stat, i) => (
                             <div key={i} className={`bg-gradient-to-br from-proxmox-card to-proxmox-dark border border-proxmox-border rounded-xl p-4 hover:border-${stat.hoverColor}/30 transition-all group`}>
                                 <div className="flex items-center gap-3">
@@ -10101,7 +10167,7 @@
                         ].map((stat, i) => (
                             <div key={i} className="bg-gradient-to-br from-proxmox-card to-proxmox-dark border border-proxmox-border rounded-xl p-4 hover:border-proxmox-border transition-all">
                                 <div className="flex items-center gap-3">
-                                    <CircularProgress value={stat.value || 0} size={44} strokeWidth={4} color={stat.color} />
+                                    {sum.reporting ? <CircularProgress value={stat.value || 0} size={44} strokeWidth={4} color={stat.color} /> : '—'}
                                     <div>
                                         <div className="text-sm font-bold text-white">{stat.label}</div>
                                         <div className="text-xs text-gray-500">{t('average') || 'Avg'}</div>

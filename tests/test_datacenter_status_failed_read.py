@@ -484,6 +484,48 @@ def test_runtime_a_cluster_never_read_has_no_figures_and_no_share_in_the_average
     assert not app.errors, app.errors
 
 
+@pytest.mark.parametrize('group', [False, True])
+def test_overview_counts_visible_guests_when_only_status_fails(open_app, answers, group):
+    clusters = (dict(CLUSTER, group_id='g1'), dict(BRANCH, group_id='g1'))
+    # The second cluster reuses a VMID. Its paused guest belongs to neither counter.
+    guests = [dict(VM, vmid=100, status='running'), dict(VM, type='lxc', vmid=102, status='stopped'),
+              dict(VM, vmid=103, status='paused')]
+    app = open_app({'c1': answers['ok'], 'c2': (503, {})}, layout='modern', clock=True,
+                   clusters=clusters, also={('GET', '/api/cluster-groups'): (200, GROUPS),
+                                           ('GET', '/api/clusters/c2/resources'): (200, guests),
+                                           ('GET', '/api/clusters/c2/nodes'): (200, [{'node': 'b', 'status': 'online'}])})
+    page = app.page
+    if group:
+        page.locator('button', has_text='Production').first.click()
+    page.get_by_text('1 without a current status', exact=True).wait_for(timeout=5000)
+    grid = page.locator('[data-overview-totals]')
+    grid.get_by_text('3/3', exact=True).wait_for(timeout=5000)
+    assert grid.locator('.text-xl').all_text_contents() == ['2/2', '3/3', '3', '2']
+    page.get_by_text('Guests: 3 (1 running, 1 stopped)', exact=True).wait_for(timeout=5000)
+    app.server.extra[_dc('c2')] = answers['ok']
+    page.clock.run_for(31000)
+    page.locator('[data-overview-live]').wait_for(timeout=5000)
+    assert grid.locator('.text-xl').all_text_contents() == ['2/2', '4/4', '4', '2']
+    assert not app.errors, app.errors
+
+
+def test_overview_expires_status_and_guest_counts_independently(open_app, answers):
+    resources = ('GET', '/api/clusters/c1/resources')
+    app = open_app({'c1': answers['ok']}, layout='modern', clock=True, also={resources: (200, [])})
+    grid = app.page.locator('[data-overview-totals]')
+    app.page.locator('[data-overview-live]').wait_for(timeout=5000)
+    app.server.extra[_dc('c1')] = answers['refused']
+    app.page.clock.run_for(31000)
+    grid.get_by_text('0', exact=True).first.wait_for(timeout=5000)
+    assert app.server.calls.count(resources) >= 2
+    app.server.extra[resources] = (503, {})
+    app.page.clock.run_for(50000)
+    assert grid.locator('.text-xl').all_text_contents() == ['1/1', '—', '0', '0']
+    app.page.clock.run_for(31000)
+    assert grid.locator('.text-xl').all_text_contents() == ['1/1', '—', '—', '—']
+    assert not app.errors, app.errors
+
+
 @pytest.mark.parametrize('kind', ['unread', 'other'])
 def test_runtime_a_read_proxmox_refused_does_not_back_the_poll_off(open_app, answers, kind):
     # a 502 that names the unread reads came straight back; any other 502 still backs off
