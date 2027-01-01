@@ -9,6 +9,7 @@ registering blueprints after the first request — plugins can be loaded at runt
 """
 
 import errno
+import functools
 import hashlib
 import hmac
 import json
@@ -68,10 +69,39 @@ def _refuse_confined():
 
 # ---- Plugin Route Registration (used by plugins) ----
 
-def register_plugin_route(plugin_id, path, handler):
-    """Register a route handler for a plugin. Called from plugin's register() function."""
+# MK Jan 2027 - the proxy below hands every method it takes to the one handler of a path,
+# and the CSRF check in app.py looks at the writing methods only. A GET is what a browser
+# sends for an image or a link on its own, so a handler that writes and reads no body ran
+# for an <img> in a VM description an admin opened (the status page's generate-key). A
+# route that names its methods answers the others with 405 before its handler runs.
+WRITE_METHODS = ('POST', 'PUT', 'DELETE')     # every method the proxy takes but GET
+
+
+def register_plugin_route(plugin_id, path, handler, methods=None):
+    """Register a route handler for a plugin. Called from plugin's register() function.
+
+    methods: the HTTP methods the route accepts, as in Flask's route(), a GET route
+    answers HEAD too. Any other method gets a 405 and the handler is not called. A
+    handler that changes or sets off something takes methods=['POST'] (or WRITE_METHODS).
+    Left out, the route answers every method as before."""
+    if methods is not None:
+        methods = frozenset(m.upper() for m in ([methods] if isinstance(methods, str) else methods))
+        if 'GET' in methods:
+            methods |= {'HEAD'}
+        handler = _answering(handler, methods)
     with _plugin_lock:
         _plugin_routes.setdefault(plugin_id, {})[path] = handler
+
+
+def _answering(handler, methods):
+    @functools.wraps(handler)
+    def guarded():
+        if request.method not in methods:
+            return jsonify({'error': 'Method not allowed', 'code': 'METHOD_NOT_ALLOWED'}), 405, \
+                {'Allow': ', '.join(sorted(methods))}
+        return handler()
+    guarded.pp_methods = methods
+    return guarded
 
 
 # ---- Catch-all route for plugin API calls ----
@@ -513,6 +543,9 @@ def list_plugins():
     with _plugin_lock:
         loaded_snapshot = set(_loaded_plugins.keys())
         routes_snapshot = {k: list(v.keys()) for k, v in _plugin_routes.items()}
+        methods_snapshot = {k: {path: sorted(h.pp_methods) for path, h in v.items()
+                                if getattr(h, 'pp_methods', None)}
+                            for k, v in _plugin_routes.items()}
 
     for plugin in discovered:
         pid = plugin['_id']
@@ -575,6 +608,8 @@ def list_plugins():
             'error': state.get('error', '') or plugin.get('error', ''),
             'has_init': plugin.get('_has_init', False),
             'routes': routes_snapshot.get(pid, []),
+            # the routes that named their methods; one without GET is no link to open
+            'route_methods': methods_snapshot.get(pid, {}),
             'trusted': plugin.get('author', '').startswith('PegaProx'),
             'has_frontend': has_frontend,
             'frontend_route': frontend_route,

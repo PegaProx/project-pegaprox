@@ -23,7 +23,8 @@ def parts():
             '400': 'A Promote of a policy violation, which has no baseline',
             '404': 'No such event, or one on a cluster the caller does not reach',
             '409': 'DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its '
-                   'scope superseded, or that was acknowledged; the baseline stays as it is',
+                   'scope superseded, or that was acknowledged; the baseline stays as it is. Also an '
+                   'acknowledgement of an event that is not open: who acknowledged it and when stay',
             '500': 'The new baseline of a Promote could not be written; the event was not acknowledged',
             '502': 'A Promote whose object could not be read, or whose cluster is not loaded here; the '
                    'event was not acknowledged',

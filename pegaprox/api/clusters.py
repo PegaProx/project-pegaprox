@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request
 
@@ -36,12 +37,13 @@ from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immedi
 from pegaprox.core.config import load_config, save_config, save_cluster_row
 from pegaprox.core.manager import PegaProxManager, ha_cache_node_status, management_token_form
 from pegaprox.core.manager import hold_paused
-from pegaprox.core.xcpng import XENAPI_AVAILABLE
+from pegaprox.core.xcpng import XENAPI_AVAILABLE, xapi_target_refusal
 from pegaprox.core.managers import build_manager, cluster_type_of, known_type, CLUSTER_TYPES
 from pegaprox.core import incus_client, incus_identity
 from pegaprox.core.incus_client import IncusClient, IncusError
 from pegaprox.utils.sanitization import bounded_list, validate_ssh_user, validate_host_address, dns_suffix
 from pegaprox.utils.sanitization import task_ref_ok
+from pegaprox.utils.url_security import infra_target_refusal
 from pegaprox.api.helpers import (load_server_settings, get_connected_manager, check_cluster_access,
                                   safe_error, scope_vm_rows, require_unconfined, parse_pve_error,
                                   bounded_limit, node_map_for_caller, upstream_failure)
@@ -578,7 +580,7 @@ def add_cluster():
     _sfx_err = _node_ui_suffix_error(data)
     if _sfx_err:
         return _sfx_err
-    _ne_err = _node_endpoints_error(data)
+    _ne_err = _node_endpoints_error(data) or _hosts_error(data)
     if _ne_err:
         return _ne_err
 
@@ -593,6 +595,9 @@ def add_cluster():
 
     # Create config
     config = PegaProxConfig(data)
+    _why = _dial_refusal(config, cluster_type)
+    if _why:
+        return jsonify({'error': _why}), 400
 
     if cluster_type == 'xcpng' and not XENAPI_AVAILABLE:
         return jsonify({'error': 'XenAPI library not installed. Run: pip install XenAPI'}), 400
@@ -1495,7 +1500,7 @@ def reconfigure_cluster(cluster_id):
         return jsonify({'error': 'Password or SSH key is required'}), 400
     if 'pass' not in data:
         data['pass'] = ''
-    _uerr = _ssh_user_error(data)
+    _uerr = _ssh_user_error(data) or _hosts_error(data)
     if _uerr:
         return _uerr
     # MK Jan 2027 - the ports are judged before anything logs in: a value int() takes and
@@ -1547,6 +1552,11 @@ def reconfigure_cluster(cluster_id):
 
     # Create new config + manager, test connection
     new_config = PegaProxConfig(data)
+    # a re-configure that keeps the cluster where it is asks nothing new; as another kind
+    # of cluster the same address is a new target
+    _why = _dial_refusal(new_config, cluster_type, old_cfg if cluster_type == old_type else None)
+    if _why:
+        return jsonify({'error': _why}), 400
     if cluster_type == 'xcpng' and not XENAPI_AVAILABLE:
         return jsonify({'error': 'XenAPI library not installed'}), 400
     new_mgr = build_manager(cluster_id, new_config, cluster_type)
@@ -4357,6 +4367,74 @@ def _host_key(h):
     return str(h or '').strip().strip('[]').lower()
 
 
+def _hosts_error(data):
+    """A 400 when an add or a re-configure sends a host that is no text, or fallback_hosts
+    that are no list of bounded size. Both are tidied in place, so what is checked is what
+    gets dialled and stored; which addresses they may name is _dial_refusal's part."""
+    host = data.get('host')
+    if not isinstance(host, str) or not host.strip():
+        return jsonify({'error': 'host must be a host name or an IP address'}), 400
+    data['host'] = host.strip()
+    if 'fallback_hosts' in data:
+        hosts, lerr = bounded_list(data['fallback_hosts'], max_items=32, max_length=253,
+                                   name='fallback_hosts')
+        if lerr:
+            return jsonify({'error': lerr}), 400
+        data['fallback_hosts'] = hosts
+    return None
+
+
+# MK Jan 2027 - a cluster host was dialled exactly as typed. Add and re-configure connect at
+# once and answer with the error of the attempt, an edit stores the host for the next
+# reconnect and the connection check. With cluster.config in a tenant that went through
+# the ports of this server's loopback, and with an XCP-ng URL as host it read back what a
+# service there said. PBS and ESXi hosts are kept off those addresses by
+# url_security.infra_target_refusal; every address a cluster is dialled at goes through it too.
+def _target_refusal(host, cluster_type='proxmox', label='host'):
+    """Why the caller of this request may not point a cluster at `host`, or ''. As for a
+    PBS or an ESXi host: the LAN stays open, link-local and cloud metadata are refused to
+    everybody, loopback is left to a global admin (PegaProx may run on a node). A Proxmox
+    host goes into https://{host}:{api_port}/ as it is, so it has to be a bare name or
+    address; an XCP-ng host may be a URL, which xapi_target_refusal reads."""
+    if cluster_type == 'xcpng':
+        return xapi_target_refusal(host, allow_loopback=caller_acts_as_admin())
+    if not validate_host_address(host):
+        return f'{label} must be a host name or an IP address'
+    return infra_target_refusal(host, allow_loopback=caller_acts_as_admin(), label='cluster host')
+
+
+def _dial_refusal(cfg, cluster_type, old_cfg=None):
+    """_target_refusal over every address a manager built from `cfg` dials: the host and
+    each fallback host on the SSH and API ports, each node endpoint's host on that node's.
+    What `old_cfg` (the config an edit or a re-configure replaces, of the same kind of
+    cluster) dials already on the same port is no new target and is not asked about
+    again, so a cluster a global admin put on 127.0.0.1 can still be saved by others.
+    The same address on another port is a new target."""
+    known = _listeners(old_cfg) if old_cfg is not None else set()
+    ssh = int(getattr(cfg, 'ssh_port', 22) or 22)
+    api = int(getattr(cfg, 'api_port', 8006) or 8006)
+
+    def new(host, *ports):
+        return not {(_host_key(host), p) for p in ports} <= known
+
+    if new(cfg.host, ssh, api):
+        why = _target_refusal(cfg.host, cluster_type)
+        if why:
+            return why
+    for h in getattr(cfg, 'fallback_hosts', None) or []:
+        if new(h, ssh, api):
+            why = _target_refusal(h, label='fallback_hosts entries')
+            if why:
+                return why
+    for e in (getattr(cfg, 'node_endpoints', None) or {}).values():
+        host = e.get('host')
+        if host and new(host, e.get('ssh_port') or ssh, e.get('api_port') or api):
+            why = _target_refusal(host, label='node_endpoints hosts')
+            if why:
+                return why
+    return ''
+
+
 # NS Oct 2026 - the stored password or token secret goes to the cluster's host and fallback
 # hosts on every reconnect and console ticket mint, over TLS verified or not as the cluster
 # says. An edit that adds an address, changes the SSH port or turns verification off moves
@@ -4425,6 +4503,17 @@ def _config_edit_checks(mgr, data):
     if 'ssl_verification' in data and getattr(cfg, 'ssl_verification', False) \
             and not data.get('ssl_verification'):
         moved.append('ssl_verification')
+    # MK Jan 2027 - where the edit leaves the cluster goes through the rule add and
+    # re-configure apply: an address it is not dialled at yet is checked, the rest is not
+    after = SimpleNamespace(
+        host=data.get('host', cfg.host),
+        fallback_hosts=data.get('fallback_hosts', getattr(cfg, 'fallback_hosts', None)),
+        node_endpoints=data.get('node_endpoints', getattr(cfg, 'node_endpoints', None)),
+        ssh_port=data.get('ssh_port', getattr(cfg, 'ssh_port', 22)),
+        api_port=getattr(cfg, 'api_port', 8006))
+    why = _dial_refusal(after, getattr(mgr, 'cluster_type', 'proxmox'), cfg)
+    if why:
+        return bad(why)
     if not moved:
         return None, None
 

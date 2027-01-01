@@ -30,6 +30,8 @@ import json
 import time
 import base64
 import logging
+import socket
+import http.client
 import urllib.parse
 import urllib.request  # NS Jul 2026 — module-level `class _NoRedirect(urllib.request...)` needs
                        # this explicitly; `import urllib.parse` alone doesn't load urllib.request,
@@ -259,16 +261,74 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# MK Jan 2027 - the send checked the endpoint's name (a yes or a no) and urllib looked the
+# name up again to connect. A name server answering with TTL 0 said public to the check and
+# 127.0.0.1 to the connect: a TCP connection and a TLS ClientHello to any loopback or LAN
+# port the subscriber picked, a port scan, the certificate check fails only after both. The
+# send looks the name up once now, and dials the addresses of that answer and no others.
+def _public_addresses(host):
+    """The addresses one lookup of `host` returned, provided every one of them is public;
+    [] when any is not, when the name itself is refused, or when the lookup fails."""
+    from pegaprox.utils.url_security import is_safe_outbound_url, _resolve_all
+    _h = f'[{host}]' if (':' in host and not host.startswith('[')) else host
+    # what the name alone says (a metadata name, an address literal), without a lookup
+    safe, _reason = is_safe_outbound_url(f'https://{_h}/', allow_private=False, require_resolution=False)
+    if not safe:
+        return []
+    try:
+        found = list(dict.fromkeys(str(ip) for ip in _resolve_all(host)))
+    except (OSError, UnicodeError):
+        return []
+    return [] if any(_is_internal_or_metadata_host(a) for a in found) else found
+
+
+class _VettedHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection that dials the addresses _public_addresses let through and never
+    resolves the name itself. The TCP connect is all that differs: the name still goes into
+    SNI, the certificate check and the Host header, so a push service sees no change."""
+    addresses = ()
+
+    def connect(self):
+        # with an https_proxy from the environment the proxy is dialled, and it resolves the name
+        if not self._tunnel_host:
+            self._create_connection = self._connect_vetted
+        super().connect()
+
+    def _connect_vetted(self, address, *args):
+        err = OSError(f'no vetted address for {address[0]}')
+        for ip in self.addresses:
+            try:
+                return socket.create_connection((ip, address[1]), *args)
+            except OSError as e:
+                err = e
+        raise err
+
+
+class _VettedHTTPSHandler(urllib.request.HTTPSHandler):
+    """The https handler of one send: each connection it opens dials `addresses`."""
+
+    def __init__(self, addresses):
+        super().__init__()
+        self._addresses = list(addresses)
+
+    def https_open(self, req):
+        def _conn(host, **kwargs):
+            conn = _VettedHTTPSConnection(host, **kwargs)
+            conn.addresses = self._addresses
+            return conn
+        return self.do_open(_conn, req, context=self._context)
+
+
 def _send_one(endpoint: str, sub_id: int):
     """Fire one wake-up push (no payload) to the given subscription."""
     try:
         import urllib.request
         parsed = urllib.parse.urlparse(endpoint)
         # H-4: re-validate the stored endpoint at SEND time, not just at subscribe.
-        # The subscribe-time check is TOCTOU vs DNS rebinding, and the endpoint
-        # row could predate the M-12 validation. Fail closed on anything that
-        # isn't an external https host.
-        if parsed.scheme != 'https' or not parsed.hostname or _is_internal_or_metadata_host(parsed.hostname):
+        # The endpoint row could predate the M-12 validation. Fail closed on anything
+        # that isn't an external https host, and dial only what that check saw
+        addresses = _public_addresses(parsed.hostname) if parsed.scheme == 'https' and parsed.hostname else []
+        if not addresses:
             logging.warning(f"[push] sub {sub_id} blocked — endpoint host not allowed: {parsed.hostname}")
             return False
         audience = f"{parsed.scheme}://{parsed.netloc}"
@@ -286,7 +346,7 @@ def _send_one(endpoint: str, sub_id: int):
                 'Content-Length': '0',
             }
         )
-        _opener = urllib.request.build_opener(_NoRedirect)
+        _opener = urllib.request.build_opener(_NoRedirect, _VettedHTTPSHandler(addresses))
         with _opener.open(req, timeout=10) as resp:
             code = resp.getcode()
             if 200 <= code < 300:
@@ -487,8 +547,9 @@ def _is_internal_or_metadata_host(host):
     # sec (private disclosure Sep 2026 — audit): delegate to the central SSRF guard. The old inline
     # check FAILED OPEN when DNS didn't resolve ("can't resolve — let it through") and used an
     # IPv4-only socket.gethostbyname, so an IPv6-only or 6to4/NAT64/Teredo-encoded internal target
-    # slipped past. is_safe_outbound_url resolves + fails CLOSED and classifies transition addresses,
-    # and pins the resolved IP. public/safe => not internal; anything it rejects => block.
+    # slipped past. is_safe_outbound_url resolves + fails CLOSED and classifies transition addresses.
+    # It pins nothing: a send dials the addresses _public_addresses vetted. public/safe => not
+    # internal; anything it rejects => block.
     try:
         from pegaprox.utils.url_security import is_safe_outbound_url
         # parsed.hostname is bracket-free, so re-bracket a bare IPv6 literal or the URL is malformed

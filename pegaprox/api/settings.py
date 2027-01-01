@@ -2105,6 +2105,10 @@ def update_server_settings():
     NS: Fixed Dec 2025 - now accepts both JSON and form-data
     """
     try:
+        # MK Jan 2027 - the body first, JSON or form (both are kept for the reads below): the
+        # client chooses how long it takes to arrive, and settings loaded ahead of that wait
+        # were saved back over whatever another admin stored meanwhile
+        request.get_json() if request.is_json else request.form
         settings = load_server_settings()
         restart_required = False
         ocfs2_changes = {}
@@ -2983,8 +2987,10 @@ def request_acme_certificate():
         # so ACME wrote issued certs where nothing served them.
         ssl_dir = SSL_DIR
 
-        settings = load_server_settings()
+        # MK Jan 2027 - the body before the settings: the client chooses how long it takes, and
+        # a copy loaded ahead of that wait was saved below over what was stored since
         data = request.get_json() or {}
+        settings = load_server_settings()
 
         domain = data.get('domain') or settings.get('domain', '')
         email = data.get('email') or settings.get('acme_email', '')
@@ -3043,7 +3049,8 @@ def request_acme_certificate():
         # the private directory URL. Fall back to the stored value when the body omits it.
         settings['acme_allow_private_ca'] = bool(data.get('acme_allow_private_ca', settings.get('acme_allow_private_ca', False)))
         settings['domain'] = domain
-        save_server_settings(settings)
+        # only what this route sets goes to the store: every other key is another route's
+        save_server_settings({k: v for k, v in settings.items() if k == 'domain' or k.startswith('acme_')})
 
         usr = getattr(request, 'session', {}).get('user', 'admin')
         log_audit(usr, 'settings.acme_request', f"ACME certificate requested for {domain} via {acme_provider} ({challenge_type}/{dns_provider})")
@@ -3055,9 +3062,9 @@ def request_acme_certificate():
         )
 
         if result['success']:
-            # enable SSL automatically
-            settings['ssl_enabled'] = True
-            save_server_settings(settings)
+            # enable SSL automatically, that one key: the CA exchange above can take minutes,
+            # and the settings read before it are old by now
+            save_server_settings({'ssl_enabled': True})
             log_audit(usr, 'settings.acme_issued', f"Certificate issued for {domain}, expires {result.get('expires', '?')}")
             # the new cert is on disk now and the listeners take it up themselves
             # (utils/served_pair.py), a restart is only needed when one of them did not
@@ -3094,9 +3101,7 @@ def complete_acme_dns_challenge():
         result = complete_dns01_challenge(challenge_id, ssl_dir)
 
         if result.get('success'):
-            settings = load_server_settings()
-            settings['ssl_enabled'] = True
-            save_server_settings(settings)
+            save_server_settings({'ssl_enabled': True})     # one key, as the request route does
             usr = getattr(request, 'session', {}).get('user', 'admin')
             log_audit(usr, 'settings.acme_issued', f"Certificate issued via DNS-01, expires {result.get('expires', '?')}")
             result['restart_required'] = _acme_pair_needs_restart()

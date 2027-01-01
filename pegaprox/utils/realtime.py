@@ -1022,7 +1022,16 @@ def _filtered_vmware_vms_frame(data, username, timestamp, effective_role=None):
         return None
     # MK Dec 2026 - the account worked out once per frame, not once per guest (#635)
     may_view = vmware_vm_access(user, vmware_id, 'vmware.vm.view')
-    allowed = [v for v in (data.get('vms') or []) if may_view(str(v.get('vm', '')))]
+    # MK Jan 2027 - how many guests there are is the ESXi server's answer: turns for the hub
+    # as in the resources frame above
+    from pegaprox.utils.concurrent import HubTurns
+    turns = HubTurns()
+    allowed = []
+    for i, v in enumerate(data.get('vms') or []):
+        if may_view(str(v.get('vm', ''))):
+            allowed.append(v)
+        if not i & 1023:
+            turns.take()
     return _serialize_sse_message('vmware_vms', {**data, 'vms': allowed}, None, timestamp)
 
 

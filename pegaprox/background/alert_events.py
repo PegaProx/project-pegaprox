@@ -1011,8 +1011,11 @@ def not_backed_up(cid, mgr, max_age=0, now=None):
 def guest_tags(cid, resources):
     """{vmid: {tag, ...}} in lower case: the Proxmox tags of each guest and the ones set in
     PegaProx (vm_tags), as the tag views merge them (api/search.py)."""
+    from pegaprox.utils.concurrent import HubTurns
+    turns = HubTurns()          # MK Jan 2027 - a guest may carry hundreds of tags, a scrape reads each
     out = {}
     for r in resources or ():
+        turns.take()
         raw = r.get('tags')
         if not raw or not str(r.get('vmid', '')).isdigit():
             continue

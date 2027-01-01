@@ -19,7 +19,7 @@ from datetime import datetime
 from flask import request
 
 from pegaprox.api.plugins import (register_plugin_route, _config_generation, _config_written, _login_masked,
-                                  _write_config, _config_not_writable)
+                                  _write_config, _config_not_writable, WRITE_METHODS)
 from pegaprox.globals import _notification_handlers
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -397,8 +397,9 @@ def _get_status():
 
 def register(app):
     register_plugin_route('notifications', 'config', _get_config)
-    register_plugin_route('notifications', 'config/update', _update_config)
-    register_plugin_route('notifications', 'test', _send_test)
+    # MK Jan 2027 - a writer answers no GET: an image or a link would send the test message
+    register_plugin_route('notifications', 'config/update', _update_config, methods=WRITE_METHODS)
+    register_plugin_route('notifications', 'test', _send_test, methods=WRITE_METHODS)
     register_plugin_route('notifications', 'status', _get_status)
 
     # register as alert handler

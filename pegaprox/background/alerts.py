@@ -894,9 +894,10 @@ def check_update_available_alert():
 
     ok, err = send_email(recipients, subject, body, html_body)
     if ok:
-        settings['alert_last_notified_version'] = latest
         try:
-            save_server_settings(settings)
+            # MK Jan 2027 - that one key: the settings above were read before the fetch and the
+            # mail, and all of them stored again undid what an admin saved meanwhile
+            save_server_settings({'alert_last_notified_version': latest})
         except Exception as e:
             # non-fatal — we'll just re-notify next cycle
             logging.debug(f"[update-alert] could not persist last_notified_version: {e}")

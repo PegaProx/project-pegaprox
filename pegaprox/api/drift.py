@@ -45,6 +45,7 @@ from pegaprox.api.helpers import check_cluster_access, is_incus as _is_incus, re
 from pegaprox.core.db import get_db
 from pegaprox.core import dbcrypto, ha, changes
 from pegaprox.background import guest_index
+from pegaprox.utils.concurrent import HubTurns
 from pegaprox.models.permissions import ROLE_ADMIN
 
 bp = Blueprint('drift', __name__)
@@ -801,7 +802,10 @@ def _record_event(cluster_id, kind, scope, diffs, severity, summary, category=CA
         return None
 
 
-def _not_open(status):
+def _not_open(status, promote=True):
+    if not promote:
+        return jsonify({'error': f"Only an open event is acknowledged, this one is {status}",
+                        'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
     return jsonify({'error': f"This event is {status}, so it was not promoted: promote an open event "
                              'of the scope', 'code': 'DRIFT_EVENT_NOT_OPEN'}), 409
 
@@ -1227,7 +1231,12 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
     new_events = []
     seeds = []
     seen_keys = set()
+    # MK Jan 2027 - how many objects there are is the cluster's answer, and each new event is
+    # a commit of its own: 100,000 storages a node listed held the hub 15 s a scan. Between
+    # two rows no transaction is open, the hub gets its turns there
+    turns = HubTurns()
     for kind, scope, snap in state:
+        turns.take()
         seen_keys.add((kind, scope))
         bk = baselines.get((kind, scope))
         if not bk:
@@ -1278,6 +1287,7 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
     open_unknown = _open_unknown_events(cluster_id)
     guest_nodes = offline_nodes = None
     for (kind, scope), bk in missing:
+        turns.take()
         if kind in unread_kinds:
             # before the guest list below, which is the read that just failed
             not_read.add((kind, scope))
@@ -1797,11 +1807,13 @@ def acknowledge_event(eid):
     baseline and the event as they were. Only an open deviation is promoted (a policy violation
     has no baseline, 400): one a reset or a promote of another event of its scope superseded, or
     that was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its
-    read. A promote supersedes the other open deviations of the scope found before its read,
-    raised against the baseline it replaces. A promote of an object that was read and is gone
-    drops its baseline. A presence-unknown event is acknowledged without a read and keeps
-    its baseline. Done, it answers rebased (whether the baseline became the current state)
-    and writes the audit row drift.baseline_promoted when it did, else drift.acknowledged."""
+    read. Only an open event is acknowledged either: one that is not answers the same 409 and
+    keeps who acknowledged it and when. A promote supersedes the other open deviations of the
+    scope found before its read, raised against the baseline it replaces. A promote of an
+    object that was read and is gone drops its baseline. A presence-unknown event is
+    acknowledged without a read and keeps its baseline. Done, it answers rebased (whether the
+    baseline became the current state) and writes the audit row drift.baseline_promoted when
+    it did, else drift.acknowledged."""
     body = request.get_json(silent=True) or {}
     promote = bool(body.get('promote', False))
     user = _current_user()
@@ -1854,8 +1866,15 @@ def acknowledge_event(eid):
         acked = (datetime.now().isoformat(), user, eid)
 
         if not promote:
-            c.execute('''UPDATE drift_events SET status='acknowledged',
-                         acknowledged_at=?, acknowledged_by=? WHERE id=?''', acked)
+            # MK Jan 2027 - matched on the id alone, a second acknowledge wrote its caller over
+            # who acknowledged or promoted the event, and made a superseded or resolved one
+            # acknowledged: the row keeps one name and one time, the first
+            c.execute("UPDATE drift_events SET status='acknowledged', acknowledged_at=?, acknowledged_by=? "
+                      "WHERE id=? AND status='open'", acked)
+            if c.rowcount != 1:
+                _rollback()
+                row = c.execute('SELECT status FROM drift_events WHERE id=?', (eid,)).fetchone()
+                return _not_open(row['status'] if row else 'gone', promote=False)
         else:
             # re-fetch the live state for that scope and store as new baseline.
             # A presence-unknown row (#968) has no change to accept: rebaselining
@@ -2003,6 +2022,12 @@ def reset_baseline(cluster_id):
     def unseen(key):
         return key not in fresh and _not_read(state, *key)
     try:
+        # MK Jan 2027 - the rows are built before the write lock is taken, with turns for the
+        # hub: under the lock no turn is given, another writer would wait in SQLite with the hub
+        turns, at, rows = HubTurns(), datetime.now().isoformat(), []
+        for kind, scope, snap in state:
+            turns.take()
+            rows.append((uuid.uuid4().hex[:12], cluster_id, kind, scope, json.dumps(snap), at, user))
         conn = get_db().conn
         # MK Dec 2026 - the baselines are read under the write lock: one a scan seeds for a
         # scope this read did not see, between that read and the deletes, would go with them
@@ -2027,12 +2052,10 @@ def reset_baseline(cluster_id):
                   "AND category=?", (cluster_id, CATEGORY_DEVIATION))
         c.executemany("UPDATE drift_events SET status='superseded' WHERE id=?",
                       [(r['id'],) for r in c.fetchall() if not unseen((r['kind'], r['scope']))])
-        for kind, scope, snap in state:
-            c.execute('''
-                INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            ''', (uuid.uuid4().hex[:12], cluster_id, kind, scope,
-                  json.dumps(snap), datetime.now().isoformat(), user))
+        c.executemany('''
+            INSERT INTO drift_baselines (id, cluster_id, kind, scope, snapshot, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ''', rows)
         get_db().conn.commit()
         _refresh_last_scan(cluster_id, state, {(k, sc) for k, sc, _ in state} | keep)
         _audit_drift(user, 'drift.baseline_reset', cluster_id,

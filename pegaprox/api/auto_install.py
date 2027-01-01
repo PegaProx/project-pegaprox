@@ -47,6 +47,7 @@ from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.ssh import check_auth_action_rate_limit
 from pegaprox.utils.sha512_crypt import sha512_crypt
+from pegaprox.utils.sanitization import mask_url_logins, url_without_login, redact_request_line
 from pegaprox.api.helpers import safe_error, load_server_settings, effective_reverse_proxy
 
 bp = Blueprint('auto_install', __name__)
@@ -64,12 +65,34 @@ _STATUSES = ('installing', 'installed', 'failed')
 
 # Values a view-only reader must never get back. The installer also takes the
 # snake_case spellings, so those count too. A subscription key is not a login, but
-# it is somebody's paid key.
+# it is somebody's paid key. MK Jan 2027 - so is the auth-token of a webhook section
+# the operator pasted in from another setup: we replace the section when serving, but
+# the stored text keeps it, and its receiver may still take it.
 _SECRET_KEYS = ('root-password', 'root_password', 'root-password-hashed',
-                'root_password_hashed', 'subscription-key', 'subscription_key')
+                'root_password_hashed', 'subscription-key', 'subscription_key',
+                'auth-token', 'auth_token')
 
 _UNREDACTABLE = ('# This answer file cannot be shown to your role: a secret in it is written\n'
                  '# in a form that cannot be blanked line by line. Ask someone who can edit it.\n')
+
+# A login has no key of its own: first-boot.url and the webhook url carry it in the
+# URL. This finds one the way a fetcher reads it, not the way it is usually written:
+# a colon (after the scheme or between user and password), any run of slashes or
+# backslashes including none, then a user part and an '@'. No scheme is named, so
+# HTTPS:// and ftp:// count as well.
+_URL_LOGIN_LOOSE = re.compile(r':[/\\]*([^/\\?#:]*)@')
+# URL parsers of the browser kind drop these wherever they are in a URL
+_URL_DROPPED = re.compile(r'[\t\r\n]')
+
+# The parser throws comments away, so no check against the parsed file can tell what
+# one holds, and what editors leave there is the clear password they commented out
+# once its hash was in. Strings are matched in the same scan and left alone: a '#'
+# inside one is content, and a multi-line string can end on three to five quotes.
+_TOML_COMMENT = re.compile(r'"""(?:[^"\\]|\\.|"{1,2}(?!"))*"{3,5}'
+                           r"|'''(?:[^']|'{1,2}(?!'))*'{3,5}"
+                           r'|"(?:[^"\\\n]|\\[^\n])*"'
+                           r"|'[^'\n]*'"
+                           r'|(#[^\n]*)', re.S)
 
 # DMI serials that vendors ship as placeholders. Keying runs on one of these would
 # fold every machine of that model into a single row.
@@ -1067,6 +1090,21 @@ def _strings(node):
     return []
 
 
+def _mask_url_secrets(text):
+    """`text` with the credentials of the URLs in it blanked: a user:password@ in
+    front of the host, and the value of a query parameter whose name says it is one
+    (?token=). Host and path stay, so the reader still sees where a URL points."""
+    return redact_request_line(mask_url_logins(text))
+
+
+def _keeps_url_secret(value):
+    """Whether one string, read the way a fetcher reads it, still carries a URL
+    login or a query value that looks like a credential."""
+    value = _URL_DROPPED.sub('', value)
+    return (_mask_url_secrets(value) != value
+            or any(login != '[REDACTED]' for login in _URL_LOGIN_LOOSE.findall(value)))
+
+
 def redact_answer(text):
     """Blank secret values for a view-only reader, and fail closed.
 
@@ -1074,21 +1112,28 @@ def redact_answer(text):
     write the same key (quoted, dotted, inline table, multi-line string), so the
     result is checked against the parsed file, and if any secret survived the reader
     gets a placeholder instead of the text.
+
+    MK Jan 2027 - two kinds of secret have no key the parsed file could name. A
+    comment is free text the parser drops, so every comment is blanked whole. A login
+    or a ?token= sits inside a URL (first-boot.url, the webhook url), so URLs are
+    masked under any key, and the decoded copy is checked for one that got through.
     """
+    data, err = _parse_toml(text or '')
+    if err:
+        return _UNREDACTABLE
+    # after the parse, not before: the pattern finds the end of a string only in valid TOML
+    bare = _TOML_COMMENT.sub(lambda m: '# ********' if m.group(1) else m.group(0), text or '')
     out = []
-    for line in (text or '').splitlines():
+    for line in bare.splitlines():
         stripped = line.lstrip()
         key = stripped.split('=', 1)[0].strip() if '=' in stripped else ''
         if key in _SECRET_KEYS:
             out.append(f'{line[:len(line) - len(stripped)]}{key} = "********"')
         else:
             out.append(line)
-    redacted = '\n'.join(out)
-    data, err = _parse_toml(text or '')
-    if err:
-        return _UNREDACTABLE
+    redacted = _mask_url_secrets('\n'.join(out))
     found = _secret_values(data)
-    # as written: a secret copied into a comment is in no parsed value
+    # as written: the key was spelled in a way the line rewrite does not know
     if any(value in redacted for value in found):
         return _UNREDACTABLE
     # NS Oct 2026 - and as decoded: a \u escape or a line-continued string reads back as the
@@ -1096,6 +1141,10 @@ def redact_answer(text):
     # parse at all (#1026)
     shown, err = _parse_toml(redacted)
     if err or any(value in s for s in _strings(shown) for value in found):
+        return _UNREDACTABLE
+    # a URL gets the same second look: with its '@' or '?' escaped, the scheme in
+    # capitals or the slashes spelled oddly, the value the reader decodes still has it
+    if any(_keeps_url_secret(s) for s in _strings(shown)):
         return _UNREDACTABLE
     return redacted
 
@@ -1269,6 +1318,18 @@ def _public_profile(profile, answer=None):
     return out
 
 
+def _for_reader(out):
+    """The profile as an account that may not edit it gets it. The callback URL is
+    typed in by whoever manages the profile, and the login or ?key= it may carry for
+    a proxy in front of us is as little a view-only reader's business as the secrets
+    of the answer file."""
+    for key in ('callback_url', 'callback_effective_url'):
+        if out.get(key):
+            shown = redact_request_line(url_without_login(out[key]))
+            out[key] = '[REDACTED]' if _keeps_url_secret(shown) else shown
+    return out
+
+
 def _with_targets(out, profile):
     url, fp = callback_target(profile)
     out['callback_effective_url'] = url
@@ -1288,6 +1349,7 @@ def list_profiles():
     if denied:
         return denied
     try:
+        can_manage = _may_manage()
         c = get_db().conn.cursor()
         c.execute('SELECT profile_id, status, COUNT(*) AS n FROM auto_install_runs '
                   'GROUP BY profile_id, status')
@@ -1299,8 +1361,9 @@ def list_profiles():
         for row in c.fetchall():
             p, _ = _row_to_profile(row)
             p['run_counts'] = counts.get(p['id'], {})
-            profiles.append(_public_profile(p))
-        return jsonify({'profiles': profiles, 'can_manage': _may_manage()})
+            out = _public_profile(p)
+            profiles.append(out if can_manage else _for_reader(out))
+        return jsonify({'profiles': profiles, 'can_manage': can_manage})
     except Exception as e:
         return jsonify({'error': safe_error(e, 'Could not list installation profiles')}), 500
 
@@ -1319,7 +1382,8 @@ def get_profile(profile_id):
         may_edit = _may_manage()
         out = _public_profile(profile, answer if may_edit else redact_answer(answer))
         out['answer_redacted'] = not may_edit
-        return jsonify(_with_targets(out, profile))
+        out = _with_targets(out, profile)
+        return jsonify(out if may_edit else _for_reader(out))
     except Exception as e:
         return jsonify({'error': safe_error(e, 'Could not read the installation profile')}), 500
 

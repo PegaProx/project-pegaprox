@@ -14,7 +14,7 @@ import sqlite3  # kept for Row + type re-exports
 from datetime import datetime, timedelta
 from flask import request, jsonify, send_file, Response
 
-from pegaprox.api.plugins import register_plugin_route
+from pegaprox.api.plugins import register_plugin_route, WRITE_METHODS
 # MK May 2026 — plugins must route DB connections through dbcrypto so SQLCipher
 # unlocks the encrypted DB. Direct sqlite3.connect() will fail once encryption
 # is active.
@@ -563,14 +563,15 @@ def register(app):
     """Register plugin routes"""
     # Admin routes (through plugin proxy, requires auth)
     register_plugin_route('status_page', 'config', _get_config)
-    register_plugin_route('status_page', 'config/update', _update_config)
-    register_plugin_route('status_page', 'generate-key', _generate_key)
+    # MK Jan 2027 - a writer answers no GET: an image or a link would set it off
+    register_plugin_route('status_page', 'config/update', _update_config, methods=WRITE_METHODS)
+    register_plugin_route('status_page', 'generate-key', _generate_key, methods=WRITE_METHODS)
 
     # Incident management (admin)
     register_plugin_route('status_page', 'incidents', _list_incidents)
-    register_plugin_route('status_page', 'incidents/create', _create_incident)
-    register_plugin_route('status_page', 'incidents/update', _update_incident)
-    register_plugin_route('status_page', 'incidents/delete', _delete_incident)
+    register_plugin_route('status_page', 'incidents/create', _create_incident, methods=WRITE_METHODS)
+    register_plugin_route('status_page', 'incidents/update', _update_incident, methods=WRITE_METHODS)
+    register_plugin_route('status_page', 'incidents/delete', _delete_incident, methods=WRITE_METHODS)
 
     # Public routes (key-auth only)
     register_plugin_route('status_page', 'public', _public_status)

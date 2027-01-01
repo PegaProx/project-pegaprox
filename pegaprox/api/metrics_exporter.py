@@ -16,6 +16,7 @@ some setups put PegaProx behind a mutual-TLS reverse proxy and want to skip auth
 MK Dec 2026 - Incus (#542, phase 4b): the storage rows from the pools its manager holds, and
 the APT gauge of a member from reads over SSH that run beside the scrape, never in it.
 """
+import os
 import time
 import logging
 import threading
@@ -33,7 +34,7 @@ from pegaprox.core import ha  # PegaProx's own warm standby (#625)
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.rbac import has_permission
 from pegaprox.utils import auth as auth_state
-from pegaprox.utils.concurrent import run_per_node
+from pegaprox.utils.concurrent import HubTurns, run_per_node
 
 
 bp = Blueprint('metrics_exporter', __name__)
@@ -53,12 +54,40 @@ _INCUS_APT_SERVE_MAX = 2 * _APT_UPDATE_CACHE_TTL
 _incus_apt = {}                 # cluster id -> {member: (time.time() of the read, 1, 0 or None)}
 _incus_apt_lock = threading.Lock()
 
+# MK Jan 2027 - how many guests, storages, replication jobs and OSDs a cluster has, and what
+# they are called, is whatever its nodes answer. Each such row becomes several series (a
+# guest eleven or more), all built, joined and compressed inside the request of a scrape. A
+# node that listed 200,000 bare guests in 0.5 MB cost 260 MB of exposition, 1 GB of memory
+# and ten seconds of a hub that served nobody else, every scrape.
+#   - Above _SERIES_ROWS_MAX rows a list gets no series per row and the cluster keeps its
+#     totals only. The default is double the 10,000 guests of a large estate;
+#     PEGAPROX_METRICS_SERIES_ROWS_MAX in the environment changes it. Read at import, so a
+#     value that is no whole number falls back to the default rather than stop the start.
+#   - _LABEL_MAX characters of a label value are kept, every series repeats them.
+#   - Between two rows the loops give the hub a turn (HubTurns), and the answer goes out in
+#     pieces of _BODY_LINES lines with a turn before each.
+def _series_rows_max():
+    try:
+        return max(1, int(os.environ.get('PEGAPROX_METRICS_SERIES_ROWS_MAX', '').strip() or 20000))
+    except ValueError:
+        return 20000
+
+
+_SERIES_ROWS_MAX = _series_rows_max()
+_series_rows_cut = set()        # (cluster id, kind) warned about since the start
+_LABEL_MAX = 128                # characters; the vmid label still tells two guests apart
+_BODY_LINES = 2000
+
 
 def _escape_label(s):
     """Prometheus labels can't contain raw quotes, backslashes, or newlines."""
     if s is None:
         return ''
-    return str(s).replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
+    if isinstance(s, (dict, list)):
+        # a node put a list or an object where a name belongs: no label, and str() of it
+        # would walk all of it again for every sample
+        return ''
+    return str(s)[:_LABEL_MAX].replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
 
 
 def _sample(name, value, labels=None, help_text=None, mtype=None):
@@ -280,6 +309,30 @@ def _put(fam, name, value, labels):
     fam[name].extend(_sample(name, value, labels))
 
 
+def _series_rows(cid, kind, rows):
+    """The rows themselves while the cluster lists no more than _SERIES_ROWS_MAX of them,
+    and none of them above that: a part of a list would pass for the whole. Whoever loops
+    over the result gives the hub a turn per row, 10,000 guests alone are most of a second
+    of plain Python."""
+    if len(rows) <= _SERIES_ROWS_MAX:
+        return rows
+    if (cid, kind) not in _series_rows_cut:
+        _series_rows_cut.add((cid, kind))
+        logging.warning(f"[metrics] {cid}: no series per {kind}, the cluster lists {len(rows)} of them "
+                        f"(PEGAPROX_METRICS_SERIES_ROWS_MAX is {_SERIES_ROWS_MAX})")
+    return ()
+
+
+def _in_pieces(lines):
+    """The exposition as a stream of _BODY_LINES lines a piece, a turn for the hub ahead of
+    each. Joined, encoded and compressed in one go, the 70 MB of 20,000 guests held the hub
+    over half a second more once the last row was done."""
+    turns = HubTurns()
+    for at in range(0, len(lines), _BODY_LINES):
+        turns.take()
+        yield '\n'.join(lines[at:at + _BODY_LINES]) + '\n'
+
+
 def _put_host(fam, named=True):
     """The newest sample of this host, one series per value: a value that could not be
     read is left out and not written as 0, and before the first sample there is no series.
@@ -388,11 +441,13 @@ def _storage_rows(cid, mgr, ctype):
     if ctype == 'incus':
         return clusters_api._incus_storage_rows(cid, mgr)
     rows = clusters_api.cluster_storage_resources(cid, mgr)
-    return None if rows is None else clusters_api._storage_overview_rows(rows)
+    return None if rows is None else clusters_api._storage_overview_rows(_series_rows(cid, 'storage', rows))
 
 
 def _put_storage(fam, base, rows):
-    for row in rows:
+    turns = HubTurns()
+    for row in _series_rows(base['cluster_id'], 'storage', rows):
+        turns.take()
         # an Incus pool whose figures of its member were not read: not known, so no sample
         if row.get('active') is None:
             continue
@@ -410,7 +465,9 @@ def _put_storage(fam, base, rows):
 
 
 def _put_replication(fam, base, data, now):
-    for job in data.get('jobs') or ():
+    turns = HubTurns()
+    for job in _series_rows(base['cluster_id'], 'replication job', data.get('jobs') or ()):
+        turns.take()
         jid = str(job.get('id') or '')
         if not jid:
             continue
@@ -581,7 +638,9 @@ def _osd_state(cid, mgr, now, ceph):
 
 
 def _put_osds(fam, base, entry):
-    for oid, o in sorted(entry['osds'].items()):
+    turns = HubTurns()
+    for oid, o in sorted(_series_rows(base['cluster_id'], 'OSD', entry['osds'].items())):
+        turns.take()
         labels = {**base, 'osd': f'osd.{oid}', 'host': o['host']}
         if o['apply'] is not None:
             _put(fam, 'pegaprox_ceph_osd_apply_latency_seconds', _round_num(o['apply'] / 1000, places=4), labels)
@@ -613,7 +672,9 @@ def _guest_tags(cid, vms):
     PegaProx's own tags (one query per cluster), merged as the tag views merge them."""
     from pegaprox.background.alert_events import guest_tags
     out = {}
+    turns = HubTurns()          # ten tags are kept, but every tag of the guest is sorted first
     for vmid, tags in guest_tags(cid, vms).items():
+        turns.take()
         kept = sorted(t[:64] for t in tags if t)[:_GUEST_TAGS_MAX]
         if kept:
             out[vmid] = kept
@@ -1079,13 +1140,16 @@ def prometheus_metrics():
             out.extend(_sample('pegaprox_cluster_vms_total', len(vms), base))
             running = sum(1 for v in vms if v.get('status') == 'running')
             out.extend(_sample('pegaprox_cluster_vms_running', running, base))
+            vms = _series_rows(cid, 'guest', vms)
             try:
                 tags = _guest_tags(cid, vms)
             except Exception as e:
                 logging.debug(f"[metrics] {cid} guest tags failed: {e}")
                 tags = {}
 
+            turns = HubTurns()
             for v in vms:
+                turns.take()
                 vmid = v.get('vmid', '')
                 labels = {
                     **base,
@@ -1188,5 +1252,4 @@ def prometheus_metrics():
             out.extend(_sample('pegaprox_esxi_connected',
                                1 if getattr(vmgr, 'connected', False) else 0, labels))
 
-    body = '\n'.join(out) + '\n'
-    return Response(body, mimetype='text/plain; version=0.0.4; charset=utf-8')
+    return Response(_in_pieces(out), mimetype='text/plain; version=0.0.4; charset=utf-8')

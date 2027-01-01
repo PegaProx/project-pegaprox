@@ -45,6 +45,8 @@ Next to the cluster, node and guest gauges the exporter has, per cluster:
 | `pegaprox_guest_disk_read_bytes_total`, `pegaprox_guest_disk_write_bytes_total` | the guest labels | `/cluster/resources`, next to the network counters. |
 | `pegaprox_cluster_source_up` | `source` = `storage`, `replication` or `backups` | 1 when the last read of that source answered in full. |
 
+Each guest, storage, replication job and OSD is several series that every scrape builds, so a cluster that lists more than 20,000 of one kind gets no series per guest (storage, job, OSD) and keeps only its totals such as `pegaprox_cluster_vms_total`; PegaProx logs a warning about it once. Set `PEGAPROX_METRICS_SERIES_ROWS_MAX` in the environment of PegaProx for another limit. Of a label value longer than 128 characters the first 128 are kept.
+
 A timestamp of 0 means never: a replication job that never synced, a guest without a backup. Those have no age series. Replication and backup reads run in the background, so the first scrape after a start has `pegaprox_cluster_source_up` 0 for them. A job whose source node did not answer, and the backup ages of a scan that did not finish, are left out rather than shown as fine.
 
 Examples:

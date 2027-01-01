@@ -148,6 +148,41 @@ def xapi_get(mgr, url, **kwargs):
         url = urlunsplit(urlsplit(url)._replace(netloc=hop))
 
 
+def xapi_target_refusal(host, allow_loopback: bool = True) -> str:
+    """Why PegaProx will not dial an XCP-ng pool master somebody typed in, or '' when it may.
+
+    MK Jan 2027 - same rule as for a PBS or an ESXi host (url_security.infra_target_refusal):
+    private ranges stay open, link-local and cloud metadata are nobody's, loopback is a
+    global admin's alone. The value is read the way _get_xapi_url reads it, a bare name or
+    a URL. XenAPI posts its login wherever that URL points, and a failed attempt puts what
+    came back into the error, so a scheme, a host and a port are all it may carry: with a
+    path or a query the caller picks the request, with a user part the host checked here
+    is not the one dialled.
+    """
+    from pegaprox.utils.sanitization import validate_host_address
+    from pegaprox.utils.url_security import infra_target_refusal
+
+    invalid = ('The XCP-ng host must be a host name or an IP address, '
+               'optionally with http:// or https:// in front and a port behind, nothing more')
+    if not isinstance(host, str):
+        return invalid
+    try:
+        parsed = urlparse(host if host.startswith('http') else f"https://{host}")
+        port = parsed.port
+    except ValueError:
+        return invalid
+    bare = parsed.hostname or ''
+    # the one spelling of host and port that http.client reads the way we do
+    netloc = f'[{bare}]' if ':' in bare else bare
+    if port is not None:
+        netloc += f':{port}'
+    if parsed.scheme not in ('http', 'https') or parsed.netloc.lower() != netloc \
+            or parsed.path not in ('', '/') or parsed.params or parsed.query or parsed.fragment \
+            or not validate_host_address(bare):
+        return invalid
+    return infra_target_refusal(bare, allow_loopback=allow_loopback, label='XCP-ng host')
+
+
 # MK Oct 2026 - how add_disk and resize_vm_disk read a size, in one place: the tenant quota
 # (api/vms.py) counts the same number XAPI is then asked for.
 

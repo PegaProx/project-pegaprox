@@ -307,8 +307,8 @@ def save_server_settings(settings):
         # stamps only. A caller read every setting before a change of the group zone, and
         # writing that value back would make the next look move stamps that are in place
         # MK Oct 2026 - nor the broadcast banners, which api/banners.py writes on its own:
-        # the ACME request saves back what it read 30 s earlier, and a banner added in
-        # between would be gone again
+        # a caller that saves back what it read a while ago would drop a banner added in
+        # between
         from pegaprox.api.banners import BANNERS_KEY
         # MK Nov 2026 - nor the federation switches, which have their own routes: a settings
         # form that saves back what it read a while ago would undo a toggle
