@@ -202,6 +202,10 @@ LEASE_PATHS = {'vote': VOTE_PATH, 'renew': RENEW_PATH, 'campaign': CAMPAIGN_PATH
 TRANSFER_PATH = '/api/ha/peer/transfer'
 LEAVE_PATH = '/api/ha/peer/leave'
 FINGERPRINT_PATH = '/api/ha/peer/fingerprint'
+# MK Jan 2027 - where a standby hands the leader the TOTP code of a sign-in before it lets
+# it through. Somebody waits at the login form: a dead leader costs seconds only
+TOTP_USED_PATH = '/api/ha/peer/totp-used'
+TOTP_USED_TIMEOUT = 5
 FORWARD_ENVIRON = 'pegaprox.ha_forward'
 FORWARD_MAX_BODY = 50 * 1024 * 1024
 # The browser waits for it, and some writes run a while before they answer (a clone
@@ -6843,6 +6847,44 @@ def forward_write(envelope, timeout=FORWARD_TIMEOUT):
         raise
     _note_source_heard(src['instance_id'], True)
     return resp
+
+
+def totp_used_at_leader(username, code):
+    """Standby: hand a TOTP code to the member it pulls from before a sign-in with it is
+    let through here. The members verify against one synced secret, yet each keeps only
+    the codes it accepted itself (api/auth.py _totp_replayed), so the leader's record is
+    the group's: True when the code was on it already (a sign-in there, or another
+    standby that asked first). Asking puts it on.
+
+    False when the leader did not know it, and when no answer can be had: out of reach,
+    no longer active, a release without the route. This instance's own record decides
+    then, as on a single instance, or no TOTP account could sign in on a standby to
+    promote it. A leader out of reach is left alone until it is heard again
+    (leader_reachable), as after a forwarded write. False on any other instance."""
+    src = peer() if leader_reachable() else None
+    if not src:
+        return False
+    try:
+        resp = call_member(src, 'POST', TOTP_USED_PATH,
+                           json_body={'user': username, 'code': code},
+                           timeout=TOTP_USED_TIMEOUT)
+    except HaError as e:
+        if isinstance(e, PeerUnreachable) and not isinstance(e, PeerNoAnswer):
+            # not for PeerNoAnswer: that call arrived, the code may be on record there
+            _note_source_heard(src['instance_id'], False)
+        why = _error_text(e)
+    else:
+        _note_source_heard(src['instance_id'], True)
+        try:
+            used = resp.json().get('used') if resp.status_code == 200 else None
+        except Exception:
+            used = None
+        if isinstance(used, bool):
+            return used
+        why = _peer_error(resp, f'The leader did not take {TOTP_USED_PATH}')
+    logging.warning("[HA] the leader did not say whether a TOTP code was used already, "
+                    f"this instance goes by its own record: {why}")
+    return False
 
 
 _soon_lock = threading.Lock()

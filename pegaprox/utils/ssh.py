@@ -699,7 +699,7 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         if use_controlmaster:
             try:
                 from pegaprox.utils.ssh_pool import controlmaster_args
-                ssh_args.extend(controlmaster_args(host, user))
+                ssh_args.extend(controlmaster_args(host, user, password))
             except Exception as _cm_err:
                 # any import / setup error → fall through, ssh just runs without sharing
                 pass
@@ -810,7 +810,57 @@ def ssh_blocked_for(mgr, host=None):
     return None
 
 
-_node_ip_cache = {}  # (cluster_id, node) -> (ip, timestamp)
+# MK Jan 2027 - pointing a cluster at another host (an edit, a re-configure) keeps its id and
+# its node names, so an address remembered under those two outlived the host that had named
+# it, and the password typed for the new host went to wherever the old one had placed the
+# node. An entry now carries the endpoint it was looked up through and holds only while the
+# cluster still has it, for five minutes from the lookup (a hit no longer renews it).
+_NODE_IP_TTL = 300
+_node_ip_cache = {}  # (cluster_id, node) -> (ip, timestamp, endpoint)
+
+
+def _node_ip_endpoint(mgr):
+    """What decides who tells PegaProx where a cluster's nodes are: the host and fallback
+    hosts asked, the API port, whether TLS is verified, whether a reverse proxy is in front."""
+    cfg = getattr(mgr, 'config', None)
+    fallback = getattr(cfg, 'fallback_hosts', None)
+    return (str(getattr(cfg, 'host', '')), str(getattr(cfg, 'api_port', '')),
+            tuple(sorted(str(h) for h in fallback)) if isinstance(fallback, (list, tuple)) else (),
+            str(getattr(cfg, 'ssl_verification', '')), getattr(cfg, 'via_proxy', False) is True)
+
+
+def cached_node_ip(mgr, node):
+    """Where `node` was found less than five minutes ago, through the endpoint the cluster
+    has right now; None otherwise."""
+    hit = _node_ip_cache.get((getattr(mgr, 'id', None), node))
+    if hit and len(hit) == 3 and hit[0] and time.time() - hit[1] < _NODE_IP_TTL \
+            and hit[2] == _node_ip_endpoint(mgr):
+        return hit[0]
+    return None
+
+
+def lookup_node_ip(mgr, node):
+    """mgr._get_node_ip(node), remembered for cached_node_ip; the one writer of the cache.
+
+    The lookup goes out on the network, and the cluster can be edited meanwhile: its answer
+    then belongs to an endpoint that is gone, so it is neither kept nor handed back to a
+    caller who would log in there with the new credential. One more try (a manager that
+    connects on the way fills in its fallback hosts, which looks the same); overtaken again,
+    there is no address."""
+    for _ in range(2):
+        endpoint = _node_ip_endpoint(mgr)
+        ip = mgr._get_node_ip(node)
+        if endpoint == _node_ip_endpoint(mgr):
+            if ip:
+                _node_ip_cache[(getattr(mgr, 'id', None), node)] = (ip, time.time(), endpoint)
+            return ip
+    return None
+
+
+def forget_node_ips(cluster_id):
+    """Drop what the cache holds for the nodes of `cluster_id`."""
+    for key in [k for k in list(_node_ip_cache) if k[0] == cluster_id]:
+        _node_ip_cache.pop(key, None)
 
 # MK Nov 2026 (#1224) - nodes whose sshd refused the stored key. The console tiles run
 # node commands on every poll, and a key offered each time to a node that never takes
@@ -1040,7 +1090,6 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
     # Method 2: SSH directly to the node
     # Resolve node IP: check cache, then API, then hostname, then cluster host
     node_host = None
-    cache_key = (pve_mgr.id, node)
     # an address node_endpoints gives the node is read from the config each time and kept
     # out of the cache: an entry changed or taken away counts from the next command, not
     # after five minutes of dialling the old address on the cluster's port
@@ -1048,11 +1097,9 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
     if configured:
         node_host = configured
 
-    # Check cache first (5 min TTL)
-    if not node_host and cache_key in _node_ip_cache:
-        cached_ip, cached_time = _node_ip_cache[cache_key]
-        if time.time() - cached_time < 300:
-            node_host = cached_ip
+    # Check cache first (5 min TTL, for the endpoint that named it)
+    if not node_host:
+        node_host = cached_node_ip(pve_mgr, node)
 
     if not node_host:
         # NS: use manager's _get_node_ip which does proper interface scoring
@@ -1060,7 +1107,7 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
         # Old code just grabbed first active non-lo interface which broke
         # on multi-homed nodes with dedicated storage NICs (#132)
         try:
-            node_host = pve_mgr._get_node_ip(node)
+            node_host = lookup_node_ip(pve_mgr, node)
         except Exception:
             pass
 
@@ -1075,10 +1122,6 @@ def _pve_node_exec(pve_mgr, node, cmd, timeout=600, use_controlmaster=True,
         except Exception:
             pass
         return 1, '', f"cannot resolve reachable IP for node '{node}'"
-
-    # Cache the resolved IP
-    if not configured:
-        _node_ip_cache[cache_key] = (node_host, time.time())
 
     # MK Sep 2026 — two things were wrong with the identity used here, and both end the
     # same way: a failed root login on somebody's hypervisor, repeated on every call.

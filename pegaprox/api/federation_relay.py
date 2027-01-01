@@ -99,15 +99,15 @@ def _caller(session):
                                                        'clusters too')
         if _home_of(user):
             return None, _elsewhere(user)
-        return {'user': user, 'home': fed.instance_id(),
+        return {'user': user, 'born': relay.born(user), 'home': fed.instance_id(),
                 'sh': relay.session_handle(f"token:{session.get('token_id')}"),
                 'ip': get_client_ip() or '', 'tok': _token_role(session)}, None
     sid = request.headers.get('X-Session-ID') or request.cookies.get('session_id') or ''
     if _home_of(user):
         principal = fsign.principal(sid, user, get_client_ip())
         return (principal, None) if principal else (None, _elsewhere(user))
-    return {'user': user, 'home': fed.instance_id(), 'sh': relay.session_handle(sid),
-            'ip': get_client_ip() or ''}, None
+    return {'user': user, 'born': relay.born(user), 'home': fed.instance_id(),
+            'sh': relay.session_handle(sid), 'ip': get_client_ip() or ''}, None
 
 
 def _elsewhere(user):
@@ -508,10 +508,11 @@ def linked_self():
     here: what another site's list shows of this one. Inside a relayed request only."""
     if not isinstance(request.environ.get(RELAY_ENVIRON), dict):
         return _fail(404, 'FED_RELAY_ONLY', 'This answers relayed requests only')
-    from pegaprox.api.helpers import acting_user, caller_is_scoped, check_cluster_access
+    from pegaprox.api.helpers import _request_caller, caller_is_scoped, check_cluster_access
     from pegaprox.utils.rbac import acts_as_admin, get_user_permissions
     from pegaprox.utils.rbac import get_user_clusters
-    user = acting_user()
+    # by name: caller_is_scoped finds pool grants and VM ACLs under the username
+    user = _request_caller() or {}
     local = relay._local_ids()
     # the clusters of the account's tenant in one look; check_cluster_access (VM ACLs and
     # pools) only for the ones outside it
@@ -658,6 +659,10 @@ def _migrate(data, session, principal):
     target_body = {'target_node': target_node, 'vm_type': vm_type, 'vmid': vmid,
                    'target_vmid': target_vmid, 'storages': storages, 'bridges': bridges,
                    'footprint': footprint, 'source': src_label}
+    if vm_type == 'lxc' and (guest or {}).get('cores') in (None, ''):
+        # MK Jan 2027 - no core limit (or no config to tell): it runs on every core of the
+        # node it lands on, which only the target's site knows (mint_target)
+        target_body['all_cores'] = True
     if src_mgr is not None:
         # MK Nov 2026 - the target's site refuses an older target node before the token
         # (core/migration_tunnel.py)
@@ -668,7 +673,7 @@ def _migrate(data, session, principal):
     if cpu:
         target_body['cpu_model'] = cpu
     if tgt_mgr is not None:
-        from pegaprox.api.helpers import acting_user, check_cluster_access
+        from pegaprox.api.helpers import _request_caller, acting_user, check_cluster_access
         from pegaprox.utils.rbac import has_permission
         # this site leads the target: its own gate, as its migration-target route has it
         if not has_permission(acting_user(), 'vm.migrate'):
@@ -677,7 +682,9 @@ def _migrate(data, session, principal):
         if not ok:
             raise fmig.MigrationRefused(err[1] if isinstance(err, tuple) else 403,
                                         'Access denied to the target cluster')
-        granted = fmig.mint_target(tgt_id, target_body, acting_user(), user)
+        # the caller by name: mint_target turns away who is confined in the target, and a
+        # pool grant or VM ACL confines an account under its username only
+        granted = fmig.mint_target(tgt_id, target_body, _request_caller(), user)
         target = fmig._LocalTarget(tgt_id)
     else:
         raw_t, iid_t = tgt_remote
@@ -807,7 +814,7 @@ def _relayed_json(iid, method, path, body, principal):
 def _guest_of(src_mgr, src_remote, node, vm_type, vmid, principal):
     """({cores, memory_gb, disk_gb} of the guest for the tenant quota at the target, its
     config as Proxmox VE has it or None where that could not be read)."""
-    from pegaprox.utils.rbac import config_footprint
+    from pegaprox.utils.rbac import config_footprint, guest_footprint
     conf = None
     if src_mgr is not None:
         from pegaprox.api.helpers import guest_size
@@ -834,6 +841,16 @@ def _guest_of(src_mgr, src_remote, node, vm_type, vmid, principal):
         cfg = cfg if isinstance(cfg, dict) else {}
         conf = (cfg.get('raw') if isinstance(cfg.get('raw'), dict) else cfg) or None
         fp = config_footprint(conf or {}, vm_type) or {}
+        # MK Jan 2027 - Proxmox VE puts the pending changes into the config: cores= and
+        # memory= given to a running guest only count from its next start, so a guest
+        # shrunk on paper passed the quota at its full size. What it runs with is the status
+        # the same answer carries (status/current, the figures guest_size reads for a guest
+        # of this site); each figure counts as the bigger of the two, and a guest without a
+        # status has no known size, so no token is asked for
+        live = guest_footprint(cfg.get('status') if isinstance(cfg.get('status'), dict) else None)
+        if live['cores'] <= 0:
+            raise fmig.MigrationRefused(502, 'The size of the guest could not be read at its site')
+        fp = {key: max(fp.get(key) or 0, live[key]) for key in live}
     out = {}
     for key in ('cores', 'memory_gb', 'disk_gb'):
         try:
@@ -875,16 +892,17 @@ def migration_target(cluster_id):
     mark = request.environ.get(RELAY_ENVIRON)
     if not isinstance(mark, dict):
         return _fail(404, 'FED_RELAY_ONLY', 'This answers relayed requests only')
-    from pegaprox.api.helpers import acting_user, check_cluster_access
+    from pegaprox.api.helpers import _request_caller, check_cluster_access
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
     # the receiving side checks its own storages against the OCFS2 fill limit in mint_target
     try:
         # the member that sent it, which follows the task and drops the token: the account's
-        # home only when that is the same site (not for one signed in through its home)
-        return jsonify(fmig.mint_target(cluster_id, request.get_json(silent=True), acting_user(),
-                                        request.session.get('user') or '',
+        # home only when that is the same site (not for one signed in through its home).
+        # The caller by name, whose pool grants and VM ACLs mint_target asks about
+        return jsonify(fmig.mint_target(cluster_id, request.get_json(silent=True),
+                                        _request_caller(), request.session.get('user') or '',
                                         sender=mark.get('sender') or ''))
     except fmig.MigrationRefused as e:
         return _fail(e.status, e.code, e.error)
@@ -1038,7 +1056,7 @@ def federation_console(ws):
             return _console_refusal(ws, "Your account belongs to another site: sign in again "
                                         "to work on other sites' clusters from here")
     else:
-        principal = {'user': username, 'home': fed.instance_id(),
+        principal = {'user': username, 'born': relay.born(username), 'home': fed.instance_id(),
                      'sh': relay.session_handle(auth.get('sid') or ''),
                      'ip': get_client_ip() or ''}
     ids = relay.split_remote(request.args.get('cluster') or '')

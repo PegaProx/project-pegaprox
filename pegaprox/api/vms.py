@@ -12874,9 +12874,10 @@ def get_cross_cluster_replications():
     # target VMIDs). Filter to clusters the caller can actually reach; admins/untenanted
     # users get None (= everything), unchanged.
     from pegaprox.utils.rbac import get_user_clusters
-    user = getattr(g, 'current_user', None)
-    if user is None:
-        user = db.get_user(request.session.get('user', '')) or {}
+    # MK Jan 2027 - the caller with its username and a token's role: the pool grants and VM
+    # ACLs asked about below are stored under the name, and on the bare stored record a
+    # caller held to a few guests was shown every job of the cluster
+    user = _request_caller() or {}
     allowed = get_user_clusters(user)
     out = []
     for r in rows:

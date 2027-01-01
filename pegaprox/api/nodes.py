@@ -3422,19 +3422,40 @@ def run_custom_script(cluster_id, script_id):
             # node could work it out and pre-create it as a symlink. SFTP follows one, and
             # this write runs as root and then chmods the result 0755. A random name per run
             # closes it; the id stays in the audit log where it belongs.
-            script_path = f'/tmp/pegaprox_script_{uuid.uuid4().hex}{script_ext}'
-            sftp = ssh.open_sftp()
-            with sftp.file(script_path, 'w') as f:
-                f.write(script['content'])
-            sftp.chmod(script_path, 0o755)
-            sftp.close()
+            #
+            # MK Jan 2027 - a name nobody can guess is still one anybody can list in /tmp, and
+            # SFTP made the file under the node's umask before the chmod opened it to 0755, so
+            # every local account could read the script (and the passwords in it) while it ran.
+            # The node makes the file itself now: mktemp creates it new and 0600 in one step,
+            # SFTP fills what is there, and only the owner gets x back (a script may call "$0").
+            # The rm runs on every way out, a failed upload or run as well.
+            script_path = None
+            try:
+                stdin, stdout, stderr = ssh.exec_command(
+                    f'umask 077 && mktemp /tmp/pegaprox_script_XXXXXXXXXXXX{script_ext}', timeout=30)
+                made = (_read_capped(stdout).strip().splitlines() or [''])[-1].strip()
+                # the path goes into shell commands below: only the one mktemp makes will do
+                if stdout.channel.recv_exit_status() != 0 or not re.fullmatch(
+                        r'/tmp/pegaprox_script_[A-Za-z0-9]{12}' + re.escape(script_ext), made):
+                    return {'node': node, 'success': False,
+                            'error': 'Could not create a private temporary file for the script', 'output': ''}
+                script_path = made
+                sftp = ssh.open_sftp()
+                with sftp.file(script_path, 'w') as f:
+                    f.write(script['content'])
+                sftp.chmod(script_path, 0o700)
+                sftp.close()
 
-            stdin, stdout, stderr = ssh.exec_command(f'{interpreter} {script_path} 2>&1', timeout=300)
-            output = _read_capped(stdout)
-            exit_code = stdout.channel.recv_exit_status()
-
-            ssh.exec_command(f'rm -f {script_path}')
-            ssh.close()
+                stdin, stdout, stderr = ssh.exec_command(f'{interpreter} {script_path} 2>&1', timeout=300)
+                output = _read_capped(stdout)
+                exit_code = stdout.channel.recv_exit_status()
+            finally:
+                if script_path:
+                    try:
+                        ssh.exec_command(f'rm -f {script_path}')
+                    except Exception:
+                        pass
+                ssh.close()
 
             return {
                 'node': node,

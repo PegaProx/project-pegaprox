@@ -967,24 +967,18 @@ def _node_address(mgr, node_name):
     """The address the SSH read of a node goes to. _pve_node_exec's own cache while it is
     fresh (its 5 minutes), else one lookup, which goes into that cache so the read takes
     it from there and does not look it up again."""
-    from pegaprox.utils.ssh import _node_ip_cache
+    from pegaprox.utils.ssh import cached_node_ip, lookup_node_ip
     from pegaprox.models.tasks import node_endpoint_of
     # an address node_endpoints gives the node: what _pve_node_exec dials, and it keeps
     # that out of its cache, so no copy goes in here either
     configured = node_endpoint_of(getattr(mgr, 'config', None), node_name).get('host')
     if configured:
         return configured
-    key = (getattr(mgr, 'id', None), node_name)
-    hit = _node_ip_cache.get(key)
-    if hit and hit[0] and time.time() - hit[1] < 300:
-        return hit[0]
     # _get_node_ip also refreshes the stored address. Nodes without a per-node
     # credential row have no stored address at all, so a stored-only read would
-    # answer nothing on cluster-wide-credential installs.
-    ip = mgr._get_node_ip(node_name)
-    if ip:
-        _node_ip_cache[key] = (ip, time.time())
-    return ip
+    # answer nothing on cluster-wide-credential installs. MK Jan 2027 - the cache's own
+    # two helpers, so an entry holds for the endpoint that named it only
+    return cached_node_ip(mgr, node_name) or lookup_node_ip(mgr, node_name)
 
 
 def _check_node_prereqs(mgr, node_name):

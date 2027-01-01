@@ -8,7 +8,7 @@ This module is PURELY ADDITIVE. Existing SSH paths in core/manager.py
 those are HA-critical and must keep their current latency profile.
 
 Two primitives:
-  1. controlmaster_args(host, user) — returns extra OpenSSH args that
+  1. controlmaster_args(host, user, credential) - returns extra OpenSSH args that
      enable ControlMaster connection sharing (one TCP+crypto+auth, many
      command sessions). 90 % latency reduction on repeat ops to same node.
      Graceful fallback: if the master can't be opened, OpenSSH automatically
@@ -32,6 +32,7 @@ import logging
 import threading
 import time
 import hashlib
+import hmac
 
 # ──────────────────────────────────────────────────────────────────────
 # OpenSSH ControlMaster
@@ -68,11 +69,24 @@ def _ensure_cm_dir():
         return None
 
 
-def controlmaster_args(host, user, persist_seconds=300):
+# MK Jan 2027 - keys the part of a socket name that stands for the credential. ssh shows
+# ControlPath in its argv and process title to every local account, so a plain digest of
+# the password there could be checked against a word list. Drawn once per process and kept
+# nowhere: a later process finds none of these masters, they end with their ControlPersist.
+_cm_key = os.urandom(32)
+
+
+def controlmaster_args(host, user, credential, persist_seconds=300):
     """Return list of OpenSSH args that enable ControlMaster sharing.
 
     Caller does:
-        cmd = ['ssh', *controlmaster_args(host, user), ...other args..., target, command]
+        cmd = ['ssh', *controlmaster_args(host, user, password), ...other args..., target, command]
+
+    credential: the password this ssh logs in with. An ssh that finds a master at
+    ControlPath runs its command in that connection and does not log in, so its own
+    password is never checked. Two tenants' clusters or ESXi servers can name the same
+    address, which is why the credential is part of the socket name: a command only rides
+    a connection its own credential would have opened. No credential, no sharing ([]).
 
     If the socket dir can't be created, returns [] — caller's ssh runs
     normally without sharing (graceful no-op).
@@ -81,11 +95,17 @@ def controlmaster_args(host, user, persist_seconds=300):
     re-used by follow-ups. Tuning higher would keep more connections open
     across operations but risks stale-connection issues after node reboot.
     """
+    if not credential:
+        return []
     d = _ensure_cm_dir()
     if not d:
         return []
-    # %h/%p/%r expand to host/port/remote-user — keeps sockets per-target
-    socket_path = os.path.join(d, 'cm-%r@%h:%p')
+    cred = credential.encode() if isinstance(credential, str) else bytes(credential)
+    who = hmac.new(_cm_key, cred, hashlib.sha256).hexdigest()[:16]
+    # %C is ssh's hash of local host, remote host, port and remote user: still one socket
+    # per target, and of a fixed length, so a long host name cannot push the path past
+    # what a Unix socket takes
+    socket_path = os.path.join(d, f'cm-{who}-%C')
     return [
         '-o', 'ControlMaster=auto',
         '-o', f'ControlPath={socket_path}',

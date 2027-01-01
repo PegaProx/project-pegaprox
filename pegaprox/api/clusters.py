@@ -4461,6 +4461,8 @@ def _drop_node_passwords(cluster_id, cluster_name, moved, staged=None):
         node_creds.clear(cluster_id, node, usr)
     # what this process placed where came from the old endpoint
     node_creds.forget_cluster(cluster_id)
+    from pegaprox.utils.ssh import forget_node_ips
+    forget_node_ips(cluster_id)
     if gone:
         _once_stored(staged, lambda: log_audit(
             usr, 'cluster.node_credential_removed',

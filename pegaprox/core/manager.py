@@ -6,6 +6,7 @@ Main cluster management: Proxmox API, load balancing, HA.
 
 import os
 import sys
+import stat
 import json
 import time
 import logging
@@ -1038,6 +1039,65 @@ def _extract_node_metric_rows(resp):
         if k % _METRICS_EXPORT_YIELD_EVERY == 0:
             gevent.sleep(0.000001)   # tiny non-zero: forces the libev I/O poll (see above)
     return out
+
+
+# MK Jan 2027 - <storage>/.pegaprox is shared with the node agents, which write to it as
+# root, so whatever stands in it may have been put there by a node: a symlink (resolved on
+# this host, over NFS or CephFS too, so it names a file of ours), a fifo (an open() of it
+# does not come back, and under gevent neither does the server), a device, or .pegaprox
+# itself may be a symlink. No entry there is opened by its path any more: what PegaProx
+# writes is a fresh file moved into place, what it reads is a regular file of that very
+# directory, at most SHARE_READ_MAX bytes of it.
+SHARE_READ_MAX = 1024 * 1024
+
+
+def _share_dir(folder, name):
+    """`folder` opened as a directory for dir_fd use with the single entry `name`.
+    ValueError when `name` is more than one path component (node names come from the
+    cluster), OSError when `folder` is a symlink or no directory."""
+    if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name or '\0' in name:
+        raise ValueError(f'not a file name: {name!r}')
+    return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def write_on_share(folder, name, text):
+    """Put `text` at `name` in the shared `folder` without opening what stands there: it
+    goes into a new hidden file, which then takes the name by rename, whether an older
+    file of ours, a symlink or a fifo was there."""
+    at = _share_dir(folder, name)
+    try:
+        tmp = f'.{name}.{uuid.uuid4().hex}'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644, dir_fd=at)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, name, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=at)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(at)
+
+
+def read_on_share(folder, name, limit=SHARE_READ_MAX):
+    """The content of `name` in the shared `folder` as text, no more than `limit` bytes.
+    FileNotFoundError when there is none, OSError unless it is a regular file of that
+    directory: a symlink is not followed, a fifo or a device is not read."""
+    at = _share_dir(folder, name)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=at)
+    finally:
+        os.close(at)
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f'not a regular file: {os.path.join(folder, name)}')
+        return f.read(limit).decode('utf-8', 'replace')
 
 
 # MK Oct 2026 (#625) - the recovery lock file names the instance, not the manager, so two
@@ -13598,15 +13658,11 @@ echo "AGENT_INSTALLED_OK"
                 # Read heartbeat content with validation
                 try:
                     # MK May 2026 (CodeAnt #507) — confine the read to the cluster-private .pegaprox/
-                    # heartbeat dir. heartbeat_file is built server-side from node + storage_path, but
-                    # if a future refactor lets a node-name expression slip in, realpath/commonpath
-                    # forces any traversal symlink/.. attempt back inside the expected base.
-                    base_real = os.path.realpath(os.path.join(storage_path, '.pegaprox'))
-                    target_real = os.path.realpath(heartbeat_file)
-                    if os.path.commonpath([base_real, target_real]) != base_real:
-                        raise Exception('heartbeat path escaped base directory')
-                    with open(target_real, 'r') as f:
-                        data = json.load(f)
+                    # heartbeat dir. MK Jan 2027 - the node writes this file, so it reads as a
+                    # regular file of that directory only (read_on_share): a realpath check
+                    # before an open left the entry to be swapped, and a fifo hung the open
+                    data = json.loads(read_on_share(os.path.join(storage_path, '.pegaprox'),
+                                                    f'heartbeat_node_{node}'))
                     if not isinstance(data, dict):
                         self.logger.warning(f"[HA] Invalid heartbeat format for {node}: expected dict, got {type(data).__name__}")
                     else:
@@ -13958,7 +14014,7 @@ echo "AGENT_INSTALLED_OK"
         while not self.ha_heartbeat_stop.is_set():
             try:
                 # Write heartbeat for this PegaProx instance
-                heartbeat_file = os.path.join(heartbeat_dir, f'heartbeat_pegaprox_{self.id}')
+                heartbeat_name = f'heartbeat_pegaprox_{self.id}'
                 heartbeat_data = {
                     'timestamp': datetime.now().isoformat(),
                     # which PegaProx writes it, and under which epoch (#625)
@@ -13968,12 +14024,14 @@ echo "AGENT_INSTALLED_OK"
                     'cluster_name': self.config.name,
                     'connected_to': self.current_host,
                     'ha_enabled': self.config.ha_enabled,
-                    'nodes_status': {k: v.get('status') for k, v in self.ha_node_status.items()}
+                    # plain node names only: the cluster's API names them, and a name
+                    # with markup in it has no business in a file others open
+                    'nodes_status': {k: v.get('status') for k, v in self.ha_node_status.items()
+                                     if PegaProxManager._LOCK_NODE_RE.fullmatch(str(k))}
                 }
                 
-                with open(heartbeat_file, 'w') as f:
-                    import json
-                    json.dump(heartbeat_data, f)
+                # a node may have put anything at this name; write_on_share replaces it unopened
+                write_on_share(heartbeat_dir, heartbeat_name, json.dumps(heartbeat_data))
                 
                 self.ha_last_heartbeat_write = datetime.now()
                 
@@ -14052,7 +14110,6 @@ echo "AGENT_INSTALLED_OK"
             return False
         
         heartbeat_dir = os.path.join(storage_path, '.pegaprox')
-        poison_file = os.path.join(heartbeat_dir, f'poison_{target_node}')
         
         try:
             poison_data = {
@@ -14067,18 +14124,14 @@ echo "AGENT_INSTALLED_OK"
                 'recovery_will_start_after': (datetime.now() + timedelta(seconds=60)).isoformat()
             }
 
-            # MK May 2026 (CodeAnt #507) — confine write to heartbeat_dir.
-            base_real = os.path.realpath(heartbeat_dir)
-            target_real = os.path.realpath(poison_file)
-            if os.path.commonpath([base_real, target_real]) != base_real:
-                raise Exception('poison pill path escaped base directory')
             # a file on shared storage the node's agent acts on: an exit like any other
             # (#625), and one that needs the federation's lease on this cluster as well
             ha_transport.guard_write(f'poison pill for {target_node}',
                                      cluster_id=getattr(self, 'id', None))
-            with open(target_real, 'w') as f:
-                import json
-                json.dump(poison_data, f)
+            # MK Jan 2027 - confined to heartbeat_dir (CodeAnt #507) by write_on_share, which
+            # opens nothing that stands at the name: a realpath check a moment before the
+            # open left a node the time to swap the entry
+            write_on_share(heartbeat_dir, f'poison_{target_node}', json.dumps(poison_data))
             
             self.logger.warning(f"[HA] ☠️ POISON PILL written for {target_node}: {reason}")
             self.logger.info(f"[HA] If {target_node} is alive and can see storage, it MUST stop its VMs")
@@ -14106,13 +14159,19 @@ echo "AGENT_INSTALLED_OK"
         try:
             # Check for poison pills for any node in our cluster
             for node_name in list(self.ha_node_status.keys()):
-                poison_file = os.path.join(heartbeat_dir, f'poison_{node_name}')
+                # MK Jan 2027 - a name the cluster reports becomes a file name here: a plain
+                # node name only, and the file a regular one of .pegaprox (read_on_share)
+                if not PegaProxManager._LOCK_NODE_RE.fullmatch(str(node_name)):
+                    continue
+                try:
+                    poison_data = json.loads(read_on_share(heartbeat_dir, f'poison_{node_name}'))
+                except FileNotFoundError:
+                    poison_data = None
+                except (OSError, ValueError) as e:
+                    self.logger.warning(f"[HA] Unreadable poison pill for {node_name}: {e}")
+                    poison_data = None
                 
-                if os.path.exists(poison_file):
-                    with open(poison_file, 'r') as f:
-                        import json
-                        poison_data = json.load(f)
-                    
+                if isinstance(poison_data, dict):
                     # Check if poison pill is recent (< 5 minutes old)
                     poison_time = datetime.fromisoformat(poison_data['timestamp'])
                     age = (datetime.now() - poison_time).total_seconds()
@@ -14146,12 +14205,9 @@ echo "AGENT_INSTALLED_OK"
             try:
                 if os.path.exists(ack_file):
                     # MK May 2026 (CodeAnt #507) — confine ack read to heartbeat_dir.
-                    base_real = os.path.realpath(heartbeat_dir)
-                    target_real = os.path.realpath(ack_file)
-                    if os.path.commonpath([base_real, target_real]) != base_real:
-                        raise Exception('ack path escaped base directory')
-                    with open(target_real, 'r') as f:
-                        ack_data = json.load(f)
+                    # MK Jan 2027 - a regular file of that directory only, read without
+                    # following a link (read_on_share), not a realpath check ahead of an open
+                    ack_data = json.loads(read_on_share(heartbeat_dir, f'poison_ack_{target_node}'))
                     
                     if ack_data.get('vms_stopped'):
                         self.logger.info(f"[HA] ✓ Received poison acknowledgment from {target_node}")
@@ -14213,8 +14269,9 @@ echo "AGENT_INSTALLED_OK"
         if PegaProxManager._ha_own_directory(storage_path):
             raise ValueError(f'{storage_path} is a directory of PegaProx itself, not a shared storage')
         heartbeat_dir = os.path.join(storage_path, '.pegaprox')
-        if not os.path.isdir(heartbeat_dir):
-            # the shared storage is not mounted here; never make the path ourselves
+        if not os.path.isdir(heartbeat_dir) or os.path.islink(heartbeat_dir):
+            # the shared storage is not mounted here; never make the path ourselves. MK Jan
+            # 2027 - a .pegaprox that is a symlink is no better: it leads wherever a node put it
             raise FileNotFoundError(heartbeat_dir)
         base_real = os.path.realpath(heartbeat_dir)
         lock_dir = os.path.realpath(os.path.join(heartbeat_dir, 'recovery', failed_node))

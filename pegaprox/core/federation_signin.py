@@ -7,7 +7,9 @@ handle `sh` E made for it, first at iat0, good until exp, five minutes on. E kee
 the session, renews it while that session works on other sites (principal) and hands it to
 every site it relays for the account. A site takes a request for an account homed elsewhere
 than at the sending site only with such an assertion, signed by that home, held by the
-sender and for the same session handle (refusal).
+sender and for the same session handle (refusal). MK Jan 2027 - it names the account by the
+username and by `born`, when H made that account: once H deletes it and makes another under
+the name, the username alone would be the later one's as well.
 
 H keeps no list of them. A renewal checks the account again and ends after a password
 change since the first sign-in, a disabled account, or MAX_CHAIN in all: a sign-out at E
@@ -107,10 +109,12 @@ def reset_for_tests():
 
 # --- the assertion ---------------------------------------------------------------------------
 
-def issue(user, holder, sh, iat0):
+def issue(user, born, holder, sh, iat0):
+    """`born`: the account's created_at here, which no other account of its name has."""
     now = int(time.time())
-    text = json.dumps({'v': 1, 'user': user, 'home': fed.instance_id(), 'holder': holder,
-                       'sh': sh, 'iat0': int(iat0), 'iat': now, 'exp': now + ASSERT_SECONDS},
+    text = json.dumps({'v': 1, 'user': user, 'born': born, 'home': fed.instance_id(),
+                       'holder': holder, 'sh': sh, 'iat0': int(iat0), 'iat': now,
+                       'exp': now + ASSERT_SECONDS},
                       separators=(',', ':'), sort_keys=True)
     sig = fed.signing_key().sign(ASSERT_DOMAIN + b'\n' + text.encode())
     return {'a': text, 's': base64.b64encode(sig).decode()}
@@ -135,7 +139,7 @@ def read(asr, public_key):
         return None
     if not isinstance(body, dict) or body.get('v') != 1:
         return None
-    for k in ('user', 'home', 'holder', 'sh'):
+    for k in ('user', 'born', 'home', 'holder', 'sh'):
         if not isinstance(body.get(k), str):
             return None
     for k in ('iat0', 'iat', 'exp'):
@@ -162,8 +166,8 @@ def refusal(sender, call, now=None):
     if not asr or (home != fed.instance_id() and fed.member_record(home) is None):
         return no
     body = read(asr, _key_of(home))
-    if body is None or (body['user'], body['home'], body['holder'], body['sh']) != \
-            (call.get('user'), home, sender, call.get('sh')):
+    if body is None or (body['user'], body['born'], body['home'], body['holder'], body['sh']) != \
+            (call.get('user'), call.get('born'), home, sender, call.get('sh')):
         return no
     if now > body['exp'] + SKEW or now - body['iat0'] > MAX_CHAIN + SKEW:
         return (403, 'FED_ASSERT_EXPIRED', 'Your sign-in through your home site has run out - '
@@ -252,7 +256,8 @@ def check_at_home(sender, site, data):
     log_audit(user, 'federation.sign_in', f'Signed in at site {site}'
               + (' with the second factor of this site' if has_totp else ''))
     # second_factor: what this site checked, so the asking site skips its own step only then
-    return 200, {'assertion': issue(user, sender, sh, time.time()), 'second_factor': has_totp}
+    return 200, {'assertion': issue(user, str(row.get('created_at') or ''), sender, sh,
+                                    time.time()), 'second_factor': has_totp}
 
 
 def renew_at_home(sender, data):
@@ -272,6 +277,9 @@ def renew_at_home(sender, data):
         return _no(503, 'FED_UNAVAILABLE', 'The accounts of this site cannot be read')
     if not row or row.get('fed_home') or not row.get('enabled', True) or row.get('portal_only'):
         return _no(403, 'FED_ASSERT_REFUSED', 'The account no longer signs in')
+    if str(row.get('created_at') or '') != body['born']:
+        # the account of the assertion was deleted: this row is a later one of its name
+        return _no(403, 'FED_ASSERT_REFUSED', 'The account no longer signs in')
     if row.get('force_password_change'):
         return _no(403, 'FED_ASSERT_REFUSED', 'The account has to change its password here first')
     try:
@@ -289,7 +297,8 @@ def renew_at_home(sender, data):
         changed_ts = now
     if changed_ts > body['iat0']:
         return _no(403, 'FED_ASSERT_REFUSED', 'The password changed since this sign-in')
-    return 200, {'assertion': issue(body['user'], sender, body['sh'], body['iat0'])}
+    return 200, {'assertion': issue(body['user'], body['born'], sender, body['sh'],
+                                    body['iat0'])}
 
 
 # --- the site the account signs in at ------------------------------------------------------------
@@ -382,8 +391,8 @@ def _renew(session_id, username, sh, asr, home, body):
         with sessions_lock:
             live = active_sessions.get(session_id)
             if live is not None:
-                if got and (got['user'], got['holder'], got['sh']) == \
-                        (username, fed.instance_id(), sh):
+                if got and (got['user'], got['born'], got['holder'], got['sh']) == \
+                        (username, body.get('born'), fed.instance_id(), sh):
                     live['fed_assert'] = fresh
                 elif status in (401, 403):
                     # the home said no: the account works here, on this site only
@@ -406,7 +415,10 @@ def principal(session_id, username, ip):
         body = json.loads(asr['a'])
     except Exception:
         return None
-    home = body.get('home') or ''
+    home, born = body.get('home') or '', body.get('born')
+    if not isinstance(born, str):
+        # an assertion of the time the account was named by its username only
+        return None
     if int(time.time()) >= int(body.get('exp') or 0) - RENEW_BEFORE:
         _renew(session_id, username, sh, asr, home, body)
         with sessions_lock:
@@ -418,4 +430,4 @@ def principal(session_id, username, ip):
                 return None
         except Exception:
             return None
-    return {'user': username, 'home': home, 'sh': sh, 'ip': ip or '', 'asr': asr}
+    return {'user': username, 'born': born, 'home': home, 'sh': sh, 'ip': ip or '', 'asr': asr}

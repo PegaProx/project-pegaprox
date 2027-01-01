@@ -4318,7 +4318,7 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
             '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1']
     try:
         from pegaprox.utils.ssh_pool import controlmaster_args
-        full.extend(controlmaster_args(esxi_host, esxi_user))
+        full.extend(controlmaster_args(esxi_host, esxi_user, esxi_pass))
     except Exception:
         pass  # graceful fallback
     full.extend(login + [cmd])

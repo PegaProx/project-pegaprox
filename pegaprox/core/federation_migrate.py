@@ -231,6 +231,13 @@ def mint_target(cluster_id, data, user, username, sender=''):
                                         vm_type, mgr, landing)
     if why:
         raise MigrationRefused(409, why, migration_tunnel.CODE)
+    if vm_type == 'lxc' and data.get('all_cores') is True:
+        # MK Jan 2027 - a container without a core limit has the cores of its source node
+        # there and every core of the node it lands on here: it counts as the most of those
+        from pegaprox.api.vms import _node_cores
+        from pegaprox.utils.rbac import QUOTA_UNKNOWN
+        cores = [_node_cores(mgr, n) for n in landing]
+        footprint['cores'] = max([footprint['cores']] + cores) if cores and all(cores) else QUOTA_UNKNOWN
     name = f'{TOKEN_PREFIX}{int(time.time())}-{secrets.token_hex(4)}'
     # Proxmox VE reserves nothing for the nextid answer above: two migrations to the same
     # VMID would both get a token for it, and the second one rights on the first one's guest.

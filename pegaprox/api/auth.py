@@ -798,7 +798,14 @@ _totp_used_lock = threading.Lock()
 
 def _totp_replayed(username, code):
     """True if this (user, code) pair was already accepted inside the current acceptance
-    window. valid_window=1 spans ~90s, so remember for a little longer than that."""
+    window. valid_window=1 spans ~90s, so remember for a little longer than that.
+
+    MK Jan 2027 - _totp_used lives in this process only, and the members of an HA group
+    all verify against one synced secret, so a code spent on one of them passed on every
+    other. A standby spends it at the leader too, whose record is the group's
+    (ha.totp_used_at_leader; the leader answers through this function, api/ha.py
+    peer_totp_used). No answer from the leader: this record alone decides, so an admin
+    can still sign in on a standby to promote it."""
     now = time.time()
     key = (username or '', str(code or ''))
     with _totp_used_lock:
@@ -807,7 +814,8 @@ def _totp_replayed(username, code):
         if key in _totp_used:
             return True
         _totp_used[key] = now
-    return False
+    from pegaprox.core import ha
+    return ha.is_standby() and ha.totp_used_at_leader(*key)
 
 
 def _directory_agrees_with_synced_row(ldap_result, row):

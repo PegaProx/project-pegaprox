@@ -848,6 +848,13 @@ def caller_is_scoped(user, cluster_id):
         return True   # unknown identity → treat as confined (fail closed)
     if acts_as_admin(user):
         return False
+    username = user.get('username', '')
+    if not username:
+        # MK Jan 2027 - pool grants and VM ACLs are found by the username, and the record
+        # as stored (g.current_user, acting_user()) has none: on it no grant ever matched
+        # and a caller held to one guest passed for an operator of the whole cluster.
+        # Without the name there is no telling, so confined (_request_caller has the name)
+        return True
     tenant_clusters = get_user_clusters(user, include_pools=False)
     if tenant_clusters is not None and cluster_id not in tenant_clusters:
         return True
@@ -856,7 +863,6 @@ def caller_is_scoped(user, cluster_id):
             return True
     except Exception:
         return True
-    username = user.get('username', '')
     try:
         _acls = get_vm_acls()
         if acls_unavailable(_acls):

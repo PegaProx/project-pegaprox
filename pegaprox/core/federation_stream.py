@@ -156,7 +156,7 @@ def principal_for(user, sid, token_id, token_role, ip):
     account another site homes, an API token with a custom role."""
     from pegaprox.core.db import get_db
     try:
-        row = get_db().conn.execute('SELECT fed_home FROM users WHERE username = ?',
+        row = get_db().conn.execute('SELECT fed_home, created_at FROM users WHERE username = ?',
                                     (user,)).fetchone()
     except Exception:
         return None
@@ -169,7 +169,9 @@ def principal_for(user, sid, token_id, token_role, ip):
         from pegaprox.core import federation_signin
         got = federation_signin.principal(sid, user, ip)
         return dict(got, _sid=sid) if got else None
-    principal = {'user': user, 'home': fed.instance_id(), 'ip': ip or ''}
+    # born: which account of that name it is (relay.born)
+    principal = {'user': user, 'born': str(row['created_at'] or ''), 'home': fed.instance_id(),
+                 'ip': ip or ''}
     if token_id is not None:
         if token_role not in relay.TOKEN_ROLES:
             return None

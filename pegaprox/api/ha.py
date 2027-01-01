@@ -23,6 +23,11 @@ travel as the body of a signed peer call, and the active runs the request as tha
 by its own accounts (peer_forward). The consoles are not among them: a standby that
 serves users opens them itself, any other refuses them, see app.py.
 
+Signing in is not forwarded, every standby does that itself. Only the TOTP code of a
+sign-in goes to the active first (peer_totp_used): a process knows the codes it accepted
+and no others, so the active keeps the record for the whole group and a code is good for
+one sign-in, not for one on each member.
+
 Automatic failover (#625 stage 2) adds the switch between the two modes on the admin
 side, and on the peer side the vote and the renewal of the lease (ha.lease_request).
 In an automatic group the leader takes writes, hands out snapshots and takes members
@@ -95,6 +100,10 @@ FORWARD_UNREACHABLE_ERROR = ('The active instance cannot be reached - act again 
 FORWARD_NO_ANSWER_ERROR = ('The active instance took the change but did not answer in time - '
                            'it may still be carrying it out. Check there before you try again')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
+# what peer_totp_used puts on record for a standby: an account name and a code. Room for
+# anything a login route passes on, and no more for a member to fill the record with
+_TOTP_USER_MAX = 256
+_TOTP_CODE_MAX = 16
 # Every write a standby forwards reaches the active from the standby's address, so they
 # all share the one per-address API budget there with the standby's own sync. One user
 # gets half of it.
@@ -2887,6 +2896,40 @@ def peer_witness_leave():
                                            'the group', ip_address=get_client_ip())
     ha.nudge_members()
     return jsonify({'success': True})
+
+
+# --- a standby's TOTP codes, the active's half ---------------------------------------
+
+@bp.route('/api/ha/peer/totp-used', methods=['POST'])
+def peer_totp_used():
+    """The TOTP code of a sign-in a standby is about to let through, spent here first.
+
+    The body is {user, code}, the account name and the code as the standby's own login
+    route has them. All members verify a code against one synced secret, but each keeps only the codes
+    it accepted itself, so a code that signed in here stayed good on every standby until
+    it ran out. The record here is the group's: used says whether the code was on it
+    before (a sign-in here, or a standby that asked), and asking puts it on
+    (api/auth.py _totp_replayed keeps that one record). Answered by the active alone
+    (409 elsewhere, the standby then goes by its own record) and to a member that signs
+    its calls only, since a sign-in hangs on the answer."""
+    p, refused = _peer_or_refuse()
+    if refused:
+        return refused
+    if not p.get('keyed'):
+        # a member that still goes by its old secret signs nothing, the body included
+        return jsonify({'code': 'HA_TOTP_UNSIGNED',
+                        'error': 'Only a member that signs its calls can hand over a code'}), 401
+    if ha.role() != ha.ROLE_ACTIVE:
+        return jsonify({'code': 'HA_STANDBY', 'error': 'This instance is not active'}), 409
+    data = _peer_body()
+    user, code = data.get('user'), data.get('code')
+    # taken exactly as they came, nothing stripped or cut: both sides look the pair up
+    # in their record under these very strings
+    if not (isinstance(user, str) and isinstance(code, str)
+            and 0 < len(user) <= _TOTP_USER_MAX and 0 < len(code) <= _TOTP_CODE_MAX):
+        return jsonify({'error': 'A user and a code are required'}), 400
+    from pegaprox.api.auth import _totp_replayed
+    return jsonify({'used': _totp_replayed(user, code)})
 
 
 # --- forwarded writes, the active's half ---------------------------------------------

@@ -85,8 +85,10 @@ _RID_RE = re.compile(r'[0-9a-f]{32}')
 # it came in with, the browser's address, for an API token the built-in role it holds at the
 # sending site, and for an account another site homes the assertion of that home
 # (core/federation_signin.py). A key the leading site does not know refuses the request, so no
-# restriction a newer sender adds is dropped on the way
-PRINCIPAL_KEYS = frozenset({'user', 'home', 'sh', 'ip', 'tok', 'asr'})
+# restriction a newer sender adds is dropped on the way. MK Jan 2027 - born tells the account
+# from any other of its name, earlier or later: its created_at at its home (born()), since a
+# deleted account frees its name and the mirrors learn of that at the next pull only
+PRINCIPAL_KEYS = frozenset({'user', 'born', 'home', 'sh', 'ip', 'tok', 'asr'})
 # the roles an API token crosses with: a custom role names nothing at another site
 TOKEN_ROLES = ('admin', 'user', 'viewer')
 
@@ -469,6 +471,16 @@ def session_handle(session_id):
     return hmac.new(key, (session_id or '').encode(), hashlib.sha256).hexdigest()[:32]
 
 
+def born(username):
+    """The created_at of the account `username` of this instance as the principal carries it,
+    '' when it has none: the one thing a later account of the same name does not share with
+    it. It is written once, left alone by every save and mirrored as it is."""
+    from pegaprox.core.db import get_db
+    row = get_db().conn.execute('SELECT created_at FROM users WHERE username = ?',
+                                (username,)).fetchone()
+    return str(row['created_at'] or '') if row is not None else ''
+
+
 # what a proxy answers for a backend that is down or slow
 _GATEWAY_STATUSES = (502, 503, 504)
 
@@ -704,10 +716,12 @@ def valid_envelope(envelope):
         return None
     user, home = principal.get('user'), principal.get('home')
     sh, ip = principal.get('sh', ''), principal.get('ip', '')
-    tok = principal.get('tok')
+    tok, born_at = principal.get('tok'), principal.get('born')
     if not (isinstance(user, str) and 0 < len(user) <= 128 and isinstance(home, str)
             and ha_wire.ID_RE.fullmatch(home) and isinstance(sh, str) and len(sh) <= 64
             and isinstance(ip, str) and len(ip) <= 64):
+        return None
+    if born_at is not None and not (isinstance(born_at, str) and len(born_at) <= 64):
         return None
     if tok is not None and tok not in TOKEN_ROLES:
         return None
@@ -722,7 +736,8 @@ def valid_envelope(envelope):
     except ValueError:
         return None
     return {'method': method, 'path': path, 'query': query, 'ctype': ctype, 'rid': rid,
-            'user': user, 'home': home, 'sh': sh, 'ip': ip, 'tok': tok, 'asr': asr}
+            'user': user, 'born': born_at, 'home': home, 'sh': sh, 'ip': ip, 'tok': tok,
+            'asr': asr}
 
 
 # a mirror that has not arrived yet is pulled from its home once per half minute
@@ -750,6 +765,12 @@ def resolve_principal(sender, call):
     or another member: the home's assertion, core/federation_signin.py), else (None,
     (status, code, sentence))."""
     from pegaprox.core.db import get_db
+    if call.get('born') is None:
+        # MK Jan 2027 - a sender that names the account by its username alone, which may be
+        # another account's by now (below): nothing runs on that
+        return None, (403, 'FED_RELAY_RELEASE', 'The site you work from does not say which '
+                                                'account of that name you are - it has to be '
+                                                'updated')
     home = call['home']
     if home != sender:
         from pegaprox.core.federation_signin import refusal
@@ -773,6 +794,16 @@ def resolve_principal(sender, call):
     if (row.get('fed_home') or '') != ('' if own else home):
         return None, (403, 'FED_RELAY_WRONG_HOME', 'This site has an account of its own with '
                                                    'that name')
+    if str(row.get('created_at') or '') != call['born']:
+        # MK Jan 2027 - the caller's name and home and still not the caller: the home deleted
+        # that account and made another under the name. Until the next pull the mirror is the
+        # earlier one, and neither its role and tenant nor what was granted to it here belong
+        # to the later one; nor does an assertion this site signed for the earlier one
+        if own:
+            return None, (403, 'FED_RELAY_DISABLED', 'Your account is gone at its home site')
+        _pull_soon(home)
+        return None, (503, 'FED_RELAY_SYNCING', 'Your account has not reached this site yet - '
+                                                'try again in a moment')
     if row.get('tenant') == fed.QUARANTINE or row.get('role') == fed.QUARANTINE:
         return None, (403, 'FED_RELAY_UNMAPPED', 'An admin of this site has not mapped your '
                                                  'tenant and role yet')
@@ -1181,7 +1212,8 @@ def site_list(iid, rec, principal, now=None):
     """The entry of one site in /api/federation/linked for one user, as it asks: a session
     and each token role of the account have lists of their own."""
     now = time.monotonic() if now is None else now
-    key = (iid, principal['user'], principal.get('home') or '', principal.get('tok') or '')
+    key = (iid, principal['user'], principal.get('born') or '', principal.get('home') or '',
+           principal.get('tok') or '')
     with _list_lock:
         held = _list_cache.get(key)
     if held is not None and 0 <= now - held[1] < LIST_SECONDS:
