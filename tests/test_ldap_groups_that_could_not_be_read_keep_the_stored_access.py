@@ -14,8 +14,8 @@ that exists keeps what is stored (role, tenant, permissions, groups) and a first
 makes no account (503). On Active Directory any failure of the nested search counts,
 but a referral while none is followed, elsewhere only an answer the directory could not
 finish: a base another domain holds, and a directory without the chain rule, answer so
-at every sign-in. The nested search also waits longer than the 10 s the connection waits
-otherwise.
+at every sign-in. The separate search counts any failure but that same referral. The
+nested search also waits longer than the 10 s the connection waits otherwise.
 """
 import pytest
 
@@ -87,6 +87,31 @@ def test_a_referral_of_the_nested_search_counts_while_referrals_are_followed(db,
     res = ldap_authenticate('jdoe', 'user-pw')
     assert res.get('success') and res['groups'] == [ADMINS], res
     assert res['groups_complete'] is complete, res
+
+
+@pytest.mark.parametrize('ad', [False, True], ids=['elsewhere', 'active directory'])
+@pytest.mark.parametrize('verify,complete', [(True, True), (False, False)],
+                         ids=['referrals not followed', 'referrals followed'])
+def test_a_referral_of_the_group_search_counts_while_referrals_are_followed(db, directory, pki, caplog,
+                                                                             ad, verify, complete):
+    """An entry without memberOf has its groups from the search below ldap_group_base_dn, the
+    base the nested search is referred from too. While the certificate is checked that
+    referral comes at every sign-in: it finds no group, as before, and a first sign-in makes
+    the account. With referrals followed, one that comes back was not followed."""
+    import logging
+    from pegaprox.utils.ldap import ldap_authenticate, ldap_build_user_row
+    d = directory(False, groups=(), ad=ad, search_answers={'nested': 10, 'group': 10})
+    ldap_settings(db, d, ca=pki['ca'], verify=verify)
+    db.save_server_setting('ldap_group_base_dn', BASE_DN)
+    db.save_server_setting('ldap_admin_group', USER_DN)
+    with caplog.at_level(logging.WARNING):
+        res = ldap_authenticate('jdoe', 'user-pw')
+    assert res.get('success') and res['groups'] == [] and res['role'] == 'viewer', res
+    assert res['groups_complete'] is complete, res
+    assert (ldap_build_user_row(res, None) is not None) is complete
+    said = [r.getMessage() for r in caplog.records if 'group search' in r.getMessage()]
+    if complete:
+        assert said and 'not followed' in said[0] and 'Global Catalog' in said[0], said
 
 
 @pytest.mark.parametrize('code', [3, 4, 11, 51, 52, 80])
