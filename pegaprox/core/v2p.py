@@ -5146,24 +5146,77 @@ def _descriptor_extents_are_local(pve_mgr, node, sshfs_descriptor_path):
     any node file or block device into the new VM's disk. A genuine ESXi descriptor names its
     extents as bare filenames sitting next to it, so anything else is refused.
     """
+    return _read_descriptor_extents(pve_mgr, node, sshfs_descriptor_path) is not None
+
+
+# MK Jan 2027 - an extent line as ESXi writes it for a base disk: RW, the size in sectors,
+# FLAT with its offset or VMFS without one, and a file in the descriptor's own folder
+_VMDK_EXTENT_RE = re.compile(r'[ \t]*RW[ \t]+([1-9][0-9]{0,18})[ \t]+(?:(FLAT)[ \t]+"([^"]+)"[ \t]+([0-9]{1,19})'
+                             r'|(VMFS)[ \t]+"([^"]+)")[ \t]*\r?')
+_VMDK_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+
+
+def _descriptor_extents(text):
+    """[(sectors, 'FLAT'|'VMFS', file name, offset or None)] of a VMDK descriptor, or None
+    when it is not one PegaProx copies from.
+
+    MK Jan 2027 - QEMU reads an extent with sscanf, which takes '+8', '8FLAT' and fields
+    split over lines or by a form feed, and it follows parentFileNameHint to a parent; the
+    check before skipped every line it did not match, so those named any node file. The
+    whole descriptor has to be what ESXi writes for a base disk now: no control character
+    but tab, CR and LF, no parent, and every line that starts with an access word an
+    extent of the form above (_VMDK_EXTENT_RE) naming a plain file next to it; one at least."""
+    text = str(text or '')
+    if not text.strip() or _VMDK_CONTROL_RE.search(text) or 'parentfilenamehint' in text.lower():
+        return None
+    out = []
+    for line in text.split('\n'):
+        first = line.split(None, 1)[0].upper() if line.split() else ''
+        if first not in ('RW', 'RDONLY', 'NOACCESS'):
+            continue
+        m = _VMDK_EXTENT_RE.fullmatch(line)
+        if not m:
+            return None
+        sectors, kind, name, offset = (int(m.group(1)), m.group(2) or m.group(5),
+                                       m.group(3) or m.group(6), m.group(4))
+        # one file in the same directory: no path, no scheme, no dot file
+        if '/' in name or '\\' in name or ':' in name or name.startswith('.') or '\t' in name or '\r' in name:
+            return None
+        out.append((sectors, kind, name, int(offset) if offset is not None else None))
+    return out or None
+
+
+def _read_descriptor_extents(pve_mgr, node, sshfs_descriptor_path):
+    """_descriptor_extents of the descriptor at that path on the node, read once."""
     rc, out, _ = _pve_node_exec(pve_mgr, node,
         f"cat {shlex.quote(sshfs_descriptor_path)} 2>/dev/null", timeout=15)
-    if rc != 0 or not str(out or '').strip():
-        return False
-    # extent line: <access> <size> <type> "<filename>" [offset]
-    extent_re = re.compile(r'^\s*(?:RW|RDONLY|NOACCESS)\s+\d+\s+\S+\s+"([^"]*)"', re.IGNORECASE)
-    saw_extent = False
-    for line in str(out).splitlines():
-        m = extent_re.match(line)
-        if not m:
-            continue
-        saw_extent = True
-        name = m.group(1)
-        # a legitimate extent is one filename in the same directory: no path, no scheme
-        if (not name or '/' in name or '\\' in name or '://' in name
-                or name.startswith('.') or ':' in name):
-            return False
-    return saw_extent
+    if rc != 0:
+        return None
+    return _descriptor_extents(out)
+
+
+def _descriptor_copy(pve_mgr, node, sshfs_descriptor_path):
+    """A descriptor on the node itself with the extents the check accepted, each by its full
+    path next to the served one, for qemu-img and qm to read: its path, or None.
+
+    MK Jan 2027 - they read the served descriptor again after the check, and the host that
+    serves it can answer that read with another one. The copy is written from what was
+    checked, a new 0600 file (_write_node_file); the caller removes it once the copy is done.
+    A folder QEMU cannot take in a quoted name (a quote, a control character, past its 511
+    bytes) gets none."""
+    extents = _read_descriptor_extents(pve_mgr, node, sshfs_descriptor_path)
+    folder = str(sshfs_descriptor_path or '').rsplit('/', 1)[0]
+    if not extents or not folder.startswith('/') or '"' in folder or _VMDK_CONTROL_RE.search(folder) \
+            or '\t' in folder or '\n' in folder or '\r' in folder:
+        return None
+    lines = ['# Disk DescriptorFile', 'version=1', 'CID=fffffffe', 'parentCID=ffffffff',
+             'createType="monolithicFlat"', '', '# Extent description']
+    for sectors, kind, name, offset in extents:
+        full = f"{folder}/{name}"
+        if len(full.encode('utf-8', 'surrogateescape')) > 511:
+            return None
+        lines.append(f'RW {sectors} {kind} "{full}"' + (f' {offset}' if offset is not None else ''))
+    return _write_node_file(pve_mgr, node, '\n'.join(lines) + '\n', 'desc')
 
 
 def _rebuild_sector_args(pve_mgr, node, vmid):
@@ -8194,6 +8247,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             sshfs_src = f"{mnt_path}/{vm_dir}/{flat_file}"
 
             qsshfs_src = shlex.quote(sshfs_src)
+            desc_copy = None
             rc_chk, out_chk, err_chk = _pve_node_exec(pve_mgr, task.target_node,
                 f"test -f {qsshfs_src} && stat --format='%s' {qsshfs_src} 2>&1", timeout=10)
             if rc_chk != 0:
@@ -8205,13 +8259,15 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 d_head = str(out_d or '').strip().lower()
                 if rc_d == 0 and any(kw in d_head for kw in ['descriptor', 'vmdk', 'extent', 'version=']):
                     # #1106 - qemu-img follows the descriptor's extent paths as root; only use it
-                    # when every extent is a plain file in the same directory
-                    if not _descriptor_extents_are_local(pve_mgr, task.target_node, desc_path):
+                    # when every extent is a plain file in the same directory, and read the
+                    # node's copy of what was checked (MK Jan 2027)
+                    desc_copy = _descriptor_copy(pve_mgr, task.target_node, desc_path)
+                    if not desc_copy:
                         task.set_phase('failed',
                             f'Disk {di}: descriptor {desc_file} names a non-local extent - refusing')
                         import_ok = False
                         continue
-                    sshfs_src = desc_path
+                    sshfs_src = desc_copy
                     task.log(f"  Disk {di}: using descriptor VMDK ({desc_file})")
                 else:
                     quoted_mnt = shlex.quote(mnt_path)
@@ -8257,10 +8313,9 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             progress_log = f"/tmp/v2p-import-{task.proxmox_vmid}-{di}.log"
             _pve_node_exec(pve_mgr, task.target_node, f"rm -f {progress_log}", timeout=5)
 
-            # Detect source format (flat = raw, descriptor = vmdk)
-            src_format = "raw"
-            if sshfs_src.endswith('.vmdk') and not sshfs_src.endswith('-flat.vmdk'):
-                src_format = "vmdk"
+            # Detect source format (flat = raw, descriptor = vmdk): the descriptor is the
+            # node's copy of it, whose name has no .vmdk
+            src_format = "vmdk" if desc_copy else "raw"
 
             if src_format == "raw":
                 # dd path — preferred for raw flat-vmdk sources, works on any sector size
@@ -8282,6 +8337,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     f"{shlex.quote(sshfs_src)} '{dev_path}' "
                     f"&> '{progress_log}'\n"
                     f"echo \"EXIT_CODE=$?\" >> '{progress_log}'\n"
+                    f"rm -f {shlex.quote(sshfs_src)}\n"
                 )
             # the name keeps v2p-copy-<vmid>-<di>, which the pgrep fallbacks below look for
             copy_script = _write_node_script(pve_mgr, task.target_node, script_body,
@@ -8587,16 +8643,17 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 
                 desc_file = descriptor_files[di] if di < len(descriptor_files) else ''
                 desc_path = f"{mnt_path}/{vm_dir}/{desc_file}" if desc_file else ''
-                import_path = None
+                import_path = desc_copy = None
                 
                 if desc_path:
                     qdesc = shlex.quote(desc_path)
                     rc_d, out_d, _ = _pve_node_exec(pve_mgr, task.target_node,
                         f"test -f {qdesc} && head -5 {qdesc} 2>/dev/null", timeout=10)
                     d_head = str(out_d or '').strip().lower()
-                    if (rc_d == 0 and any(kw in d_head for kw in ['descriptor', 'vmdk', 'extent', 'version='])
-                            and _descriptor_extents_are_local(pve_mgr, task.target_node, desc_path)):  # #1106
-                        import_path = desc_path
+                    if rc_d == 0 and any(kw in d_head for kw in ['descriptor', 'vmdk', 'extent', 'version=']):
+                        # #1106, and the node's copy of what was checked (MK Jan 2027)
+                        desc_copy = _descriptor_copy(pve_mgr, task.target_node, desc_path)
+                        import_path = desc_copy
 
                 if not import_path:
                     raw_link = sshfs_path.replace('.vmdk', '.raw')
@@ -8616,6 +8673,8 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     f"TMPDIR={shlex.quote(v2p_tmpdir)} qm importdisk {task.proxmox_vmid} {shlex.quote(import_path)} {shlex.quote(task.disk_target(di))} --format raw 2>&1",
                     timeout=86400)
                 elapsed = time.time() - start_t
+                if desc_copy:
+                    _pve_node_exec(pve_mgr, task.target_node, f"rm -f {shlex.quote(desc_copy)}", timeout=10)
                 out_str = str(out_imp or '').strip()
                 err_str = str(err_imp or '').strip()
 

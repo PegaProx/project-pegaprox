@@ -11580,13 +11580,22 @@ _SECTOR_ARG = r'-set device\.(?:scsi|sata|virtio|ide)[0-9]+\.(?:logical|physical
 _SECTOR_ARGS_RE = re.compile(f'{_SECTOR_ARG}(?: {_SECTOR_ARG})*')
 
 
+# MK Jan 2027 - what the replica gets only with its disks (_xcincr_adopt_staged): a boot
+# order naming disks it has not got yet, and a protection that would keep the shell of a run
+# that failed from being removed again
+_XCINCR_WITH_DISKS = ('boot', 'bootdisk', 'protection')
+
+
 def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, replicated,
                                   target_storage, job):
-    """Create the replica VM shell on the target and attach the already-seeded
-    RBD disks. Disks are referenced by their existing volume ids (the seed
-    created them), so PVE adopts them rather than reallocating."""
-    payload = {'vmid': int(tgt_vmid)}
+    """Create the replica VM shell on the target, with the job's tags, and attach the disks
+    in `replicated` by their volume ids, so PVE adopts them rather than reallocating. A
+    rebuild makes it without disks: PVE refusing the create is the proof that nobody else
+    holds the VMID, and the disks follow once it does (_xcincr_adopt_staged)."""
+    payload = {'vmid': int(tgt_vmid), 'tags': f"{PEGAPROX_REPLICA_TAG};{_job_tag(job.get('id'))}"}
     for k in _XCINCR_COPY_KEYS:
+        if k in _XCINCR_WITH_DISKS and not replicated:
+            continue
         if k in src_cfg and src_cfg[k] not in (None, ''):
             if k == 'args' and not (isinstance(src_cfg[k], str)
                                     and _SECTOR_ARGS_RE.fullmatch(src_cfg[k].strip())):
@@ -11628,6 +11637,78 @@ def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, re
         ok, det = _wait_for_task(target_mgr, task, timeout=300)
         if not ok:
             raise RuntimeError(f"replica VM create task failed: {det}")
+
+
+def _xcincr_staging_name(job_id, key):
+    """The name a rebuilding run seeds a disk under. MK Jan 2027 - the seed removes and
+    replaces what it finds under its target name, and the replica's VMID is nobody's while the
+    copy runs: a guest that took it meanwhile lost its vm-<id>-* disk to the seed. This name
+    is the job's own, a stale one from a run that broke off is safe to drop."""
+    return f"xcincr-seed-{re.sub(r'[^A-Za-z0-9_-]', '', str(job_id))}-{key}"
+
+
+def _xcincr_drop_staged(tgt_ssh, incr_type, staged):
+    """Remove the seeds of a run under their own names (_xcincr_staging_name); best effort."""
+    from pegaprox.core.incremental_repl import remove_staged
+    for (_key, where, name, _final) in staged:
+        try:
+            ok, err = remove_staged(tgt_ssh, incr_type, where, name)
+            if not ok:
+                logging.warning(f"[XCINCR] seed {where}/{name} not removed: {err}")
+        except Exception as e:
+            logging.warning(f"[XCINCR] seed {where}/{name} not removed: {e}")
+
+
+def _xcincr_adopt_staged(target_mgr, target_node, tgt_vmid, src_cfg, staged, target_storage,
+                         tgt_ssh, incr_type):
+    """Give the seeds their disk names under the VMID the run now holds (the shell
+    _build_incremental_replica_vm made) and attach them, with the boot order and protection.
+    None, or why not: then the shell, the renamed disks and the seeds are gone again, all of
+    them this run's own. MK Jan 2027"""
+    from pegaprox.core.incremental_repl import rename_staged
+    renamed = []
+
+    def undo(why):
+        for (_key, where, name, final) in reversed(renamed):
+            ok, err = rename_staged(tgt_ssh, incr_type, where, final, name)
+            if not ok:
+                logging.warning(f"[XCINCR] {where}/{final} not renamed back to {name}: {err}")
+        try:
+            dr = target_mgr._api_delete(f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/"
+                                        f"{target_node}/qemu/{tgt_vmid}", params={'purge': 1})
+            if dr.status_code == 200 and dr.json().get('data'):
+                _wait_for_task(target_mgr, dr.json().get('data'), timeout=300)
+            elif dr.status_code != 200:
+                why += f"; the empty replica {tgt_vmid} is still there, remove it ({dr.status_code})"
+        except Exception as e:
+            why += f"; the empty replica {tgt_vmid} is still there, remove it ({e})"
+        _xcincr_drop_staged(tgt_ssh, incr_type, staged)
+        return why
+
+    data = {}
+    for entry in staged:
+        key, where, name, final = entry
+        ok, err = rename_staged(tgt_ssh, incr_type, where, name, final)
+        if not ok:
+            return undo(f"disk {key}: the seed could not become {where}/{final}: {err}")
+        renamed.append(entry)
+        srcv = src_cfg.get(key, '')
+        opts = ',' + srcv.split(',', 1)[1] if isinstance(srcv, str) and ',' in srcv else ''
+        data[key] = f"{target_storage}:{final}{opts}"
+    for k in _XCINCR_WITH_DISKS:
+        if src_cfg.get(k) not in (None, ''):
+            data[k] = src_cfg[k]
+    if src_cfg.get('boot') in (None, ''):
+        # PVE gave the diskless shell a boot order of its nets
+        data['delete'] = 'boot'
+    try:
+        r = target_mgr._api_put(f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/"
+                                f"{target_node}/qemu/{tgt_vmid}/config", data=data)
+        if r.status_code != 200:
+            return undo(f"the disks of replica {tgt_vmid} could not be attached: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        return undo(f"the disks of replica {tgt_vmid} could not be attached: {e}")
+    return None
 
 
 def _replica_step(job):
@@ -11875,22 +11956,42 @@ def _execute_replication_incremental(job):
                     return True
 
         # 3. replicate each disk (seed when rebuilding, else the base..new delta)
+        # MK Jan 2027 - a rebuild seeds under the job's own names and gives them the guest's
+        # disk names only in the tail, once the create of the replica has proved nobody else
+        # holds the VMID (_xcincr_adopt_staged). The old base goes first: a run that breaks off
+        # after the create leaves a tagged shell the next run removes and seeds again, instead
+        # of sending a delta onto it
+        if rebuild and last_snap:
+            db.execute("UPDATE cross_cluster_replications SET last_snapshot='' WHERE id=?", (job_id,))
+            _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
+            last_snap = ''
         base_for_disk = None if rebuild else (last_snap or None)
         _dlog = lambda m: logging.info(f"[XCINCR] {job_id}: {m}")
-        replicated, total = [], 0
+        replicated, staged, total = [], [], 0
         for (key, storage, volume) in disks:
             tgt_vol = _tgt_vol(volume)
+            tgt_name = _xcincr_staging_name(job_id, key) if rebuild else tgt_vol
             if incr_type == 'rbd':
+                where = _xcincr_rbd_pool(tgt_ssh, target_storage)
                 res = rbd_replicate_disk(src_ssh, tgt_ssh,
                                          _xcincr_rbd_pool(src_ssh, storage), volume,
-                                         _xcincr_rbd_pool(tgt_ssh, target_storage), tgt_vol,
+                                         where, tgt_name,
                                          new_snap, base_snap=base_for_disk, log=_dlog)
             else:  # zfspool
                 src_ds = f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}"
-                tgt_ds = f"{_xcincr_zfs_pool(tgt_ssh, target_storage)}/{tgt_vol}"
-                res = zfs_replicate_dataset(src_ssh, tgt_ssh, src_ds, tgt_ds, new_snap,
+                where = _xcincr_zfs_pool(tgt_ssh, target_storage)
+                res = zfs_replicate_dataset(src_ssh, tgt_ssh, src_ds, f"{where}/{tgt_name}", new_snap,
                                             base_snap=base_for_disk, log=_dlog)
+            if rebuild:
+                staged.append((key, where, tgt_name, tgt_vol))
             if not res['ok']:
+                if rebuild:
+                    _xcincr_drop_staged(tgt_ssh, incr_type, staged)
+                elif res.get('reseed'):
+                    # a disk of the replica without the base is not removed in a delta run: the
+                    # next run seeds the whole replica again, under its own names
+                    db.execute("UPDATE cross_cluster_replications SET last_snapshot='' WHERE id=?", (job_id,))
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
                 _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
                 _update_repl_status(db, job_id, 'error', f'disk {key} ({volume}) replicate failed: {res.get("error","")[:200]}')
                 return True
@@ -11900,13 +12001,27 @@ def _execute_replication_incremental(job):
         with _replica_step(job) as _step_why:
             if _step_why:
                 # the replica is the guest that counts now: no shell, tag or base from here
+                if rebuild:
+                    _xcincr_drop_staged(tgt_ssh, incr_type, staged)
                 _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
                 _update_repl_status(db, job_id, 'error', _step_why)
                 return True
-            # 4. build the replica VM shell on a (re)build (disks already seeded)
+            # 4. build the replica VM shell on a (re)build, then give it the seeded disks
             tag_ok, tag_detail = True, ''
             if rebuild:
-                _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
+                try:
+                    _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, [], target_storage, job)
+                except Exception as e:
+                    _xcincr_drop_staged(tgt_ssh, incr_type, staged)
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error', f'{e} - nothing was written under VMID {tgt_vmid}')
+                    return True
+                _why = _xcincr_adopt_staged(target_mgr, target_node, tgt_vmid, cfg, staged, target_storage,
+                                            tgt_ssh, incr_type)
+                if _why:
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error', _why)
+                    return True
                 try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity, force_onboot_off=True)
                 except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
                 try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)

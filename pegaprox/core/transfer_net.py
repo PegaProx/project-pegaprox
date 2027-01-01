@@ -127,6 +127,11 @@ def addresses_of(entries):
                 ip = ipaddress.ip_address(val.split('/')[0].strip())
             except ValueError:
                 continue
+            # MK Jan 2027 - ipaddress keeps any text after a '%' as the IPv6 zone. A transfer
+            # network is never link-local (normalize), so no address in it needs one, and a
+            # zoned one is left out here, before the check, the endpoint string or the relay.
+            if getattr(ip, 'scope_id', None):
+                continue
             if (iface, str(ip)) in seen:
                 continue
             seen.add((iface, str(ip)))
@@ -429,6 +434,53 @@ def _drop_token(target_mgr, token_name, what, logger, settle):
     return False
 
 
+# --- what a migration that takes its source away leaves on the VMID ---------------------
+
+def forget_when_moved(source_mgr, task_upid, vm_type, vmid):
+    """Follow a remote migration that removes its source guest (delete=1) to its end, then
+    drop what PegaProx keeps on the VMID it freed in the source cluster, as a delete does
+    (manager.guest_left). PegaProxManager.remote_migrate_vm starts it for such a migration.
+
+    MK Jan 2027 - a VM ACL, a schedule and a favourite know a guest by cluster and VMID
+    only, and PVE gives the lowest free id to the next guest, which inherited them. Only an
+    end the task reports as OK (warnings included) frees the number: a failed migration
+    keeps the guest at home with its grants, and so does a task given up on (the limits of
+    drop_token_when_done), with a warning that names the number. Returns the end as
+    bulk_migrate.task_state reads it, or None."""
+    logger = getattr(source_mgr, 'logger', None) or log
+    cluster_id = getattr(source_mgr, 'id', None)
+    what = f'{vm_type}/{vmid}'
+    waited = blind = 0
+    end = None
+    while waited < TOKEN_MAX_SECONDS and blind < TOKEN_BLIND_SECONDS:
+        try:
+            state = bulk_migrate.task_state(source_mgr, task_upid)
+        except Exception as e:
+            logger.warning(f"[MIGRATION] Status of {task_upid} of {what}: {e}")
+            state = None
+        if state and state[0] != 'running':
+            end = state
+            break
+        time.sleep(TOKEN_POLL_SECONDS)
+        waited += TOKEN_POLL_SECONDS
+        # only unreadable time in a row counts
+        blind = 0 if state else blind + TOKEN_POLL_SECONDS
+    if end is None:
+        # the guest may be gone or not: a purge on a guess could strip one that is still there
+        logger.warning(f"[MIGRATION] How the migration of {what} ended is not known: if the guest has left "
+                       f"cluster {cluster_id}, the grants on VMID {vmid} are still there, take them off "
+                       f"before the number goes to another guest")
+    elif end[0] == 'ok':
+        try:
+            from pegaprox.core.manager import guest_left
+            guest_left(cluster_id, vm_type, int(vmid), logger)
+            logger.info(f"[MIGRATION] {what} has left cluster {cluster_id}, what was kept on VMID {vmid} is gone")
+        except Exception as e:
+            logger.error(f"[MIGRATION] {what} has left cluster {cluster_id}, but what was kept on VMID {vmid} "
+                         f"was not dropped: {e}")
+    return end
+
+
 # --- SSH relay -------------------------------------------------------------------------
 
 def transfer_ssh_address(mgr, node, mgmt_ip):
@@ -547,13 +599,16 @@ def cluster_view(mgr, override=None):
 
 def probe_command(addresses, port=PVE_PORT, timeout=PROBE_TIMEOUT):
     """One shell line that opens a TCP connection to every address at once from the node it
-    runs on and prints '<index> ok|fail <ms>' per address. Addresses are checked here, so
-    nothing else reaches the shell."""
+    runs on and prints '<index> ok|fail <ms>' per address. Addresses are checked here, an
+    IPv6 zone is refused, and the inner bash gets a fixed script with address and port as
+    its arguments, so nothing a node reports is parsed as shell code."""
     parts = []
     for i, addr in enumerate(addresses):
-        ip = str(ipaddress.ip_address(addr))
-        dial = shlex.quote(f"exec 3<>/dev/tcp/{ip}/{int(port)}")
-        parts.append(f"( s=$(date +%s%N); if timeout {int(timeout)} bash -c {dial} 2>/dev/null; "
+        ip = ipaddress.ip_address(addr)
+        if getattr(ip, 'scope_id', None):
+            raise ValueError(f'{addr!r} carries an IPv6 zone')
+        parts.append(f"( s=$(date +%s%N); if timeout {int(timeout)} bash -c 'exec 3<>\"/dev/tcp/$1/$2\"' "
+                     f"_ {shlex.quote(str(ip))} {int(port)} 2>/dev/null; "
                      f"then r=ok; else r=fail; fi; e=$(date +%s%N); "
                      f"echo \"{i} $r $(( (e - s) / 1000000 ))\" ) &")
     return ' '.join(parts) + ' wait'

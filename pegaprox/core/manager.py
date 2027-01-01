@@ -513,6 +513,41 @@ def _behind_proxy(mgr):
     return via_proxy_of(getattr(mgr, 'config', None))
 
 
+def guest_left(cluster_id, vm_type, vmid, logger=None):
+    """What PegaProx keeps on a VMID of a cluster, dropped once its guest has left it: the
+    search index entry, the balancing exclusion and the grants (VM ACL, schedules,
+    favourites). A delete (delete_vm), a remote migration that removed its source
+    (transfer_net.forget_when_moved) and a move to XCP-ng that destroyed it (core/xhm.py).
+    MK Jan 2027 - the delete did it alone, so the next guest on the number got them after
+    any move."""
+    logger = logger or logging.getLogger(__name__)
+    # MK Oct 2026 - and what the search index read of it (notes, MACs, IPs),
+    # before the id goes to the next new guest
+    from pegaprox.background import guest_index
+    guest_index.drop(cluster_id, vm_type, vmid)
+
+    # MK: Cleanup - remove VM from balancing exclusion list
+    try:
+        db = get_db()
+        cursor = db.conn.cursor()
+        cursor.execute(
+            'DELETE FROM balancing_excluded_vms WHERE cluster_id = ? AND vmid = ?',
+            (cluster_id, vmid)
+        )
+        if cursor.rowcount > 0:
+            logger.info(f"Removed VM {vmid} from balancing exclusion list")
+        db.conn.commit()
+        # MK Sep 2026 - and the authorization objects pointing at this vmid.
+        # PVE hands out the LOWEST free id, so the number comes back quickly,
+        # and a VM-ACL row or a scheduled action left behind then applies to
+        # whichever guest takes it next. The client portal's teardown route
+        # has cleaned up after itself since #556; the ordinary delete path
+        # never did, and it is the one most deletions go through.
+        db.purge_vm_grants(cluster_id, vmid)
+    except Exception as cleanup_err:
+        logger.warning(f"Failed to cleanup balancing exclusion for VM {vmid}: {cleanup_err}")
+
+
 def pve_opener(context=None):
     """A urllib opener for the console logins and tickets that stops at a redirect.
 
@@ -17606,19 +17641,22 @@ echo "AGENT_INSTALLED_OK"
             try:
                 response = self._api_post(url, data=data, timeout=(self.api_timeout, REMOTE_MIGRATE_TIMEOUT))
             except requests.exceptions.ReadTimeout:
-                return self._unanswered_remote_migrate(node, vmid, vm_type, target_endpoint, sent,
-                                                       REMOTE_MIGRATE_TIMEOUT)
+                return self._remote_migrate_started(
+                    self._unanswered_remote_migrate(node, vmid, vm_type, target_endpoint, sent,
+                                                    REMOTE_MIGRATE_TIMEOUT), vm_type, vmid, delete_source)
             
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] Remote migration started for {vmid}, task: {task_data.get('data')}")
-                return {'success': True, 'task': task_data.get('data')}
+                return self._remote_migrate_started({'success': True, 'task': task_data.get('data')},
+                                                    vm_type, vmid, delete_source)
             elif (response.status_code == 596
                   and 'timed out' in f"{getattr(response, 'reason', '')} {response.text}".lower()):
                 # pveproxy hands the call on to pvedaemon (or to the node) and answers 596 once it
                 # waited too long for it, while the node goes on with its checks
-                return self._unanswered_remote_migrate(node, vmid, vm_type, target_endpoint, sent,
-                                                       int(time.monotonic() - sent))
+                return self._remote_migrate_started(
+                    self._unanswered_remote_migrate(node, vmid, vm_type, target_endpoint, sent,
+                                                    int(time.monotonic() - sent)), vm_type, vmid, delete_source)
             else:
                 # Proxmox may say what it was handed: the secret of the target's token stays
                 # out of the log and of the answer
@@ -17630,6 +17668,26 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"[ERROR] Remote migration error: {e}")
             return {'success': False, 'error': str(e)}
     
+    def _remote_migrate_started(self, result, vm_type, vmid, delete_source):
+        """remote_migrate_vm's answer, as it is. MK Jan 2027 - a migration that removes its
+        source (delete=1) frees the VMID here once its task has gone through, and PVE gives
+        the lowest free id to the next guest: what is keyed to the number goes then, as after
+        a delete. This method answers while the task runs, so a thread of its own follows it
+        (transfer_net.forget_when_moved, task status reads and the DB only). Here, not in
+        the callers: the routes, the balancer, Site Recovery and replication all come
+        through this method."""
+        if delete_source and isinstance(result, dict) and result.get('success') and result.get('task'):
+            try:
+                from pegaprox.core import transfer_net
+                threading.Thread(target=transfer_net.forget_when_moved,
+                                 args=(self, result['task'], vm_type, vmid),
+                                 daemon=True, name='moved-guest-grants').start()
+            except Exception as e:
+                # the migration runs: a follower that did not start does not make it a failure
+                self.logger.error(f"[ERROR] {vm_type}/{vmid} leaves this cluster, but its task is not "
+                                  f"followed, so the grants on VMID {vmid} stay: {e}")
+        return result
+
     def migration_tasks(self, node, vmid, vm_type):
         """The migration tasks of vmid on node as the node lists them, running and ended
         (upid, starttime, endtime, status; a running one has no endtime). A remote migration
@@ -17699,18 +17757,21 @@ echo "AGENT_INSTALLED_OK"
         return {'success': False, 'error': error_msg}
     
     @staticmethod
-    def tls_fingerprint(host, port, timeout=None):
+    def tls_fingerprint(host, port, timeout=None, verify=False):
         """SHA-256 of the certificate host:port presents, colon-separated uppercase.
 
-        Not verified: this reads what is on the wire, whatever signed it. Shared by the
-        cross-cluster migration (#733) and the connection check, which compares it with
-        the certificate the node reports for itself.
+        Not verified by default: this reads what is on the wire, whatever signed it. Shared
+        by the cross-cluster migration (#733) and the connection check, which compares it
+        with the certificate the node reports for itself. MK Jan 2027 - verify=True keeps
+        the chain and name check of the default context, as the API session of a cluster
+        with ssl_verification on has them.
         """
         if host and host.startswith('[') and host.endswith(']'):
             host = host[1:-1]
         context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+        if not verify:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=host) as ssock:
                 cert_der = ssock.getpeercert(binary_form=True)
@@ -17736,9 +17797,22 @@ echo "AGENT_INSTALLED_OK"
         
         # MK Dec 2026 - behind a reverse proxy the endpoint of a remote migration is the proxy
         # on its port, and the certificate there the proxy's (transfer_net.endpoint takes it)
-        port = self.api_port if _behind_proxy(self) else 8006
+        # MK Jan 2027 - a direct cluster too: the certificate is read where PegaProx logs in and
+        # makes the migration token, its api_port. It was read on 8006 of the host while the
+        # endpoint named no port, so whatever answered there was pinned and got the token.
+        # Where 8006 shows the same certificate it is the same server (the handshake proves the
+        # key), and the endpoint stays without a port, as it was. Verified as the API session is
+        port = self.api_port
+        verify = bool(getattr(self, '_ssl_verify', False))
         try:
-            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, port)
+            fingerprint_formatted = PegaProxManager.tls_fingerprint(self.config.host, port, verify=verify)
+            if not _behind_proxy(self) and int(port) != 8006:
+                try:
+                    if PegaProxManager.tls_fingerprint(self.config.host, 8006, timeout=10,
+                                                       verify=verify) == fingerprint_formatted:
+                        port = 8006
+                except Exception:
+                    pass
             
             return {
                 'success': True, 
@@ -18767,31 +18841,7 @@ echo "AGENT_INSTALLED_OK"
                         return {'success': False, 'error': error_detail, 'task': task_upid}
 
                 self.logger.info(f"[OK] {vm_type}/{vmid} successfully deleted")
-                # MK Oct 2026 - and what the search index read of it (notes, MACs, IPs),
-                # before the id goes to the next new guest
-                from pegaprox.background import guest_index
-                guest_index.drop(self.id, vm_type, vmid)
-
-                # MK: Cleanup - remove VM from balancing exclusion list
-                try:
-                    db = get_db()
-                    cursor = db.conn.cursor()
-                    cursor.execute(
-                        'DELETE FROM balancing_excluded_vms WHERE cluster_id = ? AND vmid = ?',
-                        (self.id, vmid)
-                    )
-                    if cursor.rowcount > 0:
-                        self.logger.info(f"Removed VM {vmid} from balancing exclusion list")
-                    db.conn.commit()
-                    # MK Sep 2026 - and the authorization objects pointing at this vmid.
-                    # PVE hands out the LOWEST free id, so the number comes back quickly,
-                    # and a VM-ACL row or a scheduled action left behind then applies to
-                    # whichever guest takes it next. The client portal's teardown route
-                    # has cleaned up after itself since #556; the ordinary delete path
-                    # never did, and it is the one most deletions go through.
-                    db.purge_vm_grants(self.id, vmid)
-                except Exception as cleanup_err:
-                    self.logger.warning(f"Failed to cleanup balancing exclusion for VM {vmid}: {cleanup_err}")
+                guest_left(self.id, vm_type, vmid, self.logger)
 
                 return {'success': True, 'task': task_upid}
             else:

@@ -1147,7 +1147,9 @@ def _migrate_vm_cross_cluster(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_
         transfer_net.report_fallback(xfer, logger)
 
         fingerprint = fp_result['fingerprint']
-        target_host = xfer['host'] if xfer and xfer['host'] else tgt_mgr.host
+        # MK Jan 2027 - the host the fingerprint was read on, as the other endpoints take it:
+        # after a failover tgt_mgr.host is another node than the one pinned
+        target_host = xfer['host'] if xfer and xfer['host'] else (fp_result.get('host') or tgt_mgr.host)
         if xfer and xfer['host']:
             logger.info(f"[SR] VM {vmid} goes to {xfer['node']} at {target_host} (transfer network {xfer['network']})")
 

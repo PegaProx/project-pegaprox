@@ -241,6 +241,10 @@ def update_pbs_server(pbs_id):
     else:
         return jsonify({'error': 'PBS server not found'}), 404
     old_host, old_port = stored.get('host'), stored.get('port')
+    # MK Jan 2027 - a host is a string or not given: false or 0 read as "unchanged" below and
+    # were saved all the same
+    if data.get('host') is not None and not isinstance(data['host'], str):
+        return jsonify({'error': 'Invalid PBS host'}), 400
 
     # NS Aug 2026 (CodeAnt) — a non-numeric submitted port must not blow up change-detection with an
     # unhandled ValueError (500). Reject it up front; everything below assumes a parseable port.
@@ -272,8 +276,10 @@ def update_pbs_server(pbs_id):
     # PRESENT — so simply OMITTING password/api_token_secret/ssh_key bypassed it and the stored secret
     # was still preserved against the attacker host. An omitted OR blank OR masked value is NOT a
     # re-entry.
+    # MK Jan 2027 - and only a string is a new secret: save_pbs_server keeps the stored one
+    # for any falsy value, so false, 0, [] or {} passed as fresh and kept it
     def _fresh(key):
-        return data.get(key) not in (None, '', '********')
+        return isinstance(data.get(key), str) and data[key] not in ('', '********')
     if host_changed:
         # a secret is held when its encrypted column is set, decryptable or not
         _stored = {k: bool(stored.get(k)) or bool(row.get(col)) for k, col in _PBS_SECRETS.items()}
@@ -305,9 +311,11 @@ def update_pbs_server(pbs_id):
 
     save_pbs_server(pbs_id, config)
 
+    # MK Jan 2027 - registered before connect(), so no network wait separates row and
+    # registry: an update or a delete meanwhile sees the server this save wrote
+    pbs_managers[pbs_id] = mgr
     if config.get('enabled', True):
         mgr.connect()
-    pbs_managers[pbs_id] = mgr
 
     log_audit(request.session.get('user', 'admin'), 'pbs.updated', f"Updated PBS server: {config.get('name', pbs_id)}")
     

@@ -1633,9 +1633,15 @@ def _run_pve_to_xcpng(task):
                     task.log(f"Source VM {task.source_vmid} is no longer the guest that was "
                              f"copied - left in place, remove it by hand if needed")
                 else:
-                    _pve_node_exec(src_mgr, task.source_node,
-                                   f"qm destroy {int(task.source_vmid)} --purge", timeout=120)
+                    # MK Jan 2027 - a refused destroy was logged as done; the number is freed,
+                    # and what is kept on it dropped as a delete drops it, only once it went
+                    rc, _out, err = _pve_node_exec(src_mgr, task.source_node,
+                                                   f"qm destroy {int(task.source_vmid)} --purge", timeout=120)
+                    if rc != 0:
+                        raise RuntimeError((err or '').strip()[:200] or f"qm destroy exited with {rc}")
                     task.log("Source VM destroyed on Proxmox")
+                    from pegaprox.core.manager import guest_left
+                    guest_left(src_mgr.id, 'qemu', int(task.source_vmid), getattr(src_mgr, 'logger', None))
             except Exception as e:
                 task.log(f"Source cleanup failed: {e}")
 

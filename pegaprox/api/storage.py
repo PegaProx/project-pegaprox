@@ -2111,6 +2111,36 @@ def get_storage_config(cluster_id, storage_id):
         return jsonify({'error': safe_error(e, 'Failed to get storage config')}), 500
 
 
+def _esxi_target_refusal(manager, storage_id, act):
+    """The answer that refuses a change or removal of an ESXi storage to a caller without
+    cluster.admin, or None.
+
+    MK Jan 2027 - registering an ESXi target asks for cluster.admin, on the ESXi routes and on
+    create_storage. The generic PUT and DELETE write the same storage definition, and PVE keeps
+    the stored password when server, username or skip-cert-verification change, so the node
+    would log in to the new address with the password entered for the old one. The stored
+    type is read from PVE, not taken from the body or esxi_storages. An answer that is not
+    200, or no answer, refuses: nothing is written either way. act: 'Changing' or 'Removing'."""
+    from pegaprox.utils.auth import build_authz_user as _bau
+    from pegaprox.utils.rbac import has_permission as _has
+    try:
+        if _has(_bau(request.session.get('user', ''), request.session), 'cluster.admin'):
+            return None
+        r = manager._create_session().get(
+            f"https://{manager.host}:{manager.api_port}/api2/json/storage/{storage_id}", timeout=10)
+        if r.status_code != 200:
+            return upstream_failure(r.status_code, parse_pve_error(r.text))
+        stored = (r.json() or {}).get('data') or {}
+        kind = stored.get('type', '') if isinstance(stored, dict) else ''
+    except Exception as e:
+        logging.warning(f"type of storage {_sl(storage_id)} on {_sl(manager.config.name)} unreadable: {e}")
+        return jsonify({'error': f'The type of storage {storage_id} could not be read; nothing was changed'}), 500
+    if str(kind).lower() == 'esxi':
+        return jsonify({'error': f'{act} an ESXi target requires cluster.admin',
+                        'code': 'MISSING_PERMISSION', 'required': 'cluster.admin'}), 403
+    return None
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/storage/<storage_id>', methods=['PUT'])
 @require_auth(perms=["storage.config"])
 def update_storage(cluster_id, storage_id):
@@ -2137,7 +2167,8 @@ def update_storage(cluster_id, storage_id):
                                  'changed'}), 503
     try:
         with cetrafs_api.StorageChange(cluster_id):
-            refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {})
+            refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {}) \
+                or _esxi_target_refusal(manager, storage_id, 'Changing')
             if refused:
                 return refused
             return _update_storage_held(manager, cluster_id, storage_id)
@@ -2175,7 +2206,8 @@ def _update_storage_held(manager, cluster_id, storage_id):
         
         if response.status_code == 200:
             user = request.session.get('user', 'unknown')
-            log_audit(user, 'storage.updated', f"Updated storage '{storage_id}'", cluster=manager.config.name)
+            log_audit(user, 'storage.updated', f"Updated storage '{storage_id}' "
+                      f"({_sl(', '.join(sorted(map(str, pve_data)))) or 'nothing'})", cluster=manager.config.name)
             return jsonify({'success': True, 'message': 'Storage updated'})
         else:
             try:
@@ -2307,6 +2339,9 @@ def _delete_storage_held(manager, cluster_id, storage_id, cetrafs_state):
                                  f"cetrafs block of Datacenter > Storage: that unmounts it on every node and takes "
                                  f"its units away first, while deleting the storage entry alone leaves it mounted.",
                         'code': 'CETRAFS_DATASTORE'}), 409
+    refused = _esxi_target_refusal(manager, storage_id, 'Removing')
+    if refused:
+        return refused
     if cetra:
         # the row outlived its datastore: the storage of that id now is something else
         cetrafs_state.forget(cluster_id, storage_id)

@@ -358,6 +358,10 @@ def update_vmware_server(vmware_id):
     _bad_port = _port_refusal(data)
     if _bad_port:
         return _bad_port
+    # MK Jan 2027 - a host is a string or not given. false or 0 read as "unchanged" to the
+    # guard below and were saved all the same, past the target check
+    if data.get('host') is not None and not isinstance(data['host'], str):
+        return jsonify({'error': 'Invalid ESXi host'}), 400
 
     if vmware_id not in vmware_managers:
         db = get_db()
@@ -411,8 +415,10 @@ def update_vmware_server(vmware_id):
     # EMPTY password preserves the credential exactly as the UI's ******** sentinel does —
     # and only the sentinel was checked. Leaving the field out walked straight past it and
     # the row ended up holding the real credential against the caller's new host.
+    # MK Jan 2027 - and only a string is a new password: save_vmware_server keeps the stored
+    # one for any falsy value, so false, 0, [] or {} kept it as well
     _pw = data.get('password')
-    if _pw is None or _pw == '' or _pw == '********':
+    if not isinstance(_pw, str) or _pw in ('', '********'):
         if host_changed:
             return jsonify({
                 'error': 'Re-enter the password when changing the VMware host or port.'}), 400
@@ -429,26 +435,38 @@ def update_vmware_server(vmware_id):
             continue
         config[k] = v
     if credentials_preserved:
-        # the live manager's credential first, else the stored one. Host changes returned
-        # 400 above, so this only ever re-supplies a credential to the destination it had
-        if getattr(vmware_managers.get(vmware_id), 'password', ''):
-            config['password'] = vmware_managers[vmware_id].password
+        # the live manager's credential when it logs in where this save points, else the
+        # stored one. MK Jan 2027 - the row is what host_changed was read against, the live
+        # manager can still be the one an earlier save is replacing, with its old host
+        _live = vmware_managers.get(vmware_id)
+        if getattr(_live, 'password', '') and (getattr(_live, 'host', None), getattr(_live, 'port', None)) \
+                == (config.get('host', ''), int(config.get('port', 443))):
+            config['password'] = _live.password
     else:
         config['password'] = _pw
 
     # an update that leaves linked_clusters out keeps them; a manager built without them
-    # comes up unlinked, open to everybody (#981)
+    # comes up unlinked, open to everybody (#981). MK Jan 2027 - the stored ones, as on the
+    # PBS twin, and the live manager's only when the row's do not parse
     if 'linked_clusters' in data:
         config['linked_clusters'] = list(data.get('linked_clusters') or [])
+    elif 'linked_clusters' in config:
+        pass
     elif vmware_id in vmware_managers:
         config['linked_clusters'] = list(getattr(vmware_managers[vmware_id], 'linked_clusters', None) or [])
-    elif 'linked_clusters' not in config:
+    else:
         return jsonify({'error': 'The stored linked_clusters of this server cannot be read, '
                                  'send linked_clusters with the update'}), 400
 
     save_vmware_server(vmware_id, config)
 
     mgr = VMwareManager(vmware_id, config)
+    # a server that is only a row and stays disabled stays out of the registry, as at a
+    # start: the keepalive of the broadcast loop would connect it with the stored password.
+    # MK Jan 2027 - registered before connect(), so no network wait separates row and
+    # registry: an update or a delete meanwhile sees the server this save wrote
+    if config.get('enabled', True) or vmware_id in vmware_managers:
+        vmware_managers[vmware_id] = mgr
     if config.get('enabled', True):
         if host_changed and credentials_preserved:
             try:
@@ -459,10 +477,6 @@ def update_vmware_server(vmware_id):
             logging.warning(f"[VMware:{_sl(getattr(mgr, 'name', vmware_id))}] Skipped auto-connect after host change with preserved credentials (cred-exfil guard)")
         else:
             mgr.connect()
-    # a server that is only a row and stays disabled stays out of the registry, as at a
-    # start: the keepalive of the broadcast loop would connect it with the stored password
-    if config.get('enabled', True) or vmware_id in vmware_managers:
-        vmware_managers[vmware_id] = mgr
     
     log_audit(request.session.get('user', 'admin'), 'vmware.updated', f"Updated VMware server: {data.get('name', vmware_id)}")
     

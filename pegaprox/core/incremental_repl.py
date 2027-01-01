@@ -152,6 +152,13 @@ def rbd_snap_exists(ssh, pool, image, snap, timeout=30):
     return snap in snaps
 
 
+def _seed_may_replace(name):
+    """Whether a seed may remove or overwrite a target of this name. MK Jan 2027 - only a name
+    of a run's own (api/vms.py seeds a rebuild under xcincr-seed-<job>-<disk>), never the
+    vm-<id>-* disk of a guest: whoever holds that VMID now, its disk is not the run's to drop."""
+    return not str(name).rsplit('/', 1)[-1].startswith('vm-')
+
+
 def rbd_image_exists(ssh, pool, image, timeout=30):
     cmd = f"rbd info {_q(pool)}/{_q(image)} >/dev/null 2>&1 && echo YES || echo NO"
     _i, o, _e = ssh.exec_command(cmd, timeout=timeout)
@@ -203,6 +210,10 @@ def rbd_replicate_disk(src_ssh, tgt_ssh, src_pool, src_image, tgt_pool, tgt_imag
     # is removed first — a re-seed replaces it wholesale.
     mode = 'seed'
     if rbd_image_exists(tgt_ssh, tgt_pool, tgt_image):
+        if not _seed_may_replace(tgt_image):
+            return {'ok': False, 'mode': mode, 'bytes': 0, 'reseed': True,
+                    'error': f'target {tgt_pool}/{tgt_image} has no base snapshot of this run and is '
+                             f'not removed'}
         if log: log(f"RBD seed: removing stale target {tgt_pool}/{tgt_image}")
         _ssh_run(tgt_ssh, f"rbd snap purge {tgt} 2>/dev/null; rbd rm {tgt} 2>/dev/null", timeout=300)
     src_cmd = f"{_RBD} export {src_snap_ref} -"
@@ -243,6 +254,12 @@ def zfs_snap_exists(ssh, dataset, snap, timeout=30):
     return 'YES' in o.read().decode('utf-8', 'replace')
 
 
+def zfs_dataset_exists(ssh, dataset, timeout=30):
+    _i, o, _e = ssh.exec_command(
+        f"zfs list -H -o name {_q(dataset)} >/dev/null 2>&1 && echo YES || echo NO", timeout=timeout)
+    return 'YES' in o.read().decode('utf-8', 'replace')
+
+
 def zfs_replicate_dataset(src_ssh, tgt_ssh, src_dataset, tgt_dataset,
                           new_snap, base_snap=None, log=None):
     """Replicate a ZFS dataset's @new_snap from source to target via send/recv.
@@ -265,7 +282,15 @@ def zfs_replicate_dataset(src_ssh, tgt_ssh, src_dataset, tgt_dataset,
     else:
         mode = 'seed'
         src_cmd = f"zfs send {_q(src_dataset)}@{_q(new_snap)}"
-        tgt_cmd = f"zfs recv -F {_q(tgt_dataset)}"
+        # -F replaces what is there: only under a run's own name (_seed_may_replace); a vm-*
+        # dataset is made new or not at all
+        if _seed_may_replace(tgt_dataset):
+            tgt_cmd = f"zfs recv -F {_q(tgt_dataset)}"
+        elif zfs_dataset_exists(tgt_ssh, tgt_dataset):
+            return {'ok': False, 'mode': mode, 'bytes': 0, 'reseed': True,
+                    'error': f'target {tgt_dataset} has no base snapshot of this run and is not replaced'}
+        else:
+            tgt_cmd = f"zfs recv {_q(tgt_dataset)}"
     if log: log(f"ZFS {mode}: {src_dataset}@{new_snap} -> {tgt_dataset}")
     res = _relay_pipe(src_ssh, src_cmd, tgt_ssh, tgt_cmd, log=log)
     res['mode'] = mode
@@ -287,6 +312,43 @@ def zfs_prune_snapshots(ssh, dataset, keep_snaps, prefix, timeout=60, log=None):
             pruned.append(snap)
             if log: log(f"pruned zfs snapshot {line}")
     return pruned
+
+
+# ------------------------------------------------------- a run's own names ---
+# MK Jan 2027 - a rebuilding run seeds under a name of its own and gives it the guest's disk
+# name only once it holds the VMID (api/vms.py _execute_replication_incremental)
+
+def _rc_run(ssh, cmd, timeout):
+    """(exit status, output) of a command, (None, why) when it did not run."""
+    out = _ssh_run(ssh, f"{cmd} 2>&1; echo \"XCINCR_RC=$?\"", timeout=timeout)
+    lines = (out or '').splitlines()
+    if lines and lines[-1].startswith('XCINCR_RC='):
+        try:
+            return int(lines[-1].split('=', 1)[1]), '\n'.join(lines[:-1]).strip()
+        except ValueError:
+            pass
+    return None, (out or '').strip()
+
+
+def rename_staged(ssh, kind, where, old, new, timeout=120):
+    """`rbd mv` / `zfs rename` of <where>/<old> to <where>/<new>, snapshots and all. Both
+    refuse a target that exists, so a name somebody holds is never written over.
+    kind: 'rbd' (where is the pool) or 'zfspool' (where is the parent dataset). (ok, error)"""
+    src, dst = f"{where}/{old}", f"{where}/{new}"
+    cmd = (f"rbd mv {_q(src)} {_q(dst)}" if kind == 'rbd' else f"zfs rename {_q(src)} {_q(dst)}")
+    rc, out = _rc_run(ssh, cmd, timeout)
+    return (True, None) if rc == 0 else (False, out[:200] or f'exit {rc}')
+
+
+def remove_staged(ssh, kind, where, name, timeout=300):
+    """Drop <where>/<name>, a seed under a run's own name. Refuses a vm-* name. (ok, error)"""
+    if not _seed_may_replace(name):
+        return False, f'{where}/{name} is not a name of the run'
+    target = f"{where}/{name}"
+    cmd = (f"rbd snap purge {_q(target)} >/dev/null 2>&1; rbd rm {_q(target)}" if kind == 'rbd'
+           else f"zfs destroy -r {_q(target)}")
+    rc, out = _rc_run(ssh, cmd, timeout)
+    return (True, None) if rc == 0 else (False, out[:200] or f'exit {rc}')
 
 
 # ---------------------------------------------------------------- helpers ---
