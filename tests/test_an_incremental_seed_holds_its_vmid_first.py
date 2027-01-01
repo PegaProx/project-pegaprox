@@ -15,6 +15,7 @@ relay copies between the stand-ins. MK Jan 2027
 import re
 import shlex
 
+import paramiko
 import pytest
 
 import pegaprox.api.vms as vms
@@ -226,6 +227,26 @@ def test_a_protected_source_whose_attach_fails_is_replicated_the_next_time(lab, 
     tgt, store, seen = lab()
     assert seen['status'][-1] == ('ok', '')
     assert sorted(store.images) == ['vm-100-disk-0', 'vm-100-disk-1']
+
+
+def _the_link_drops_in_the_second_disk(tgt, store):
+    """The first seed is there and part of the second when the session to the source ends:
+    the copy raises instead of answering."""
+    if any(n.startswith('xcincr-seed-') for n in store.images):
+        store.images[vms._xcincr_staging_name(JOB, 'scsi1')] = {'data': 'HALF', 'snaps': set()}
+        raise paramiko.SSHException('SSH session not active')
+
+
+@pytest.mark.parametrize('kind', ['rbd', 'zfs'])
+def test_a_rebuild_that_breaks_off_leaves_no_seed_behind(lab, kind):
+    tgt, store, seen = lab(kind, during_copy=_the_link_drops_in_the_second_disk)
+
+    (status, error), = seen['status']
+    assert status == 'error' and 'SSH session not active' in error
+    # neither the whole seed nor the half one keeps its place on the target storage
+    assert store.images == {}
+    assert [u for u, _ in tgt.posts if u.endswith('/qemu')] == [] and tgt.puts == []
+    assert _drops_a_guest_disk(store.cmds) == []
 
 
 def test_a_delta_run_removes_no_disk_that_lacks_the_base(lab, db):

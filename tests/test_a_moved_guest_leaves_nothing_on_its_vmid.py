@@ -185,6 +185,126 @@ def test_a_delete_still_drops_them(granted, monkeypatch):
     _others_untouched(granted)
 
 
+# --- a restart, or a new leader, while the move runs ---------------------------------------
+# The follower is a thread of the process that started the move. The move is kept in the
+# synced pegaprox_kv until the follower is done, and the start of the cluster's manager in
+# the next process follows it again, where that instance acts.
+
+class _Process:
+    """threading.Thread of one PegaProx process: its followers run at once where `follows`
+    says so, or end with the process before the task does; nothing else runs."""
+
+    def __init__(self, follows):
+        self.follows, self.started = follows, []
+
+    def __call__(self, target=None, args=(), daemon=None, name=None, **kw):
+        process = self
+
+        class _T:
+            def start(self):
+                process.started.append(name)
+                if name == 'moved-guest-grants' and process.follows:
+                    target(*args)
+        return _T()
+
+
+def _new_process(monkeypatch, follows=True):
+    """What a process knows of the moves it follows starts empty, as after a restart."""
+    import threading
+    monkeypatch.setattr(transfer_net, '_following', set(), raising=False)
+    process = _Process(follows)
+    monkeypatch.setattr(threading, 'Thread', process)
+    return process
+
+
+def _started(monkeypatch, states):
+    """A manager of the source cluster in a new process, through start(); the task answers
+    `states`. Its reads of the task are counted."""
+    import threading
+    from pegaprox.core import rolling_runs
+    m, _ = _manager(states)
+    reads = []
+    status = m.get_task_status
+    m.get_task_status = lambda node, upid: reads.append(upid) or status(node, upid)
+    m.running = False
+    m.stop_event = threading.Event()
+    m.config.ha_enabled = False
+    m.config.name = 'home'
+    m._restore_persisted_maintenance = lambda: 0
+    monkeypatch.setattr(rolling_runs, 'restore', lambda mgr: None)
+    m.start()
+    return m, reads
+
+
+def _moving_away(monkeypatch):
+    """remote_migrate_vm removes its source, and the process ends before the task does."""
+    from pegaprox.core import migration_tunnel
+    monkeypatch.setattr(migration_tunnel, 'takes_allow_new_uid', lambda *a: False)
+    process = _new_process(monkeypatch, follows=False)
+    m, _ = _manager(('running',))
+    got = m.remote_migrate_vm('pve1', VMID, 'qemu', 'apitoken=x,host=h,fingerprint=f', 'local', 'vmbr0',
+                              VMID, True, True)
+    assert got == {'success': True, 'task': UPID}
+    assert process.started == ['moved-guest-grants']
+
+
+def test_a_move_whose_follower_ended_with_its_process_is_followed_at_the_next_start(granted, monkeypatch,
+                                                                                      caplog):
+    with caplog.at_level(logging.INFO, logger='test.moved_guest'):
+        _moving_away(monkeypatch)
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert _kept(granted) == (True, 1, True)
+
+    _new_process(monkeypatch)
+    _m, reads = _started(monkeypatch, ('running', 'OK'))
+
+    assert reads == [UPID, UPID]
+    assert _kept(granted) == (False, 0, False)
+    _others_untouched(granted)
+    # done with: the start after that follows nothing
+    _new_process(monkeypatch)
+    assert _started(monkeypatch, ('OK',))[1] == []
+    # and the log said which task was followed for which number
+    assert any(UPID in m and f'VMID {VMID}' in m for m in said), said
+
+
+def test_a_standby_leaves_the_move_to_the_instance_that_leads(granted, monkeypatch):
+    from pegaprox.core import ha
+    _moving_away(monkeypatch)
+
+    monkeypatch.setattr(ha, 'is_active', lambda: False)
+    monkeypatch.setattr(ha, 'acting_process', lambda: False)
+    _new_process(monkeypatch)
+    assert _started(monkeypatch, ('OK',))[1] == []
+    assert _kept(granted) == (True, 1, True)
+
+    # promoted: its next process leads
+    monkeypatch.setattr(ha, 'is_active', lambda: True)
+    monkeypatch.setattr(ha, 'acting_process', lambda: True)
+    _new_process(monkeypatch)
+    assert _started(monkeypatch, ('OK',))[1] == [UPID]
+    assert _kept(granted) == (False, 0, False)
+
+
+def test_a_move_kept_past_the_longest_wait_is_given_up_with_the_warning(granted, monkeypatch, caplog):
+    _moving_away(monkeypatch)
+    # a week and a minute later, as transfer_net reads the clock
+    import time as _time
+    monkeypatch.setattr(transfer_net, 'time', types.SimpleNamespace(
+        time=lambda: _time.time() + transfer_net.TOKEN_MAX_SECONDS + 60, sleep=lambda s: gevent.sleep(0)))
+
+    _new_process(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger='test.moved_guest'):
+        _m, reads = _started(monkeypatch, ('OK',))
+
+    # the week counts from the first follow: no guess after it, the number is named instead
+    assert reads == []
+    assert _kept(granted) == (True, 1, True)
+    assert any(f'VMID {VMID}' in r.getMessage() and 'not known' in r.getMessage() for r in caplog.records)
+    _new_process(monkeypatch)
+    assert _started(monkeypatch, ('OK',))[1] == []
+
+
 # --- the move to XCP-ng --------------------------------------------------------------------
 
 @pytest.fixture

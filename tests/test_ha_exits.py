@@ -800,7 +800,7 @@ AUTOMATIONS = {
     ('pegaprox/core/transfer_net.py', 'drop_token_when_done'): (1, 'job'),
     # follows a migration that removes its source, then drops the grants on the freed VMID:
     # task status reads and the local DB only
-    ('pegaprox/core/manager.py', 'PegaProxManager._remote_migrate_started'): (1, 'read'),
+    ('pegaprox/core/transfer_net.py', 'follow_move'): (1, 'read'),
     ('pegaprox/api/groups.py', 'trigger_xclb_balance_now'): (1, 'confirm'),
     # a history report (power, costs, right-sizing) worked out in a greenlet of its own:
     # the metrics history and the guest list (an API GET), nothing else
