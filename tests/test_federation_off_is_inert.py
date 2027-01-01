@@ -943,13 +943,13 @@ def test_the_cross_cluster_balance_asks_nothing(calls, monkeypatch):
     monkeypatch.setattr(xclb, 'cluster_managers', {'c1': 'mgr1', 'c2': 'mgr2'})
     monkeypatch.setattr(xclb, 'compute_cluster_score', {'mgr1': 85.0, 'mgr2': 20.0}.get)
     audits = []
-    monkeypatch.setattr(xclb, 'log_audit', lambda *a, **k: audits.append(a[1]))
+    monkeypatch.setattr(xclb, 'log_audit', lambda *a, **k: audits.append((a[1], k.get('cluster_id'))))
     group = {'id': 'g1', 'name': 'grp', 'cross_cluster_threshold': 10,
              'cross_cluster_dry_run': 1}
 
     xclb.run_cross_cluster_balance_check(group)
 
-    assert audits == ['xclb.dry_run'] and calls == []
+    assert audits == [('xclb.dry_run', 'c1'), ('xclb.dry_run', 'c2')] and calls == []
 
 
 def test_a_scheduled_task_asks_nothing(calls):

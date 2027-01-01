@@ -162,7 +162,7 @@ def test_the_fingerprint_read_has_a_limit(monkeypatch):
     from pegaprox.core.manager import PegaProxManager
     seen = []
     monkeypatch.setattr(PegaProxManager, 'tls_fingerprint',
-                        staticmethod(lambda host, port, timeout=None: seen.append(timeout) or 'AA'))
+                        staticmethod(lambda host, port, timeout=None, verify=False: seen.append(timeout) or 'AA'))
     m = PegaProxManager.__new__(PegaProxManager)
     m.config = MagicMock(host='10.0.0.11', via_proxy=False)
     m.is_connected = True
