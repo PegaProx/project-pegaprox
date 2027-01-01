@@ -30311,10 +30311,24 @@
                                                                 {plugin.description && <p className="text-xs text-gray-400 mb-2">{plugin.description}</p>}
                                                                 {plugin.routes && plugin.routes.length > 0 && (
                                                                     <div className="text-xs text-gray-500 mt-2">
-                                                                        <span className="text-gray-600">Routes:</span> {plugin.routes.map(r => (
-                                                                            <a key={r} href={`/api/plugins/${plugin.id}/api/${r}`} target="_blank" rel="noopener noreferrer"
-                                                                                className="ml-1 text-blue-400 hover:text-blue-300">/{r}</a>
-                                                                        ))}
+                                                                        <span className="text-gray-600">Routes:</span> {plugin.routes.map(r => {
+                                                                            // LW Jan 2027 - a route that answers no GET writes something: no link a browser
+                                                                            // would open on its own, a POST from here. Its answer is shown as the tab showed it
+                                                                            const only = plugin.route_methods && plugin.route_methods[r];
+                                                                            if (Array.isArray(only) && !only.includes('GET')) return (
+                                                                                <button key={r} type="button" title={only.join(', ')} onClick={async () => {
+                                                                                    const res = await authFetch(`${API_URL}/plugins/${plugin.id}/api/${r}`, { method: 'POST' });
+                                                                                    if (!res) return;
+                                                                                    const body = await res.json().catch(() => null);
+                                                                                    if (res.ok) addToast(`/${r}: ${JSON.stringify(body)}`, { type: 'success', sticky: true });
+                                                                                    else addToast(`/${r}: ${PegaProxApiErrors.said(body, t('operationFailed') || 'Operation failed')}`, 'error');
+                                                                                }} className="ml-1 text-blue-400 hover:text-blue-300 underline decoration-dotted">POST /{r}</button>
+                                                                            );
+                                                                            return (
+                                                                                <a key={r} href={`/api/plugins/${plugin.id}/api/${r}`} target="_blank" rel="noopener noreferrer"
+                                                                                    className="ml-1 text-blue-400 hover:text-blue-300">/{r}</a>
+                                                                            );
+                                                                        })}
                                                                     </div>
                                                                 )}
                                                             </div>
