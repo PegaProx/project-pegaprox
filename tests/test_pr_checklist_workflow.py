@@ -8,8 +8,12 @@ box unticked is closed for every external author (drafts too), a huge PR or a la
 linked issue is closed unless the author is on the size allowlist, there is only ever one marker
 comment, and the nudge still works. Also: a failed comment call doesn't keep a PR open, only the
 bot's own marker comment counts, a PR against main is measured against Testing, and the tick and
-tool-line reading holds up against wrapped, reworded or bold variants. PR_CHECKLIST_WORKFLOW points
-the tests at another copy of the workflow, e.g. the previous one for a counterproof."""
+tool-line reading holds up against wrapped, reworded or bold variants. An unticked follow-up box
+closes a PR too (drafts and allowlisted accounts included); a body without the box owes it only when
+main's template has it and the PR is being opened, or when an edit took the box out.
+PR_CHECKLIST_WORKFLOW points the tests at another copy of the workflow, e.g. the previous one for a
+counterproof."""
+import base64
 import json
 import os
 import re
@@ -43,6 +47,13 @@ LARGE_TEXT = (
     "size we ask for an issue first, so the approach is agreed before anyone reviews a lot of code (see "
     "[CONTRIBUTING]({repo}/blob/main/CONTRIBUTING.md)). Link or open an issue and add `Fixes #<issue>`, then "
     "reopen this PR or open a new one.\n\n*Automated check.*")
+FOLLOW_UP_TEXT = (
+    "Thanks for the PR. The checklist box about following it up isn't ticked here, or was taken out. The "
+    "review bots comment on every push, and we merge a PR only once each of their comments has a fix or a "
+    "reply saying why it doesn't apply, so we ask for that up front. This PR is closed for now: tick the box "
+    "(it is in the [PR template]({repo}/blob/main/.github/PULL_REQUEST_TEMPLATE.md)) and reopen it, or open "
+    "a new one.\n\n*Automated check.*")
+FOLLOW_UP_WHY = 'Follow-up box not ticked - auto-closed.'
 
 
 def script_block(text):
@@ -111,7 +122,11 @@ const github = { rest: {
     update: rec('pulls.update', { data: {} }),
     get: rec('pulls.get', { data: Object.assign({}, input.payload.pull_request, input.live) }),
   },
-  repos: { compareCommitsWithBasehead: rec('compare', { data: input.compare }) },
+  repos: {
+    compareCommitsWithBasehead: rec('compare', { data: input.compare }),
+    // the PR template on the default branch, base64 with line breaks like the API sends it
+    getContent: rec('getContent', { data: { encoding: 'base64', content: input.main_template } }),
+  },
 } };
 github.paginate = async (method, args) => {
   const all = [];
@@ -176,7 +191,7 @@ def ours(cid, text='old'):
 
 def run(body, *, login='new-contributor', uid=STRANGER_ID, state='open', draft=False, additions=12,
         deletions=3, files=2, comments=(), base='Testing', labels=(), live=None, fail=None, compare=None,
-        allow_error=False):
+        action=None, before=None, main_template=None, allow_error=False):
     payload = {
         'pull_request': {
             'number': 4242, 'body': body, 'state': state, 'draft': draft, 'user': {'login': login, 'id': uid},
@@ -185,8 +200,14 @@ def run(body, *, login='new-contributor', uid=STRANGER_ID, state='open', draft=F
         },
         'repository': {'html_url': REPO_URL},
     }
+    if action:
+        payload['action'] = action
+    if before is not None:
+        payload['changes'] = {'body': {'from': before}}
+    tpl = TEMPLATE if main_template is None else main_template
     data = {'script': SCRIPT, 'payload': payload, 'comments': list(comments), 'live': live or {},
-            'fail': fail or {}, 'compare': compare or {'files': []}}
+            'fail': fail or {}, 'compare': compare or {'files': []},
+            'main_template': base64.encodebytes(tpl.encode('utf-8')).decode('ascii')}
     p = subprocess.run([NODE, '-e', HARNESS], capture_output=True, text=True, timeout=30,
                        input=json.dumps(data))
     assert p.returncode == 0, p.stderr
@@ -201,7 +222,9 @@ def run(body, *, login='new-contributor', uid=STRANGER_ID, state='open', draft=F
 WHAT = 'Adds a retry to the node status poll so a single dropped request no longer marks the node offline.'
 TESTED = ('Ran it against a three node PVE 8.3 lab, pulled the network on one node for 20 s, the status '
           'stayed online and came back clean. pytest tests/test_node_status.py passes.')
-BASE_TICKS = ('does **one thing**', 'small, obvious fix', 'test suite passes', 'scoped to the title')
+BASE_TICKS = ('does **one thing**', 'small, obvious fix', 'test suite passes', 'scoped to the title',
+              'follow this PR up')
+NO_FOLLOW_UP = BASE_TICKS[:-1]
 
 
 def _once(text, old, new):
@@ -247,6 +270,25 @@ def pr_body(*, tool='`none`', ai_box=False, issue=None, ticks=BASE_TICKS, drop_a
 
 def _r1(tool):
     return MARKER + '\n' + R1_TEXT.format(tool=tool)
+
+
+def _follow_up_close():
+    return MARKER + '\n' + FOLLOW_UP_TEXT.format(repo=REPO_URL)
+
+
+FOLLOW_UP_BOX = ("- [ ] I'll follow this PR up: every review bot comment gets a fix or a reply saying why it "
+                 "doesn't\n      apply. PRs with unanswered review comments are not merged.\n")
+
+
+def _drop_follow_up_box(text):
+    """Remove the follow-up box, ticked or not, with its wrapped line."""
+    out, n = re.subn(r"- \[[ x]\] I'll follow this PR up: [^\n]*\n      apply\. [^\n]*\n", '', text)
+    assert n == 1 and 'follow this PR up' not in out
+    return out
+
+
+# the untouched template with only the follow-up box ticked: everything else is still to fill in
+UNFILLED = _tick(TEMPLATE, 'follow this PR up')
 
 
 # ---- the workflow file as text ----
@@ -528,7 +570,7 @@ def test_the_marker_comment_is_updated_not_duplicated_on_a_close():
 
 @needs_node
 def test_the_nudge_updates_the_existing_marker_comment():
-    r = run(TEMPLATE, comments=[ours(77)])
+    r = run(UNFILLED, comments=[ours(77)])
     assert not r.closed and r.named('createComment') == []
     assert [a['comment_id'] for a in r.named('updateComment')] == [77]
 
@@ -543,8 +585,8 @@ def test_a_removed_template_updates_the_existing_marker_comment():
 # ---- the nudge ----
 
 @needs_node
-def test_the_untouched_template_gets_the_nudge_and_stays_open():
-    r = run(TEMPLATE)
+def test_the_unfilled_template_gets_the_nudge_and_stays_open():
+    r = run(UNFILLED)
     assert not r.closed
     c = r.comment
     assert c.startswith(MARKER + '\n') and 'still need filling in' in c
@@ -623,7 +665,7 @@ def test_our_comment_is_found_past_the_first_page():
     r = run(pr_body(tool='Copilot'), comments=others + [ours(500)])
     assert r.closed and r.named('createComment') == []
     assert [a['comment_id'] for a in r.named('updateComment')] == [500]
-    r = run(TEMPLATE, comments=others + [ours(500)])
+    r = run(UNFILLED, comments=others + [ours(500)])
     assert r.named('createComment') == []
     assert [a['comment_id'] for a in r.named('updateComment')] == [500]
 
@@ -741,7 +783,8 @@ def test_a_bold_or_shortened_label_still_names_the_tool(line):
 @needs_node
 def test_a_full_issue_link_counts_as_linked():
     link = 'https://github.com/PegaProx/project-pegaprox/issues/1253'
-    body = _once(pr_body(ticks=('does **one thing**', 'test suite passes', 'scoped to the title')),
+    body = _once(pr_body(ticks=('does **one thing**', 'test suite passes', 'scoped to the title',
+                                'follow this PR up')),
                  'Fixes #<!--', f'Fixes {link} <!--')
     r = run(body, additions=1510)
     assert not r.closed and r.failed == [], r.comment
@@ -785,3 +828,113 @@ def test_the_override_label_counts_when_only_the_current_pr_has_it():
 def test_another_label_does_not_keep_the_pr_open():
     r = run(pr_body(tool='Copilot'), labels=('needs-review', 'base:main'))
     assert r.closed and r.comment == _r1('Copilot')
+
+
+# ---- the follow-up box ----
+
+@needs_node
+def test_the_follow_up_box_unticked_is_closed_with_the_exact_text():
+    r = run(pr_body(issue=12, ticks=NO_FOLLOW_UP))
+    assert r.closed and r.comment == _follow_up_close()
+    assert r.failed == [FOLLOW_UP_WHY]
+    # the box is in the body, nothing to look up
+    assert r.named('getContent') == []
+
+
+@needs_node
+def test_the_untouched_template_is_closed_by_the_follow_up_box():
+    r = run(TEMPLATE)
+    assert r.closed and r.comment == _follow_up_close()
+
+
+@needs_node
+def test_the_follow_up_box_ticked_is_read_as_ticked():
+    # on an opened PR a box not seen at all would send the script to main's template
+    r = run(pr_body(issue=12), action='opened')
+    assert not r.closed and r.failed == [] and r.named('getContent') == []
+
+
+@needs_node
+@pytest.mark.parametrize('box', ["* [x] I'll follow this PR up", "1. [X] I'll follow this PR up",
+                                 "+ [x] I'll follow this PR up", "- [x] I will follow up"])
+def test_a_follow_up_box_in_another_shape_still_counts(box):
+    body = _once(pr_body(issue=12, ticks=NO_FOLLOW_UP), "- [ ] I'll follow this PR up", box)
+    r = run(body, action='opened')
+    assert not r.closed and r.failed == []
+
+
+@needs_node
+def test_a_follow_up_box_ticked_only_inside_an_html_comment_does_not_count():
+    body = pr_body(issue=12, ticks=NO_FOLLOW_UP) + "\n<!--\n- [x] I'll follow this PR up\n-->\n"
+    r = run(body)
+    assert r.closed and r.failed == [FOLLOW_UP_WHY]
+
+
+@needs_node
+@pytest.mark.parametrize('i', [None, 0, 1, 2], ids=['draft', 'listed-0', 'listed-1', 'listed-2'])
+def test_the_follow_up_rule_takes_drafts_and_has_no_allowlist(i):
+    kw = {'draft': True} if i is None else {'uid': listed(i)}
+    r = run(pr_body(issue=12, ticks=NO_FOLLOW_UP), **kw)
+    assert r.closed and r.failed == [FOLLOW_UP_WHY]
+
+
+@needs_node
+def test_a_pr_opened_without_the_box_owes_it_once_main_has_it():
+    r = run(_drop_follow_up_box(pr_body(issue=12)), action='opened')
+    assert r.closed and r.comment == _follow_up_close()
+    assert [(a['path'], a.get('ref')) for a in r.named('getContent')] == [('.github/PULL_REQUEST_TEMPLATE.md', None)]
+
+
+@needs_node
+def test_before_main_has_the_box_a_pr_without_it_is_left_alone():
+    r = run(_drop_follow_up_box(pr_body(issue=12)), action='opened', main_template=_drop_follow_up_box(TEMPLATE))
+    assert not r.closed and r.failed == [] and len(r.named('getContent')) == 1
+    # a box that only sits in a comment of main's template is not there either
+    tpl = TEMPLATE.replace(FOLLOW_UP_BOX, '<!--\n' + FOLLOW_UP_BOX + '-->\n')
+    r = run(_drop_follow_up_box(pr_body(issue=12)), action='opened', main_template=tpl)
+    assert not r.closed and r.failed == []
+
+
+@needs_node
+@pytest.mark.parametrize('action', ['synchronize', 'reopened', 'edited', None])
+def test_a_pr_from_before_the_box_keeps_going(action):
+    body = _drop_follow_up_box(pr_body(issue=12))
+    r = run(body, action=action, before=body if action == 'edited' else None)
+    assert not r.closed and r.failed == [] and r.named('getContent') == []
+
+
+@needs_node
+def test_editing_the_box_out_closes_the_pr():
+    before = pr_body(issue=12)
+    r = run(_drop_follow_up_box(before), action='edited', before=before)
+    assert r.closed and r.comment == _follow_up_close() and r.named('getContent') == []
+    # unticked before the edit counts the same
+    before = pr_body(issue=12, ticks=NO_FOLLOW_UP)
+    r = run(_drop_follow_up_box(before), action='edited', before=before)
+    assert r.closed and r.failed == [FOLLOW_UP_WHY]
+
+
+@needs_node
+@pytest.mark.parametrize('status', [404, 502])
+def test_an_unreadable_main_template_does_not_close(status):
+    r = run(_drop_follow_up_box(pr_body(issue=12)), action='opened', fail={'getContent': status}, allow_error=True)
+    assert r.error is None and not r.closed and r.failed == []
+    assert any('follow-up box not checked' in line for line in r.logs), r.logs
+
+
+@needs_node
+def test_the_override_label_keeps_it_open_but_it_is_nudged():
+    r = run(pr_body(issue=12, ticks=NO_FOLLOW_UP), labels=(OVERRIDE,))
+    assert not r.closed and "The box about following this PR up isn't ticked" in r.comment
+    r = run(_drop_follow_up_box(pr_body(issue=12)), labels=(OVERRIDE,), action='opened')
+    assert not r.closed and r.named('getContent') == []
+
+
+@needs_node
+def test_the_follow_up_box_sits_between_the_ai_rule_and_the_size_brake():
+    r = run(pr_body(tool='Copilot', ticks=NO_FOLLOW_UP))
+    assert r.closed and r.comment == _r1('Copilot')
+    r = run(pr_body(ticks=NO_FOLLOW_UP), additions=30000, files=40)
+    assert r.closed and r.comment == _follow_up_close()
+    r = run('fixed the thing, works on my box', action='opened')
+    assert r.closed and 'PR template was removed' in r.comment and r.named('getContent') == []
