@@ -301,7 +301,7 @@ def _mint(mgr, cluster_id, user, username, name, node, vm_type, vmid, storages, 
     log_audit(username, 'federation.migration_target',
               f'Token {name} made for a migration of {vm_type} {vmid}'
               + (f' from {source}' if source else '') + f' to {node}',
-              cluster=getattr(mgr.config, 'name', cluster_id))
+              cluster=getattr(mgr.config, 'name', cluster_id), cluster_id=cluster_id)
     out = {'endpoint': transfer_net.endpoint(token, where['host'], where['fingerprint'], where.get('port')),
            'token_name': name, 'target_vmid': vmid,
            'transfer_network': transfer_net.describe(route)}

@@ -359,7 +359,8 @@ def recover(mgr):
     try:
         from pegaprox.utils.audit import log_audit
         log_audit('system', 'node.rolling_update_interrupted',
-                  f"Rolling update paused after an interruption while {where}", cluster=name)
+                  f"Rolling update paused after an interruption while {where}", cluster=name,
+                  cluster_id=cluster_id)
     except Exception as e:
         logging.debug(f"[RollingUpdate] audit of the interruption failed: {e}")
     try:

@@ -460,7 +460,7 @@ def _execute_drill(drill_id):
             cluster_label = getattr(tgt_mgr.config, 'name', plan['target_cluster'])
         log_audit(drill.get('started_by') or 'system', 'dr.drill_completed',
                   f"plan='{plan.get('name')}' result={status}: {summary}",
-                  cluster=cluster_label)
+                  cluster=cluster_label, cluster_id=plan['target_cluster'] if cluster_label else None)
     except Exception:
         pass
 

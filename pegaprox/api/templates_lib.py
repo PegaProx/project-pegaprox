@@ -34,7 +34,7 @@ from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
-from pegaprox.api.helpers import check_cluster_access, scope_vm_rows
+from pegaprox.api.helpers import check_cluster_access, scope_vm_rows, scope_job_rows
 from pegaprox.core.db import get_db
 from pegaprox.utils.ssh import read_capped as _read_capped
 from pegaprox.utils.audit import log_audit
@@ -1178,7 +1178,7 @@ def deployments(cluster_id):
         ''', (cluster_id,))
         rows = [dict(r) for r in c.fetchall()]
         # sec (audit): deployment rows carry vmid + started_by — scope per-VM like templates/existing
-        return jsonify({'deployments': scope_vm_rows(cluster_id, rows)})
+        return jsonify({'deployments': scope_job_rows(cluster_id, rows)})
     except Exception as e:
         logging.exception('handler error in templates_lib.py'); return jsonify({'error': 'internal error'}), 500
 
@@ -1201,7 +1201,7 @@ def deployment_status(dep_id):
         if not ok: return err
         # MK Dec 2026 - and the guest, as the list above and the blueprint deployments: the
         # cluster gate admits a guest ACL or a pool grant
-        if not scope_vm_rows(d.get('cluster_id'), [d]):
+        if not scope_job_rows(d.get('cluster_id'), [d]):
             return jsonify({'error': 'not found'}), 404
         return jsonify(d)
     except Exception as e:

@@ -252,7 +252,8 @@ def migration_route(mgr, node=None):
     if net is None:
         return None
     out = {'network': str(net), 'node': node, 'host': None, 'iface': None, 'fingerprint': None,
-           'reason': None, 'note': '', 'cluster': getattr(getattr(mgr, 'config', None), 'name', '') or _cid(mgr)}
+           'reason': None, 'note': '', 'cluster': getattr(getattr(mgr, 'config', None), 'name', '') or _cid(mgr),
+           'cluster_id': _cid(mgr)}
 
     def fallback(reason, why):
         out.update(reason=reason, note=f"transfer network {net} of {out['cluster']} not used: {why} - "
@@ -293,7 +294,8 @@ def report_fallback(route, logger=None, user='system'):
         _reported[key] = now
     try:
         from pegaprox.utils.audit import log_audit
-        log_audit(user, 'migration.transfer_network_fallback', route['note'], cluster=route.get('cluster'))
+        log_audit(user, 'migration.transfer_network_fallback', route['note'], cluster=route.get('cluster'),
+                  cluster_id=route.get('cluster_id') or None)
     except Exception:
         pass
 

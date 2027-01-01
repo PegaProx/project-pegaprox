@@ -300,7 +300,8 @@ def ha_handler():
             user=_username,
             action='ha.resource_added',
             details=f"Added HA resource {validated_sid} with state={state}",
-            cluster=cluster_id,
+            cluster=getattr(manager.config, 'name', cluster_id),
+            cluster_id=cluster_id,
         )
         return jsonify({'message': f'Added {validated_sid} to HA resources'})
 
@@ -365,7 +366,8 @@ def ha_handler():
             user=_username,
             action='ha.resource_updated',
             details=f"Updated HA resource {validated_sid}: {payload}",
-            cluster=cluster_id,
+            cluster=getattr(manager.config, 'name', cluster_id),
+            cluster_id=cluster_id,
         )
         return jsonify({'message': f'Updated HA resource {validated_sid}'})
 
@@ -401,7 +403,8 @@ def ha_handler():
             user=_username,
             action='ha.resource_removed',
             details=f"Removed HA resource {validated_sid}",
-            cluster=cluster_id,
+            cluster=getattr(manager.config, 'name', cluster_id),
+            cluster_id=cluster_id,
         )
         return jsonify({'message': f'Removed {validated_sid} from HA resources'})
 

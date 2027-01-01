@@ -388,7 +388,7 @@ def _begin(run, mgr, row):
         log_audit(run.user, 'backup.restored',
                   f"Restoring {row['volid']} -> {got.get('kind')}/{row['target_vmid']} on {row['node']} "
                   f"(mode={run.mode}{', allow-identity-mismatch' if got.get('identity_override') else ''}, "
-                  f"batch {run.id})", ip_address=run.ip, cluster=run.cluster_name)
+                  f"batch {run.id})", ip_address=run.ip, cluster=run.cluster_name, cluster_id=run.cluster_id)
     except Exception as e:
         logging.error(f"[BATCH-RESTORE] audit of {row['volid']} failed: {e}")
     if not upid:
@@ -531,7 +531,8 @@ def _finish(run):
                   f"Batch restore {run.id} from {run.storage} {run.state}: " + (', '.join(parts) or 'nothing')
                   + (f"; allow-identity-mismatch sent for {', '.join(overridden[:20])}"
                      f"{' ...' if len(overridden) > 20 else ''}" if overridden else '')
-                  + (f" - {run.reason}" if run.reason else ''), ip_address=run.ip, cluster=run.cluster_name)
+                  + (f" - {run.reason}" if run.reason else ''), ip_address=run.ip, cluster=run.cluster_name,
+                  cluster_id=run.cluster_id)
     except Exception as e:
         logging.error(f"[BATCH-RESTORE] audit of batch {run.id} failed: {e}")
 

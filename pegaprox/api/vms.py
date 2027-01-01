@@ -2193,10 +2193,23 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
 
     volid = data.get('volid')
     target_storage = data.get('storage', '')
-    start_after = data.get('start', False)
+    # MK Jan 2027 - read as the create reads it: 'false' as text starts nothing
+    from pegaprox.core.manager import _switched_on
+    start_after = _switched_on(data.get('start', False))
     
     if not volid:
         return jsonify({'error': 'Backup volume ID required'}), 400
+
+    # MK Jan 2027 - start=1 has Proxmox VE start the guest at the end of the restore: what the
+    # power route asks, of the guest that will run (the backup need not be the URL's guest's)
+    if start_after:
+        try:
+            _started = int(target_vmid)
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({'error': 'target_vmid must be a number'}), 400
+        if not user_can_access_vm(user, cluster_id, _started, 'vm.start', vm_type):
+            return jsonify({'error': 'Starting the guest after the restore needs the vm.start permission',
+                            'code': 'MISSING_PERMISSION', 'required': 'vm.start'}), 403
 
     # MK Dec 2026 (#806) - a restore over the copy a failover left at the source brings back
     # a guest that runs elsewhere now, and with start it is a start of it
@@ -10341,12 +10354,12 @@ def snapshots_overview_delete():
         if job['state'] == 'gone':
             deleted_count += 1
             log_audit(user, 'snapshot.deleted', f"{str(job['vm_type']).upper()} {job['vmid']} - snapshot '{job['name']}' deleted",
-                      cluster=job['mgr'].config.name)
+                      cluster=job['mgr'].config.name, cluster_id=job['cluster_id'])
         elif job['state'] == 'unanswered':
             log_audit(user, 'snapshot.delete_sent',
                       f"{str(job['vm_type']).upper()} {job['vmid']} - snapshot '{job['name']}' delete sent, "
                       "no answer from Proxmox: it may or may not have started",
-                      cluster=job['mgr'].config.name)
+                      cluster=job['mgr'].config.name, cluster_id=job['cluster_id'])
             started.append({'cluster_id': job['cluster_id'], 'node': job['node'], 'vmid': job['vmid'],
                             'vm_type': job['vm_type'], 'snapshot_name': job['name'],
                             'state': 'unanswered', 'task': None, 'why': job['why']})
@@ -10356,7 +10369,7 @@ def snapshots_overview_delete():
                       f"{str(job['vm_type']).upper()} {job['vmid']} - snapshot '{job['name']}' delete started, "
                       + ('still running in Proxmox' if running else 'result not read')
                       + (f" ({job['task']})" if job.get('task') else ''),
-                      cluster=job['mgr'].config.name)
+                      cluster=job['mgr'].config.name, cluster_id=job['cluster_id'])
             started.append({'cluster_id': job['cluster_id'], 'node': job['node'], 'vmid': job['vmid'],
                             'vm_type': job['vm_type'], 'snapshot_name': job['name'],
                             'state': 'running' if running else 'unread', 'task': job.get('task'), 'why': job['why']})
@@ -10372,7 +10385,7 @@ def snapshots_overview_delete():
                 log_audit(user, 'snapshot.delete_failed',
                           f"{str(job['vm_type']).upper()} {job['vmid']} - snapshot '{job['name']}' delete failed in Proxmox: "
                           + job['why'] + ('' if job['task'] in job['why'] else f" ({job['task']})"),
-                          cluster=job['mgr'].config.name)
+                          cluster=job['mgr'].config.name, cluster_id=job['cluster_id'])
 
     if deleted_count > 0 or started:
         # 202 when none was seen gone yet: Proxmox has the rest, or may have, the UI tells it from a failure
@@ -15172,6 +15185,10 @@ def delete_vm_api(cluster_id, node, vm_type, vmid):
                       f"{vm_type.upper()} {vmid} deleted but its VM ACL is still there - remove it "
                       f"by hand, the next guest on this VMID would inherit it",
                       cluster=manager.config.name)
+        if vm_type == 'lxc':
+            # MK Jan 2027 - and the OCI run that made it, for the same reason as the ACL
+            from pegaprox.api.oci_catalog import forget_container
+            forget_container(cluster_id, vmid)
         log_audit(usr, 'vm.deleted', f"{vm_type.upper()} {vmid} deleted from {node}" + (" (purged)" if purge else ""), cluster=manager.config.name)
         broadcast_action('delete', vm_type, str(vmid), {'node': node, 'purge': purge}, cluster_id, usr)
         
@@ -15496,7 +15513,8 @@ def _audit_overrides(usr, mgr, what, verdicts):
         log_audit(usr, 'vm.migrate_block_overridden',
                   f"{what}: blocks of the migration preflight overridden for "
                   + '; '.join(f"{r['vmid']} ({preflight.block_note(r)})" for r in done[:20])
-                  + (' ...' if len(done) > 20 else ''), cluster=mgr.config.name)
+                  + (' ...' if len(done) > 20 else ''), cluster=mgr.config.name,
+                  cluster_id=getattr(mgr, 'id', None))
 
 
 def _start_bulk_run(cluster_id, mgr, data):
@@ -15678,7 +15696,7 @@ def cancel_bulk_migration(run_id):
     waiting = sum(1 for r in run.rows_copy() if r['state'] == bulk.WAITING)
     log_audit(usr, 'vm.bulk_migrate_cancelled',
               f"Bulk migration {run.id} to {run.target} (started by {run.user}): {waiting} guest(s) "
-              f"not started", cluster=run.cluster_name)
+              f"not started", cluster=run.cluster_name, cluster_id=run.cluster_id)
     # the answer of the detail route: the rest is cancelled, there is nothing left to cancel
     view = _bulk_view(run) or {}
     view['may_cancel'] = False
@@ -16262,13 +16280,16 @@ def cross_cluster_migrate_api():
             cleanup_thread.start()
 
             # Log to audit
+            # MK Jan 2027 - a row for each of the two clusters, under its id: the route has no
+            # cluster in its path, and a row without one reached neither tenant's auditor
             user = request.session.get('user', 'system')
-            log_audit(
-                user,
-                'vm.cross_cluster_migrate',
-                f"Cross-cluster migration: {vm_type}/{vmid} from {source_cluster_id} to {target_cluster_id}/{target_node}",
-                request.remote_addr
-            )
+            for _cid, _mgr in ((source_cluster_id, source_manager), (target_cluster_id, target_manager)):
+                log_audit(
+                    user,
+                    'vm.cross_cluster_migrate',
+                    f"Cross-cluster migration: {vm_type}/{vmid} from {source_cluster_id} to {target_cluster_id}/{target_node}",
+                    request.remote_addr, cluster=_mgr.config.name, cluster_id=_cid
+                )
             
             # NS: Register PegaProx user for this task
             if task_upid:

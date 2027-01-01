@@ -882,7 +882,8 @@ class V2PMigrationTask:
                 if phase == 'failed':
                     detail += f" — {error or self.error or 'no detail'}"
                 log_audit('system', f'vmware.migration.{phase}', detail,
-                          cluster=str(self.target_cluster) if self.target_cluster else None)
+                          cluster=str(self.target_cluster) if self.target_cluster else None,
+                          cluster_id=str(self.target_cluster) if self.target_cluster else None)
             except Exception:
                 pass
         self.log(f"Phase: {phase}")

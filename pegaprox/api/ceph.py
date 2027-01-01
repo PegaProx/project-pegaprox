@@ -1386,6 +1386,12 @@ def list_mirror_images(cluster_id, pool):
     if not ok: return err
     if not _valid_pool(pool):
         return jsonify({'error': 'Invalid pool name'}), 400
+    # MK Jan 2027 - the image list is a mirroring read of the pool too. Filtering a confined
+    # caller after rbd answered still told a pool that exists (200) from one that does not
+    # (rbd's error), and an own image's record named the rbd-mirror node and the peer sites.
+    # Same empty answer as the overview, before any SSH.
+    if _mirror_confined(cluster_id):
+        return jsonify({'images': [], 'pool': pool, 'confined': True})
 
     manager, error = get_connected_manager(cluster_id)
     if error: return error
@@ -1426,22 +1432,6 @@ def list_mirror_images(cluster_id, pool):
             continue
         result.append({'name': img, 'mirroring': by_name.get(img)})
 
-    # sec (audit): PVE names RBD images vm-<vmid>-disk-N / base-<vmid>-disk-N, so this list is
-    # the cluster's whole guest inventory by another route — same leak class as /resources, and
-    # cluster.view is a default viewer perm. Confine a scoped caller to their own guests.
-    import re as _re
-    from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
-    from pegaprox.api.helpers import caller_is_scoped
-    _au = build_authz_user(request.session.get('user', ''), request.session)
-    if caller_is_scoped(_au, cluster_id):
-        def _own(name):
-            m = _re.match(r'(?:base|vm)-(\d+)-disk', str(name))
-            if not m:
-                return False        # unattributable image → not for a confined caller
-            return user_can_access_vm(_au, cluster_id, int(m.group(1)), 'vm.view')
-        result = [r for r in result if _own(r['name'])]
-
     return jsonify({'images': result, 'pool': pool})
 
 
@@ -1471,6 +1461,10 @@ def get_mirror_image_status(cluster_id, pool, image):
     if not ok: return err
     if not _valid_pool(pool) or not _valid_image(image):
         return jsonify({'error': 'Invalid pool or image name'}), 400
+    # MK Jan 2027 - an own image gets past the check above, but rbd's record of it is the one
+    # the list gave (daemon node, peer sites) and its error tells which pool holds the image
+    if _mirror_confined(cluster_id):
+        return jsonify({'confined': True})
 
     manager, error = get_connected_manager(cluster_id)
     if error: return error

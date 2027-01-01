@@ -491,6 +491,22 @@ def xhm_start():
                 status = 409
             return jsonify({k: v for k, v in got.items() if k != 'http_status'}), status
 
+    # MK Jan 2027 - the copy is started on the target unless start_after says no: the power
+    # route's question there (xapi.vm.power on XCP-ng, vm.start elsewhere). Asked for, it is a
+    # 403 without it; left out, the copy stays stopped. An ESXi source starts nothing here
+    from pegaprox.core.manager import _switched_on
+    warnings = []
+    data = dict(data, start_after=_switched_on(data.get('start_after', True)))
+    if data['start_after'] and direction not in ('esxi_to_pve', 'esxi_to_xcpng'):
+        from pegaprox.api.vms import _start_after_create_refused
+        refused = _start_after_create_refused({'start': True}, tgt_mgr)
+        if refused and 'start_after' in (request.json or {}):
+            return refused
+        if refused:
+            data['start_after'] = False
+            warnings.append('the copy stays stopped on the target: starting it needs the '
+                            f"{refused[0].get_json()['required']} permission, which this account lacks")
+
     # MK Oct 2026 - the copy is a new guest on the target, the size of its source. It counts
     # for the tenant quota unless it only moves between two clusters the tenant has.
     # MK Dec 2026 - a container is read as one (#542)
@@ -564,6 +580,7 @@ def xhm_start():
         'message': f'Migration started ({direction})',
         'task': task.to_dict(),
         **({'quota_warning': _qwarn} if _qwarn else {}),
+        **({'warnings': warnings} if warnings else {}),
     }), 202
 
 

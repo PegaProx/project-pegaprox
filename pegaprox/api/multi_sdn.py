@@ -832,6 +832,16 @@ def _reconcile_on_cluster(cid, defn):
 # ---------------------------------------------------------------------------
 # record helpers
 # ---------------------------------------------------------------------------
+def _audit_members(user, action, details, members):
+    """MK Jan 2027 - one audit row per member cluster, each under that cluster's id: the
+    routes have no cluster in their path, so a row without the id reached no tenant's
+    auditor. A span may cross tenants, so the text names no other member."""
+    for cid in members:
+        mgr = cluster_managers.get(cid)
+        log_audit(user, action, details,
+                  cluster=getattr(getattr(mgr, 'config', None), 'name', None) or cid, cluster_id=cid)
+
+
 def _row_to_dict(row):
     d = dict(row)
     for k, default in (('member_clusters', '[]'), ('subnets', '[]'),
@@ -1292,9 +1302,9 @@ def create_multi_vnet():
         # "does not exist" — a member that created nothing is a harmless no-op.
         rollbacks = {c: _teardown_created_on_cluster(c, defn, (per_cluster.get(c) or {}).get('created', []))
                      for c in members}
-        log_audit(user, 'multi_sdn.vnet_create_failed',
-                  f"Cross-cluster EVPN vnet '{defn['name']}' failed ({rollup}); "
-                  f"rolled back all {len(members)} member(s)")
+        _audit_members(user, 'multi_sdn.vnet_create_failed',
+                       f"Cross-cluster EVPN vnet '{defn['name']}' failed ({rollup}); "
+                       f"rolled back on every member", members)
         return jsonify({'error': 'fan-out failed; rolled back (atomic)',
                         'status': rollup, 'per_cluster': per_cluster,
                         'rolled_back': rollbacks}), 502
@@ -1323,9 +1333,9 @@ def create_multi_vnet():
             json.dumps(per_cluster), rollup, user, now, now,
         ))
     _unregister_provisioning(_prov_tok)   # DB row now authoritative; drop the in-flight advert
-    log_audit(user, 'multi_sdn.vnet_created',
-              f"Cross-cluster EVPN vnet '{defn['name']}' (VNI {defn['vni']}, ASN "
-              f"{defn['asn']}) across {len(members)} clusters → {rollup}")
+    _audit_members(user, 'multi_sdn.vnet_created',
+                   f"Cross-cluster EVPN vnet '{defn['name']}' (VNI {defn['vni']}, ASN "
+                   f"{defn['asn']}) → {rollup}", members)
     row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
     return jsonify(_row_to_dict(row)), 201
 
@@ -1373,8 +1383,8 @@ def reapply_multi_vnet(vid):
     now = datetime.now().isoformat()
     db.execute('UPDATE multi_cluster_vnets SET per_cluster_status = ?, status = ?, updated_at = ? WHERE id = ?',
                (json.dumps(merged), rollup, now, vid))
-    log_audit(getattr(request, 'session', {}).get('user', 'system'),
-              'multi_sdn.vnet_reapplied', f"Re-applied cross-cluster vnet '{rec.get('name')}' → {rollup}")
+    _audit_members(getattr(request, 'session', {}).get('user', 'system'),
+                   'multi_sdn.vnet_reapplied', f"Re-applied cross-cluster vnet '{rec.get('name')}' → {rollup}", todo)
     row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
     return jsonify(_row_to_dict(row))
 
@@ -1411,10 +1421,10 @@ def delete_multi_vnet(vid):
             # a co-tenant cross-cluster span that reuses the EVPN zone/controller.
             purged = {c: _purge_span_on_cluster(vid, c, defn) for c in members}
     db.execute('DELETE FROM multi_cluster_vnets WHERE id = ?', (vid,))
-    log_audit(getattr(request, 'session', {}).get('user', 'system'),
-              'multi_sdn.vnet_deleted',
-              f"Deleted cross-cluster vnet record '{rec.get('name')}'"
-              + (f" + purged from {len(members)} clusters" if purge else " (record only)"))
+    _audit_members(getattr(request, 'session', {}).get('user', 'system'),
+                   'multi_sdn.vnet_deleted',
+                   f"Deleted cross-cluster vnet record '{rec.get('name')}'"
+                   + (" + purged" if purge else " (record only)"), members)
     return jsonify({'ok': True, 'purged': purged})
 
 
@@ -1534,8 +1544,9 @@ def edit_multi_vnet(vid):
     out = _merge_status_write(vid, per_cluster, defn_updates=defn_updates)
     if out is None:
         return jsonify({'error': 'not found'}), 404
-    log_audit(getattr(request, 'session', {}).get('user', 'system'),
-              'multi_sdn.vnet_edited', f"Edited cross-cluster vnet '{rec.get('name')}' → {out.get('status')}")
+    _audit_members(getattr(request, 'session', {}).get('user', 'system'),
+                   'multi_sdn.vnet_edited', f"Edited cross-cluster vnet '{rec.get('name')}' → {out.get('status')}",
+                   members)
     return jsonify(out)
 
 
@@ -1565,8 +1576,9 @@ def reconcile_multi_vnet(vid):
     out = _merge_status_write(vid, per_cluster)
     if out is None:
         return jsonify({'error': 'not found'}), 404
-    log_audit(getattr(request, 'session', {}).get('user', 'system'),
-              'multi_sdn.vnet_reconciled', f"Reconciled cross-cluster vnet '{rec.get('name')}' → {out.get('status')}")
+    _audit_members(getattr(request, 'session', {}).get('user', 'system'),
+                   'multi_sdn.vnet_reconciled', f"Reconciled cross-cluster vnet '{rec.get('name')}' → {out.get('status')}",
+                   members)
     return jsonify(out)
 
 
@@ -1673,8 +1685,8 @@ def add_multi_vnet_member(vid):
             per_cluster[new_cid] = result
             _persist_members(db, vid, rec.get('desired_state') or defn, cur_members + [new_cid], per_cluster, user)
         row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
-    log_audit(user, 'multi_sdn.member_added',
-              f"Added cluster '{new_cid}' to cross-cluster vnet '{rec.get('name')}'")
+    _audit_members(user, 'multi_sdn.member_added',
+                   f"Added cluster '{new_cid}' to cross-cluster vnet '{rec.get('name')}'", [new_cid])
     return jsonify(_row_to_dict(row)), 201
 
 
@@ -1717,9 +1729,9 @@ def remove_multi_vnet_member(vid, cid):
         per_cluster = {k: v for k, v in rec.get('per_cluster_status', {}).items() if k != cid}
         _persist_members(db, vid, rec.get('desired_state') or defn, new_members, per_cluster, user)
         row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
-    log_audit(user, 'multi_sdn.member_removed',
-              f"Removed cluster '{cid}' from cross-cluster vnet '{rec.get('name')}'"
-              + (" (purged the vnet from it)" if purge else " (left the vnet in place)"))
+    _audit_members(user, 'multi_sdn.member_removed',
+                   f"Removed cluster '{cid}' from cross-cluster vnet '{rec.get('name')}'"
+                   + (" (purged the vnet from it)" if purge else " (left the vnet in place)"), [cid])
     out = _row_to_dict(row)
     out['purged'] = purged
     return jsonify(out)
@@ -1783,10 +1795,11 @@ def _msdn_scan_once():
                             logging.debug(f"[multi_sdn] auto-reconcile {cid} failed: {e}")
                     live = {cid: _live_status_on_cluster(cid, defn) for cid in members}
                     # unattended cluster mutation → leave an audit-DB trail, not just a log line
-                    log_audit('system', 'multi_sdn.vnet_auto_reconciled',
-                              f"Auto-reconciled cross-cluster vnet '{rec.get('name')}' on {to_fix}"
-                              + (f" (re-created on {recreated})" if recreated else "")
-                              + f" → {_rollup_status(live)}")
+                    for cid in to_fix:
+                        _audit_members('system', 'multi_sdn.vnet_auto_reconciled',
+                                       f"Auto-reconciled cross-cluster vnet '{rec.get('name')}' on {cid}"
+                                       + (" (re-created)" if cid in recreated else "")
+                                       + f" → {_rollup_status(live)}", [cid])
             # #612 P3 — operator alert on a healthy→drift transition. Edge-triggered off
             # `prior` (already loaded), computed from the FINAL live status (after any
             # auto-reconcile above), so a fixed member never false-alerts and a member that
@@ -1809,6 +1822,9 @@ def _msdn_scan_once():
                             'message': f"EVPN vNet '{rec.get('name')}' drifted on cluster '{off_cid}'",
                             'metric': 'multi_sdn_drift',
                             'target_type': 'cluster',
+                            # MK Jan 2027 - a caller held to some guests of the member sees no
+                            # vNet in the list (_caller_can_access_all), nor in this alert
+                            'targets': [['config', '']],
                             'target_name': rec.get('name'),
                             'timestamp': datetime.now().isoformat(),
                         }

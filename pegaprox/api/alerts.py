@@ -95,7 +95,8 @@ def _rule_target(rule):
 def _visible_rules(rules):
     """The rules of `rules` the caller may read, by the rule active-alerts reads the
     incidents by (alert_scope): a confined caller gets the cluster's and those of the guests
-    it sees, a node's rules only a cluster-wide caller with node.view. One scope per cluster."""
+    it sees, a node's rules only a cluster-wide caller with node.view and a guest's only one
+    with vm.view. One scope per cluster."""
     from pegaprox.utils.auth import build_authz_user
     user = build_authz_user(request.session.get('user', ''), request.session)
     scopes, out = {}, []
@@ -116,6 +117,13 @@ def _caller_sees_nodes():
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.utils.rbac import has_permission
     return has_permission(build_authz_user(request.session.get('user', ''), request.session), 'node.view')
+
+
+def _caller_sees_guests():
+    """vm.view, asked of the identity the guest list asks it of (require_auth perms)."""
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import has_permission
+    return has_permission(build_authz_user(request.session.get('user', ''), request.session), 'vm.view')
 
 # NOTE: get_cluster_report_summary is in reports.py (no duplicate here)
 
@@ -294,7 +302,8 @@ def get_cluster_alerts(cluster_id):
         alerts = load_cluster_alerts()
         cluster_alerts = alerts.get(cluster_id, [])
         # the rules go by what active-alerts shows of their incidents: no node's rule (its
-        # name and threshold) for a confined caller or one without node.view
+        # name and threshold) for a confined caller or one without node.view, and no guest's
+        # rule (its name and VMID) for a cluster-wide caller without vm.view
         from pegaprox.utils.auth import build_authz_user
         _sees = alert_scope(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
         if _sees is not None:
@@ -553,7 +562,8 @@ def get_active_alerts(cluster_id):
             (cluster_id,)).fetchall()
         incidents = [dict(zip(_q, r)) for r in rows]
         # a confined caller: its own guests' incidents and the cluster's (Ceph health); a
-        # cluster-wide role without node.view: all but a node's. The push inbox asks the same.
+        # cluster-wide role without node.view: all but a node's, and one without vm.view: all
+        # but a guest's. The push inbox asks the same.
         from pegaprox.utils.auth import build_authz_user
         _sees = alert_scope(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
         if _sees is not None:
@@ -650,10 +660,18 @@ def list_alert_mutes(cluster_id):
                 return False
             return True
         mutes = [m for m in mutes if _visible(m)]
-    elif not _caller_sees_nodes():
-        # the mute of a node's object names the node and what is on it, as its incident does
-        mutes = [m for m in mutes if not (m.get('object_key')
-                                          and alert_events.object_vmid(str(m['object_key'])) is None)]
+    else:
+        if not _caller_sees_nodes():
+            # the mute of a node's object names the node and what is on it, as its incident does
+            mutes = [m for m in mutes if not (m.get('object_key')
+                                              and alert_events.object_vmid(str(m['object_key'])) is None)]
+        if not _caller_sees_guests():
+            # MK Jan 2027 - a guest's object, or a rule watching a guest, names the guest in its
+            # mute: not without vm.view, as alert_scope drops the incident and the rule
+            vm_rules = {a.get('id') for a in load_cluster_alerts().get(cluster_id, [])
+                        if isinstance(a, dict) and _rule_target(a)[0] == 'vm'}
+            mutes = [m for m in mutes if m.get('rule_id') not in vm_rules
+                     and alert_events.object_vmid(str(m.get('object_key') or '')) is None]
     mutes.sort(key=lambda m: m.get('until') or '')
     return jsonify({'mutes': [_mute_out(m) for m in mutes]})
 
@@ -1273,7 +1291,8 @@ def alerts_diagnostics():
     # cluster's node alerts: not for a caller confined there, nor one without node.view
     _user = build_authz_user(request.session.get('user', ''), request.session)
     for _cid, _seen in _sources.items():
-        if alert_scope(_user, _cid) is not None:
+        _sees = alert_scope(_user, _cid)
+        if _sees is not None and not _sees('node', None):
             for _k in alert_events.NODE_SOURCES:
                 _seen.pop(_k, None)
     return jsonify({

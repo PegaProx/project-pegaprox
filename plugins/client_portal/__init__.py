@@ -1791,13 +1791,15 @@ def _create_ct():
         # unlike a VM it cannot be removed again: PVE's create task still runs on it
         log_audit(username, 'portal.ct_create_failed',
                   f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}, '
-                  f'but granting it to {username} failed - it is left without an owner')
+                  f'but granting it to {username} failed - it is left without an owner',
+                  cluster=mgr.config.name, cluster_id=cluster_id)
         return {'error': f'The container was created (CT {new_vmid}), but it could not be added to your '
                          f'account - contact your administrator'}, 500
 
     _os_forget(cluster_id, new_vmid)
     log_audit(username, 'portal.ct_created',
-              f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}')
+              f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}',
+              cluster=mgr.config.name, cluster_id=cluster_id)
     return {'success': True, 'vmid': new_vmid, 'cluster_id': cluster_id, 'hostname': hostname}
 
 
@@ -2307,7 +2309,8 @@ def _clone_for_customer(username, tenant_id, vc, form):
         if not still_ours:
             return {'error': 'Selected template is not allowed'}, 400
         if quota_warning:
-            log_audit(username, 'tenant.quota_warning', f"{what}: {quota_warning['message']}", cluster=cluster_name)
+            log_audit(username, 'tenant.quota_warning', f"{what}: {quota_warning['message']}", cluster=cluster_name,
+                      cluster_id=cluster_id)
         full = bool(vc.get('full_clone', True))
         res = mgr.clone_vm(node, template, 'qemu', new_vmid, name=hostname, full=full,
                            target_storage=vc.get('storage') if full else None,
@@ -2489,16 +2492,23 @@ def _destroy_guest():
                       f'to avoid a recycled-VMID access grant')
         try:
             from pegaprox.utils.audit import log_audit
+            # MK Jan 2027 - the cluster's id and the guest as VM <id>: the tenant's auditor and
+            # the audit of the guest find the row
             log_audit(username, 'portal.acl_cleanup_failed',
-                      f'ORPHANED VM-ACL after teardown of {vm_type} {vmid_int} on '
-                      f'{cluster_id}/{node} — manual cleanup required ({e})')
+                      f'ORPHANED VM-ACL after teardown of VM {vmid_int} ({vm_type}) on '
+                      f'{cluster_id}/{node} - manual cleanup required ({e})',
+                      cluster=mgr.config.name, cluster_id=cluster_id)
         except Exception:
             pass
 
     _os_forget(cluster_id, vmid_int)
+    if vm_type == 'lxc':
+        from pegaprox.api.oci_catalog import forget_container
+        forget_container(cluster_id, vmid_int)
     from pegaprox.utils.audit import log_audit
     log_audit(username, 'portal.guest_destroyed',
-              f'Client portal: destroyed {vm_type} {vmid_int} ("{live_name}") on {cluster_id}/{node}')
+              f'Client portal: destroyed VM {vmid_int} ({vm_type} "{live_name}") on {cluster_id}/{node}',
+              cluster=mgr.config.name, cluster_id=cluster_id)
     return {'success': True, 'vmid': vmid_int}
 
 

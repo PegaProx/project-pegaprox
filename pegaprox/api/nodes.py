@@ -3096,7 +3096,8 @@ def cleanup_deleted_scripts():
         )
         for script in deleted:
             db.execute('DELETE FROM custom_scripts WHERE id = ?', (script['id'],))
-            log_audit('system', 'script.purged', f"Permanently deleted script '{script['name']}' after 20-day retention", cluster=script['cluster_id'])
+            log_audit('system', 'script.purged', f"Permanently deleted script '{script['name']}' after 20-day retention",
+                      cluster=script['cluster_id'], cluster_id=script['cluster_id'])
         if deleted:
             logging.info(f"Purged {len(deleted)} scripts after 20-day retention period")
     except Exception as e:

@@ -270,7 +270,8 @@ class XHMigrationTask:
                 # direction wrote 'system' here until phase 4a (#542)
                 log_audit(self.user or 'system', f'xhm.migration.{phase}', detail,
                           ip_address=self.ip or None,
-                          cluster=str(self.target_cluster) if self.target_cluster else None)
+                          cluster=str(self.target_cluster) if self.target_cluster else None,
+                          cluster_id=str(self.target_cluster) if self.target_cluster else None)
             except Exception:
                 pass
 

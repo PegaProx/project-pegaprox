@@ -48,7 +48,7 @@ from pegaprox.api.helpers import (load_server_settings, get_connected_manager, c
 from pegaprox.api.helpers import caller_guest_nodes, unread_failure
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable
 from pegaprox.api.helpers import cluster_paused, paused_refusal
-from pegaprox.api.helpers import caller_acts_as_admin, _request_caller
+from pegaprox.api.helpers import caller_acts_as_admin, _request_caller, caller_is_scoped
 
 # MK: this used to be 200 lines down in the monolith, good luck finding anything there
 bp = Blueprint('clusters', __name__)
@@ -125,7 +125,10 @@ def get_clusters():
         display_name = meta.get('display_name') or ''
 
         # ACL-only users get minimal info (no admin settings)
-        if not has_cluster_view:
+        # MK Jan 2027 - so does a caller held to a pool or to single guests here: its role
+        # brings cluster.view, yet require_unconfined refuses it fallback-hosts, excluded-nodes
+        # and transfer-network one by one, and the full record told it all of them
+        if not has_cluster_view or caller_is_scoped(user, cluster_id):
             clusters.append({
                 'id': cluster_id,
                 'name': mgr.config.name,
@@ -4415,7 +4418,8 @@ def _drop_node_passwords(cluster_id, cluster_name, moved, staged=None):
         _once_stored(staged, lambda: log_audit(
             usr, 'cluster.node_credential_removed',
             f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
-            f"{', '.join(moved)} changed and they were not entered again", cluster=cluster_name))
+            f"{', '.join(moved)} changed and they were not entered again", cluster=cluster_name,
+            cluster_id=cluster_id))
     return gone
 
 
@@ -4441,7 +4445,8 @@ def _drop_moved_node_passwords(cluster_id, cluster_name, old_eps, new_eps, stage
         _once_stored(staged, lambda: log_audit(
             usr, 'cluster.node_credential_removed',
             f"Cluster {cluster_name}: cleared the own root password of node(s) {', '.join(gone)}, "
-            f"their node_endpoints entry changed and they were not entered again", cluster=cluster_name))
+            f"their node_endpoints entry changed and they were not entered again", cluster=cluster_name,
+            cluster_id=cluster_id))
     return gone
 
 

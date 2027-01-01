@@ -752,7 +752,8 @@ def _execute_policy(policy_id, force=False):
     try:
         log_audit('system', 'snapshot.policy_run',
                   f"policy '{policy['name']}': {summary}",
-                  cluster=mgr.config.name if hasattr(mgr, 'config') else policy['cluster_id'])
+                  cluster=mgr.config.name if hasattr(mgr, 'config') else policy['cluster_id'],
+                  cluster_id=policy['cluster_id'])
     except Exception:
         pass
 

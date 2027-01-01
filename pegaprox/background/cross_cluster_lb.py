@@ -31,6 +31,14 @@ _xclb_running = False
 HELD_CAP = 50
 
 
+def _audit_both(action, details, *clusters):
+    """MK Jan 2027 - the row once for each cluster it is about, under its id: written from
+    the balancer's thread, the name was all that told the audit whose row it was."""
+    for cid, mgr in clusters:
+        log_audit('system', action, details,
+                  cluster=getattr(getattr(mgr, 'config', None), 'name', None) or cid, cluster_id=cid)
+
+
 def compute_cluster_score(manager):
     """Average node score across active nodes. Same formula as per-node, just averaged."""
     try:
@@ -136,9 +144,9 @@ def run_cross_cluster_balance_check(group):
     # 4. dry run check
     if dry_run:
         logger.info(f"[XCLB] Dry run - would migrate VM from {hi_cid} to {lo_cid}")
-        log_audit('system', 'xclb.dry_run',
-                  f"Cross-cluster LB dry run: group '{group_name}' imbalance "
-                  f"{diff:.1f} > {threshold} ({hi_cid} -> {lo_cid})")
+        _audit_both('xclb.dry_run',
+                    f"Cross-cluster LB dry run: group '{group_name}' imbalance "
+                    f"{diff:.1f} > {threshold} ({hi_cid} -> {lo_cid})", (hi_cid, hi_mgr), (lo_cid, lo_mgr))
         return
 
     # 5. find source/target nodes
@@ -259,9 +267,9 @@ def run_cross_cluster_balance_check(group):
                 args=(lo_mgr, hi_mgr, token_name, task_upid, f'{vm_type}/{vmid}'),
                 daemon=True
             ).start()
-            log_audit('system', 'xclb.migrate',
-                      f"Cross-cluster LB: Migrated {vm_type}/{vmid} ({vm_name}) "
-                      f"from {hi_cid} to {lo_cid} (group:{group_id})")
+            _audit_both('xclb.migrate',
+                        f"Cross-cluster LB: Migrated {vm_type}/{vmid} ({vm_name}) "
+                        f"from {hi_cid} to {lo_cid} (group:{group_id})", (hi_cid, hi_mgr), (lo_cid, lo_mgr))
         else:
             logger.error(f"[XCLB] Migration failed: {result.get('error')}")
             lo_mgr.delete_api_token(token_name)

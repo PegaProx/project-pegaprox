@@ -803,7 +803,7 @@ def execute_scheduled_rolling_update(mgr, cluster_id: str, action: dict):
         log_audit('scheduler', 'node.rolling_update_started',
                   f"Scheduled rolling update of {len(nodes_to_update)} node(s) started"
                   + evacuation_options_said(options['migrate_templates'], options['relax_anti_affinity']),
-                  cluster=getattr(mgr.config, 'name', cluster_id))
+                  cluster=getattr(mgr.config, 'name', cluster_id), cluster_id=cluster_id)
 
         _launch_rolling_update(mgr, cluster_id, 'scheduler')
         logging.info(f"[SCHEDULER] Rolling update thread started for {cluster_id}")
@@ -1646,7 +1646,7 @@ def check_scheduled_updates(minutes=None):
                     log_audit('scheduler', 'update.schedule_refused',
                               f"Scheduled rolling update not started: its creator "
                               f"{schedule.get('created_by')!r} may no longer schedule it",
-                              cluster=getattr(mgr.config, 'name', cluster_id))
+                              cluster=getattr(mgr.config, 'name', cluster_id), cluster_id=cluster_id)
                     continue
 
                 logging.info(f"[SCHEDULER] Starting scheduled update for cluster {cluster_id} (type: {schedule_type})")

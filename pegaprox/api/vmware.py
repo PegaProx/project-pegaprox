@@ -1752,9 +1752,12 @@ def start_vmware_migration(vmware_id, vm_id):
     if _pick['vmid']:
         _extra += f" as VMID {_pick['vmid']}"
     _extra += _winprep_audit(vm_detail, data)
+    # MK Jan 2027 - filed under the target cluster, the route names only the ESXi host
     log_audit(request.session.get('user', 'admin'), 'vmware.migration.started',
               f"V2P migration: {vm_name} @ {data.get('esxi_host', mgr.host)} -> "
-              f"{data['target_cluster']}/{data['target_node']}/{data['target_storage']}{_extra}")
+              f"{data['target_cluster']}/{data['target_node']}/{data['target_storage']}{_extra}",
+              cluster=getattr(getattr(cluster_managers.get(data['target_cluster']), 'config', None), 'name', None)
+              or data['target_cluster'], cluster_id=data['target_cluster'])
     
     return jsonify({
         'migration_id': mid,
@@ -2997,7 +3000,9 @@ def _bulk_start_item(app, run, item):
                   f"{s['target_node']}/{s['target_storage']} (bulk run {run.id}, verify {opts['verify']}"
                   f"{', own network' if 'nic_map' in maps else ''}{', own storage' if 'disk_map' in maps else ''}"
                   f"{_winprep_audit(vm_detail, body)})",
-                  ip_address=run.ip)
+                  ip_address=run.ip, cluster=getattr(getattr(cluster_managers.get(s['target_cluster']), 'config', None),
+                                                     'name', None) or s['target_cluster'],
+                  cluster_id=s['target_cluster'])
         return {'migration_id': mid, 'name': vm_name}
 
 

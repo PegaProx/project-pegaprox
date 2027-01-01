@@ -6101,7 +6101,7 @@ class PegaProxManager:
             from pegaprox.utils.audit import log_audit
             log_audit(who, 'ha.rules_suspended',
                       f"Cluster {self.config.name}: negative affinity rules switched off for {holder}: "
-                      f"{', '.join(off)}", cluster=self.config.name)
+                      f"{', '.join(off)}", cluster=self.config.name, cluster_id=getattr(self, 'id', None))
         return joined + off, failed
 
     def restore_suspended_ha_rules(self, who='system', owner=HA_RULES_ROLLING):
@@ -6156,7 +6156,7 @@ class PegaProxManager:
             from pegaprox.utils.audit import log_audit
             log_audit(who, 'ha.rules_restored',
                       f"Cluster {self.config.name}: negative affinity rules switched back on: {', '.join(on)}",
-                      cluster=self.config.name)
+                      cluster=self.config.name, cluster_id=getattr(self, 'id', None))
         if left:
             self.logger.error(f"[MAINT] Negative affinity rules still OFF: {', '.join(left)} - "
                               f"PegaProx retries; or run `ha-manager rules set resource-affinity <rule> --disable 0`")
@@ -9190,7 +9190,7 @@ class PegaProxManager:
                 try:
                     from pegaprox.utils.audit import log_audit
                     log_audit('system', 'ha.recovery_node_back', f"Cluster {self.config.name}: {details}",
-                              cluster=self.config.name)
+                              cluster=self.config.name, cluster_id=getattr(self, 'id', None))
                 except Exception:
                     pass
                 # critical while a guest needs an admin, as _ha_refuse pushes it
@@ -9416,7 +9416,7 @@ class PegaProxManager:
         try:
             from pegaprox.utils.audit import log_audit
             log_audit('system', 'ha.recovery_left_guests', f"Cluster {self.config.name}: {details}",
-                      cluster=self.config.name)
+                      cluster=self.config.name, cluster_id=getattr(self, 'id', None))
         except Exception:
             pass
         try:
@@ -12791,7 +12791,7 @@ fi
                     f"Cluster {self.config.name}: agent installed in WAIT-mode "
                     f"({decision['reason'][:240]}). Auto-fencing disabled — "
                     f"add a qdevice for safe automatic fencing.",
-                    cluster=self.config.name
+                    cluster=self.config.name, cluster_id=getattr(self, 'id', None)
                 )
             except Exception:
                 # Audit logging is best-effort — the warning log line
@@ -13998,7 +13998,7 @@ echo "AGENT_INSTALLED_OK"
             from pegaprox.utils.audit import log_audit
             log_audit('system', action,
                       f"Cluster {self.config.name}, node {failed_node}: {details}",
-                      cluster=self.config.name)
+                      cluster=self.config.name, cluster_id=getattr(self, 'id', None))
         except Exception:
             pass
 

@@ -5137,7 +5137,7 @@ def cancel_batch_restore(run_id):
     waiting = sum(1 for r in run.rows_copy() if r['state'] == batch.WAITING)
     log_audit(usr, 'backup.batch_restore_cancelled',
               f"Batch restore {run.id} (started by {run.user}): {waiting} backup(s) not started",
-              cluster=run.cluster_name)
+              cluster=run.cluster_name, cluster_id=run.cluster_id)
     view = _batch_view(run) or {}
     view['may_cancel'] = False
     return jsonify({'run': view})

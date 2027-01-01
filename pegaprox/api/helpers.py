@@ -913,9 +913,12 @@ def alert_scope(user, cluster_id):
     A caller confined in the cluster (caller_is_scoped) gets the cluster's own and those
     of the guests it may view. Nothing about a node: its pools, OSDs, clock and QDevice, a
     node threshold, a task without a guest - a pool or guest grant reaches none of them,
-    and the alerts name the nodes. A cluster-wide caller gets them all, a node's only with
-    node.view, which the node pages ask. The active-alerts list and the push inbox both
-    go by this, so the bell shows nothing the list does not. Fails closed."""
+    and the alerts name the nodes. Nor anything of the cluster's configuration as a whole
+    ('config': what a drift scan counted, a cross-cluster vNet), which the routes refuse
+    it (require_unconfined). A cluster-wide caller gets them all, a node's only with
+    node.view, which the node pages ask, and a guest's only with vm.view, which the guest
+    list and the guest routes ask. The active-alerts list and the push inbox both go by
+    this, so the bell shows nothing the list does not. Fails closed."""
     from pegaprox.utils.rbac import user_can_access_vm, has_permission
     try:
         confined = caller_is_scoped(user, cluster_id)
@@ -932,13 +935,19 @@ def alert_scope(user, cluster_id):
             except Exception:
                 return False
         return _sees
-    try:
-        sees_nodes = has_permission(user, 'node.view')
-    except Exception:
-        sees_nodes = False
-    if sees_nodes:
+    # MK Jan 2027 - vm.view is asked as node.view is: a role without it gets no guest list,
+    # and read every guest's alerts here. Each fails closed on its own.
+    hidden = set()
+    for target, perm in (('node', 'node.view'), ('vm', 'vm.view')):
+        try:
+            if has_permission(user, perm):
+                continue
+        except Exception:
+            pass
+        hidden.add(target)
+    if not hidden:
         return None
-    return lambda target_type, target_id: target_type != 'node'
+    return lambda target_type, target_id: target_type not in hidden
 
 
 # MK Oct 2026 - what a confined caller does not get of a node's maintenance: the guests in it
@@ -1208,6 +1217,20 @@ def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
     return out
 
 
+def scope_job_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type', status_key='status'):
+    """scope_vm_rows for the rows of deploy jobs (OCI runs, blueprint and template-library
+    deployments). MK Jan 2027 - such a row names the guest the job is to make: the number
+    free when it was queued, or the one typed in, reserved by nothing and kept by a job
+    that failed. Whoever holds a guest on it by now passed scope_vm_rows for a job that was
+    never theirs, with its image, starter and error. Only a 'completed' job made the guest
+    its VMID names, and a confined caller (caller_is_scoped) cannot start a deploy: it gets
+    the completed rows, then cut per guest. Cluster-wide callers keep every row."""
+    rows = list(rows or [])
+    if rows and caller_is_scoped(_request_caller(), cluster_id):
+        rows = [r for r in rows if r.get(status_key) == 'completed']
+    return scope_vm_rows(cluster_id, rows, vmid_key=vmid_key, type_key=type_key)
+
+
 def check_pbs_access(pbs_id):
     """Check if current user can access a PBS server based on its linked clusters.
     Returns (True, None) if allowed, (False, error_response) if not.
@@ -1383,7 +1406,7 @@ def tenant_quota_gate(user, what, adds, cluster='', hold=None):
     try:
         from pegaprox.utils.audit import log_audit
         log_audit((user or {}).get('username') or 'system', 'tenant.quota_warning',
-                  f"{what}: {msg}", cluster=cluster or None)
+                  f"{what}: {msg}", cluster=cluster or None, cluster_id=(hold or {}).get('cluster_id'))
     except Exception:
         pass
     return None, {'violations': v['violations'], 'usage': v['usage'], 'quota': v['quota'],

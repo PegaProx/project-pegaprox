@@ -181,8 +181,10 @@ def log_audit(user: str, action: str, details: str = None, ip_address: str = Non
     """Add an entry to the audit log
 
     writes to db now. cluster is the name shown with the entry, cluster_id the cluster it
-    belongs to; left out, it is worked out from the name (_audit_cluster_id). severity left
-    out comes from the action, as add_audit_entry works it out.
+    belongs to; left out, it is worked out from the name (_audit_cluster_id). Two clusters
+    may share a name, so code outside a cluster route (a job's thread, a scheduler, a route
+    with no cluster in its path, a plugin) passes the id it holds. severity left out comes
+    from the action, as add_audit_entry works it out.
     """
     if cluster_id is None:
         try:

@@ -501,7 +501,8 @@ def _finish(run):
     try:
         log_audit(run.user, 'vm.bulk_migrate_finished',
                   f"Bulk migration {run.id} to {run.target} {run.state}: " + (', '.join(parts) or 'nothing')
-                  + (f" - {run.reason}" if run.reason else ''), ip_address=run.ip, cluster=run.cluster_name)
+                  + (f" - {run.reason}" if run.reason else ''), ip_address=run.ip, cluster=run.cluster_name,
+                  cluster_id=run.cluster_id)
     except Exception as e:
         logging.error(f"[BULK-MIGRATE] audit of run {run.id} failed: {e}")
 

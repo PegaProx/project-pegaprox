@@ -6556,7 +6556,7 @@ def _scheduled_end(mgr, cluster_id, how):
         log_audit('scheduler', 'scheduled.rolling_update',
                   f"Scheduled rolling update {how}: {len(done.get('completed_nodes') or [])} updated, "
                   f"{len(done.get('skipped_nodes') or [])} skipped, {len(done.get('failed_nodes') or [])} failed",
-                  cluster=getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id)
+                  cluster=getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id, cluster_id=cluster_id)
     except Exception as e:
         logging.error(f"[RollingUpdate] audit of the end of the scheduled run of {cluster_id} failed: {e}")
 

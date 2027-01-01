@@ -43,7 +43,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth, build_authz_user, load_users
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.sanitization import validate_ssh_user
-from pegaprox.api.helpers import check_cluster_access, scope_vm_rows
+from pegaprox.api.helpers import check_cluster_access, scope_job_rows
 from pegaprox.core.db import get_db
 from pegaprox.api import templates_lib
 
@@ -1741,7 +1741,7 @@ def deploy_blueprint(bp_id):
               + (f", changed: {', '.join(changed)}" if changed else '')
               + (', into HA' if ha else '') + (f", into pool {pool}" if pool else '')
               + (f", for {', '.join(access['users'])}" if access else ''),
-              cluster=cluster_name)
+              cluster=cluster_name, cluster_id=cluster_id)
 
     # a user job: in an automatic group each call it sends asks for the lease (#625)
     from pegaprox.core import ha as ha_core
@@ -1778,7 +1778,7 @@ def list_deployments():
         rows = conn.execute(
             f'SELECT {_DEP_COLUMNS} FROM blueprint_deployments WHERE cluster_id = ? '
             'ORDER BY started_at DESC LIMIT 50', (cluster_id,)).fetchall()
-        return jsonify({'deployments': scope_vm_rows(cluster_id, [dict(r) for r in rows])})
+        return jsonify({'deployments': scope_job_rows(cluster_id, [dict(r) for r in rows])})
     out = []
     for (cid,) in conn.execute('SELECT DISTINCT cluster_id FROM blueprint_deployments').fetchall():
         if not check_cluster_access(cid)[0]:
@@ -1786,7 +1786,7 @@ def list_deployments():
         rows = conn.execute(
             f'SELECT {_DEP_COLUMNS} FROM blueprint_deployments WHERE cluster_id = ? '
             'ORDER BY started_at DESC LIMIT 100', (cid,)).fetchall()
-        out.extend(scope_vm_rows(cid, [dict(r) for r in rows]))
+        out.extend(scope_job_rows(cid, [dict(r) for r in rows]))
     out.sort(key=lambda r: r.get('started_at') or '', reverse=True)
     return jsonify({'deployments': out[:100]})
 
@@ -1802,6 +1802,6 @@ def deployment(dep_id):
     ok, err = check_cluster_access(d.get('cluster_id'))
     if not ok:
         return err
-    if not scope_vm_rows(d['cluster_id'], [d]):
+    if not scope_job_rows(d['cluster_id'], [d]):
         return jsonify({'error': 'not found'}), 404
     return jsonify(d)

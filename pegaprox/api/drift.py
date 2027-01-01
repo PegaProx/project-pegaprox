@@ -1299,6 +1299,10 @@ def _scan_cluster_once(cluster_id, autobaseline, by='system'):
                     f" ({npol} policy violation(s))" if npol else ''),
                 'metric': 'drift',
                 'target_type': 'cluster',
+                # MK Jan 2027 - the count is the drift of the whole cluster, which drift_status
+                # refuses a caller held to a pool or to single guests; alert_scope passes such
+                # a caller no 'config' target
+                'targets': [['config', '']],
                 'target_name': cluster_id,
                 'timestamp': datetime.now().isoformat(),
             }
@@ -1758,12 +1762,17 @@ def acknowledge_event(eid):
         # same, and an acknowledged one no longer counts as open: acknowledging it silences
         # the rule, which is the configuration's business, not a reader's (a deviation comes
         # back with the next scan and stays the auditor's to acknowledge)
-        if (ev['category'] if 'category' in ev.keys() else '') == CATEGORY_POLICY:
+        # MK Jan 2027 - by its scope too: confirmed as an incident it reads 'incident' until that
+        # is withdrawn, and an acknowledgement given meanwhile stays. The scope never changes,
+        # confirm_incident() restores the category from it
+        is_policy = ((ev['category'] if 'category' in ev.keys() else '') == CATEGORY_POLICY
+                     or str(ev['scope']).startswith('policy:'))
+        if is_policy:
             _werr = _refuse_baseline_write('acknowledging a policy violation')
             if _werr:
                 return _werr
         if promote:
-            if (ev['category'] if 'category' in ev.keys() else '') == CATEGORY_POLICY:
+            if is_policy:
                 # a violation of a rule has no baseline to rebase onto
                 return jsonify({'error': 'a policy violation has no baseline to promote'}), 400
             _werr = _refuse_baseline_write()

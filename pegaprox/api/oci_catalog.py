@@ -34,7 +34,7 @@ from flask import Blueprint, jsonify, request
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.audit import log_audit, get_client_ip
-from pegaprox.api.helpers import (check_cluster_access, require_unconfined, scope_vm_rows,
+from pegaprox.api.helpers import (check_cluster_access, require_unconfined, scope_job_rows,
                                   register_task_user)
 
 bp = Blueprint('oci_catalog', __name__)
@@ -395,6 +395,15 @@ def _remember(job):
             _jobs.pop(old['id'], None)
 
 
+def forget_container(cluster_id, vmid):
+    """MK Jan 2027 - the completed runs that made CT `vmid`, once it is deleted: the number
+    goes to the next guest, and the run would be shown to whoever holds that one"""
+    with _jobs_lock:
+        for jid in [k for k, j in _jobs.items() if j['cluster_id'] == cluster_id
+                    and j['status'] == 'completed' and str(j['vmid']) == str(vmid)]:
+            _jobs.pop(jid, None)
+
+
 def _stripe(locks, key):
     return locks[hash(key) % len(locks)]
 
@@ -556,7 +565,7 @@ def _run(job_id):
         _set(job, status='failed', error=error, finished_at=_now())
         log_audit(job['started_by'], 'container.create_failed',
                   f"CT {job['vmid']} from OCI image {spec['reference']} on {node}: {error}",
-                  ip_address=job['_ip'], cluster=job['_cluster_name'])
+                  ip_address=job['_ip'], cluster=job['_cluster_name'], cluster_id=job['cluster_id'])
     finally:
         # the environment may carry secrets; it served its one call
         spec['env'] = []
@@ -622,6 +631,18 @@ def deploy(cluster_id):
         problem = registry_problem(spec['reference'])
     if problem:
         return jsonify({'error': problem}), 400
+    # MK Jan 2027 - start=1 goes to the node with the create, so it asks what the power route
+    # asks, as the two create routes do. Asked for, it is a 403 without it; left out (it
+    # defaults to on) the container stays stopped, as a blueprint deploy does
+    from pegaprox.api.vms import _start_after_create_refused
+    warnings = []
+    refused = _start_after_create_refused(spec, mgr)
+    if refused and 'start' not in body:
+        spec['start'], refused = False, None
+        warnings.append('the container stays stopped: starting it needs the vm.start permission, '
+                        'which this account lacks')
+    if refused:
+        return refused
     node = spec['node']
 
     support = node_support(mgr).get(node)
@@ -695,7 +716,7 @@ def deploy(cluster_id):
               f"Creating CT {vmid} ({spec['hostname']}) on {node} from OCI image {spec['reference']}",
               cluster=job['_cluster_name'])
     _spawn(job['id'])
-    return jsonify({'job': _public(job)})
+    return jsonify({'job': _public(job), **({'warnings': warnings} if warnings else {})})
 
 
 @bp.route('/api/clusters/<cluster_id>/oci/jobs', methods=['GET'])
@@ -709,4 +730,6 @@ def jobs(cluster_id):
         rows = [_public(j) for j in _jobs.values() if j['cluster_id'] == cluster_id]
     rows.sort(key=lambda j: j['started_at'], reverse=True)
     # a row names the CT it makes: only callers who may see that CT get it
-    return jsonify({'jobs': scope_vm_rows(cluster_id, [dict(r, type='lxc') for r in rows[:50]])})
+    # MK Jan 2027 - until the create went through the id is only the number deploy picked,
+    # and whoever has a guest on it by now need not be this run's (scope_job_rows)
+    return jsonify({'jobs': scope_job_rows(cluster_id, [dict(r, type='lxc') for r in rows[:50]])})
