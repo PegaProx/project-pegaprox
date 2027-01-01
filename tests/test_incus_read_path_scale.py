@@ -3,6 +3,10 @@
 per member, never one per instance; what the manager itself does with the answers is
 timed apart from the fake (it runs in this process and makes the JSON and the metrics
 texts of all of them); the history of every guest stays inside a few KB each.
+That own work is timed in CPU seconds of this thread (time.thread_time): on a shared CI
+runner the wall clock also counts the other workers, a copy of the list that takes 0.02 s
+took 1.1 s there. What a CPU clock cannot see, a read that goes to Incus, is checked in the
+calls the fake saw, and a pass that hangs by a wall bound far above the rest.
 
 MK Dec 2026 (#542)
 """
@@ -46,12 +50,13 @@ def test_two_hundred_members_and_ten_thousand_instances(db, big):
     assert mgr.connect(), mgr.connection_error
     try:
         big.clear_calls()
-        t0 = time.monotonic()
+        t0, c0 = time.monotonic(), time.thread_time()
         assert mgr.refresh_cache(force=True)
-        first = time.monotonic() - t0
+        first, first_wall = time.thread_time() - c0, time.monotonic() - t0
         assert mgr._step_errors == {}, mgr._step_errors
         # the fake makes every answer in this process: a bound for a pass that went wrong
         assert first < 60, first
+        assert first_wall < 300, first_wall
 
         # one call a step, one a member where it is about a member, none per instance
         by_path = {}
@@ -80,33 +85,37 @@ def test_two_hundred_members_and_ten_thousand_instances(db, big):
         assert 'instances' not in mgr._cache
         assert all(isinstance(g, Guest) for g in mgr._cache['guests'].values())
 
-        # the reads cost nothing worth naming
-        t0 = time.monotonic()
+        # the reads cost nothing worth naming, and none of them asks Incus
+        big.clear_calls()
+        c0 = time.thread_time()
         for _ in range(100):
             mgr.get_vm_resources(max_age=6)
             mgr.get_node_status()
-        assert time.monotonic() - t0 < 0.05
-        t0 = time.monotonic()
+        assert time.thread_time() - c0 < 0.05
+        c0 = time.thread_time()
         assert len(mgr.get_vm_resources()) == INSTANCES
-        assert time.monotonic() - t0 < 0.5
+        assert time.thread_time() - c0 < 0.5
+        assert big.calls == [], [c.path for c in big.calls][:5]
 
         # the 8-second steps once more, as the loop runs them
-        t0 = time.monotonic()
+        c0 = time.thread_time()
         mgr._refresh_members(mgr._client)
         listed = mgr._client.get(api_path('instances'), all_projects=True, recursion=1, max_bytes=LIST_CAP)
-        fetched = time.monotonic() - t0
-        t0 = time.monotonic()
+        fetched = time.thread_time() - c0
+        big.clear_calls()
+        c0 = time.thread_time()
         mgr._refresh_instances(_Canned(listed))
         mgr._compose(['members', 'instances'])
-        ours = time.monotonic() - t0
+        ours = time.thread_time() - c0
+        assert big.calls == [], [c.path for c in big.calls][:5]
         assert ours < 3.0, ours
         assert fetched + ours < 10, (fetched, ours)
 
         # the metrics of every member: parsed in well under a second
         texts = [mgr._client.text(api_path('metrics'), target=m) for m in list(big.members)]
-        t0 = time.perf_counter()
+        c0 = time.thread_time()
         parsed = sum(len(im.parse_metrics(t)) for t in texts)
-        took = time.perf_counter() - t0
+        took = time.thread_time() - c0
         assert parsed == sum(1 for i in big.instances.values() if i['status'] == 'Running')
         assert took < 1.0, took
 
