@@ -338,8 +338,10 @@ def test_adding_or_moving_a_server_to_a_refused_host(users, recorder, clean_pbs)
 
 def test_the_fingerprint_probe_and_the_preflight_refuse_the_same_hosts(api, users, tls, logins):
     _cluster(api, 'cluster_1')
-    r = users['admin'].post('/api/pbs/probe-fingerprint', json={'host': '169.254.170.2', 'port': 80})
-    assert r.status_code == 400 and 'link-local' in r.get_json()['error']
-    r = _preflight(users['admin'], server='169.254.170.2')
-    assert r.get_json()['ok'] is False and 'link-local' in r.get_json()['issues'][0]
+    # a cloud metadata address is named as one, any other link-local address as link-local
+    for host, why in (('169.254.170.2', 'metadata endpoint'), ('169.254.10.10', 'link-local')):
+        r = users['admin'].post('/api/pbs/probe-fingerprint', json={'host': host, 'port': 80})
+        assert r.status_code == 400 and why in r.get_json()['error'], host
+        r = _preflight(users['admin'], server=host)
+        assert r.get_json()['ok'] is False and why in r.get_json()['issues'][0], host
     assert logins == []
