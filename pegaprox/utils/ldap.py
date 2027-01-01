@@ -605,8 +605,19 @@ def ldap_authenticate(username: str, password: str) -> dict:
                 group_conn.search(ldap_config['group_base_dn'], group_filter, 
                                 search_scope=SUBTREE, attributes=['cn'])  # Issue #70: removed 'dn' -- entry_dn is implicit
                 # a time or size limit and a referral come back as the result, not raised:
-                # the entries that came with one are not the user's groups
-                if (group_conn.result or {}).get('result') != 0:
+                # the entries that came with one are not the user's groups. But a group base
+                # another domain holds is referred at every sign-in while no referral is
+                # followed (the certificate is checked), the same base the nested search
+                # is referred from: no group is read there, as before
+                code = (group_conn.result or {}).get('result')
+                if code == 10 and not follow:
+                    refs = ldap_referrals(group_conn)
+                    logging.warning(f"[LDAP] The group search for '{username}' was referred to "
+                                    f"{', '.join(refs) or 'another server'}, which is not followed with "
+                                    f"the certificate check on - no group is read below "
+                                    f"{ldap_config['group_base_dn']}. Use the Global Catalog port "
+                                    f"(3268/3269) or a group base DN inside the domain.")
+                elif code != 0:
                     raise RuntimeError(f"the search was answered {ldap_bind_answer(group_conn)}")
                 member_of = [str(entry.entry_dn) for entry in group_conn.entries]
                 group_conn.unbind()
