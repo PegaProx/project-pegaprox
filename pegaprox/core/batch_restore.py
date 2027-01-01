@@ -229,8 +229,10 @@ class BatchRun:
         self.id = uuid.uuid4().hex[:16]
         self.cluster_id, self.cluster_name = cluster_id, cluster_name
         self.user, self.ip = user, ip
-        # what build_authz_user needs to judge the caller again later (an API token keeps its role)
-        self._session = {'api_token': session.get('api_token'), 'role': session.get('role')}
+        # what build_authz_user needs to judge the caller again later (an API token keeps its role),
+        # and token_id whose batch it is (_may_cancel_batch)
+        self._session = {'api_token': session.get('api_token'), 'role': session.get('role'),
+                         'token_id': session.get('token_id')}
         self.storage, self.mode = storage, mode
         self.node, self.target_storage = node, target_storage
         self.how, self.parallel = how, parallel

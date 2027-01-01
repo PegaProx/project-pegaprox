@@ -10,7 +10,10 @@ What this module enforces:
   * blocks raw IP literals that resolve into private / loopback / link-local /
     multicast space (RFC1918, 100.64/10 shared address space, 127/8, 169.254/16,
     ::1, fc00::/7, fe80::/10)
-  * blocks the cloud metadata addresses (169.254.169.254, fd00:ec2::254)
+  * blocks the cloud metadata addresses of the clouds listed in _METADATA_HOSTS, also
+    inside an IPv6 transition address and also where private targets are allowed; a
+    caller that fetches a user-supplied URL (allow_loopback=False) gets all of link-local
+    refused, the range most metadata services answer in
   * CR/LF / NUL rejection (defeats header smuggling tricks)
   * resolves the hostname *before* the request and re-checks every returned IP,
     so an attacker can't dodge the IP-literal check by registering a DNS name
@@ -45,6 +48,18 @@ _METADATA_HOSTS = frozenset({
     'metadata.google.internal',
     'metadata',                 # short alias used in some setups
     'fd00:ec2::254',            # AWS IPv6 metadata
+    # MK Jan 2027 - the other clouds' services. Only 169.254.169.254 was listed, so where
+    # private targets were allowed a custom image URL of 100.100.100.200 had the node fetch
+    # its cloud role's keys and import them as the disk of the requester's VM
+    '100.100.100.200',          # Alibaba Cloud, inside 100.64.0.0/10
+    '169.254.0.23',             # Tencent Cloud
+    '169.254.42.42',            # Scaleway
+    '169.254.170.2',            # AWS ECS task role
+    '168.63.129.16',            # Azure WireServer, a public address
+    '192.0.0.192',              # Oracle Cloud (classic)
+    'fd20:ce::254',             # GCP IPv6
+    'fd00:42::42',              # Scaleway IPv6
+    'fd00:c1::a9fe:a9fe',       # Oracle Cloud IPv6
 })
 
 
@@ -109,6 +124,21 @@ def _nat64_local_use_readings(ip: ipaddress.IPv6Address):
     p = ip.packed
     return [ipaddress.IPv4Address(b) for b in (
         p[6:8] + p[9:11], p[7:8] + p[9:12], p[9:13], p[12:16])]
+
+
+def _is_metadata(ip: ipaddress._BaseAddress, link_local: bool = False) -> bool:
+    """True for a listed cloud metadata address, judged as it stands and as each IPv4 address
+    it carries (mapped, 6to4, NAT64), with its zone id dropped; with link_local every
+    link-local address too. MK Jan 2027 - str(ip) was looked up in the list as it came, so
+    ::ffff:169.254.169.254 passed where private targets were allowed. Link-local goes for a
+    user-supplied URL only: an HA peer or a witness an admin set may sit on a direct link."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id:
+        ip = ipaddress.IPv6Address(int(ip))
+    inner = [ip, _embedded_ipv4(ip)]
+    if _in_nat64_local_use(ip):
+        inner += _nat64_local_use_readings(ip)
+    return any(a is not None and (str(a) in _METADATA_HOSTS or (link_local and a.is_link_local))
+               for a in inner)
 
 
 def _is_private_or_special(ip: ipaddress._BaseAddress) -> bool:
@@ -248,8 +278,8 @@ def is_safe_outbound_url(
         ip_literal = None
 
     if ip_literal is not None:
-        if str(ip_literal) in _METADATA_HOSTS:
-            return False, f'IP {ip_literal} is metadata endpoint'
+        if _is_metadata(ip_literal, link_local=not allow_loopback):
+            return False, f'IP {ip_literal} is a link-local or cloud metadata address'
         if not allow_private and _is_private_or_special(ip_literal):
             return False, f'IP {ip_literal} is private / loopback / metadata'
         if not allow_loopback and _is_loopback(ip_literal):
@@ -268,8 +298,8 @@ def is_safe_outbound_url(
         return False, f'host {host!r} resolved to no addresses'
 
     for ip in resolved:
-        if str(ip) in _METADATA_HOSTS:
-            return False, f'host {host!r} resolves to metadata IP {ip}'
+        if _is_metadata(ip, link_local=not allow_loopback):
+            return False, f'host {host!r} resolves to the link-local or cloud metadata address {ip}'
         if not allow_private and _is_private_or_special(ip):
             return False, f'host {host!r} resolves to private/loopback {ip}'
         if not allow_loopback and _is_loopback(ip):
@@ -359,7 +389,7 @@ def resolve_and_pin_url(
         raise SsrfError(f'host {host!r} could not be resolved')
     pinned = None
     for ip in resolved:
-        if str(ip) in _METADATA_HOSTS:
+        if _is_metadata(ip, link_local=not allow_loopback):
             continue
         if not allow_private and _is_private_or_special(ip):
             continue
@@ -403,12 +433,8 @@ def infra_target_refusal(host: str, allow_loopback: bool = True, label: str = 'h
         except ValueError:
             continue
         # the address itself and an IPv4 one carried inside it (mapped, 6to4, NAT64)
-        inner = [ip, _embedded_ipv4(ip)]
-        if _in_nat64_local_use(ip):
-            inner += _nat64_local_use_readings(ip)
-        for addr in inner:
-            if addr is not None and (addr.is_link_local or str(addr) in _METADATA_HOSTS):
-                return f'The {label} is a link-local or cloud metadata address'
+        if _is_metadata(ip, link_local=True):
+            return f'The {label} is a link-local or cloud metadata address'
         if not allow_loopback and _is_loopback(ip):
             return f'The {label} is a loopback address of this server'
     return ''

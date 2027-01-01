@@ -5161,12 +5161,15 @@ def _batch_view(run, with_rows=True):
 
 def _may_cancel_batch(run):
     """Who started it, or a caller with vm.backup on the whole cluster"""
-    if request.session.get('user') == run.user:
-        return True
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import has_permission
+    from pegaprox.utils.rbac import has_permission, acts_as_account
     from pegaprox.api.helpers import caller_is_scoped
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Jan 2027 - as vms._may_cancel: a token of a narrower role has only the batches it started
+    tid = request.session.get('token_id')
+    if request.session.get('user') == run.user and (
+            acts_as_account(user) or (tid is not None and tid == run._session.get('token_id'))):
+        return True
     return has_permission(user, 'vm.backup') and not caller_is_scoped(user, run.cluster_id)
 
 

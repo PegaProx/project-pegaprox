@@ -2906,8 +2906,12 @@ def _acme_pair_needs_restart():
 
 
 # MK: Mar 2026 - ACME / Let's Encrypt endpoints (#96)
+# MK Jan 2027 - these read and write domain, the ACME directory, the DNS-01 credentials
+# and acme_allow_private_ca, keys of the server settings whose form asks for
+# admin.settings. node.certificate alone let an account that form refuses rewrite them,
+# so all three ask for both now.
 @bp.route('/api/settings/acme/status', methods=['GET'])
-@require_auth(perms=['node.certificate'])
+@require_auth(perms=['admin.settings', 'node.certificate'])
 def get_acme_status():
     """Get ACME certificate status and settings"""
     # MK Dec 2026 - the certificate and the ACME account are the listener's, one for every
@@ -2964,7 +2968,7 @@ def get_acme_status():
 
 
 @bp.route('/api/settings/acme/request', methods=['POST'])
-@require_auth(perms=['node.certificate'])
+@require_auth(perms=['admin.settings', 'node.certificate'])
 def request_acme_certificate():
     """Request a new ACME certificate — supports Let's Encrypt and custom CAs"""
     refused = refuse_confined('The certificate of PegaProx')
@@ -3067,7 +3071,7 @@ def request_acme_certificate():
 
 
 @bp.route('/api/settings/acme/dns/complete', methods=['POST'])
-@require_auth(perms=['node.certificate'])
+@require_auth(perms=['admin.settings', 'node.certificate'])
 def complete_acme_dns_challenge():
     """Complete a pending ACME DNS-01 certificate request."""
     refused = refuse_confined('The certificate of PegaProx')
@@ -4700,12 +4704,15 @@ def get_audit_log_api():
     # MK Jan 2027 - and a VM ACL row or a pool grant confines as a tenant's list does
     # (clusters_seen_whole, the search in audit_search.py asks the same)
     from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import acts_as_account
     from pegaprox.api.helpers import clusters_seen_whole
     _au = build_authz_user(request.session.get('user', ''), request.session)
     _whole = clusters_seen_whole(_au)
     scope = None
     if _whole is not None:
-        scope = (_whole, _au.get('username', ''))
+        # MK Jan 2027 - as audit_search._caller_scope: no rows by name for a narrower token
+        _own = _au.get('username', '') if acts_as_account(_au) else ''
+        scope = (_whole, _own)
 
     # Get from database with optional integrity verification
     database = get_db()

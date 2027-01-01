@@ -26,6 +26,7 @@ import re
 import json
 import uuid
 import shlex
+import struct
 import logging
 import threading
 from datetime import datetime
@@ -436,6 +437,40 @@ def _imported_volume(out, storage, vmid):
     return f"{storage}:vm-{vmid}-disk-0"
 
 
+# MK Jan 2027 - an image can name other files: a VMDK descriptor its extents, a qcow2 its
+# backing file or an external data file, and qm importdisk opens each of them as the SSH
+# login, root by default. vm.create is enough to add a template, so a descriptor with
+# FLAT "/etc/pve/priv/authkey.key" had that file copied into a disk its author could boot
+# and read. The ESXi imports refuse such descriptors already (_descriptor_extents_are_local);
+# the deploy decides from the header itself, as qemu-img info opens what an image names too.
+_QCOW2_MAGIC = b'QFI\xfb'
+_QCOW2_DATA_FILE = 1 << 2   # incompatible feature bit 2: the data lives in another file
+
+
+def _image_format(head):
+    """'qcow2' or 'raw' for the first sector of a download, RuntimeError for anything else.
+
+    A qcow2 of version 2 or 3 is taken when its header names no backing file (offset at
+    byte 8 is zero) and, in version 3, no external data file (bit 2 of the incompatible
+    features at byte 72). A raw disk has no magic; a bootable one ends sector 0 in 55 aa
+    (an MBR or the protective MBR of a GPT), a descriptor, an archive or an error page
+    does not."""
+    if len(head) != 512:
+        raise RuntimeError('the download is neither a qcow2 nor a raw disk image - refusing')
+    if head[:4] == _QCOW2_MAGIC:
+        version, backing_at = struct.unpack_from('>IQ', head, 4)
+        if version not in (2, 3):
+            raise RuntimeError(f'the image is a qcow2 of version {version}, not 2 or 3 - refusing')
+        if backing_at:
+            raise RuntimeError('the image names a backing file - refusing')
+        if version == 3 and struct.unpack_from('>Q', head, 72)[0] & _QCOW2_DATA_FILE:
+            raise RuntimeError('the image names an external data file - refusing')
+        return 'qcow2'
+    if head[510:] == b'\x55\xaa':
+        return 'raw'
+    raise RuntimeError('the download is neither a qcow2 nor a raw disk image - refusing')
+
+
 def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None):
     """Background worker: SSH into node, run the qm pipeline. tpl: the image as the route
     read it, whose cores, memory and disk the quota counted (MK Dec 2026: an image can be
@@ -519,6 +554,8 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
             # the fetching node's own 127.0.0.1, and the bytes wget pulls become a disk image the
             # requester can boot and read. That turns a blind SSRF into a read of whatever is
             # bound to the node's loopback, which no guest could otherwise reach.
+            # MK Jan 2027 - for the same reason allow_loopback=False refuses all of link-local,
+            # where the metadata services of most clouds answer (url_security._is_metadata)
             sanitize_outbound_url(tpl['image_url'], allowed_schemes=('https', 'http'),
                                   allow_private=True, allow_loopback=False)
         except SsrfError as _se:
@@ -563,6 +600,27 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
                                    f"expects {want_sum}")
             _update_dep(dep_id, log_append='SHA-256 checksum matches')
 
+        # the first sector says what came down, read before qm or qemu-img open the file.
+        # qm importdisk takes no source format: it goes by the name, else by what qemu-img
+        # probes, and a probe that finds a descriptor opens its extents. So qm is always
+        # handed a qcow2 under a .qcow2 name; a raw disk is converted with raw stated, as
+        # whoever serves it writes its sector 0 and can make that read as a descriptor
+        try:
+            head = bytes.fromhex(run(f"od -An -v -tx1 -N 512 -- {q_img_path}", 'image check', probe=True))
+        except ValueError:
+            head = b''
+        try:
+            img_format = _image_format(head)
+        except RuntimeError:
+            run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
+            raise
+        q_import_path = shlex.quote(f"{img_path}.qcow2")
+        if img_format == 'qcow2':
+            run(f"mv -- {q_img_path} {q_import_path}", 'image check', weight=1)
+        else:
+            run(f"qemu-img convert -f raw -O qcow2 {q_img_path} {q_import_path}", 'qemu-img convert')
+        _update_dep(dep_id, progress=40, log_append=f'image checked ({img_format})')
+
         # 2. MK Dec 2026 - the datastore may have locked while the image came down, and a
         # library blueprint without a template of its own comes here without the deploy route's
         # check: asked again before the VM shell and the import put anything on it
@@ -586,7 +644,7 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
         _update_dep(dep_id, progress=50, log_append='VM shell created')
 
         # 3. import disk
-        imported = run(f"qm importdisk {vmid_i} {q_img_path} {q_storage}", 'qm importdisk')
+        imported = run(f"qm importdisk {vmid_i} {q_import_path} {q_storage}", 'qm importdisk')
         _update_dep(dep_id, progress=70, log_append='disk imported')
 
         # 4. attach as scsi0 + cloudinit + boot order
@@ -677,7 +735,8 @@ def _custom_fields(body):
 
     # NS Jul 2026 (CodeAnt SSRF) — the char check above blocks shell metachars but NOT SSRF;
     # this URL is wget'd on the PVE node. Gate it (allow_private=True keeps internal/air-gapped
-    # image mirrors working while cloud-metadata endpoints stay blocked).
+    # image mirrors working while cloud-metadata endpoints stay blocked). MK Jan 2027 - those of
+    # every listed cloud and all of link-local, as allow_loopback=False asks it
     from pegaprox.utils.url_security import sanitize_outbound_url, SsrfError
     try:
         sanitize_outbound_url(image_url, allowed_schemes=('https', 'http'),
@@ -771,10 +830,12 @@ def _custom_owned(tpl_id):
     row = get_db().conn.execute('SELECT * FROM custom_cloud_templates WHERE id = ?', (tpl_id,)).fetchone()
     if row is None:
         return None, False, (jsonify({'error': 'not found'}), 404)
-    from pegaprox.utils.rbac import acts_as_admin
+    from pegaprox.utils.rbac import acts_as_admin, acts_as_account
     from pegaprox.utils.auth import build_authz_user
-    admin = acts_as_admin(build_authz_user(_current_user(), request.session))
-    if (row['created_by'] or '') != _current_user() and not admin:
+    caller = build_authz_user(_current_user(), request.session)
+    admin = acts_as_admin(caller)
+    # MK Jan 2027 - the creator's name on a token minted on a narrower role is not the creator
+    if ((row['created_by'] or '') != _current_user() or not acts_as_account(caller)) and not admin:
         return None, False, (jsonify({'error': 'Access denied'}), 403)
     return row, admin, None
 
@@ -995,13 +1056,14 @@ def delete_custom_template(tpl_id):
         if _row is None:
             return jsonify({'error': 'not found'}), 404
         _owner = (_row['created_by'] if hasattr(_row, 'keys') else _row[0]) or ''
-        from pegaprox.utils.rbac import acts_as_admin
+        from pegaprox.utils.rbac import acts_as_admin, acts_as_account
         # sec (audit): resolve the role live rather than reading the value cached when the session
         # was minted — same drift the role-template path in users.py had, and build_authz_user also
         # applies an API token's floor here.
         from pegaprox.utils.auth import build_authz_user
         _caller = build_authz_user(_current_user(), request.session)
-        if _owner != _current_user() and not acts_as_admin(_caller):
+        # MK Jan 2027 - as _custom_owned: the name of a token on a narrower role is not enough
+        if (_owner != _current_user() or not acts_as_account(_caller)) and not acts_as_admin(_caller):
             return jsonify({'error': 'Access denied'}), 403
         c.execute('DELETE FROM custom_cloud_templates WHERE id = ?', (tpl_id,))
         get_db().conn.commit()

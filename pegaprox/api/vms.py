@@ -15936,10 +15936,14 @@ def _bulk_view(run, with_rows=True):
 def _may_cancel(run):
     """Who started it, or a caller with vm.migrate on the whole cluster (an admin, an
     operator of the tenant that owns it): not one confined to some of its guests"""
-    if request.session.get('user') == run.user:
-        return True
     user = build_authz_user(request.session.get('user', ''), request.session)
-    from pegaprox.utils.rbac import has_permission
+    from pegaprox.utils.rbac import has_permission, acts_as_account
+    # MK Jan 2027 - the starter's name on an API token of a narrower role is not the starter:
+    # such a token has the runs it started itself
+    tid = request.session.get('token_id')
+    if request.session.get('user') == run.user and (
+            acts_as_account(user) or (tid is not None and tid == run._session.get('token_id'))):
+        return True
     return has_permission(user, 'vm.migrate') and not caller_is_scoped(user, run.cluster_id)
 
 

@@ -3028,7 +3028,12 @@ def _bulk_view(run, with_items=True):
     me = request.session.get('user', '')
     user = build_authz_user(me, request.session)
     admin = acts_as_admin(user)
-    if not admin and (not me or me != run.user):
+    # MK Jan 2027 - the starter's name on an API token minted on a narrower role saw and
+    # cancelled the owner's runs; such a token has the runs it started itself
+    from pegaprox.utils.rbac import acts_as_account
+    tid = request.session.get('token_id')
+    own = acts_as_account(user) or (tid is not None and tid == run._session.get('token_id'))
+    if not admin and (not me or me != run.user or not own):
         return None
     items = run.items_copy()
     if not admin:

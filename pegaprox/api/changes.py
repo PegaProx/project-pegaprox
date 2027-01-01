@@ -53,6 +53,14 @@ def _same_person(a, b):
     return bool(a) and str(a).strip().lower() == str(b or '').strip().lower()
 
 
+def _mine(plan, user):
+    """Whether the caller requested the plan. MK Jan 2027 - an API token on a narrower role
+    carries its owner's name, and that alone had it read, edit and close the owner's plans
+    past its own reach. Refusing an approval of one's own plan stays on the name."""
+    from pegaprox.utils.rbac import acts_as_account
+    return _same_person(plan['requested_by'], _me()) and acts_as_account(user)
+
+
 def _audit(action, plan, detail=''):
     try:
         from pegaprox.utils.audit import log_audit
@@ -188,7 +196,7 @@ def _visible(plan, user, cache):
         cache[cid] = check_cluster_access(cid)[0]
     if not cache[cid]:
         return False
-    if _same_person(plan['requested_by'], _me()):
+    if _mine(plan, user):
         return True
     if not caller_is_scoped(user, cid):
         return True
@@ -201,8 +209,7 @@ def _view(plan, user, now):
     """The plan as the page gets it, with what this caller may do with it right now."""
     out = dict(plan)
     st = plan['status']
-    me = _me()
-    mine = _same_person(plan['requested_by'], me)
+    mine = _mine(plan, user)
     out['display_status'] = plans.derived_status(plan, now)
     out['expired'] = out['display_status'] == 'expired'
     out['mine'] = mine
@@ -381,7 +388,7 @@ def _own_plan(pid):
     user = _caller()
     if not p or not _visible(p, user, {}):
         return None, _json_error('not found', 404)
-    if not _same_person(p['requested_by'], _me()):
+    if not _mine(p, user):
         return None, _json_error('Access denied: only the person who requested a plan changes it', 403)
     return p, None
 
@@ -565,7 +572,7 @@ def _close(pid, action):
     user = _caller()
     if not p or not _visible(p, user, {}):
         return _json_error('not found', 404)
-    mine = _same_person(p['requested_by'], _me())
+    mine = _mine(p, user)
     if not ((mine and has_permission(user, 'changes.request')) or _approval_scope_refusal(p, user) is None):
         return _json_error('Access denied: only the requester or someone who may approve it does that', 403)
     if _step(p, action) is None:

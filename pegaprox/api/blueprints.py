@@ -112,6 +112,17 @@ def _is_admin(caller):
     return acts_as_admin(caller)
 
 
+def _may_edit(row, caller):
+    """Whether the caller may change this blueprint: an admin, or the account that saved it.
+    MK Jan 2027 - the name alone also let an API token of that account through that was
+    minted on a narrower role, and an admin's blueprint goes to every tenant (_seen_by)."""
+    from pegaprox.utils.rbac import acts_as_account
+    if _is_admin(caller):
+        return True
+    me = (caller or {}).get('username') or ''
+    return bool(me) and (row['created_by'] or '') == me and acts_as_account(caller)
+
+
 class _Bad(Exception):
     def __init__(self, error, field=None):
         super().__init__(error)
@@ -387,7 +398,7 @@ def _locks(r):
     return [k for k in LOCKABLE if isinstance(got, list) and k in got]
 
 
-def _row(r, me='', admin=False, templates=None):
+def _row(r, caller=None, templates=None):
     library = _kind(r) == 'library'
     tpl = templates_lib._lookup_template(r['template_id']) if library else None
     try:
@@ -425,7 +436,7 @@ def _row(r, me='', admin=False, templates=None):
         'created_by': r['created_by'] or '',
         'created_at': r['created_at'],
         'updated_at': r['updated_at'],
-        'can_edit': bool(me) and ((r['created_by'] or '') == me or admin),
+        'can_edit': bool(caller) and _may_edit(r, caller),
     }
 
 
@@ -479,8 +490,7 @@ def _store_values(f):
 
 
 def _answer(bp_id, code=200):
-    return jsonify({'blueprint': _row(_get(bp_id), _current_user(), _is_admin(_caller()),
-                                      _mappings(bp_id).get(bp_id))}), code
+    return jsonify({'blueprint': _row(_get(bp_id), _caller(), _mappings(bp_id).get(bp_id))}), code
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -493,11 +503,11 @@ def list_blueprints():
     """The blueprints the caller sees, newest first: their own tenant's, the admins', and
     for an admin all of them. Editing is the creator's or an admin's."""
     caller = _caller()
-    me, admin, seen = _current_user(), _is_admin(caller), _seen_by(caller)
+    seen = _seen_by(caller)
     rows = [r for r in get_db().conn.execute('SELECT * FROM vm_blueprints ORDER BY created_at DESC').fetchall()
             if seen(r)]
     maps = _mappings() if rows else {}
-    return jsonify({'blueprints': [_row(r, me, admin, maps.get(r['id'])) for r in rows]})
+    return jsonify({'blueprints': [_row(r, caller, maps.get(r['id'])) for r in rows]})
 
 
 @bp.route('/api/blueprints', methods=['POST'])
@@ -513,6 +523,12 @@ def create_blueprint():
     locked (what a deploy may not change: any of cores, memory, cpu, disk_gb, nics, ciuser,
     sshkeys, ip_mode, nameserver, searchdomain, ciupgrade, tags, ha). Windows keeps no ciuser,
     sshkeys or searchdomain, and ciupgrade stays on."""
+    from pegaprox.utils.rbac import acts_as_account
+    # the row is filed under the account's name, and _seen_by shows it to whoever sees that
+    # account's blueprints: a token on a narrower role would publish as its owner
+    if not acts_as_account(_caller()):
+        return jsonify({'error': "an API token acting under another role than its account's "
+                                 'cannot save a blueprint'}), 403
     try:
         f = _fields(request.get_json(silent=True))
     except _Bad as e:
@@ -539,7 +555,7 @@ def _owned(bp_id):
     row = _get_seen(bp_id)
     if row is None:
         return None, (jsonify({'error': 'not found'}), 404)
-    if (row['created_by'] or '') != _current_user() and not _is_admin(_caller()):
+    if not _may_edit(row, _caller()):
         return None, (jsonify({'error': 'only the one who saved this blueprint, or an admin, may change it'}), 403)
     return row, None
 
@@ -1749,8 +1765,7 @@ def deploy_blueprint(bp_id):
           user, now))
     # the next deploy onto this cluster starts from the same template, if the caller may
     # change the blueprint; anyone else's pick is for this deploy only
-    if not library and ((row['created_by'] or '') == user or _is_admin(caller)) \
-            and _mapped(bp_id, cluster_id) != template['vmid']:
+    if not library and _may_edit(row, caller) and _mapped(bp_id, cluster_id) != template['vmid']:
         db.conn.execute('''
             INSERT OR REPLACE INTO blueprint_templates (blueprint_id, cluster_id, vmid, updated_by, updated_at)
             VALUES (?, ?, ?, ?, ?)

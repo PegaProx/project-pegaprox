@@ -37,12 +37,16 @@ def _caller_scope():
     # MK Jan 2027 - a VM ACL row or a pool grant confines as a tenant's list does: an auditor
     # of the default tenant held to one guest read every row of every guest here
     from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import acts_as_account
     from pegaprox.api.helpers import clusters_seen_whole
     au = build_authz_user(request.session.get('user', ''), request.session)
     whole = clusters_seen_whole(au)
     if whole is None:
         return None
-    return (whole, au.get('username', ''))
+    # MK Jan 2027 - a token on a narrower role reads no rows by its owner's name: they cover
+    # every tenant the owner acts in. '' is "no rows of its own" to _audit_scope_cond
+    own = au.get('username', '') if acts_as_account(au) else ''
+    return (whole, own)
 
 
 @bp.route('/api/audit/search', methods=['GET'])

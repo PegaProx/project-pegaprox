@@ -594,6 +594,12 @@ def unsubscribe():
 @bp.route('/api/push/subscriptions', methods=['GET'])
 @require_auth()
 def list_subs():
+    # MK Jan 2027 - the list carries each endpoint of the owner, and unsubscribe wants no more
+    # than one: a viewer token read them and removed the owner's subscriptions, which stopped
+    # the owner's push alerts
+    _terr = _reject_api_token('The list of push subscriptions')
+    if _terr:
+        return _terr
     user = _current_user()
     try:
         c = get_db().conn.cursor()
@@ -614,6 +620,12 @@ def list_subs():
 @bp.route('/api/push/test', methods=['POST'])
 @require_auth()
 def send_test():
+    # MK Jan 2027 - each test push goes to every endpoint of the owner, and _send_one drops one
+    # after a few failed deliveries: a token calling it in a loop removed them. The page sends
+    # it from a signed-in session
+    _terr = _reject_api_token('The test push')
+    if _terr:
+        return _terr
     user = _current_user()
     if not user:
         return jsonify({'error': 'session missing', 'code': 'AUTH_REQUIRED'}), 401

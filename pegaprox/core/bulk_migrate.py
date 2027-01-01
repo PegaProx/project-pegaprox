@@ -54,8 +54,9 @@ class BulkRun:
         self.cluster_id, self.cluster_name = cluster_id, cluster_name
         self.user, self.ip = user, ip
         # what build_authz_user needs to judge the caller again later: an API token keeps
-        # its own role, not the one of its owner
-        self._session = {'api_token': session.get('api_token'), 'role': session.get('role')}
+        # its own role, not the one of its owner. token_id tells whose run it is (_may_cancel)
+        self._session = {'api_token': session.get('api_token'), 'role': session.get('role'),
+                         'token_id': session.get('token_id')}
         self.target, self.mode, self.parallel = target, mode, parallel
         self.online, self.with_local_disks = online, with_local_disks
         # MK Dec 2026 - an Incus run: a running guest that moves cold is stopped, moved, started

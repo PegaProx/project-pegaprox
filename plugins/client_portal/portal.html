@@ -1685,7 +1685,7 @@ function renderCreateCtModal(){
             <div class="field"><label for="ctP">Root password (min 8 chars)</label>
                 <input id="ctP" type="password" autocomplete="new-password" class="input"></div>
             ${quotaLine}
-            <button class="btn btn-primary" onclick="submitCreateCt()">Create Container</button>
+            <button id="ctBtn" class="btn btn-primary" onclick="submitCreateCt()">Create Container</button>
         </div>`}
     </div></div>`;
 }
@@ -1694,11 +1694,23 @@ async function submitCreateCt(){
     const body={template:g('ctT').value,hostname:(g('ctH').value||'').trim(),
         cores:parseInt(g('ctC').value||'1'),memory:parseInt(g('ctM').value||'512'),
         disk_gb:parseInt(g('ctD').value||'8'),password:g('ctP').value||''};
+    // the create waits for the node to unpack the template now, which takes a while: one click
+    // is one container
+    const b=g('ctBtn'), m=S.modal;if(b){b.disabled=true;b.textContent='Creating…';}
     const r=await api(`${P}/ct/create`,{method:'POST',body});
-    if(r){const d=await r.json().catch(()=>({}));
-        if(r.ok&&d.success){toast(`Container "${d.hostname}" created (CT ${d.vmid})`,'success');S.modal=null;render();setTimeout(loadVMs,2500);}
-        else toast(d.error||'Create failed','error');}
-    else toast('Create failed','error');
+    if(S.screen!=='dashboard')return;   // logged out meanwhile
+    const d=r?await r.json().catch(()=>null):null;
+    if(r&&r.ok&&d&&d.success){toast(`Container "${d.hostname}" created (CT ${d.vmid})`,'success');
+        if(S.modal===m){S.modal=null;render();}setTimeout(()=>{if(S.screen==='dashboard'&&!S.modal)loadVMs();},2500);return;}
+    if(!d||typeof d!=='object'||(!r.ok&&!d.error)){
+        // no answer from PegaProx: the create goes on without the browser and may still finish,
+        // so the dialog closes, as trying again now would order a second container
+        if(S.modal===m){S.modal=null;render();}
+        toast('No answer in time, but your container may still be created and added to your list. Wait a few minutes and check your list before you try again.','info',15000);
+        return;
+    }
+    toast(d.error||'Create failed','error');
+    if(b){b.disabled=false;b.textContent='Create Container';}
 }
 
 // self-service VM creation from an admin-whitelisted template (only when the hoster enabled it)

@@ -839,7 +839,15 @@ def _config_name(name):
 
 
 def _key_path(path, k):
-    return f'{path}.{k}' if path else str(k)
+    """The path of key k in the object at path, one no other place in the file shares.
+
+    MK Jan 2027 - "" read as the object itself and "a.url" as the url of a, so an old
+    address repeated under such a key stood in for the changed one and the masked secret
+    went along with it. A key that is empty or holds . [ ] or " goes in as a JSON string."""
+    k = str(k)
+    if not k or any(c in k for c in '.[]"'):
+        k = json.dumps(k)
+    return f'{path}.{k}' if path else k
 
 
 def _hint_at(n, hints, words):
@@ -1172,7 +1180,8 @@ def _unmasked_config(new, stored, plugin='', key=None):
                     added = sorted(p for p, vals in held.items() if vals - had.get(p, set()))
                     moved, fields = moved + added, fields or (outside if added else [])
                 if moved:
-                    raise _CredentialRequired(fields, [_key_path(path, p) for p in moved])
+                    # the paths in moved are built already, _key_path would quote them again
+                    raise _CredentialRequired(fields, [f'{path}.{p}' if path else p for p in moved])
             return out
         if isinstance(new, list):
             items = [(spath, j, o) for j, o in enumerate(old)] if isinstance(old, list) else []

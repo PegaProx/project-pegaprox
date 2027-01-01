@@ -266,6 +266,14 @@ def _rfc2136_update(config, dns_name, dns_value, action='present'):
     if not algorithm:
         return {'success': False, 'message': 'Unsupported RFC 2136 TSIG algorithm'}
 
+    # MK Jan 2027 - the nameserver was dialled as given. It sits on the LAN or on this host
+    # as a rule, so those stay open; link-local, where the cloud metadata services answer,
+    # does not
+    from pegaprox.utils.url_security import infra_target_refusal
+    refusal = infra_target_refusal(nameserver, label='RFC 2136 nameserver')
+    if refusal:
+        return {'success': False, 'message': refusal}
+
     try:
         zone_name = dns.name.from_text(zone + '.')
         record_name = dns.name.from_text(dns_name.rstrip('.') + '.').relativize(zone_name)
@@ -709,8 +717,7 @@ def _finalize_order(domain, ssl_dir, order, order_url, account_key, nonce, kid):
     nonce = fin_resp.headers.get('Replay-Nonce', nonce)
 
     if fin_resp.status_code not in (200, 201):
-        err = fin_resp.json()
-        return {'success': False, 'message': f"Finalize failed: {err.get('detail', err)}"}
+        return {'success': False, 'message': f"Finalize failed: {_acme_problem(fin_resp)}"}
 
     order_data = fin_resp.json()
     for attempt in range(15):
@@ -820,8 +827,9 @@ def _create_order(domain, email, ssl_dir, staging=False, directory_url=None):
     nonce = order_resp.headers.get('Replay-Nonce', nonce)
 
     if order_resp.status_code not in (200, 201):
-        err = order_resp.json()
-        return {'success': False, 'message': f"Order failed: {err.get('detail', err)}"}
+        # MK Jan 2027 - the reason of a problem document, never the rest of the answer: a
+        # newOrder or finalize url the directory named on another host handed its body back
+        return {'success': False, 'message': f"Order failed: {_acme_problem(order_resp)}"}
 
     order = order_resp.json()
     authz_url = order['authorizations'][0]

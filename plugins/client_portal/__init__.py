@@ -1330,8 +1330,12 @@ def _mount_iso():
     cfg = _load_config()
     allowed = cfg.get('allowed_isos', [])
     iso_storage = cfg.get('iso_storage', '')
-    # prevent path traversal in volid
-    if '..' in iso_volid or '/' in iso_volid.split(':')[-1].split('/')[0]:
+    # MK Jan 2027 - one plain ISO volume id, as the dashboard's CD-ROM change takes it. The
+    # test here could never be true, and the value goes into the drive line as it came: an
+    # allowed ISO with ",volume=<another guest's disk>" behind it put that disk into the
+    # customer's CD-ROM slot
+    if not (isinstance(iso_volid, str) and _ISO_VOLID.fullmatch(iso_volid) and '..' not in iso_volid
+            and '=' not in iso_volid and not any(unicodedata.category(c)[0] == 'C' for c in iso_volid)):
         return {'error': 'Invalid ISO path'}, 400
     if iso_volid not in allowed and not (iso_storage and iso_volid.startswith(f'{iso_storage}:iso/')):
         return {'error': 'This ISO is not allowed'}, 403
@@ -1552,6 +1556,7 @@ def _ct_create_options():
     # no button for a caller the create refuses: no vm.clone, a cluster outside its tenant, or
     # one it reaches only through a pool (the create answers 403, or 503 when that cannot be asked)
     enabled = bool(cfg.get('allow_ct_create')) and bool(cc.get('cluster_id')) and bool(cc.get('node'))
+    enabled = enabled and _ct_node_ok(cc.get('node'))
     try:
         enabled = enabled and has_permission(user, 'vm.clone') and _vm_target_in_tenant(user, cc['cluster_id'])
     except Exception:
@@ -1578,6 +1583,18 @@ def _ct_create_options():
     return out
 
 
+def _ct_node_ok(node):
+    """Whether ct_create.node is a node name as PVE takes it. MK Jan 2027 - it went into the
+    create's URL path as config.json had it, and whoever holds plugins.manage writes that file:
+    "pve1/lxc?mp0=<another guest's disk>&start=1" gave a customer's container that disk. The
+    value is never logged, it may be anything."""
+    if isinstance(node, str) and _NODE.fullmatch(node):
+        return True
+    logging.error('[client_portal] ct_create.node in the config is not a node name - container '
+                  'creation stays off until it is')
+    return False
+
+
 def _create_ct():
     """#556 — portal self-service: create an LXC within the tenant quota + the hoster's
     guardrails. Non-admin portal users only. The target cluster/node/storage/bridge are
@@ -1600,6 +1617,8 @@ def _create_ct():
     # out the customers themselves, the user role does not carry it
     if not has_permission(user, 'vm.clone'):
         return {'error': 'Permission denied'}, 403
+    if not _ct_node_ok(cc.get('node')):
+        return {'error': 'Container creation is not configured correctly - contact your administrator'}, 503
 
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
@@ -1755,6 +1774,24 @@ def _create_ct():
             if holds and not res.get('success'):
                 for tok in holds:
                     rbac.quota_release(tok)
+
+    # MK Jan 2027 - PVE answers the create once the config is written and unpacks the template
+    # in a task. A task that failed (a template larger than the disk asked for) removed the
+    # container and freed its id, and the grant below stayed on that id for the next guest
+    # there, in any tenant. The grant waits for the task, as the VM create waits for its clone.
+    # Nothing is deleted: PVE removes a failed container itself, one the wait gave up on may
+    # still finish
+    upid = res.get('task')
+    if not upid or not mgr._wait_for_task(node, upid, timeout=600):
+        from pegaprox.utils.audit import log_audit
+        for tok in holds:
+            rbac.quota_release(tok)
+        logging.warning(f'[client_portal] CT {new_vmid} for {username} on {cluster_id}/{node}: the create '
+                        f'task {upid} did not end OK - no access granted')
+        log_audit(username, 'portal.ct_create_failed',
+                  f'Client portal: creating container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node} '
+                  f'failed (task {upid}); nothing was granted, check the node for a CT {new_vmid}')
+        return {'error': 'Container creation failed - contact your administrator'}, 500
 
     if holds:
         # PVE wrote the container's config (locked) before it answered, so the cluster shows it

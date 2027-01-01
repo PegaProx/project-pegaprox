@@ -482,6 +482,19 @@ def acts_as_admin(user: dict) -> bool:
     return not _admin_is_capped_in_own_tenant(user)
 
 
+def acts_as_account(user: dict) -> bool:
+    """Whether the caller stands for the account whose name it carries: a session does, and
+    an API token minted on that account's own role does.
+
+    MK Jan 2027 - a token given a role of its own carries its owner's name with only that
+    role's reach. Where a thing is the caller's because their name is on it (a blueprint
+    they saved, their audit rows, their change plans, their runs), the name alone let such
+    a token act as the owner. Those checks ask this next to the name. It reads the same
+    effective_role against role that get_user_clusters and acting_tenant read."""
+    eff = (user or {}).get('effective_role')
+    return not eff or eff == user.get('role')
+
+
 def portal_only_holds(user: dict) -> bool:
     """Whether portal_only keeps this account to the Client Portal.
 

@@ -19160,6 +19160,12 @@ echo "AGENT_INSTALLED_OK"
     def create_container(self, node: str, ct_config: Dict, session=None, dry_run=False) -> Dict[str, Any]:
         """session: posts the create through it, a root@pam one for flags only root@pam may set.
         dry_run: as create_vm's, the root password stays in 'params' for the caller to hide"""
+        # MK Jan 2027 - the node goes into the URL path as it came. The portal reads it from its
+        # config.json, and "pve1/lxc?mp0=<another guest's disk>&..." put options into the query
+        # of a create sent with the cluster's credential
+        from pegaprox.utils.sanitization import not_one_path_segment
+        if not isinstance(node, str) or not node or node in ('.', '..') or not_one_path_segment(node):
+            return {'success': False, 'error': 'Invalid node name'}
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
