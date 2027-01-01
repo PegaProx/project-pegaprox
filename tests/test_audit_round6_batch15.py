@@ -242,8 +242,8 @@ def test_dr_drill_detail_allowed_when_the_plan_is_the_callers(api, seed, db):
     _cluster(api)
     _seed_plan(db, 'plan_own', vmids=(100,))       # only VM 100 — mallory's pool
     db.conn.execute(
-        "INSERT INTO dr_drills (id, plan_id, plan_name, started_at, status, started_by) "
-        "VALUES ('d2', 'plan_own', 'own', '2026-01-01', 'done', 'admin')")
+        "INSERT INTO dr_drills (id, plan_id, plan_name, started_at, status, started_by, vms) "
+        "VALUES ('d2', 'plan_own', 'own', '2026-01-01', 'done', 'admin', '[[100, \"qemu\"]]')")
     db.conn.commit()
     assert api.as_user(u).get('/api/dr-drills/d2').status_code == 200
 

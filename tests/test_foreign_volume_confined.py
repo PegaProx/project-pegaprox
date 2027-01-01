@@ -32,7 +32,6 @@ FOREIGN_QEMU = [
     {'scsi1': 'file=local-lvm:vm-200-disk-0,size=32G'},
     {'scsi1': 'volume=local-lvm:vm-200-disk-0'},
     {'scsi1': 'cache=none,local-lvm:vm-200-disk-0'},        # the volume need not come first
-    {'scsi1': 'local-lvm:vm-100-disk-1,volume=local-lvm:vm-200-disk-0'},
     {'virtio1': 'ceph:vm-200-disk-1,iothread=1'},
     {'sata1': 'nfs:200/vm-200-disk-0.qcow2'},
     {'sata1': 'nfs:100/../200/vm-200-disk-0.qcow2'},
@@ -57,6 +56,18 @@ FOREIGN_LXC = [
     {'rootfs': 'local-lvm:vm-200-disk-0,size=8G'},
     {'unused1': 'local-zfs:subvol-200-disk-0'},
 ]
+
+
+@pytest.mark.parametrize('cluster', sorted(CLUSTERS))
+def test_a_volume_named_twice_is_refused_to_every_caller(api, seed, cluster):
+    """PVE keeps the later volume=; the config route takes such a value from nobody (MK Jan 2027)."""
+    who = _who(api, seed)
+    m = _manager(api, cluster)
+    body = {'scsi1': 'local-lvm:vm-100-disk-1,volume=local-lvm:vm-200-disk-0'}
+    for caller in ('pool', 'acl', 'owner', 'admin'):
+        r = who[caller].put(f'{VM}/config', json=dict(body))
+        assert r.status_code == 400 and 'more than once' in r.get_json()['error'], (caller, r.data)
+    assert not m.update_vm_config.called
 
 
 @pytest.mark.parametrize('cluster', sorted(CLUSTERS))
