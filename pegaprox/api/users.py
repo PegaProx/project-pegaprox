@@ -17,7 +17,7 @@ from pegaprox.utils.sanitization import sanitize_username, sanitize_log_message 
 
 from pegaprox.utils.auth import (
     hash_password, verify_password, validate_password_policy,
-    load_users, save_users, require_auth, ARGON2_AVAILABLE,
+    load_users, save_users, save_single_user, require_auth, ARGON2_AVAILABLE,
     mark_admin_initialized, invalidate_all_user_sessions, revoke_user_api_tokens,
     build_authz_user,
 )
@@ -98,6 +98,21 @@ def _role_permissions(role):
     return sorted(perms)
 
 
+def _caller_confined(caller):
+    """Whether a VM ACL row or a pool grant holds the caller to some guests of a cluster of
+    its own tenant (rbac.held_to_some_guests).
+
+    MK Jan 2027 - the ceilings below weigh permission names, and those name no guest: a
+    delegate held to guest 100 holds vm.stop by name. An account it creates or takes over has
+    no such row, so it reached every guest of the tenant's clusters. A delegate held like that
+    authors no grant (grant_refusal), and no account either."""
+    clusters = get_user_clusters(caller, include_pools=False)
+    if clusters is None:
+        clusters = list(cluster_managers)
+    from pegaprox.utils.rbac import held_to_some_guests
+    return any(held_to_some_guests(caller, cid) for cid in clusters)
+
+
 def _caller_can_grant_role(target_role):
     # NS Aug 2026 (Aikido pentest) — the tier map above collapses every custom role to the 'user'
     # level, so a custom role carrying admin.* perms would pass _role_at_or_below_caller for a
@@ -107,6 +122,8 @@ def _caller_can_grant_role(target_role):
         return True
     from pegaprox.utils.auth import build_authz_user
     caller = build_authz_user(request.session.get('user', ''), request.session)
+    if _caller_confined(caller):
+        return False
     return all(has_permission(caller, p) for p in _role_permissions(target_role))
 
 
@@ -119,6 +136,8 @@ def _caller_can_grant_perms(permissions):
         return True
     from pegaprox.utils.auth import build_authz_user
     caller = build_authz_user(request.session.get('user', ''), request.session)
+    if _caller_confined(caller):
+        return False
     return all(has_permission(caller, p) for p in (permissions or []))
 
 
@@ -270,7 +289,48 @@ def _caller_can_manage_user(target_user, caller=None):
         # a caller asking about many accounts at once builds itself once (the token list)
         from pegaprox.utils.auth import build_authz_user
         caller = build_authz_user(request.session.get('user', ''), request.session)
+    if _caller_confined(caller):
+        return False
     return all(has_permission(caller, p) for p in _account_reach(target_user))
+
+
+def _role_holder_outranks_caller(role_id, tenant_id):
+    """Whether an account holding `tenant_id`'s custom role `role_id` (the global one for
+    None) is one the caller may not manage.
+
+    MK Jan 2027 - a new permission list re-roles every holder at once, and update_user lets a
+    caller re-role one account only when it outranks the account as it stands. The holders
+    are found the way the resolver finds them: in the account's own tenant and in every
+    tenant it holds an override for, an override without a role leaving the account's own,
+    and a default-tenant account reaching a tenant's role by its name. Each is weighed by
+    _account_reach and by what it holds where the role applies. A user table that could not
+    be read refuses."""
+    if caller_acts_as_admin():
+        return False
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import _tenant_defining_role
+    caller = build_authz_user(request.session.get('user', ''), request.session)
+    users = load_users()
+    if not users:
+        # the caller has an account, so a table without one did not load
+        return True
+    for name, rec in users.items():
+        rec = dict(rec or {}, username=name)
+        home = rec.get('tenant_id', DEFAULT_TENANT_ID)
+        held_in = [t for t in {home, *(rec.get('tenant_permissions') or {})}
+                   if (get_user_effective_role(rec, t) == role_id
+                       or (t == home and rec.get('role') == role_id))
+                   and (tenant_id is None or _tenant_defining_role(role_id, t) == tenant_id)]
+        if not held_in:
+            continue
+        if not _caller_can_manage_user(rec, caller):
+            return True
+        theirs = set()
+        for t in held_in:
+            theirs.update(get_user_permissions(rec, t))
+        if not all(has_permission(caller, p) for p in theirs):
+            return True
+    return False
 
 
 def _local_admin_count(users, enabled_only=True):
@@ -601,7 +661,8 @@ def admin_disable_2fa(username):
     user['totp_enabled'] = False
     user.pop('totp_secret', None)
     user.pop('totp_pending_secret', None)
-    save_users(users_db)
+    # MK Jan 2027 - the account checked, not the table it was read with
+    save_single_user(username, user)
     
     logging.info(f"Admin '{_sl(request.session['user'])}' disabled 2FA for user '{_sl(username)}'")
     log_audit(request.session['user'], '2fa.admin_disabled', f"Admin disabled 2FA for user: {username}")
@@ -680,6 +741,18 @@ def admin_change_password(username):
     """
     global users_db
     
+    # MK Jan 2027 - what takes time comes before the accounts are read: the body, which
+    # arrives when the client sends it, and the hash. A copy read before either and saved
+    # after undid what other requests did meanwhile, a demotion or a deletion
+    data = request.get_json()
+    new_password = data.get('password', '')
+    
+    # Validate password policy
+    is_valid, error_msg = validate_password_policy(new_password)
+    if not is_valid:
+        return jsonify({'error': error_msg}), 400
+    salt, password_hash = hash_password(new_password)
+
     users_db = load_users()
     username = find_user_key(users_db, username)
     
@@ -690,14 +763,6 @@ def admin_change_password(username):
     denied = refuse_foreign('users', (username,), f'User {username}')
     if denied:
         return denied
-    
-    data = request.get_json()
-    new_password = data.get('password', '')
-    
-    # Validate password policy
-    is_valid, error_msg = validate_password_policy(new_password)
-    if not is_valid:
-        return jsonify({'error': error_msg}), 400
     
     user = users_db[username]
     _ct = _caller_tenant_or_none()
@@ -714,7 +779,6 @@ def admin_change_password(username):
         provider_name = {'ldap': 'LDAP/Active Directory', 'oidc': 'OIDC provider', 'entra': 'Microsoft Entra ID'}.get(user['auth_source'], 'identity provider')
         return jsonify({'error': f"This user authenticates via {provider_name}. Password must be changed there, or switch auth source to 'local' first."}), 400
     
-    salt, password_hash = hash_password(new_password)
     user['password_salt'] = salt
     user['password_hash'] = password_hash
     user['password_changed_at'] = datetime.now().isoformat()  # LW: reset expiry
@@ -724,7 +788,7 @@ def admin_change_password(username):
         user['is_default'] = False
         mark_admin_initialized()
     
-    save_users(users_db)
+    save_single_user(username, user)
     
     # Invalidate ALL sessions for this user (security: force re-login)
     sessions_removed = invalidate_all_user_sessions(username)
@@ -996,9 +1060,9 @@ def reset_all_password_expiry():
         if user.get('fed_home'):
             continue  # a mirror of a federation member: its home's policy holds
         user['password_changed_at'] = old_date
+        # MK Jan 2027 - the rows this changed, not every account as the read left it
+        save_single_user(username, user)
         reset_count += 1
-    
-    save_users(users_db)
     
     admin_user = request.session.get('user', 'unknown')
     log_audit(admin_user, 'security.password_reset_all', 
@@ -1280,6 +1344,12 @@ def create_user():
     _ct = _caller_tenant_or_none()
     if _ct is not None and tenant_id != _ct:
         return jsonify({'error': 'Access denied: cannot create users in other tenants'}), 403
+    # MK Jan 2027 - a delegate held to some guests by a VM ACL row or a pool grant would make
+    # an account without one, which reaches every guest of the tenant (_caller_confined)
+    if _ct is not None:
+        from pegaprox.utils.auth import build_authz_user
+        if _caller_confined(build_authz_user(request.session.get('user', ''), request.session)):
+            return jsonify({'error': 'Access denied: an account held to some guests creates no accounts'}), 403
     if not _role_at_or_below_caller(role):
         return jsonify({'error': 'Cannot create a user with a role higher than your own'}), 403
     if not _caller_can_grant_role(role):
@@ -1298,13 +1368,15 @@ def create_user():
         if _over:
             return jsonify({'error': 'Cannot grant permissions you do not hold: ' + ', '.join(_over)}), 403
 
+    # MK Jan 2027 - the hash takes time and other requests run meanwhile, so it comes before
+    # the accounts are read, and only the new one is written
+    salt, password_hash = hash_password(password)
     users_db = load_users()
     
     if username in users_db:
         return jsonify({'error': 'Username already exists'}), 409
     
     # Create user
-    salt, password_hash = hash_password(password)
     users_db[username] = {
         'password_salt': salt,
         'password_hash': password_hash,
@@ -1321,7 +1393,7 @@ def create_user():
         'portal_only': data.get('portal_only', False) if role != ROLE_ADMIN else False,
     }
 
-    save_users(users_db)
+    save_single_user(username, users_db[username])
 
     logging.info(f"Admin '{request.session['user']}' created user '{username}' with role '{role}'")
     log_audit(request.session['user'], 'user.created', f"Created user: {username} (role: {role}, tenant: {tenant_id})")
@@ -1349,6 +1421,14 @@ def update_user(username):
     """Update a user (admin only)"""
     global users_db
     
+    # MK Jan 2027 - the body and the hash of a new password take time, so both come before
+    # the accounts are read (admin_change_password), and only this account is written
+    data = request.get_json()
+    _new_pw = data.get('password') if isinstance(data, dict) else None
+    _hashed = None
+    if isinstance(_new_pw, str) and _new_pw and validate_password_policy(_new_pw)[0]:
+        _hashed = hash_password(_new_pw)
+
     users_db = load_users()
     username = find_user_key(users_db, username)
     
@@ -1360,7 +1440,6 @@ def update_user(username):
     if denied:
         return denied
     
-    data = request.get_json()
     user = users_db[username]
 
     # tenant-scoped admins can only touch users in their own tenant, and can't move a user
@@ -1473,13 +1552,13 @@ def update_user(username):
         is_valid, error_msg = validate_password_policy(data['password'])
         if not is_valid:
             return jsonify({'error': error_msg}), 400
-        salt, password_hash = hash_password(data['password'])
+        salt, password_hash = _hashed
         user['password_salt'] = salt
         user['password_hash'] = password_hash
         user['password_changed_at'] = datetime.now().isoformat()  # LW: reset expiry
         _password_changed = True
 
-    save_users(users_db)
+    save_single_user(username, user)
 
     # NS Jul 2026 (CodeAnt session handling) — an admin password reset must invalidate the
     # target user's live sessions (mirrors admin_change_password); otherwise a stolen/old
@@ -1638,9 +1717,6 @@ def get_tenants():
     """
     global tenants_db
     tenants_db = load_tenants()
-    
-    # get user info from session
-    username = request.session.get('user', '')
 
     # admin always sees all tenants - no filtering
     if caller_acts_as_admin():
@@ -1662,10 +1738,9 @@ def get_tenants():
             })
         return jsonify(result)
     
-    # non-admin: load user to get tenant_id
+    # non-admin: the tenant it acts in (MK Jan 2027 - not the one stored on the account)
     users = load_users()
-    user = users.get(username, {})
-    user_tenant = user.get('tenant_id', DEFAULT_TENANT_ID)
+    user_tenant = _caller_tenant_or_none()
     
     result = []
     for tid, t in tenants_db.items():
@@ -1826,8 +1901,8 @@ def update_tenant(tenant_id):
     # may only edit its OWN tenant, else one tenant rewrites another's name/clusters/quota.
     _global = caller_acts_as_admin()
     if not _global:
-        _caller = get_db().get_user(request.session.get('user', '')) or {}
-        if tenant_id != _caller.get('tenant_id', DEFAULT_TENANT_ID):
+        # MK Jan 2027 - the tenant the caller acts in, as the account routes read it
+        if tenant_id != _caller_tenant_or_none():
             return jsonify({'error': 'Access denied to this tenant'}), 403
 
     data = request.json
@@ -1892,8 +1967,7 @@ def get_tenant_quota(tenant_id):
         # custom role, so scope to the caller's own tenant unless a real admin —
         # otherwise one tenant could read another's live usage (BOLA).
         if not caller_acts_as_admin():
-            _caller = get_db().get_user(request.session.get('user', '')) or {}
-            if tenant_id != _caller.get('tenant_id', DEFAULT_TENANT_ID):
+            if tenant_id != _caller_tenant_or_none():
                 return jsonify({'error': 'Access denied to this tenant'}), 403
         from pegaprox.utils.rbac import check_tenant_quota
         return jsonify(check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=0, force=True))
@@ -1981,7 +2055,7 @@ def get_role_permissions():
     custom = get_custom_roles()
     _u = build_authz_user(request.session.get('user', ''), request.session)
     if not acts_as_admin(_u):
-        _ut = _u.get('tenant_id', DEFAULT_TENANT_ID)
+        _ut = acting_tenant(_u)
         custom = {
             'global': custom.get('global', {}),
             'tenants': {t: r for t, r in (custom.get('tenants', {}) or {}).items() if t == _ut},
@@ -2005,7 +2079,8 @@ def list_all_roles():
     
     # Get user's tenant for filtering
     user = build_authz_user(request.session.get('user', ''), request.session)
-    user_tenant = user.get('tenant_id', DEFAULT_TENANT_ID)
+    # MK Jan 2027 - the tenant it acts in, not the one stored on the account
+    user_tenant = acting_tenant(user)
     is_admin = acts_as_admin(user)
     
     roles = []
@@ -2082,7 +2157,10 @@ def create_custom_role():
     # Tenant validation: non-admins can only create roles for their own tenant
     user = build_authz_user(request.session.get('user', ''), request.session)
     if not acts_as_admin(user):
-        user_tenant = user.get('tenant_id', DEFAULT_TENANT_ID)
+        # MK Jan 2027 - the tenant it acts in, as the account routes read it
+        user_tenant = acting_tenant(user)
+        if user_tenant == UNRESOLVED_TENANT:
+            return jsonify({'error': 'Your role does not resolve to one tenant'}), 403
         if tenant_id and tenant_id != user_tenant:
             log_audit(request.session['user'], 'role.create_denied',
                      f"Access denied: attempted to create role '{role_id}' in tenant '{tenant_id}' (user tenant: '{user_tenant}')",
@@ -2165,7 +2243,7 @@ def update_custom_role(role_id):
     # Tenant validation: non-admins can only update roles in their own tenant
     user = build_authz_user(request.session.get('user', ''), request.session)
     if not acts_as_admin(user):
-        user_tenant = user.get('tenant_id', DEFAULT_TENANT_ID)
+        user_tenant = acting_tenant(user)
         # Check if trying to update a role in a different tenant
         if tenant_id and tenant_id != user_tenant:
             log_audit(request.session['user'], 'role.update_denied',
@@ -2193,6 +2271,22 @@ def update_custom_role(role_id):
              else custom.get('global', {}))
     if role_id not in roles:
         return jsonify({'error': 'Role not found'}), 404
+
+    # MK Jan 2027 - a new list re-roles every holder, and the check above weighed only the
+    # list it is to get. The role as it stands has to be one the caller could hand out (a
+    # directory mapping or an API token holds a role with no account to weigh), and every
+    # account holding it one the caller may manage
+    if permissions is not None and not _caller_can_grant_perms(roles[role_id].get('permissions')):
+        log_audit(request.session['user'], 'role.update_denied',
+                  f"Denied rewriting role '{role_id}': it grants permissions beyond the caller's",
+                  ip_address=request.remote_addr)
+        return jsonify({'error': 'Cannot rewrite a role that grants permissions beyond your own'}), 403
+    if permissions is not None and _role_holder_outranks_caller(role_id, tenant_id):
+        log_audit(request.session['user'], 'role.update_denied',
+                  f"Denied rewriting role '{role_id}': a holder outranks the caller",
+                  ip_address=request.remote_addr)
+        return jsonify({'error': 'Access denied: the role is held by an account with '
+                                 'privileges beyond your own'}), 403
 
     if name:
         roles[role_id]['name'] = name
@@ -2225,7 +2319,7 @@ def delete_custom_role(role_id):
     # Tenant validation: non-admins can only delete roles in their own tenant
     user = build_authz_user(request.session.get('user', ''), request.session)
     if not acts_as_admin(user):
-        user_tenant = user.get('tenant_id', DEFAULT_TENANT_ID)
+        user_tenant = acting_tenant(user)
         # Check if trying to delete a role in a different tenant
         if tenant_id and tenant_id != user_tenant:
             log_audit(request.session['user'], 'role.delete_denied',
@@ -2247,6 +2341,15 @@ def delete_custom_role(role_id):
     if not found:
         return jsonify({'error': 'Role not found'}), 404
 
+    # MK Jan 2027 - the ceiling of update_custom_role: a DELETE and a POST of the same id
+    # rewrite the role just the same, in two requests
+    _role = ((custom['tenants'][tenant_id] if tenant_id else custom['global']).get(role_id)) or {}
+    if not _caller_can_grant_perms(_role.get('permissions')):
+        log_audit(request.session['user'], 'role.delete_denied',
+                  f"Denied deleting role '{role_id}': it grants permissions beyond the caller's",
+                  ip_address=request.remote_addr)
+        return jsonify({'error': 'Cannot delete a role that grants permissions beyond your own'}), 403
+
     # sec (audit): deleting a role does not revoke it from the accounts holding it, and
     # get_role_permissions_for_user falls back to the ROLE_VIEWER defaults for a name it can no
     # longer resolve. So removing a deliberately narrow role WIDENED its holders — a role
@@ -2266,8 +2369,12 @@ def delete_custom_role(role_id):
             # own tenant_id says nothing about it.
             if (_tp.get(tenant_id) or {}).get('role') == role_id:
                 return True
-            return (rec.get('tenant_id', DEFAULT_TENANT_ID) == tenant_id
-                    and rec.get('role') == role_id)
+            # MK Jan 2027 - or in the default tenant, holding it by its name (rbac
+            # _tenant_defining_role), as a directory mapping leaves an account
+            from pegaprox.utils.rbac import _tenant_defining_role
+            _home = rec.get('tenant_id', DEFAULT_TENANT_ID)
+            return rec.get('role') == role_id and (
+                _home == tenant_id or _tenant_defining_role(role_id, _home) == tenant_id)
         # a global role resolves for anyone, by role or by any override
         return (rec.get('role') == role_id
                 or any((_ov or {}).get('role') == role_id for _ov in _tp.values()))
@@ -2343,6 +2450,8 @@ def apply_role_template(template_id):
     _caller = build_authz_user(request.session.get('user', ''), request.session)
     if not acts_as_admin(_caller):
         _caller_tenant = _caller_tenant_or_none()
+        if _caller_tenant == UNRESOLVED_TENANT:
+            return jsonify({'error': 'Your role does not resolve to one tenant'}), 403
         if tenant_id and tenant_id != _caller_tenant:
             return jsonify({'error': 'Access denied - cannot create roles in other tenants'}), 403
         tenant_id = _caller_tenant  # pin; no global roles for a non-admin

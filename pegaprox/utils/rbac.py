@@ -249,6 +249,10 @@ def get_role_permissions_for_user(user: dict, tenant_id: str = None) -> list:
 
 TENANTS_FILE = os.path.join(CONFIG_DIR, 'tenants.json')  # legacy, kept for migration
 DEFAULT_TENANT_ID = 'default'  # fallback tenant for existing users
+# MK Jan 2027 - the entry a tenant's cluster list holds when it is limited to no cluster at
+# all (cluster ids are 8 hex digits, so none is ever this). The default tenant needs it: its
+# empty list means every cluster
+NO_CLUSTER = '-'
 
 def load_tenants() -> dict:
     """Load tenants from SQLite database
@@ -812,8 +816,27 @@ GIB = 1024.0 ** 3
 QUOTA_UNKNOWN = 10 ** 9
 
 
+def account_tenant(user):
+    """The tenant an account belongs to, for what is kept per tenant (blueprints): the one
+    it acts in (acting_tenant), the stored one for an administrator, None for a role that
+    resolves to no single tenant. MK Jan 2027"""
+    tid = acting_tenant(user or {})
+    if tid is None:
+        return (user or {}).get('tenant_id') or DEFAULT_TENANT_ID
+    return None if tid == _AMBIGUOUS_ROLE_TENANT else tid
+
+
 def quota_tenant(user):
-    """The tenant an operation counts against: the caller's own, as the create routes take it."""
+    """The tenant an operation counts against, and whose VMID range it keeps to.
+
+    MK Jan 2027 - the tenant the caller acts in (acting_tenant), where its clusters and its
+    permissions come from. The stored one put an account of the default tenant holding a
+    role another tenant defines, a directory sign-in mapped to one above all, under the
+    default tenant's quota and range, mostly none. An administrator and a role that resolves
+    to no single tenant keep the stored one."""
+    tid = acting_tenant(user or {})
+    if tid and tid != _AMBIGUOUS_ROLE_TENANT:
+        return tid
     return (user or {}).get('tenant_id') or DEFAULT_TENANT_ID
 
 
@@ -1993,6 +2016,28 @@ def _acl_scoped_vmids(acls, cluster_id: str, user: dict) -> frozenset:
     if memo is not None:
         memo[key] = (acls, out)
     return out
+
+
+def held_to_some_guests(user: dict, cluster_id: str) -> bool:
+    """Whether a VM ACL row or a pool grant holds the account to some guests of the cluster,
+    so that the role-wide grant of user_can_access_vm does not reach the others: a row that
+    names it or one of its groups ('*' names nobody), a pool grant, or groups that could not
+    be read. An ACL store or a grant table that could not be read holds it too.
+    MK Jan 2027"""
+    if acts_as_admin(user):
+        return False
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        return True
+    try:
+        if _acl_group_scope(acls, cluster_id, user)[1] or _acl_scoped_vmids(acls, cluster_id, user):
+            return True
+        pools = _pool_perms_for(cluster_id, user.get('username', ''), user.get('groups', [])) or {}
+    except Exception as e:
+        logging.error(f"[VM-ACL] could not tell whether {user.get('username', '')} is held to some "
+                      f"guests of {cluster_id}: {e}")
+        return True
+    return any(p for p in pools.values())
 
 
 def denied_outright(user: dict, permission: str) -> bool:

@@ -1202,7 +1202,7 @@ def _change_password():
     if not current or not new_pwd:
         return {'error': 'Current and new password required'}
 
-    from pegaprox.utils.auth import verify_password, hash_password, save_single_user
+    from pegaprox.utils.auth import verify_password, hash_password, save_single_user, load_single_user
     user = _portal_user(username)
 
     if user.get('auth_source', 'local') != 'local':
@@ -1212,6 +1212,12 @@ def _change_password():
         return {'error': 'Current password incorrect'}
 
     salt, pwd_hash = hash_password(new_pwd)
+    # MK Jan 2027 - the check and the hash took time: the new password goes onto the account
+    # as it is now, and only while it still holds the hash just checked (load_single_user)
+    checked_hash = user.get('password_hash', '')
+    user = load_single_user(username)
+    if user is None or user.get('password_hash', '') != checked_hash:
+        return {'error': 'Current password incorrect'}
     user['password_salt'] = salt
     user['password_hash'] = pwd_hash
 
@@ -1634,8 +1640,9 @@ def _create_ct():
     # carried on creating - so a quota that could not be computed was read as "no quota".
     # Self-service creation is exactly where a quota has to hold: it is the one route a
     # customer can call in a loop.
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID as _DT
-    tenant_id = user.get('tenant_id') or _DT
+    # MK Jan 2027 - the tenant the account acts in, as the quota of the page reads it
+    from pegaprox.utils.rbac import quota_tenant
+    tenant_id = quota_tenant(user)
 
     # MK Sep 2026 - the quota below is computed over the clusters the TENANT holds, while
     # the container is created on the one the hoster configured. Nothing tied the two
@@ -1885,11 +1892,11 @@ def _vm_target_in_tenant(user, cluster_id):
     get_user_clusters alone is not enough: it also answers the caller's pool clusters, whose
     guests the quota does not count. Raises when the tenant table cannot be read, which rbac
     answers as no clusters."""
-    from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, get_user_clusters, load_tenants,
+    from pegaprox.utils.rbac import (get_user_clusters, load_tenants, quota_tenant,
                                      store_unavailable, tenant_counts_cluster)
     if store_unavailable(load_tenants()):
         raise RuntimeError('the tenant table could not be read')
-    tenant_id = user.get('tenant_id') or DEFAULT_TENANT_ID
+    tenant_id = quota_tenant(user)
     allowed = get_user_clusters(dict(user, tenant_id=tenant_id))
     return tenant_counts_cluster(tenant_id, cluster_id) and (allowed is None or cluster_id in allowed)
 

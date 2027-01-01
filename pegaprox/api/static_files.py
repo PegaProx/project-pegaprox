@@ -10,7 +10,7 @@ from pegaprox.globals import *
 from pegaprox.models.permissions import *
 from pegaprox.core.db import get_db
 
-from pegaprox.utils.auth import require_auth, load_users, save_users
+from pegaprox.utils.auth import require_auth, load_users, save_single_user
 from pegaprox.api.federation import refuse_foreign
 from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117 log-injection): user-input from URL params + request
@@ -448,8 +448,9 @@ def get_user_vm_access(username):
     # sec (private disclosure Sep 2026 — audit): a tenant-scoped admin.users holder must not read a
     # user's VM-ACL grants in ANOTHER tenant (cross-tenant disclosure). Mirror get_user_perms.
     if not caller_acts_as_admin():
-        _caller = users.get(request.session.get('user', ''), {})
-        if users[username].get('tenant_id', DEFAULT_TENANT_ID) != _caller.get('tenant_id', DEFAULT_TENANT_ID):
+        # MK Jan 2027 - the tenant the caller acts in, as the account routes read it
+        from pegaprox.api.users import _caller_tenant_or_none
+        if users[username].get('tenant_id', DEFAULT_TENANT_ID) != _caller_tenant_or_none():
             return jsonify({'error': 'Access denied'}), 403
 
     acls = get_vm_acls()
@@ -509,8 +510,8 @@ def get_user_perms(username):
     username = find_user_key(users, username)
     user = users.get(username) if username is not None else None
     if user is not None and not caller_acts_as_admin():
-        _caller = users.get(request.session.get('user', ''), {})
-        if user.get('tenant_id', DEFAULT_TENANT_ID) != _caller.get('tenant_id', DEFAULT_TENANT_ID):
+        from pegaprox.api.users import _caller_tenant_or_none
+        if user.get('tenant_id', DEFAULT_TENANT_ID) != _caller_tenant_or_none():
             user = None
     if user is None:
         return jsonify({'error': 'User not found'}), 404
@@ -561,9 +562,16 @@ def _override_refused(username, target, tenant_id, override):
     then let the same delegate reset the password (_caller_can_manage_user weighed what the
     target holds) and DELETE the override again, unweighed, to log in as a full admin. The
     target as it stands has to be one the caller may manage, and what it holds afterwards,
-    either way, must stay within what the caller holds."""
-    from pegaprox.api.users import _caller_can_manage_user
-    from pegaprox.utils.rbac import has_permission
+    either way, must stay within what the caller holds.
+
+    MK Jan 2027 - and it has to act in the caller's tenant afterwards. The override of an
+    account's own tenant picks its clusters too (rbac._cluster_role), and a custom role on
+    a default-tenant account resolves to the tenant that defines it: a delegate could put
+    another tenant's role in the override of an account it made and have it act on that
+    tenant's clusters, with the delegate's own permissions in `extra`. The account as the
+    write leaves it is asked, so an override without a role and a removal count as well."""
+    from pegaprox.api.users import _caller_can_manage_user, _caller_tenant_or_none
+    from pegaprox.utils.rbac import has_permission, acting_tenant
     from pegaprox.utils.auth import build_authz_user
     caller_name = request.session.get('user', '')
     if username == caller_name:
@@ -575,6 +583,11 @@ def _override_refused(username, target, tenant_id, override):
     tp = {t: o for t, o in (target.get('tenant_permissions') or {}).items() if t != tenant_id}
     if override is not None:
         tp[tenant_id] = override
+    where = acting_tenant(dict(target, tenant_permissions=tp, username=username))
+    if where is not None and where != _caller_tenant_or_none():
+        log_audit(caller_name, 'security.tenant_access_denied',
+                  f"Denied tenant permissions that leave {username} acting in another tenant")
+        return jsonify({'error': 'Access denied: the account would act in another tenant'}), 403
     after = get_user_permissions(dict(target, tenant_permissions=tp), tenant_id)
     caller = build_authz_user(caller_name, request.session)
     over = [p for p in after if not has_permission(caller, p)]
@@ -606,6 +619,10 @@ def set_user_perms(username):
     """Set user-specific permissions (global or per-tenant)"""
     global users_db
     
+    # MK Jan 2027 - the body first: it arrives when the client sends it, and the accounts read
+    # before it went back whole, undoing whatever other requests had done meanwhile
+    data = request.json or {}
+
     users_db = load_users()
     username = find_user_key(users_db, username)
     
@@ -617,16 +634,19 @@ def set_user_perms(username):
     if denied:
         return denied
     
-    data = request.json or {}
     tenant_id = data.get('tenant_id')  # if set, update tenant-specific perms
     _global = caller_acts_as_admin()
 
+    from pegaprox.utils.rbac import UNRESOLVED_TENANT
+    if tenant_id == UNRESOLVED_TENANT:
+        return jsonify({'error': 'Invalid tenant_id'}), 400
     if tenant_id:
         # MK Jun 2026 (sec-review): only a global admin may set perms in any tenant; a
         # tenant-scoped admin is confined to their own tenant
+        # MK Jan 2027 - the one it acts in, as the account routes read it
         if not _global:
-            caller = users_db.get(request.session.get('user', ''), {})
-            if tenant_id != caller.get('tenant_id', DEFAULT_TENANT_ID):
+            from pegaprox.api.users import _caller_tenant_or_none
+            if tenant_id != _caller_tenant_or_none():
                 log_audit(request.session.get('user', ''), 'security.tenant_access_denied',
                           f"Denied setting {username} perms in tenant {tenant_id}")
                 return jsonify({'error': 'Access denied: cannot manage permissions for other tenants'}), 403
@@ -702,7 +722,8 @@ def set_user_perms(username):
         log_audit(request.session['user'], 'user.permissions_changed', 
                   f"Changed permissions for: {username}")
     
-    save_users(users_db)
+    # the account the checks were about, not every row the read above left
+    save_single_user(username, users_db[username])
     
     return jsonify({
         'success': True,
@@ -728,9 +749,10 @@ def remove_user_tenant_perms(username, tenant_id):
         return denied
 
     # MK Jun 2026 (sec-review): tenant-scoped admins can only touch their own tenant
+    # MK Jan 2027 - the one it acts in, as the account routes read it
     if not caller_acts_as_admin():
-        caller = users_db.get(request.session.get('user', ''), {})
-        if tenant_id != caller.get('tenant_id', DEFAULT_TENANT_ID):
+        from pegaprox.api.users import _caller_tenant_or_none
+        if tenant_id != _caller_tenant_or_none():
             log_audit(request.session.get('user', ''), 'security.tenant_access_denied',
                       f"Denied removing {username} perms in tenant {tenant_id}")
             return jsonify({'error': 'Access denied: cannot manage permissions for other tenants'}), 403
@@ -742,7 +764,7 @@ def remove_user_tenant_perms(username, tenant_id):
     tp = users_db[username].get('tenant_permissions', {})
     if tenant_id in tp:
         del tp[tenant_id]
-        save_users(users_db)
+        save_single_user(username, users_db[username])
         log_audit(request.session['user'], 'user.tenant_perms_removed', 
                   f"Removed tenant permissions for {username} in {tenant_id}")
     

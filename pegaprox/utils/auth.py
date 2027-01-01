@@ -555,6 +555,24 @@ def save_single_user(username: str, data: dict):
         logging.error(f"save failed for '{username}': {e}")
 
 
+def load_single_user(username: str):
+    """The row of ONE account as it is now, or None when it is gone, disabled or unread.
+
+    MK Jan 2027 - save_single_user replaces the whole row, and a handler that waited after it
+    read the account (for the request body, a password check, the directory) held a copy other
+    requests may have changed meanwhile: written back it undid a demotion, a disabling or a
+    password reset, and brought a deleted account back. Such a handler reads the account
+    again with this after its last wait and saves that, with nothing that waits in between."""
+    try:
+        user = get_db().get_user(username)
+    except Exception as e:
+        logging.error(f"load failed for '{username}': {e}")
+        return None
+    if not user or not user.get('enabled', True):
+        return None
+    return user
+
+
 def save_users(users: dict):
     """save users to db"""
     try:

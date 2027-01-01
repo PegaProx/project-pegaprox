@@ -18,7 +18,7 @@ from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import (
     hash_password, verify_password, needs_password_rehash,
-    validate_password_policy, load_users, save_users, save_single_user,
+    validate_password_policy, load_users, save_users, save_single_user, load_single_user,
     create_initial_admin, is_initialized, initialization_state,
     INIT_UNINITIALIZED, INIT_UNKNOWN, INIT_NO_ACCOUNTS, consume_setup_reopen,
     claim_admin_initialization, release_admin_initialization,
@@ -1107,6 +1107,16 @@ def auth_login():
                                 f"the name is reserved for entries PegaProx writes itself")
                 return jsonify({'error': f"The username '{ldap_name}' is reserved for entries "
                                          f"PegaProx writes itself. Contact an administrator."}), 403
+            # MK Jan 2027 - the password holds but the directory did not give all the groups.
+            # An account that exists keeps what is stored (ldap_build_user_row); a first
+            # sign-in has nothing stored, so none is made. Answered here: further down it
+            # would end in the local password check and count as a failed attempt
+            if (not ldap_result.get('groups_complete', True) and ldap_config['auto_create_users']
+                    and ldap_name not in users_db):
+                logging.warning(f"[LDAP] '{ldap_name}' signs in for the first time and its groups "
+                                f"could not be read - no account is created")
+                return jsonify({'error': 'The directory did not answer the lookup of your groups. '
+                                         'Try again in a moment.'}), 503
             # LW: LDAP auth succeeded - provision/update local user
             if (ldap_config['auto_create_users'] or username in users_db) and ha.is_standby():
                 # MK Sep 2026 (#625) - a standby writes no users row: the next sync puts
@@ -1371,27 +1381,40 @@ def auth_login():
     # The active migrates the hash at the user's next login there.
     # The same holds for a mirror of another federation member: the home migrates the
     # hash, and the next sync brings it here.
+    rehashed = None
     if (not ldap_authenticated and not ha.is_standby() and not user.get('fed_home')
             and needs_password_rehash(user.get('password_salt', ''), user.get('password_hash', ''))):
         try:
-            new_salt, new_hash = hash_password(password)
-            user['password_salt'] = new_salt
-            user['password_hash'] = new_hash
-            save_single_user(username, user)
-            logging.info(f"Migrated password for user '{username}' to Argon2id (Military Grade)")
+            rehashed = hash_password(password)
         except Exception as e:
             logging.warning(f"Failed to migrate password for {username}: {e}")
-    
+
+    # MK Jan 2027 - `user` was read before the password check, the directory bind, the second
+    # factor and the home of a mirror were waited for, and other requests ran meanwhile. The
+    # session, the new hash and last_login go onto the account as it is now: one deleted or
+    # disabled meanwhile signs in to nothing, nor does a password reset after the check (the
+    # hash checked is not the one stored any more)
+    checked_hash = user.get('password_hash', '')
+    user = load_single_user(username)
+    if (user is None or mirror_switched_off(user)
+            or (not ldap_authenticated and user.get('password_hash', '') != checked_hash)):
+        logging.warning(f"Login for '{username}' from {client_ip}: the account changed while it signed in")
+        return jsonify({'error': 'Invalid credentials'}), 401
+    if rehashed:
+        user['password_salt'], user['password_hash'] = rehashed
+        save_single_user(username, user)
+        logging.info(f"Migrated password for user '{username}' to Argon2id (Military Grade)")
+
+    # Update last login - not on a standby, where no login writes the synced row
+    if not ldap_row_untouched and not ha.is_standby():
+        user['last_login'] = datetime.now().isoformat()
+        save_single_user(username, user)
+
     # Create session
     remember = data.get('remember', False)
     session_id = create_session(username, user['role'], remember=bool(remember))
     if fed_signin and fed_signin['state'] == 'ok':
         federation_signin.keep(session_id, fed_signin)
-    
-    # Update last login - not on a standby, where no login writes the synced row
-    if not ldap_row_untouched and not ha.is_standby():
-        user['last_login'] = datetime.now().isoformat()
-        save_single_user(username, user)
     
     logging.info(f"User '{username}' logged in successfully")
     log_audit(username, 'user.login', f"User logged in" + (" (with 2FA)" if user.get('totp_enabled') else ""))
@@ -1947,6 +1970,14 @@ def auth_change_password():
     
     # Update password
     salt, password_hash = hash_password(new_password)
+    # MK Jan 2027 - the check and the hash took time: the new password goes onto the account
+    # as it is now, and only while it still holds the hash just checked (load_single_user)
+    checked_hash = user['password_hash']
+    user = load_single_user(username)
+    if user is None:
+        return jsonify({'error': 'User not found'}), 404
+    if user.get('password_hash') != checked_hash:
+        return jsonify({'error': 'Current password is incorrect'}), 401
     user['password_salt'] = salt
     user['password_hash'] = password_hash
     user['password_changed_at'] = datetime.now().isoformat()  # LW: reset expiry timer
@@ -2005,6 +2036,9 @@ def setup_2fa():
     
     username = request.session['user']
     logging.info(f"2FA setup requested for user: {username}")  # MK: Debug
+    # MK Jan 2027 - the body first, as disable_2fa reads it: it arrives when the client sends it
+    _body = request.get_json(silent=True)
+    _pw = _body.get('password', '') if isinstance(_body, dict) else ''
     users_db = load_users()
     
     if username not in users_db:
@@ -2026,8 +2060,8 @@ def setup_2fa():
     # they never knew is now the only thing they lack. disable_2fa - the weaker operation,
     # since it leaves the account on one factor rather than handing the second one over -
     # has always asked for the password. Same question, same rate limit.
+    checked_hash = None
     if user.get('totp_enabled') and user.get('totp_secret'):
-        _pw = (request.get_json(silent=True) or {}).get('password', '')
         if not _pw:
             return jsonify({'error': 'Password required to replace an existing 2FA device',
                             'code': 'PASSWORD_REQUIRED'}), 400
@@ -2038,11 +2072,19 @@ def setup_2fa():
                 return jsonify({'error': 'Invalid LDAP password'}), 401
         elif not verify_password(_pw, user['password_salt'], user['password_hash']):
             return jsonify({'error': 'Invalid password'}), 401
+        else:
+            checked_hash = user.get('password_hash', '')
 
     # Generate new secret
     secret = pyotp.random_base32()
     
-    # Store pending secret (not activated yet)
+    # Store pending secret (not activated yet), on the account as it is after the password
+    # check (MK Jan 2027, load_single_user)
+    user = load_single_user(username)
+    if user is None:
+        return jsonify({'error': 'User not found'}), 404
+    if checked_hash is not None and user.get('password_hash', '') != checked_hash:
+        return jsonify({'error': 'Invalid password'}), 401
     user['totp_pending_secret'] = secret
     save_single_user(username, user)
     logging.info(f"2FA setup: saved pending secret for user {username}")  # MK: Debug
@@ -2173,7 +2215,13 @@ def disable_2fa():
         if not verify_password(password, user['password_salt'], user['password_hash']):
             return jsonify({'error': 'Invalid password'}), 401
     
-    # Disable 2FA
+    # Disable 2FA - on the account as it is after the check (MK Jan 2027, load_single_user)
+    checked_hash = None if user.get('auth_source') == 'ldap' else user.get('password_hash', '')
+    user = load_single_user(username)
+    if user is None:
+        return jsonify({'error': 'User not found'}), 404
+    if checked_hash is not None and user.get('password_hash', '') != checked_hash:
+        return jsonify({'error': 'Invalid password'}), 401
     user['totp_enabled'] = False
     user.pop('totp_secret', None)
     user.pop('totp_pending_secret', None)
@@ -2228,15 +2276,20 @@ def _api_token_admin_scope():
     return _caller_tenant_or_none()
 
 
-def _manages_token_owner(owner, scope, users, caller=None):
+def _manages_token_owner(owner, scope, users, caller=None, token_id=None):
     """Whether the tokens of `owner` are the caller's to list and revoke, for a caller below a
     global admin acting in `scope`: its own, and those of an account of that tenant it may
     manage (api/users.py _caller_can_manage_user).
 
     MK Dec 2026 - inside its tenant every token was a delegate's, a global admin's stored
-    there or in the default tenant included: it read their inventory and revoked them."""
+    there or in the default tenant included: it read their inventory and revoked them.
+    MK Jan 2027 - for an API token its own is the token itself (`token_id`), not every token
+    of its owner: a token on a tenant's role of an administrator is below the owner's others."""
     if owner == request.session.get('user'):
-        return True
+        if not request.session.get('api_token'):
+            return True
+        if token_id is not None and str(token_id) == str(request.session.get('token_id')):
+            return True
     from pegaprox.api.users import _caller_can_manage_user
     account = users.get(owner)
     return (isinstance(account, dict) and account.get('tenant_id', DEFAULT_TENANT_ID) == scope
@@ -2290,7 +2343,7 @@ def list_api_tokens():
                 _users = load_users()
                 _caller = build_authz_user(username, request.session)
                 tokens = [t for t in tokens
-                          if _manages_token_owner(t.get('username'), _scope, _users, _caller)]
+                          if _manages_token_owner(t.get('username'), _scope, _users, _caller, t.get('id'))]
             return jsonify({'tokens': tokens})
         except Exception as e:
             return jsonify({'error': safe_error(e, 'Failed to list tokens')}), 500
@@ -2377,7 +2430,8 @@ def revoke_api_token_endpoint(token_id):
             if row:
                 _scope = _api_token_admin_scope()
                 if (_scope is not None
-                        and not _manages_token_owner(dict(row)['username'], _scope, load_users())):
+                        and not _manages_token_owner(dict(row)['username'], _scope, load_users(),
+                                                     token_id=token_id)):
                     return jsonify({'error': 'Token not found'}), 404
                 # Federation Phase 2: a mirrored token is the home's to revoke. Asked after
                 # the tenant check: a delegate learns nothing of another tenant's tokens

@@ -1079,8 +1079,8 @@ def deploy(cluster_id):
         # run has not cleared anything - refuse and say why, rather than deploy and find out
         # at restore time.
         try:
-            from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-            _rok, _rmsg = check_tenant_vmid(_caller.get('tenant_id') or _DT, vmid)
+            from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
+            _rok, _rmsg = check_tenant_vmid(quota_tenant(_caller), vmid)
         except Exception as _re:
             logging.error(f"[vmid-range] template deploy: range check failed, refusing: {_re}")
             _rok, _rmsg = False, ('Cannot verify the tenant VMID range right now - '

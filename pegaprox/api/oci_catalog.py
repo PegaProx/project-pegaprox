@@ -664,8 +664,9 @@ def deploy(cluster_id):
 
     username = request.session.get('user', '')
     caller = build_authz_user(username, request.session)
-    from pegaprox.utils.rbac import check_tenant_quota, DEFAULT_TENANT_ID
-    tenant = caller.get('tenant_id') or DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import check_tenant_quota, quota_tenant
+    # MK Jan 2027 - the tenant the caller acts in (rbac.quota_tenant), not the stored one
+    tenant = quota_tenant(caller)
 
     # tenant quota, open on a failed check like the container create route. MK Oct 2026 - the
     # container is made after the image pull, minutes from now: the check and a hold on what

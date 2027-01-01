@@ -3015,10 +3015,19 @@ def _delete_cluster(cluster_id, mgr):
             import pegaprox.utils.rbac as _rbac
             _tenants = load_tenants()
             _changed = False
-            for _t in _tenants.values():
+            for _tid, _t in _tenants.items():
                 _cl = _t.get('clusters') or []
                 if cluster_id in _cl:
-                    _t['clusters'] = [c for c in _cl if c != cluster_id]
+                    _left = [c for c in _cl if c != cluster_id]
+                    # MK Jan 2027 - an empty list is "every cluster" for the default tenant
+                    # (_role_clusters), and only a global admin's PUT /api/tenants/default opens it.
+                    # Its last cluster going leaves it limited to none: an entry no cluster id can
+                    # be, not the deleted id, which a later cluster could be given again
+                    if not _left and _tid == _rbac.DEFAULT_TENANT_ID:
+                        _left = [_rbac.NO_CLUSTER]
+                        logging.warning(f"Cluster {cluster_id} was the last cluster of the default tenant, "
+                                        f"which now reaches no cluster until an admin assigns one")
+                    _t['clusters'] = _left
                     _changed = True
             if _changed:
                 save_tenants(_tenants)

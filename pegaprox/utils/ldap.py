@@ -256,6 +256,50 @@ def ldap_referrals(conn):
     return [str(r) for r in out]
 
 
+# MK Jan 2027 - the answers of a search the directory could not finish this time: time, size
+# and admin limit, busy, unavailable, other. None of them says "in no group". ldap3 raises
+# 11, 51, 52 and 80, and hands 3 and 4 back as the result beside the entries sent so far
+LDAP_SEARCH_CUT_SHORT = (3, 4, 11, 51, 52, 80)
+# what the root DSE of Active Directory and of AD LDS lists among its capabilities. Those
+# know the chain rule, so a nested group search they fail did not run
+LDAP_AD_CAPABILITIES = ('1.2.840.113556.1.4.800', '1.2.840.113556.1.4.1851')
+# the nested group search walks the membership graph and is the slow one of a sign-in: it
+# gets more than the 10 s the connection waits for an answer otherwise
+LDAP_NESTED_SEARCH_TIMEOUT = 30
+
+
+def ldap_is_active_directory(server):
+    """Whether the root DSE `server` read names Active Directory (or AD LDS)."""
+    try:
+        features = getattr(getattr(server, 'info', None), 'supported_features', None) or []
+        oids = {f[0] if isinstance(f, (tuple, list)) else str(f) for f in features}
+    except Exception:
+        return False
+    return any(o in oids for o in LDAP_AD_CAPABILITIES)
+
+
+def ldap_search_cut_short(conn, err=None, active_directory=False, follows_referrals=True):
+    """Whether the last search on `conn`, or `err` when it raised, left its entries short
+    of the whole answer.
+
+    Any failure does on Active Directory, which knows every filter PegaProx sends, but a
+    referral while referrals are not followed (the certificate is checked): a base another
+    domain holds is referred at every sign-in, as before. Elsewhere a directory refuses the
+    AD chain rule as such, at every sign-in, and that says nothing about the groups: there
+    only an answer from LDAP_SEARCH_CUT_SHORT, a lost connection or a timeout does."""
+    if err is None:
+        code = (getattr(conn, 'result', None) or {}).get('result')
+        if active_directory:
+            return code not in (0, None) and (follows_referrals or code != 10)
+        return code in LDAP_SEARCH_CUT_SHORT
+    if active_directory:
+        return True
+    from ldap3.core.exceptions import LDAPOperationResult, LDAPCommunicationError, LDAPResponseTimeoutError
+    if isinstance(err, LDAPOperationResult):
+        return err.result in LDAP_SEARCH_CUT_SHORT
+    return isinstance(err, (LDAPCommunicationError, LDAPResponseTimeoutError, OSError))
+
+
 # auth_source values an LDAP login owns and may therefore refresh. Mirrors
 # OIDC_AUTH_SOURCES in oidc.py: 'local', 'oidc' and 'entra' rows belong to somebody
 # else and must never be adopted by a directory login. MK Sep 2026
@@ -481,6 +525,12 @@ def ldap_authenticate(username: str, password: str) -> dict:
         
         # Get group memberships from memberOf attribute (AD style)
         member_of = []
+        # MK Jan 2027 - False once a group lookup below did not go through, and never True
+        # again. member_of then holds what had arrived, and the mapping of that is no
+        # verdict: no group maps to the default role without a tenant, and a tenant's custom
+        # role or a pool grant on a group is what holds an account in. ldap_build_user_row
+        # leaves the stored access as it is then, as oidc_build_user_row does
+        groups_complete = True
         if 'memberOf' in user_entry:
             member_of = [str(g) for g in user_entry['memberOf']]
 
@@ -490,12 +540,21 @@ def ldap_authenticate(username: str, password: str) -> dict:
         # the default role. AD supports LDAP_MATCHING_RULE_IN_CHAIN (OID 1.2.840.113556.1.4.1941)
         # which walks the membership chain. We try it best-effort; on non-AD LDAP the
         # filter is rejected with operationsError and we keep the direct list.
+        active_directory = ldap_is_active_directory(server)
         try:
             base_for_groups = ldap_config.get('group_base_dn') or ldap_config.get('base_dn')
             if base_for_groups and user_dn:
                 chain_filter = f'(&(objectClass=group)(member:1.2.840.113556.1.4.1941:={escape_filter_chars(user_dn)}))'
+                try:
+                    conn.socket.settimeout(LDAP_NESTED_SEARCH_TIMEOUT)
+                except Exception:
+                    pass
                 conn.search(search_base=base_for_groups, search_filter=chain_filter,
                             search_scope=SUBTREE, attributes=['cn'])
+                if ldap_search_cut_short(conn, active_directory=active_directory, follows_referrals=follow):
+                    groups_complete = False
+                    logging.warning(f"[LDAP] The nested group search for '{username}' was answered "
+                                    f"{ldap_bind_answer(conn)} - the stored access is kept")
                 nested = [str(e.entry_dn) for e in conn.entries]
                 if nested:
                     seen = {g.lower() for g in member_of}
@@ -505,8 +564,13 @@ def ldap_authenticate(username: str, password: str) -> dict:
                             seen.add(g.lower())
                     logging.info(f"[LDAP] AD nested-group expansion added {len(nested)} group(s) for '{username}'")
         except Exception as _chain_err:
-            # OpenLDAP doesn't implement the IN_CHAIN matching rule — that's fine.
-            logging.debug(f"[LDAP] nested group search unsupported (OK on non-AD): {_chain_err}")
+            if ldap_search_cut_short(conn, _chain_err, active_directory):
+                groups_complete = False
+                logging.warning(f"[LDAP] The nested group search for '{username}' failed: {_chain_err} "
+                                f"- the stored access is kept")
+            else:
+                # OpenLDAP doesn't implement the IN_CHAIN matching rule - that's fine.
+                logging.debug(f"[LDAP] nested group search unsupported (OK on non-AD): {_chain_err}")
 
         conn.unbind()
         
@@ -540,10 +604,15 @@ def ldap_authenticate(username: str, password: str) -> dict:
                 group_filter = ldap_config['group_filter'].replace('{user_dn}', escape_filter_chars(user_dn))
                 group_conn.search(ldap_config['group_base_dn'], group_filter, 
                                 search_scope=SUBTREE, attributes=['cn'])  # Issue #70: removed 'dn' -- entry_dn is implicit
+                # a time or size limit and a referral come back as the result, not raised:
+                # the entries that came with one are not the user's groups
+                if (group_conn.result or {}).get('result') != 0:
+                    raise RuntimeError(f"the search was answered {ldap_bind_answer(group_conn)}")
                 member_of = [str(entry.entry_dn) for entry in group_conn.entries]
                 group_conn.unbind()
             except Exception as e:
-                logging.warning(f"[LDAP] Group search failed: {e}")
+                groups_complete = False
+                logging.warning(f"[LDAP] Group search failed: {e} - the stored access is kept")
         
         # Step 5: Map LDAP groups to PegaProx roles
         role = ldap_config['default_role']
@@ -605,6 +674,7 @@ def ldap_authenticate(username: str, password: str) -> dict:
             'permissions': extra_permissions,
             'tenant_permissions': tenant_permissions,
             'groups': member_of,
+            'groups_complete': groups_complete,
             'user_dn': user_dn,
             'entry_ids': entry_ids,
             'entry_names': entry_names,
@@ -719,7 +789,10 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
     """The row a directory login would store for this user, without storing it.
 
     `existing` is the row held now, or None for a first sign-in. None comes back when
-    that row belongs to another identity source; the caller leaves it alone then.
+    that row belongs to another identity source; the caller leaves it alone then. With
+    `groups_complete` False in the result, a held row comes back with the role, tenant,
+    permissions and groups it has, and a first sign-in gets None: there is nothing to
+    tell what such an account may reach (auth_login answers it before asking).
 
     MK Sep 2026 (#625) - split out of ldap_provision_user so a standby can ask what the
     directory says without writing it down: its users table is replaced with the
@@ -760,7 +833,6 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
         user = copy.deepcopy(existing)
         user['display_name'] = ldap_result.get('display_name', username)
         user['email'] = ldap_result.get('email', user.get('email', ''))
-        user['role'] = ldap_result.get('role', user.get('role', ROLE_VIEWER))
         user['auth_source'] = 'ldap'
         user['ldap_dn'] = ldap_result.get('user_dn', '')
         # MK Dec 2026 - the id the login matches the entry by (ldap_entry_account); a
@@ -768,6 +840,15 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
         entry_id = _entry_id_of(ldap_result)
         if entry_id:
             user['ldap_entry_id'] = entry_id
+        if not ldap_result.get('groups_complete', True):
+            # MK Jan 2027 - the groups were not all read: role, tenant, permissions and
+            # groups stay what the last complete lookup gave. The rows load_users hands
+            # over carry no groups, so those are read by name
+            logging.warning(f"[LDAP] The groups of '{username}' could not be read - its stored "
+                            f"role, tenant, permissions and groups are kept")
+            user['groups'] = get_db().get_user_directory_groups(username)
+            return user
+        user['role'] = ldap_result.get('role', user.get('role', ROLE_VIEWER))
         user['last_ldap_sync'] = datetime.now().isoformat()
         
         # MK: Sync tenant assignment from LDAP group mapping
@@ -820,6 +901,9 @@ def ldap_build_user_row(ldap_result: dict, existing: dict = None):
         # a grant matched nobody. Replaced, not merged: a group the directory dropped stops
         # granting with this sign-in.
         user['groups'] = _directory_groups_of(ldap_result)
+    elif not ldap_result.get('groups_complete', True):
+        logging.warning(f"[LDAP] No account is created for '{username}': its groups could not be read")
+        return None
     else:
         # Create new user
         user = {

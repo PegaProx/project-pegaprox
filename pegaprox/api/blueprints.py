@@ -441,9 +441,12 @@ def _seen_by(caller):
     table that cannot be read, leaves it to the admins."""
     if _is_admin(caller):
         return lambda r: True
-    from pegaprox.utils.rbac import acts_as_admin, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import acts_as_admin, account_tenant
     me, users = _current_user(), load_users()
-    home = caller.get('tenant_id') or DEFAULT_TENANT_ID
+    # MK Jan 2027 - the tenants both act in (rbac.account_tenant), not the ones stored on the
+    # accounts: two directory accounts of the default tenant holding the roles of two tenants
+    # saw each other's blueprints, Cloud-Init user and SSH keys included
+    home = account_tenant(caller)
 
     def seen(r):
         by = r['created_by'] or ''
@@ -454,7 +457,7 @@ def _seen_by(caller):
             return False
         if acts_as_admin(dict(owner, username=by)):
             return True
-        return (owner.get('tenant_id') or DEFAULT_TENANT_ID) == home
+        return home is not None and account_tenant(dict(owner, username=by)) == home
     return seen
 
 
@@ -877,10 +880,10 @@ def _ipconfig(raw):
 def _free_vmid(mgr, caller, taken_extra=()):
     """The next free VMID: inside the caller's tenant range where one is set, else what
     the cluster hands out. None when the range is full."""
-    from pegaprox.utils.rbac import tenant_vmid_range, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import tenant_vmid_range, quota_tenant
     start = end = 0
     if not _is_admin(caller):
-        start, end = tenant_vmid_range(caller.get('tenant_id') or DEFAULT_TENANT_ID)
+        start, end = tenant_vmid_range(quota_tenant(caller))
     taken = set(taken_extra)
     for g in (mgr.get_vm_resources() or []):
         try:
@@ -903,8 +906,8 @@ def _check_vmid(caller, vmid):
     if _is_admin(caller):
         return None
     try:
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
-        ok, msg = check_tenant_vmid(caller.get('tenant_id') or DEFAULT_TENANT_ID, vmid)
+        from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
+        ok, msg = check_tenant_vmid(quota_tenant(caller), vmid)
     except Exception as e:
         logging.error(f"[vmid-range] blueprint deploy: range check failed, refusing: {e}")
         ok, msg = False, 'Cannot verify the tenant VMID range right now - check the server logs'
@@ -1189,11 +1192,12 @@ def _accounts_in_reach(caller, names):
     answers as one of another tenant does for a caller below a global admin: a deploy is no
     way to learn which names other tenants have. A user table that does not answer grants
     nobody (#1220)"""
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import account_tenant, UNRESOLVED_TENANT
     known = load_users()
-    home = None if _is_admin(caller) else (caller.get('tenant_id') or DEFAULT_TENANT_ID)
+    # MK Jan 2027 - the tenants the two act in, as the blueprint list reads them
+    home = None if _is_admin(caller) else (account_tenant(caller) or UNRESOLVED_TENANT)
     gone = [u for u in names if not isinstance(known.get(u), dict)
-            or (home is not None and (known[u].get('tenant_id') or DEFAULT_TENANT_ID) != home)]
+            or (home is not None and account_tenant(dict(known[u], username=u)) != home)]
     if gone:
         return None, (jsonify({'error': f"no such account: {', '.join(gone)}", 'field': 'access'}), 400)
     return {u: known[u] for u in names}, None

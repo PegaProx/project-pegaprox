@@ -210,8 +210,8 @@ def mint_target(cluster_id, data, user, username, sender=''):
         # through one guest or pool is no standing to place one there
         raise MigrationRefused(403, 'Access denied to the target cluster')
     if not acts_as_admin(user):
-        from pegaprox.utils.rbac import DEFAULT_TENANT_ID
-        ok, msg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, vmid)
+        from pegaprox.utils.rbac import quota_tenant
+        ok, msg = check_tenant_vmid(quota_tenant(user), vmid)
         if not ok:
             raise MigrationRefused(403, msg)
     # MK Dec 2026 - no guest lands on an OCFS2 datastore of this cluster at its fill limit.

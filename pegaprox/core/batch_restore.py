@@ -340,7 +340,7 @@ def _may(run, row):
     it overwrites or the VMID range it creates in (also over a guest that is gone). Asked
     again at most once a minute."""
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm, acts_as_admin, check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import user_can_access_vm, acts_as_admin, check_tenant_vmid, quota_tenant
     now = time.time()
     if run._authz is None or now - run._authz_at > AUTHZ_SECONDS:
         u = build_authz_user(run.user, run._session)
@@ -355,7 +355,7 @@ def _may(run, row):
         if not user_can_access_vm(u, run.cluster_id, row['target_vmid'], 'vm.backup', row['type']):
             return 'Permission denied for target VM'
     elif not acts_as_admin(u):
-        ok, msg = check_tenant_vmid(u.get('tenant_id') or DEFAULT_TENANT_ID, row['target_vmid'])
+        ok, msg = check_tenant_vmid(quota_tenant(u), row['target_vmid'])
         if not ok:
             return msg
     return ''

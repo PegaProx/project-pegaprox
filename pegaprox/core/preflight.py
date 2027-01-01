@@ -1482,9 +1482,9 @@ def _cross_checks(src, tgt, sim, gv, t, storage_map, target_storage, bridge_map,
     elif tv in taken:
         gv.block('vmid_taken', f'VMID {tv} is taken on {tgt.name}: pick another one',
                  args={'vmid': str(tv), 'cluster': tgt.name})
-    from pegaprox.utils.rbac import acts_as_admin, check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import acts_as_admin, check_tenant_vmid, quota_tenant
     if user is not None and not acts_as_admin(user):
-        ok, msg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, tv)
+        ok, msg = check_tenant_vmid(quota_tenant(user), tv)
         if not ok:
             gv.block('vmid_range', msg, args={'detail': str(msg)})
 
@@ -1574,11 +1574,11 @@ def _quota_check(src, tgt, movers, user, delete_source):
     source, changes nothing; anything else adds the guests"""
     if user is None or not movers:
         return
-    from pegaprox.utils.rbac import acts_as_admin, check_tenant_quota, get_user_clusters, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import acts_as_admin, check_tenant_quota, get_user_clusters, quota_tenant
     from pegaprox.models.permissions import ROLE_VIEWER
     if acts_as_admin(user):
         return
-    tid = user.get('tenant_id') or DEFAULT_TENANT_ID
+    tid = quota_tenant(user)
     try:
         counted = get_user_clusters({'role': ROLE_VIEWER, 'tenant_id': tid})
     except Exception:

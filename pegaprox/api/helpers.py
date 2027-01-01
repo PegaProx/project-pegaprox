@@ -573,6 +573,20 @@ def caller_acts_as_admin():
     return acts_as_admin(acting_user())
 
 
+def caller_tenant():
+    """The tenant the caller of this request acts in (rbac.acting_tenant): None for a global
+    admin, UNRESOLVED_TENANT, which no tenant is, for a role that resolves to no single one.
+
+    MK Jan 2027 - the one tenant a delegate manages, as api/users.py has read it since
+    December. The tenant stored on the account made an account of the default tenant that
+    holds another tenant's role, as a directory mapping leaves one, a delegate of the
+    default tenant."""
+    from pegaprox.utils.rbac import acting_tenant, UNRESOLVED_TENANT
+    if caller_acts_as_admin():
+        return None
+    return acting_tenant(dict(acting_user() or {})) or UNRESOLVED_TENANT
+
+
 def find_user_key(users, name):
     """The key an account is stored under, for a username taken from a route, or None.
 
@@ -640,7 +654,7 @@ def unambiguous_account(view):
         routed_key = find_user_key(users, routed)
         keys = {find_user_key(users, n) for n in others} - {None, routed_key}
         if keys and not caller_acts_as_admin():
-            tenant = (users.get(request.session.get('user', '')) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+            tenant = caller_tenant()
             keys = {k for k in keys if users[k].get('tenant_id', DEFAULT_TENANT_ID) == tenant}
         if keys:
             other = sorted(keys)[0]

@@ -2239,8 +2239,8 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
         # that guest is gone: the restore makes it anew, on the node in the URL
         from pegaprox.api.pbs import _authz_restore_node, guest_is_there
         if str(target_vmid) != str(vmid) or not guest_is_there(cluster_id, vmid):
-            from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
-            _rok, _rmsg = check_tenant_vmid(_authz_user.get('tenant_id') or DEFAULT_TENANT_ID, target_vmid)
+            from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
+            _rok, _rmsg = check_tenant_vmid(quota_tenant(_authz_user), target_vmid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
             _nerr = _authz_restore_node(cluster_id, node, _authz_user)
@@ -5642,9 +5642,10 @@ def get_next_vmid_api(cluster_id):
     # tenant is then not allowed to use. Falls straight back to PVE's answer when no range is set
     # (every install that has not configured one) or when the range is full.
     try:
-        from pegaprox.utils.rbac import tenant_vmid_range, DEFAULT_TENANT_ID
-        _u = load_users().get(request.session.get('user', ''), {})
-        _start, _end = tenant_vmid_range(_u.get('tenant_id') or DEFAULT_TENANT_ID)
+        from pegaprox.utils.rbac import tenant_vmid_range, quota_tenant
+        from pegaprox.api.helpers import acting_user
+        # MK Jan 2027 - the tenant the caller acts in (rbac.quota_tenant), not the stored one
+        _start, _end = tenant_vmid_range(quota_tenant(acting_user() or {}))
         if _start:
             # the ESXi migration picks its automatic VMID with the same helper (#1339)
             from pegaprox.core.target_vmid import free_ids
@@ -5857,11 +5858,11 @@ def _incus_new_guest_refusal(config, field):
     if config.get(field) not in (None, ''):
         return jsonify({'error': f'{field}: an Incus guest gets its VM ID from PegaProx once it exists',
                         'code': 'INCUS_NO_VMID', 'field': field}), 400
-    from pegaprox.utils.rbac import tenant_vmid_range, DEFAULT_TENANT_ID, TenantRangeUnknown
+    from pegaprox.utils.rbac import tenant_vmid_range, quota_tenant, TenantRangeUnknown
     from pegaprox.api.helpers import acting_user
     try:
         me = acting_user() or {}
-        start, end = tenant_vmid_range(me.get('tenant_id') or DEFAULT_TENANT_ID)
+        start, end = tenant_vmid_range(quota_tenant(me))
     except TenantRangeUnknown:
         start = None
     except Exception as e:
@@ -5924,17 +5925,17 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
     newid = data.get('newid')
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(user):
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+        from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
         from pegaprox.api.pbs import _authz_restore_node
         if newid:
-            _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, newid)
+            _rok, _rmsg = check_tenant_vmid(quota_tenant(user), newid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
         elif getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
             # MK Dec 2026 - without newid the clone took Proxmox VE's next ID below, wherever the
             # tenant's range was: one with a range gets the lowest free ID of it, as a create does.
             # XCP-ng picks its own ID whatever we pass, so the quota hold keeps its next ID there
-            newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
+            newid, _nopick = _range_vmid_for(manager, cluster_id, quota_tenant(user),
                                              'newid', hold=True)
             if _nopick:
                 return _nopick
@@ -12929,7 +12930,7 @@ def create_cross_cluster_replication():
     # inside the tenant's range (#1056)
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_xu):
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+        from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
         _land = target_vmid or (None if source_cluster == target_cluster else vmid)
         if _land is None:
             # MK Dec 2026 - a job inside one cluster takes Proxmox VE's next ID at each run,
@@ -12938,7 +12939,7 @@ def create_cross_cluster_replication():
             # a tenant with a range names the target ID itself
             from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
             try:
-                _start, _end = tenant_vmid_range(_xu.get('tenant_id') or DEFAULT_TENANT_ID)
+                _start, _end = tenant_vmid_range(quota_tenant(_xu))
             except TenantRangeUnknown:
                 return jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
                                 'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid'}), 403
@@ -12946,7 +12947,7 @@ def create_cross_cluster_replication():
                 return jsonify({'error': f'Give the job a target VM ID in your range {_start}-{_end}',
                                 'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid',
                                 'range': [_start, _end]}), 400
-        _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
+        _rok, _rmsg = check_tenant_vmid(quota_tenant(_xu), _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
         # MK Dec 2026 - a local job with a target ID deletes the guest it finds there at each
@@ -16136,8 +16137,8 @@ def cross_cluster_migrate_api():
                 return refused
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_xu):
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
-        _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, target_vmid or vmid)
+        from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
+        _rok, _rmsg = check_tenant_vmid(quota_tenant(_xu), target_vmid or vmid)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
     # one VMID, and the preflight judges the one Proxmox is handed: a list had it look at
@@ -16418,10 +16419,10 @@ def get_next_vmid_for_node_api(cluster_id, node):
         return jsonify({'error': 'Cluster not found'}), 404
     manager = cluster_managers[cluster_id]
     from pegaprox.core import target_vmid
-    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown, quota_tenant
+    from pegaprox.api.helpers import acting_user
     try:
-        tid = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
-        start, end = tenant_vmid_range(tid)
+        start, end = tenant_vmid_range(quota_tenant(acting_user() or {}))
     except TenantRangeUnknown:
         return jsonify({'error': 'Cannot read the tenant VMID range right now - check the server logs'}), 503
     rng = [start, end] if start else None
@@ -16751,7 +16752,7 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # silently allowing that produces a collision nobody notices until restore time. A tenant
     # with no range configured is unaffected. Before the values: a VMID the range cannot read
     # (a list) is the range's refusal, not a format error
-    from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
     from pegaprox.api.helpers import acting_user
     # MK Dec 2026 - the tenant came from a second read of the whole users table, and a read that
     # failed made the caller a default-tenant user with no range. It is the record require_auth
@@ -16765,7 +16766,8 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         _me = None
     if not _me:
         return _unread, None
-    flight.tenant = _me.get('tenant_id') or DEFAULT_TENANT_ID
+    # MK Jan 2027 - the tenant the caller acts in (rbac.quota_tenant), for range and quota
+    flight.tenant = quota_tenant(_me)
     # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
     # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
     if ctype == 'proxmox' and config.get('vmid') in (None, ''):
@@ -16864,9 +16866,9 @@ def _incus_create_preflight(manager, config, kind, node=None):
             return (jsonify(CreateRefused(f'{field} is a number', field).body()), 400), None
         size.append(number / scale)
     from pegaprox.api.helpers import acting_user
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID, tenant_has_quota
+    from pegaprox.utils.rbac import tenant_has_quota, quota_tenant
     me = acting_user() or {}
-    tenant = me.get('tenant_id') or DEFAULT_TENANT_ID
+    tenant = quota_tenant(me)
     size = (int(size[0]) or 1, size[1], size[2])
     try:
         # read for a tenant with a quota only: it asks Incus for the profiles. The body's

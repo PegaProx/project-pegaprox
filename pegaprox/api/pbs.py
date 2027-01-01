@@ -3422,7 +3422,8 @@ def _tenant_recovery_clusters(tenant_id):
     if tenant_id not in (_rbac.tenants_db or {}) and tenant_id != _rbac.DEFAULT_TENANT_ID:
         return None, None, (jsonify({'error': 'Tenant not found'}), 404)
     if not caller_acts_as_admin():
-        if tenant_id != (_caller().get('tenant_id') or _rbac.DEFAULT_TENANT_ID):
+        # MK Jan 2027 - the tenant the caller acts in, not the one stored on it
+        if tenant_id != _rbac.acting_tenant(_caller()):
             return None, None, (jsonify({'error': 'Access denied to this tenant'}), 403)
     allowed = _rbac.get_user_clusters({'role': _rbac.ROLE_VIEWER, 'tenant_id': tenant_id})
     reach, clusters = [], []
@@ -4810,8 +4811,8 @@ def _restore_refusal(cluster_id, user, volid, target_node, target_vmid, mode, no
     creates = mode == 'new' or (mode == 'overwrite' and not acts_as_admin(user)
                                 and not guest_is_there(cluster_id, target_vmid))
     if creates and not acts_as_admin(user):
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-        _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or _DT, target_vmid)
+        from pegaprox.utils.rbac import check_tenant_vmid, quota_tenant
+        _rok, _rmsg = check_tenant_vmid(quota_tenant(user), target_vmid)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
         # and the node has to be one this caller may actually place a guest on

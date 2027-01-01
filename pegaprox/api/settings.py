@@ -1819,6 +1819,29 @@ def _ldap_endpoint(server, port):
     return host.lower().rstrip('.'), url_port or _port_of(port, 389)
 
 
+def _ldap_referral_reach(settings):
+    """Where a referral may take the LDAP bind password under these settings, told by the
+    bases a login searches: None while no referral is followed (the certificate is checked,
+    as in ldap_authenticate), else the base DN and the group base DN. A directory answers a
+    base it does not hold with another server's name, Active Directory spells that host
+    from the DC parts of the base, and ldap3 binds there with the DN and the password of
+    the connection the referral came on."""
+    from pegaprox.utils.ldap import ldap_transport
+    if ldap_transport(settings.get('ldap_server'), settings.get('ldap_use_ssl'),
+                      settings.get('ldap_use_starttls'), settings.get('ldap_verify_tls'))[1]:
+        return None
+    return tuple(str(settings.get(k) or '').strip().lower() for k in ('ldap_base_dn', 'ldap_group_base_dn'))
+
+
+def _ldap_password_referred(after, before):
+    """MK Jan 2027 - whether a referral can take the stored bind password somewhere under
+    the LDAP settings `after` where it could not under `before`: `after` follows referrals,
+    and `before` followed none or searched other bases. The stored password stays behind
+    then, as it does when the server itself changes (_stored_password_moves)."""
+    reach = _ldap_referral_reach(after)
+    return reach is not None and reach != _ldap_referral_reach(before)
+
+
 def _ldap_group_mappings(value):
     """ldap_group_mappings as the save stores them (group_dn and role); None for a value
     that is no list, which the save leaves alone."""
@@ -2176,6 +2199,16 @@ def update_server_settings():
                                     'without a login takes any value there, the password is not sent '
                                     'without a user or bind DN.',
                                 'code': 'CREDENTIAL_REQUIRED', 'fields': _stale}), 400
+            # MK Jan 2027 - the server can stay and the password still travel: with the check
+            # turned off, or a base DN changed while it is off, the next login follows the
+            # referral for that base and binds with the stored password wherever it points
+            if settings.get('ldap_bind_password') and str(data.get('ldap_bind_password') or '') in ('', '********') \
+                    and _ldap_password_referred({**settings, **data}, settings):
+                return jsonify({'error': 'Re-enter the LDAP bind password to turn the certificate check off '
+                                         'or to change a base DN while it is off. Referrals are followed then, '
+                                         'and the bind password goes to whichever server the directory '
+                                         'names for the base.',
+                                'code': 'CREDENTIAL_REQUIRED', 'fields': ['ldap_bind_password']}), 400
             # MK Nov 2026 - a CA that does not load would only show at the next login, as a
             # handshake that fails for everyone. Refused here, before anything is stored, and
             # stored as the certificate blocks alone
@@ -3301,6 +3334,10 @@ def _restored_secrets(incoming, current, mode):
             continue
         held = current.get(key)
         same = server(after, keys) == server(current, keys)
+        # MK Jan 2027 - the bind password goes as well when the restore opens or moves a
+        # referral for it, the line the settings save draws
+        if key == 'ldap_bind_password' and _ldap_password_referred(after, current):
+            same = False
         secrets[key] = held if held and same else ''
         if not secrets[key] and sent(after):
             to_enter.append({'setting': key})
@@ -8255,6 +8292,7 @@ def test_ldap():
         return jsonify({'error': 'LDAP server is required'}), 400
 
     # Use saved password if masked
+    stored_password = False
     if not config['bind_password'] or config['bind_password'] == '********':
         # MK Nov 2026 - only for the saved server: a test against another one would hand it
         # the stored bind password. The SMTP test draws the same line.
@@ -8264,6 +8302,7 @@ def test_ldap():
             return jsonify({'error': 'A bind password is required to test a server other than the saved one',
                             'code': 'CREDENTIAL_REQUIRED'}), 400
         config['bind_password'] = get_db()._decrypt(saved.get('ldap_bind_password', '')) if same else ''  # MK: Decrypt stored credential
+        stored_password = bool(config['bind_dn'] and config['bind_password'])
 
     try:
         import ldap3
@@ -8292,6 +8331,19 @@ def test_ldap():
         # are, also from LDAPS to a plain ldap:// one, as the login does
         follow = not ldap_transport(config['server'], config['use_ssl'], config['use_starttls'],
                                     config['verify_tls'])[1]
+        # MK Jan 2027 - the request picks the base DN and the check, and a directory answers
+        # a base it does not hold with a server named after it, where ldap3 binds with the DN
+        # and password it holds. So the stored password follows a referral here only where a
+        # login with the saved settings takes it too
+        withheld = follow and stored_password and _ldap_password_referred(
+            dict(saved, ldap_server=config['server'], ldap_use_ssl=config['use_ssl'],
+                 ldap_use_starttls=config['use_starttls'], ldap_verify_tls=config['verify_tls'],
+                 ldap_base_dn=config['base_dn']), saved)
+        follow = follow and not withheld
+        referral_hint = LDAP_REFERRAL_HINT if not withheld else (
+            'The directory referred the search to another server. The stored bind password does not go '
+            'there for a base DN or a certificate check other than the saved ones: enter the bind '
+            'password to test these settings.')
         
         if config['bind_dn'] and config['bind_password']:
             conn = Connection(server, user=config['bind_dn'], password=config['bind_password'],
@@ -8332,7 +8384,7 @@ def test_ldap():
                     # another server holds it; with the check on that referral is not followed
                     results['steps'].append({'step': 'Base DN accessible', 'status': 'warning',
                                              'detail': f"{config['base_dn']} - referred to {', '.join(refs)}"})
-                    results['hint'] = LDAP_REFERRAL_HINT
+                    results['hint'] = referral_hint
                 else:
                     results['steps'].append({'step': 'Base DN accessible', 'status': 'ok', 'detail': config['base_dn']})
             
@@ -8358,7 +8410,7 @@ def test_ldap():
                     results['steps'].append({'step': f'User search: {test_username}', 'status': 'warning',
                                              'detail': 'User not found' + (f" - referred to {', '.join(refs)}" if refs else '')})
                     if refs:
-                        results['hint'] = LDAP_REFERRAL_HINT
+                        results['hint'] = referral_hint
             
             # LW: Get server info
             results['server_info'] = {

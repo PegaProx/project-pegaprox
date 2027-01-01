@@ -532,11 +532,11 @@ def tenant_chargeback(tenant_id):
         # MK Jun 2026 (sec-review) — admin.tenants can be a tenant-scoped custom role;
         # scope to the caller's own tenant unless a real admin, else one tenant could
         # read another tenant's full VM inventory + per-VM cost breakdown (BOLA).
-        from pegaprox.api.helpers import caller_acts_as_admin
+        from pegaprox.api.helpers import caller_acts_as_admin, caller_tenant
         _global = caller_acts_as_admin()
         if not _global:
-            _caller = get_db().get_user(request.session.get('user', '')) or {}
-            if tenant_id != _caller.get('tenant_id', _rbac.DEFAULT_TENANT_ID):
+            # MK Jan 2027 - the tenant the caller acts in, not the one stored on it
+            if tenant_id != caller_tenant():
                 return jsonify({'error': 'Access denied to this tenant'}), 403
         allowed = _rbac.get_user_clusters({'role': _rbac.ROLE_VIEWER, 'tenant_id': tenant_id})  # None = all clusters
 
