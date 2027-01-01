@@ -264,6 +264,26 @@ def test_a_cancel_starts_nothing_more(api, seed):
     assert _audit(seed, 'backup.batch_restore_cancelled')[0][0] == 'root'
 
 
+def test_a_batch_is_audited_under_its_cluster_whatever_another_one_is_called(api, seed):
+    """Neither the worker nor the cancel route has a cluster in its path, and two clusters
+    may carry one name (a cluster.config holder chooses the name of theirs). Both write
+    their rows with the id the batch holds, so they go to the auditors of that cluster."""
+    pve = _Pve(api)
+    other = api.set_manager('cluster_2', api.make_fake_manager('cluster_2'))
+    pve.mgr.config.name = other.config.name = 'prod'
+    c = _admin(api, seed)
+    run = _start(c, [_vol(100), _vol(101)], first_vmid=5000)
+    _wait(lambda: pve.running() == [5000])
+    assert c.post(f"/api/batch-restores/{run['id']}/cancel").status_code == 200
+    pve.finish(5000)
+    _wait(lambda: _audit(seed, 'backup.batch_restore_finished'), what='the row of the end')
+    rows = seed.db.conn.execute(
+        "SELECT action, cluster, cluster_id FROM audit_log WHERE action LIKE 'backup.%'").fetchall()
+    assert {r[0]: (r[1], r[2]) for r in rows} == {
+        'backup.batch_restore': ('prod', CID), 'backup.restored': ('prod', CID),
+        'backup.batch_restore_cancelled': ('prod', CID), 'backup.batch_restore_finished': ('prod', CID)}
+
+
 def test_the_list_shows_the_batches_newest_first(api, seed):
     _Pve(api)
     c = _admin(api, seed)

@@ -242,8 +242,10 @@ def test_ceph_rbd_image_list_is_scoped(api, seed, monkeypatch):
     monkeypatch.setattr(ceph_mod, '_valid_pool', lambda p: True)
     r = api.as_user(u).get('/api/clusters/cluster_1/ceph/mirror/pool/rbd/images')
     if r.status_code == 200:
+        # the own vm-100-disk-0 is not listed either: the image list is a mirroring read of the
+        # whole cluster, see test_node_logs_and_ceph_mirroring_are_whole_cluster_reads.py
         names = [i['name'] for i in r.get_json()['images']]
-        assert names == ['vm-100-disk-0'], names
+        assert names == [], names
 
 
 def test_cve_scan_denied_to_a_confined_caller(api, seed):

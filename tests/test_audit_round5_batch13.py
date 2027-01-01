@@ -142,14 +142,35 @@ def test_node_templates_scoped(api, seed):
 # ── cloud-init deployments ────────────────────────────────────────────────────
 def test_deployments_scoped(api, seed, db):
     u = _pool_user(seed)
-    for did, vmid in (('d1', 100), ('d2', 200)):
+    # d3 never made a guest: 100 was only the number that was free when it was queued, and
+    # the pool's guest that carries it today has nothing to do with d3
+    for did, vmid, status in (('d1', 100, 'completed'), ('d2', 200, 'completed'), ('d3', 100, 'failed')):
         db.conn.execute(
             "INSERT INTO cloud_init_deployments (id, cluster_id, node, template_id, template_name, "
             "vmid, storage, status, progress, started_by, started_at) "
-            "VALUES (?, 'cluster_1','n1','t','T',?,'local','done',100,'admin','2026-01-01')", (did, vmid))
+            "VALUES (?, 'cluster_1','n1','t','T',?,'local',?,100,'admin','2026-01-01')", (did, vmid, status))
     db.conn.commit()
     body = api.as_user(u).get('/api/clusters/cluster_1/templates/deployments').get_json()['deployments']
-    assert sorted(d['vmid'] for d in body) == [100]
+    assert [d['id'] for d in body] == ['d1']
+    # one deployment read by its id, log included, gets the same cut
+    assert api.as_user(u).get('/api/templates/deployments/d1').status_code == 200
+    for did in ('d2', 'd3'):
+        assert api.as_user(u).get(f'/api/templates/deployments/{did}').status_code == 404
+
+
+def test_blueprint_deployments_scoped_to_the_guest_they_made(api, seed, db):
+    u = _pool_user(seed)
+    for did, vmid, status in (('b1', 100, 'completed'), ('b2', 200, 'completed'), ('b3', 100, 'failed'),
+                              ('b4', 100, 'running')):
+        db.conn.execute("INSERT INTO blueprint_deployments (id, blueprint_id, cluster_id, node, vmid, status, "
+                        "started_at) VALUES (?, 'bp', 'cluster_1', 'n1', ?, ?, '2026-01-01')", (did, vmid, status))
+    db.conn.commit()
+    c = api.as_user(u)
+    for url in ('/api/blueprints/deployments?cluster_id=cluster_1', '/api/blueprints/deployments'):
+        assert [d['id'] for d in c.get(url).get_json()['deployments']] == ['b1']
+    assert c.get('/api/blueprints/deployments/b1').status_code == 200
+    for did in ('b2', 'b3', 'b4'):
+        assert c.get(f'/api/blueprints/deployments/{did}').status_code == 404
 
 
 # ── snapshot-policy run log gated on the policy's targets ─────────────────────

@@ -707,7 +707,7 @@ def test_the_cross_cluster_list_asks_for_each_cluster_before_its_rows(api, seed,
     is the first line and must hold without it."""
     _dep(db, 'a', 'c1', 201, '2026-11-08T10:00')
     _dep(db, 'b', 'c2', 202, '2026-11-08T12:00')
-    monkeypatch.setattr(bpmod, 'scope_vm_rows', lambda cid, rows: rows)
+    monkeypatch.setattr(bpmod, 'scope_job_rows', lambda cid, rows: rows)
     tim = api.as_user(seed.user('tim', tenant_id='t_a', permissions=['cluster.view']))
     assert [r['id'] for r in tim.get('/api/blueprints/deployments').get_json()['deployments']] == ['a']
 

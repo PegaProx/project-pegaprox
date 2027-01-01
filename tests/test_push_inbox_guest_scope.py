@@ -53,6 +53,7 @@ def world(api, seed, db, monkeypatch):
     dflt    viewer of the default tenant, pool grant on pool_a
     wide    viewer of tenant_x without a grant: cluster-wide
     nonode  viewer of tenant_x with node.view denied: cluster-wide, no node pages
+    novm    viewer of tenant_x with vm.view denied: cluster-wide, no guest list
     whole   viewer of the default tenant without a grant: every cluster, whole
     root    admin
     """
@@ -65,6 +66,7 @@ def world(api, seed, db, monkeypatch):
         'dflt': seed.user('dflt', role='viewer'),
         'wide': seed.user('wide', role='viewer', tenant_id='tenant_x'),
         'nonode': seed.user('nonode', role='viewer', tenant_id='tenant_x', denied=['node.view']),
+        'novm': seed.user('novm', role='viewer', tenant_id='tenant_x', denied=['vm.view']),
         'whole': seed.user('whole', role='viewer'),
         'root': seed.user('root', role='admin'),
     }
@@ -139,6 +141,22 @@ def test_a_confined_subscriber_gets_the_metric_alerts_of_its_own_guests(world, w
     assert 'web-b' not in got, got
     # one wake-up, for the one alert it got
     assert world.woken.count(who) == 1, world.woken
+
+
+def test_a_guest_alert_reaches_the_cluster_wide_subscribers_with_vm_view(world):
+    # the guest list of a role without vm.view is empty, and so is its bell
+    world.rule('vm', '100')
+    world.rule('node', 'pve-node-7')
+    alerts.check_and_send_alerts()
+
+    for name in ('root', 'wide'):
+        got = world.inbox(name)
+        assert 'db-a' in got and 'pve-node-7' in got, (name, got)
+    got = world.inbox('novm')
+    assert 'pve-node-7' in got, got             # a node's alert still reaches it
+    assert 'db-a' not in got, got
+    assert 'db-a' not in world.active('novm')
+    assert world.woken.count('novm') == 1, world.woken
 
 
 @pytest.mark.parametrize('source', ['metric', 'rolling_update'])
@@ -244,5 +262,44 @@ def test_an_alert_of_the_ha_group_reaches_only_subscribers_who_see_every_cluster
         assert 'HA group: schedules missed' in got and 'start web-b' in got, (name, got)
     # a tenant's accounts and the confined ones: the names are of every cluster's schedules
     for name in CONFINED + ('wide', 'nonode'):
+        assert world.inbox(name) == '', name
+        assert name not in world.woken, (name, world.woken)
+
+
+def test_a_config_drift_alert_stays_out_of_a_confined_inbox(world, monkeypatch):
+    """The alert of a drift scan counts what /drift/status keeps from a confined caller."""
+    import pegaprox.api.drift as drift
+    import pegaprox.utils.webhooks as webhooks
+    sent = []
+    monkeypatch.setattr(webhooks, 'send_to_channels', lambda alert, channel_ids=None: sent.append(alert))
+    monkeypatch.setattr(drift, '_fetch_state', lambda mgr, cid: [('firewall', 'cluster', {'enable': 0})])
+    monkeypatch.setattr(drift, '_load_baselines',
+                        lambda cid: {('firewall', 'cluster'): {'snapshot': {'enable': 1}}})
+    monkeypatch.setattr(drift, '_record_event', lambda *a, **k: 1)
+    res = drift._scan_cluster(CID)
+    assert res.get('events_count', 0) >= 1, res
+
+    # to the channels it is still one alert about the cluster
+    assert [a['alert_name'] for a in sent] == ['Config Drift'] and sent[0]['target_type'] == 'cluster'
+    for name in ('root', 'wide', 'nonode'):
+        assert 'Config Drift' in world.inbox(name), name
+    for name in CONFINED:
+        assert world.inbox(name) == '', name
+        assert name not in world.woken, (name, world.woken)
+
+
+def test_a_cross_cluster_vnet_drift_alert_stays_out_of_a_confined_inbox(world, db, monkeypatch):
+    """A caller confined in a member is not shown the vnet in the list, nor by the scan's alert."""
+    import pegaprox.api.multi_sdn as multi_sdn
+    import pegaprox.utils.webhooks as webhooks
+    monkeypatch.setattr(webhooks, 'send_to_channels', lambda alert, channel_ids=None: None)
+    monkeypatch.setattr(multi_sdn, '_live_status_on_cluster', lambda cid, defn: {'status': 'drift'})
+    db.execute("INSERT INTO multi_cluster_vnets (id, name, zone, member_clusters, desired_state) "
+               "VALUES ('v1', 'payroll-net', 'evpn1', ?, ?)", (f'["{CID}"]', '{"vnet": "payroll-net"}'))
+    multi_sdn._msdn_scan_once()
+
+    for name in ('root', 'wide'):
+        assert 'payroll-net' in world.inbox(name), name
+    for name in CONFINED:
         assert world.inbox(name) == '', name
         assert name not in world.woken, (name, world.woken)

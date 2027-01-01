@@ -129,3 +129,61 @@ class TestXcpng:
         r = api.as_user(user).post(f'/api/clusters/{CID}/nodes/n1/qemu', json=['start'])
         assert r.status_code == 400 and 'JSON object' in r.get_json()['error'], r.get_data(as_text=True)
         called.assert_not_called()
+
+
+class TestRestore:
+    """A restore sends PVE the start parameter of a create, so it asks the power route's
+    question as well, of the guest that will run."""
+
+    VOLID = 'local:backup/vzdump-qemu-100-2026_10_01-00_00_00.vma.zst'
+
+    def _fake(self, api):
+        fake = api.make_fake_manager(CID)
+        fake.is_connected = True
+        fake.host, fake.api_port = '192.0.2.10', 8006
+        post = fake._create_session.return_value.post
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {'data': 'UPID:n1:restore'}
+        api.set_manager(CID, fake)
+        return post
+
+    def _restore(self, client, **body):
+        return client.post(f'/api/clusters/{CID}/vms/n1/qemu/100/backups/restore',
+                           json={'volid': self.VOLID, **body})
+
+    @pytest.mark.parametrize('target', [100, 555])
+    @pytest.mark.parametrize('start', [True, 'yes', 1])
+    def test_a_restore_without_vm_start_may_not_ask_for_a_start(self, api, seed, target, start):
+        post = self._fake(api)
+        user = seed.user('restorer', role='viewer', permissions=['backup.restore', 'vm.backup'])
+        r = self._restore(api.as_user(user), target_vmid=target, start=start)
+        assert r.status_code == 403, r.get_data(as_text=True)
+        assert r.get_json()['required'] == 'vm.start'
+        post.assert_not_called()
+
+    def test_a_grant_without_vm_start_starts_nothing_either(self, api, seed):
+        # the role has vm.start, the row the guest is reached by does not
+        post = self._fake(api)
+        seed.tenant('t', [])
+        user = seed.user('portal', role='user', tenant_id='t')
+        seed.vm_acl(CID, 100, ['portal'], inherit_role=False, permissions=['vm.view', 'vm.backup'])
+        client = api.as_user(user)
+        assert client.post(f'/api/clusters/{CID}/vms/n1/qemu/100/start').status_code == 403
+        r = self._restore(client, start=True)
+        assert r.status_code == 403 and r.get_json()['required'] == 'vm.start', r.get_data(as_text=True)
+        post.assert_not_called()
+
+    @pytest.mark.parametrize('start', [None, False, 'false', 0])
+    def test_the_same_user_still_restores_without_a_start(self, api, seed, start):
+        post = self._fake(api)
+        user = seed.user('restorer', role='viewer', permissions=['backup.restore', 'vm.backup'])
+        r = self._restore(api.as_user(user), **({} if start is None else {'start': start}))
+        assert r.status_code == 200, r.get_data(as_text=True)
+        assert 'start' not in post.call_args[1]['data']
+
+    def test_with_vm_start_the_restored_guest_is_started(self, api, seed):
+        post = self._fake(api)
+        user = seed.user('both', role='viewer', permissions=['backup.restore', 'vm.backup', 'vm.start'])
+        r = self._restore(api.as_user(user), start=True)
+        assert r.status_code == 200, r.get_data(as_text=True)
+        assert post.call_args[1]['data']['start'] == 1

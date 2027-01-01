@@ -298,6 +298,26 @@ def test_cancel_starts_nothing_more_and_lets_the_running_one_finish(api, seed):
     assert c.post(f"/api/bulk-migrations/{run['id']}/cancel").status_code == 409
 
 
+def test_a_run_is_audited_under_its_cluster_whatever_another_one_is_called(api, seed):
+    """Neither the worker nor the cancel route has a cluster in its path, and two clusters
+    may carry one name (a cluster.config holder chooses the name of theirs). Both write
+    their rows with the id the run holds, so they go to the auditors of that cluster."""
+    pve = _Pve(api)
+    other = api.set_manager('cluster_2', api.make_fake_manager(cluster_id='cluster_2'))
+    pve.mgr.config.name = other.config.name = 'prod'
+    c = api.as_user(seed.user('root', role='admin'))
+    run = _start(c, [100, 101])
+    _wait(lambda: pve.running() == [100])
+    assert c.post(f"/api/bulk-migrations/{run['id']}/cancel").status_code == 200
+    pve.finish(100)
+    _wait(lambda: _audit(seed, 'vm.bulk_migrate_finished'), what='the row of the end')
+    rows = seed.db.conn.execute(
+        "SELECT action, cluster, cluster_id FROM audit_log WHERE action LIKE 'vm.bulk_migrat%'").fetchall()
+    assert {r[0]: (r[1], r[2]) for r in rows} == {
+        'vm.bulk_migrated': ('prod', 'cluster_1'), 'vm.bulk_migrate_cancelled': ('prod', 'cluster_1'),
+        'vm.bulk_migrate_finished': ('prod', 'cluster_1')}
+
+
 def test_a_guest_under_proxmox_ha_counts_once_it_has_moved(api, seed):
     """The hamigrate task only hands the request to the CRM; the next guest waits until
     the HA guest has left its node."""

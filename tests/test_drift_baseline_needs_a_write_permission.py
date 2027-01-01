@@ -118,3 +118,39 @@ def test_a_policy_violation_is_acknowledged_by_whoever_may_change_the_cluster(au
     assert _event(db)['status'] == 'open'
     assert operator.post('/api/drift/events/7/acknowledge', json={}).status_code == 200
     assert dict(_event(db)) == {'status': 'acknowledged', 'acknowledged_by': 'op'}
+
+
+def test_a_violation_confirmed_as_an_incident_is_no_auditors_to_acknowledge(api, auditor, operator, estate, db):
+    # withdrawing the incident restores the category from the scope and leaves the status as it is
+    db.conn.execute("UPDATE drift_events SET category = 'policy_violation', kind = 'access', "
+                    "scope = 'policy:access_admin_role' WHERE id = 7")
+    db.conn.commit()
+    admin = api.as_user(estate.user('root', role='admin'))
+    assert admin.post('/api/drift/events/7/incident', json={}).get_json()['category'] == 'incident'
+    r = auditor.post('/api/drift/events/7/acknowledge', json={})
+    assert r.status_code == 403 and 'policy violation' in r.get_json()['error'], r.get_data(as_text=True)
+    assert auditor.post('/api/drift/events/7/acknowledge', json={'promote': True}).status_code == 403
+    assert _event(db)['status'] == 'open'
+    # a rule has no baseline, whether its violation is an incident or not
+    assert operator.post('/api/drift/events/7/acknowledge', json={'promote': True}).status_code == 400
+    assert _event(db)['status'] == 'open'
+    back = admin.post('/api/drift/events/7/incident', json={'incident': False})
+    assert back.get_json()['category'] == 'policy_violation' and _event(db)['status'] == 'open'
+    assert admin.post('/api/drift/events/7/incident', json={}).status_code == 200
+    assert operator.post('/api/drift/events/7/acknowledge', json={}).status_code == 200
+    assert dict(_event(db)) == {'status': 'acknowledged', 'acknowledged_by': 'op'}
+
+
+def test_an_incident_that_was_a_deviation_stays_the_auditors_to_acknowledge(api, auditor, estate, db):
+    admin = api.as_user(estate.user('root', role='admin'))
+    assert admin.post('/api/drift/events/7/incident', json={}).status_code == 200
+    assert auditor.post('/api/drift/events/7/acknowledge', json={}).status_code == 200
+    assert dict(_event(db)) == {'status': 'acknowledged', 'acknowledged_by': 'aud'}
+
+
+def test_the_corporate_page_offers_the_auditor_no_acknowledge_of_a_confirmed_violation():
+    src = open('web/src/cr_drift.js', encoding='utf-8').read()
+    acts = src[src.index('function CrDriftActs('):]
+    acts = acts[:acts.index('const promotable')]
+    assert "String(ev.scope || '').startsWith('policy:')" in acts
+    assert '(!isPolicy || can.config)' in acts

@@ -354,6 +354,39 @@ def test_a_pull_pve_refuses_shows_its_message_as_text(api, admin):
     assert [p for p, _ in pve.posts] == ['/nodes/pve1/storage/local/oci-registry-pull']
 
 
+@pytest.mark.parametrize('renamed_meanwhile', [False, True])
+def test_a_failed_job_is_audited_under_the_cluster_it_ran_on(api, admin, seed, monkeypatch, renamed_meanwhile):
+    """A job runs in its own thread, where no route says which cluster it works on, and the
+    name cannot say it either: whoever holds cluster.config gives their cluster the name of
+    another tenant's, and a pull lasts long enough for the owner to rename theirs. The
+    failure is filed under the id the deploy was started with, so the auditor of that
+    cluster reads it and the auditor of the other one does not."""
+    later = []
+    monkeypatch.setattr(oci, '_spawn', later.append)
+    seed.tenant('tenant_a', clusters=['cluster_1'])
+    seed.tenant('tenant_b', clusters=['cluster_2'])
+    mine = FakePve(pull_exit="command 'skopeo copy docker://docker.io/library/nginx:nope' failed: exit code 1").manager(api)
+    theirs = api.set_manager('cluster_2', api.make_fake_manager('cluster_2'))
+    mine.config.name = theirs.config.name = 'prod'
+    r = _deploy(admin, reference='docker.io/library/nginx:nope')
+    assert r.status_code == 200, r.get_data(as_text=True)
+    if renamed_meanwhile:
+        mine.config.name = 'prod-a'
+    # the way the thread does it: once the request is answered, with no request around
+    oci._run(later[0])
+
+    rows = [tuple(r) for r in seed.db.conn.execute(
+        "SELECT cluster, cluster_id FROM audit_log WHERE action = 'container.create_failed'").fetchall()]
+    assert rows == [('prod', 'cluster_1')]
+
+    def reads(tenant):
+        aud = seed.user(f'aud_{tenant}', role='viewer', tenant_id=tenant, permissions=['admin.audit'])
+        return {e['action'] for e in api.as_user(aud).get('/api/audit').get_json() if 'nginx:nope' in e['details']}
+
+    assert reads('tenant_a') == {'container.create', 'container.create_failed'}
+    assert reads('tenant_b') == set()
+
+
 def test_a_failed_create_is_a_failed_job(api, admin):
     pve = FakePve(create_exit='unable to create CT 105 - no space left')
     pve.manager(api)
@@ -707,6 +740,61 @@ def test_an_unconfined_operator_with_the_permission_may(api, admin, seed):
     assert job['status'] == 'completed' and job['started_by'] == 'ops'
 
 
+@pytest.mark.parametrize('asked', [True, 'yes', 1])
+def test_a_start_asked_of_a_deploy_needs_vm_start(api, admin, seed, asked):
+    # start=1 goes to the node with the create: the power route's question, as on the
+    # create routes
+    pve = FakePve()
+    pve.manager(api)
+    creator = api.as_user(seed.user('creator', role='viewer', permissions=['vm.create']))
+    r = _deploy(creator, start=asked)
+    assert r.status_code == 403 and r.get_json()['required'] == 'vm.start', r.get_data(as_text=True)
+    assert not pve.posts and not oci._jobs
+    both = api.as_user(seed.user('both', role='viewer', permissions=['vm.create', 'vm.start']))
+    assert _job(_deploy(both, start=asked))['status'] == 'completed'
+    assert pve.posts[-1][1]['start'] == 1
+
+
+def test_a_deploy_that_leaves_out_start_stays_stopped_without_vm_start(api, admin, seed):
+    # start defaults to on: without the permission that is a stopped container and a
+    # warning, as a blueprint deploy does, not a refusal of clients that never send it
+    pve = FakePve()
+    pve.manager(api)
+    creator = api.as_user(seed.user('creator', role='viewer', permissions=['vm.create']))
+    r = _deploy(creator)
+    assert _job(r)['status'] == 'completed'
+    assert pve.posts[-1][1]['start'] == 0
+    assert 'vm.start' in r.get_json()['warnings'][0]
+    assert _job(_deploy(creator, start=False))['status'] == 'completed'
+    assert pve.posts[-1][1]['start'] == 0
+    both = api.as_user(seed.user('both', role='viewer', permissions=['vm.create', 'vm.start']))
+    r = _deploy(both)
+    assert _job(r)['status'] == 'completed' and 'warnings' not in r.get_json()
+    assert pve.posts[-1][1]['start'] == 1
+
+
+def test_the_run_of_a_deleted_container_goes_with_it(api, admin, seed):
+    """A completed run names the CT it made. Deleted, the number goes to the next guest, and
+    the run would be read by whoever is granted that one, as its VM ACL row would have been."""
+    pve = FakePve()
+    m = pve.manager(api)
+    done = _job(_deploy(admin))
+    assert done['status'] == 'completed' and done['vmid'] == 105
+    # a run of the same number that made nothing is not the container's
+    failed = dict(done, id='f' * 12, status='failed', started_at='2026-01-01T00:00:00')
+    oci._remember(failed)
+    m.delete_vm.return_value = {'success': True}
+    m.get_vm_resources.return_value = [{'vmid': 105, 'type': 'lxc', 'node': 'pve1', 'status': 'stopped'}]
+    r = admin.delete('/api/clusters/cluster_1/vms/pve1/lxc/105', json={})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    rows = admin.get('/api/clusters/cluster_1/oci/jobs').get_json()['jobs']
+    assert [j['id'] for j in rows] == [failed['id']]
+    # nor does a delete of the number on another cluster take a run along
+    oci._remember(dict(done, id='d' * 12))
+    oci.forget_container('cluster_2', 105)
+    assert 'd' * 12 in [j['id'] for j in admin.get('/api/clusters/cluster_1/oci/jobs').get_json()['jobs']]
+
+
 def test_anonymous_gets_nothing(api, admin):
     FakePve().manager(api)
     anon = api.anon()
@@ -735,6 +823,34 @@ def test_the_runs_list_is_scoped_like_the_containers_it_names(api, admin, seed):
     r = callers['pool_confined'].get('/api/clusters/cluster_1/oci/jobs')
     assert [j['vmid'] for j in r.get_json()['jobs']] == [105]
     assert len(admin.get('/api/clusters/cluster_1/oci/jobs').get_json()['jobs']) == 1
+
+
+def test_a_run_that_made_no_container_is_not_the_one_of_the_guest_that_has_its_id(api, admin, seed):
+    """A run's id is only the next free number until its create went through, and a failed
+    run keeps that number. The next guest to get it belongs to somebody else, and a caller
+    confined to that guest must not read the failed run by way of it."""
+    import pegaprox.utils.rbac as rbac
+    pve = FakePve(pull_exit='unable to pull', pull_log=['unauthorized: access denied'])
+    m = pve.manager(api)
+    m.get_vm_resources.return_value = []
+    failed = _job(_deploy(admin, reference='docker.io/globexfinance/payroll:2026-12'))
+    assert failed['status'] == 'failed' and failed['vmid'] == 105 and not failed['create_upid']
+    callers = _callers(api, seed)
+    # a CT 105 comes into being later and sits in the caller's pool
+    m.get_pools.return_value = [{'poolid': 'pool-a'}]
+    m.get_pool_members.return_value = {'members': [{'vmid': 105, 'type': 'lxc'}]}
+    with rbac._pool_cache_lock:
+        rbac._pool_membership_cache.clear()
+    r = callers['pool_confined'].get('/api/clusters/cluster_1/oci/jobs')
+    assert r.status_code == 200 and r.get_json()['jobs'] == []
+    # no different for a caller of another tenant who holds a VM ACL on that CT
+    seed.vm_acl('cluster_1', 105, ['milton'])
+    rbac.invalidate_vm_acls_cache()
+    r = callers['other_tenant'].get('/api/clusters/cluster_1/oci/jobs')
+    assert r.status_code == 200 and r.get_json()['jobs'] == []
+    # a caller with the whole cluster in view still has the failed run and its error
+    rows = admin.get('/api/clusters/cluster_1/oci/jobs').get_json()['jobs']
+    assert [(j['id'], j['status']) for j in rows] == [(failed['id'], 'failed')]
 
 
 def test_a_tenant_range_holds_for_the_id_picked_and_for_the_one_typed(api, admin, seed):
