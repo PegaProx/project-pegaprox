@@ -745,7 +745,6 @@ def backup_volid_guest(volid):
 # into the caller's VM and delete. So a backup is asked whether it was taken after the number
 # last lost its guest (db.vmid_vacated_at), for a caller confined on the cluster; admins and
 # operators of the whole cluster keep every backup.
-WHOLE_GROUP = 'group'
 
 
 def _vzdump_taken(cluster_id, node, volid, vmid):
@@ -779,9 +778,11 @@ def backup_of_earlier_guest(cluster_id, user, volid=None, taken=None, seen=None,
     The backup is `volid` (its guest from the name, backup_volid_guest) or `guest`, (vmid,
     kind), where a route has the two without a volid (a PBS snapshot). `taken` is its epoch
     where a listing has one; else the time in a PBS snapshot's name, or of a vzdump file the
-    node's listing. WHOLE_GROUP stands for every backup of the number at once. A number that
-    lost its guest and a backup of unknown time, or a state that cannot be read, count as the
-    earlier guest's. `seen` is a dict a listing passes for all its rows."""
+    node's listing. It may be a callable that gives it, asked only for a confined caller on a
+    number that lost its guest: a route on a whole PBS group hands in one that lists the
+    group (pbs._group_taken). A number that lost its guest and a backup of unknown time, or a
+    state that cannot be read, count as the earlier guest's. `seen` is a dict a listing
+    passes for all its rows."""
     seen = {} if seen is None else seen
     if guest is None:
         guest = backup_volid_guest(volid)
@@ -799,8 +800,8 @@ def backup_of_earlier_guest(cluster_id, user, volid=None, taken=None, seen=None,
         vacated = seen[key]
         if not vacated:
             return False
-        if taken == WHOLE_GROUP:
-            return True
+        if callable(taken):
+            taken = taken()
         if isinstance(taken, str) and taken.isdigit():
             taken = int(taken)
         if isinstance(taken, bool) or not isinstance(taken, (int, float)) or taken <= 0:

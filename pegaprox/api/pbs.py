@@ -15,7 +15,7 @@ from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.sanitization import bounded_list
 from pegaprox.api.helpers import safe_error, check_pbs_access, check_cluster_access, scope_vm_rows, require_unconfined, bounded_limit, acts_as_admin, caller_acts_as_admin
-from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped, WHOLE_GROUP
+from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped
 from pegaprox.utils.sanitization import valid_pbs_upid
 from pegaprox.core.pbs import (PBSManager, load_pbs_servers, save_pbs_server, pbs_config_from_row,
                                 pbs_target_refusal, _url_host, reconnect_soon)
@@ -836,7 +836,9 @@ def pbs_prune(pbs_id, store):
     # backup-id) stays a datastore-level op gated by pbs.datastore.prune.
     if data.get('backup_id'):
         ok, err = _authz_pbs_backup(mgr, data.get('backup_type'), data.get('backup_id'),
-                                    store=store, ns=data.get('ns'), taken=WHOLE_GROUP)
+                                    store=store, ns=data.get('ns'),
+                                    taken=_group_taken(mgr, store, data.get('ns'), data.get('backup_type'),
+                                                       data.get('backup_id')))
         if not ok:
             return err
     result = mgr.prune_datastore(
@@ -918,6 +920,25 @@ def _pbs_upid_guest(upid):
     import re
     m = re.search(r'(?:^|[:/])(vm|ct)/(\d+)(?:[:/]|$)', str(upid or ''))
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def _group_taken(mgr, store, ns, backup_type, backup_id):
+    """`taken` of _authz_pbs_backup for a route on a whole backup group (prune, the group's
+    notes): the backup-time of its oldest snapshot, so the group is the guest's of today once
+    every backup in it was taken of that guest. 0 for a group without one or that cannot be
+    listed. Lists the group only when asked, and once. MK Jan 2027"""
+    kept = []
+
+    def taken():
+        if not kept:
+            got = mgr.get_snapshots(store, ns=ns or None, backup_type=backup_type, backup_id=str(backup_id))
+            rows = got.get('data') if isinstance(got, dict) and 'error' not in got else None
+            times = [r.get('backup-time') if isinstance(r, dict) else None for r in rows or []]
+            whole = isinstance(rows, list) and all(isinstance(t, int) and not isinstance(t, bool) and t > 0
+                                                   for t in times)
+            kept.append(min(times) if times and whole else 0)
+        return kept[0]
+    return taken
 
 
 def _pbs_upid_started(upid):
@@ -1194,7 +1215,7 @@ def _authz_pbs_backup(mgr, backup_type, backup_id, permission='vm.backup', user=
     as `user`.
 
     MK Jan 2027 - taken: the backup-time of the one snapshot a route works on (0 when it is
-    unknown), WHOLE_GROUP for a route on the whole backup group. On each of those clusters it
+    unknown), _group_taken for a route on the whole backup group. On each of those clusters it
     has to come from the guest on the VMID today, not from one that held it before
     (helpers.backup_of_earlier_guest); None asks nothing of the kind (a task). `earlier` is
     the dict a listing hands down for all of its rows."""
@@ -1557,7 +1578,8 @@ def get_pbs_group_notes(pbs_id, store):
     bid = request.args.get('backup-id')
     if not all([bt, bid]):
         return jsonify({'error': 'Missing backup-type or backup-id'}), 400
-    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='', taken=WHOLE_GROUP)   # sec (audit), as above
+    ok, err = _authz_pbs_backup(mgr, bt, bid, 'vm.view', store=store, ns='',   # sec (audit), as above
+                                taken=_group_taken(mgr, store, '', bt, bid))
     if not ok:
         return err
     result = mgr.get_group_notes(store, bt, bid)
@@ -1584,7 +1606,7 @@ def set_pbs_group_notes(pbs_id, store):
     if not all([bt, bid]):
         return jsonify({'error': 'Missing backup-type or backup-id'}), 400
     # NS Aug 2026 (audit) — per-backup owner check; a shared datastore spans tenants.
-    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='', taken=WHOLE_GROUP)
+    ok, err = _authz_pbs_backup(mgr, bt, bid, store=store, ns='', taken=_group_taken(mgr, store, '', bt, bid))
     if not ok:
         return err
     result = mgr.set_group_notes(store, bt, bid, notes)

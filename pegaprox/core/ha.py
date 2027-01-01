@@ -428,6 +428,8 @@ SYNC_TABLES = (
     # when each VMID last lost its guest: a standby that takes over keeps the older backups,
     # replication jobs and library builds of a number away from the guest holding it now
     'vmid_vacated',
+    # the guest list the active read last: after a takeover the first read compares with it
+    'vmid_seen',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',

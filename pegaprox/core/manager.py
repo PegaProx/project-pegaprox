@@ -214,29 +214,147 @@ _NO_HEADER_VALUE_RE = re.compile(r'[\r\n]|[^\x00-\xff]')
 _POLICY_WORDS = {'true': 1, 'yes': 1, 'on': 1, 'false': 0, 'no': 0, 'off': 0}
 
 
+# MK Jan 2027 - a guest destroyed in PVE and made again on its number with the same type
+# between two list reads leaves both lists alike; its destroy task does not. /cluster/tasks
+# holds the last tasks of each node and is read every VACATED_TASKS_EVERY, the task log of
+# each node once after a start or a takeover, from the last list kept (db.vmid_seen) on
+VACATED_TASK_TYPES = ('qmdestroy', 'vzdestroy')
+VACATED_TASKS_EVERY = 20
+VACATED_TASKS_OVERLAP = 300     # pmxcfs hands on the tasks of other nodes late, and clocks differ
+VACATED_SCAN_OVERLAP = 3600     # a node log goes by the start: a destroy of a large RBD image runs long
+VACATED_SCAN_LIMIT = 1000       # destroy tasks a node lists per type since that list
+VACATED_SCAN_PARALLEL = 16
+
+
+def _destroys(tasks):
+    """{vmid: end time} of the destroy tasks among `tasks` (PVE task rows) that ended well. A
+    failed one may have left the guest in place, a running one is seen again when it ends."""
+    out = {}
+    for t in tasks if isinstance(tasks, list) else ():
+        if not isinstance(t, dict) or t.get('type') not in VACATED_TASK_TYPES:
+            continue
+        status = str(t.get('status') or '')
+        if status != 'OK' and not status.startswith('WARNINGS'):
+            continue
+        try:
+            vmid, end = int(t.get('id')), float(t.get('endtime'))
+        except (TypeError, ValueError):
+            continue
+        if end > 0:
+            out[vmid] = max(end, out.get(vmid, 0.0))
+    return out
+
+
+def _cluster_destroys(mgr):
+    """_destroys of /cluster/tasks, None when it did not answer."""
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/tasks", timeout=10)
+        return _destroys(r.json().get('data')) if r.status_code == 200 else None
+    except Exception as e:
+        logging.debug(f"[guests] task list of {getattr(mgr, 'id', '?')} unreadable: {e}")
+        return None
+
+
+def _node_destroys(mgr, since):
+    """_destroys of the task log of every online node since `since`, and whether all of them
+    answered. An offline node is not asked: its log comes back with it, and it destroyed
+    nothing while it was away."""
+    from urllib.parse import quote
+    base = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes"
+    try:
+        r = mgr._api_get(base, timeout=10)
+        rows = r.json().get('data') if r.status_code == 200 else None
+    except Exception:
+        rows = None
+    if not isinstance(rows, list):
+        return {}, False
+    nodes = [n['node'] for n in rows if isinstance(n, dict) and n.get('node') and n.get('status') == 'online']
+
+    def ask(node, kind):
+        def run():
+            resp = mgr._api_get(f"{base}/{quote(str(node), safe='')}/tasks", timeout=5,
+                                params={'typefilter': kind, 'since': int(since), 'source': 'all',
+                                        'limit': VACATED_SCAN_LIMIT})
+            data = resp.json().get('data') if resp.status_code == 200 else None
+            return data if isinstance(data, list) else None
+        return run
+
+    pool = None
+    if GEVENT_AVAILABLE:
+        from gevent.pool import Pool as _Pool
+        pool = _Pool(size=VACATED_SCAN_PARALLEL)
+    got = run_concurrent([ask(n, k) for n in nodes for k in VACATED_TASK_TYPES], timeout=30, pool=pool)
+    out = {}
+    for rows in got:
+        for vmid, end in _destroys(rows).items():
+            out[vmid] = max(end, out.get(vmid, 0.0))
+    return out, all(isinstance(rows, list) for rows in got)
+
+
 def _note_vacated_vmids(mgr, resources):
-    """A VMID of the last guest list `mgr` read that is gone from this one, or holds a guest of
-    the other type now, lost its guest: noted with the time (db.note_vmid_vacated), however the
-    guest went (deleted in PVE, migrated away). Backups, replication jobs and library builds of
-    the number made before are not those of the next guest on it. Never raises: the list read
+    """A VMID lost its guest, noted with the time (db.note_vmid_vacated), when this guest list
+    holds it no more or with a guest of the other type, however that came about (deleted in
+    PVE, migrated away), and at its end for a destroy task of the number (see
+    VACATED_TASK_TYPES). Backups, replication jobs and library builds of the number made before
+    are not those of the next guest on it.
+
+    The last list is kept with the time its destroy tasks were read up to (db.vmid_seen): the
+    first read after a start or a takeover compares with that and reads every node's task log
+    from then on. A log that did not answer leaves the time where it was, so the next start
+    reads that stretch again. A standby keeps no list of its own. Never raises: the list read
     stands whatever happens here. MK Jan 2027"""
+    lock = mgr.__dict__.setdefault('_vacated_lock', threading.Lock())
+    if not lock.acquire(blocking=False):
+        return              # another read of the cluster is at it, the next one compares with it
     try:
         cluster_id = getattr(mgr, 'id', None)
         if not isinstance(cluster_id, str) or not cluster_id:
             return
+        if not ha.is_active():
+            mgr._vmid_types_seen = None
+            return
         now = {int(r.get('vmid')): r.get('type') for r in resources
                if isinstance(r, dict) and r.get('vmid') is not None}
-        before = getattr(mgr, '_vmid_types_seen', None)
-        mgr._vmid_types_seen = now
-        gone = [v for v, t in (before or {}).items() if now.get(v) != t]
-        if not gone or not ha.is_active():
-            return
+        at = time.time()
         db = get_db()
-        for vmid in gone:
-            db.note_vmid_vacated(cluster_id, vmid, commit=False)
-        db.conn.commit()
+        before, ended = getattr(mgr, '_vmid_types_seen', None), {}
+        first = before is None
+        if first:
+            kept = db.vmid_seen(cluster_id)
+            if kept is None:
+                # nothing to go by yet: from here on
+                before, mgr._vacated_from, mgr._vacated_read_to, mgr._vacated_pinned = now, at, at, False
+            else:
+                before, mgr._vacated_from = kept
+                ended, complete = _node_destroys(mgr, mgr._vacated_from - VACATED_SCAN_OVERLAP)
+                ended = {v: e for v, e in ended.items() if e >= mgr._vacated_from - VACATED_TASKS_OVERLAP}
+                mgr._vacated_read_to = at if complete else mgr._vacated_from
+                mgr._vacated_pinned = not complete
+            mgr._vacated_tasks_at, mgr._vacated_ended = at, dict(ended)
+        elif at - getattr(mgr, '_vacated_tasks_at', 0.0) >= VACATED_TASKS_EVERY:
+            mgr._vacated_tasks_at = at
+            listed = _cluster_destroys(mgr)
+            if listed is not None:
+                since = mgr._vacated_from - VACATED_TASKS_OVERLAP
+                known = mgr._vacated_ended
+                ended = {v: e for v, e in listed.items() if e >= since and known.get(v) != e}
+                mgr._vacated_ended = {v: e for v, e in listed.items() if e >= since}
+                if not mgr._vacated_pinned:
+                    mgr._vacated_read_to = at
+        gone = [v for v, t in before.items() if now.get(v) != t]
+        mgr._vmid_types_seen = now
+        if gone or ended:
+            for vmid in gone:
+                db.note_vmid_vacated(cluster_id, vmid, at=at, commit=False)
+            for vmid, end in ended.items():
+                db.note_vmid_vacated(cluster_id, vmid, at=end, commit=False)
+            db.conn.commit()
+        if first or now != before:
+            db.note_vmid_seen(cluster_id, now, mgr._vacated_read_to)
     except Exception as e:
         logging.warning(f"[guests] the VMIDs that lost their guest could not be noted: {e}")
+    finally:
+        lock.release()
 
 
 def token_policy_of(resp):

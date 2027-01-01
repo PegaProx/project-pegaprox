@@ -707,6 +707,16 @@ class PegaProxDB:
                 PRIMARY KEY (cluster_id, vmid)
             )
         ''')
+        # the last guest list read of each cluster, {vmid: type} as JSON, and the time up to
+        # which its destroy tasks were read (note_vmid_seen): the first read after a start or a
+        # takeover compares against it, what changed while nobody read is not lost
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS vmid_seen (
+                cluster_id TEXT PRIMARY KEY,
+                guests TEXT NOT NULL,
+                read_at REAL NOT NULL
+            )
+        ''')
 
         # Affinity rules table
         # MK: added enforce column Feb 2026 - was losing this value on every restart lol
@@ -7004,7 +7014,8 @@ class PegaProxDB:
     def note_vmid_vacated(self, cluster_id: str, vmid, at=None, commit=True):
         """Record that `vmid` on `cluster_id` lost its guest at `at` (now). The stored time
         is never lowered. purge_vm_grants calls it for a delete through PegaProx, the guest
-        list read (manager.get_vm_resources) for a number gone or of another type there."""
+        list read (manager.get_vm_resources) for a number gone or of another type there, and
+        at its end time for a destroy task of the number in the cluster's task list."""
         at = time.time() if at is None else float(at)
         try:
             cursor = self.conn.cursor()
@@ -7026,6 +7037,23 @@ class PegaProxDB:
                        (cluster_id, int(vmid)))
         row = cursor.fetchone()
         return float(row[0]) if row else 0.0
+
+    def note_vmid_seen(self, cluster_id: str, guests: dict, read_at: float):
+        """Keep `guests` ({vmid: type}) as the last guest list read of `cluster_id`, with the
+        time up to which its destroy tasks were read."""
+        self.conn.execute('INSERT OR REPLACE INTO vmid_seen (cluster_id, guests, read_at) VALUES (?, ?, ?)',
+                          (cluster_id, json.dumps({str(v): t for v, t in guests.items()}, separators=(',', ':')),
+                           float(read_at)))
+        self.conn.commit()
+
+    def vmid_seen(self, cluster_id: str):
+        """({vmid: type}, read_at) that note_vmid_seen kept for `cluster_id`, None when it
+        kept nothing yet. Raises on a read that fails."""
+        row = self.conn.execute('SELECT guests, read_at FROM vmid_seen WHERE cluster_id = ?',
+                                (cluster_id,)).fetchone()
+        if not row:
+            return None
+        return {int(v): t for v, t in json.loads(row[0] or '{}').items()}, float(row[1])
 
     def delete_user(self, username: str):
         """Delete user"""
