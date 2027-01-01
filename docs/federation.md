@@ -173,13 +173,20 @@ one site and a tenant called `customer` at another are not the same, and neither
 disabled and without tenant or role, and it cannot sign in until an admin of the
 receiving site maps what it names.
 
-- Its **tenant** always needs a mapping onto a tenant here, `default` included.
+- Its **tenant** always needs a mapping onto a tenant here, `default` included. The tenant
+  meant is the one the account acts in at its home: a custom role that one tenant defines
+  confines its holder to that tenant there, so an account of the home's default tenant
+  with such a role arrives as an account of that tenant. If the home no longer defines the
+  role, or defines it in several tenants, the account holds nothing there and stays
+  quarantined here.
 - Its **role** passes as it is when it is one of the built-in roles (admin, user,
   viewer). A custom role needs a mapping onto a role here; custom roles themselves do not
   travel.
 - Per-tenant overrides of the account need their tenants and roles mapped as well; an
   override is never dropped to make an account fit.
-- A mirrored API token comes along only when its role is a built-in one or a mapped one.
+- A mirrored API token comes along only when its role is a built-in one or a mapped one,
+  and only when it acts in its owner's tenant at its home: a token an administrator drew
+  with a custom role of another tenant stays at its home.
 
 **Accounts of other sites** in the tab lists, per site, every tenant and custom role its
 accounts name, with how many accounts name it. **Map** asks for your password; the site
@@ -198,7 +205,9 @@ a tenant of this site that is limited as they should be.
 
 The users list marks mirrored accounts as **Mirrored** and offers no changes for them.
 An account that its home deletes goes at the next sync, with what was granted to it here,
-and its sessions end. One that its home still lists but whose row does not read is kept
+and its sessions end. So does one its home deletes and creates anew under the same name
+before the next sync: the new account comes in as a new one, with nothing granted to its
+predecessor here. One that its home still lists but whose row does not read is kept
 with its grants, disabled and signed out, until a row that reads arrives; the audit log
 says so.
 
