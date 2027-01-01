@@ -57657,6 +57657,46 @@
         ]
       }
     },
+    "/api/ha/peer/totp-used": {
+      "post": {
+        "operationId": "ha.peer_totp_used_post",
+        "tags": [
+          "ha"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not the paired instance"
+          },
+          "410": {
+            "description": "HA_REMOVED: the caller was removed from the group"
+          }
+        },
+        "summary": "The TOTP code of a sign-in a standby is about to let through, spent here first.",
+        "description": "The body is {user, code}, the account name and the code as the standby's own login\nroute has them. All members verify a code against one synced secret, but each keeps only the codes\nit accepted itself, so a code that signed in here stayed good on every standby until\nit ran out. The record here is the group's: used says whether the code was on it\nbefore (a sign-in here, or a standby that asked), and asking puts it on\n(api/auth.py _totp_replayed keeps that one record). Answered by the active alone\n(409 elsewhere, the standby then goes by its own record) and to a member that signs\nits calls only, since a sign-in hangs on the answer.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "inline",
+        "security": [
+          {
+            "haPeer": []
+          }
+        ]
+      }
+    },
     "/api/ha/peer/forward": {
       "post": {
         "operationId": "ha.peer_forward_post",

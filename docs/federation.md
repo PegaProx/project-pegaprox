@@ -207,9 +207,12 @@ The users list marks mirrored accounts as **Mirrored** and offers no changes for
 An account that its home deletes goes at the next sync, with what was granted to it here,
 and its sessions end. So does one its home deletes and creates anew under the same name
 before the next sync: the new account comes in as a new one, with nothing granted to its
-predecessor here. One that its home still lists but whose row does not read is kept
-with its grants, disabled and signed out, until a row that reads arrives; the audit log
-says so.
+predecessor here. Until that sync the new account does not pass for the old one when it
+works on this site's clusters from another site: each call names its account by the time
+the account was made as well as by the username, and a call for an account that has not
+reached this site yet is answered `FED_RELAY_SYNCING`. One that its home still lists but
+whose row does not read is kept with its grants, disabled and signed out, until a row that
+reads arrives; the audit log says so.
 
 **Directory and single sign-on accounts.** An account that comes from LDAP or OIDC at its
 home signs in at its home only. Mirrors carry no LDAP or OIDC link (no `oidc_sub`, no
@@ -812,6 +815,7 @@ control call never passes as a relayed one, nor the other way round.
 | `FED_SIGN_IN_REFUSED` | the home refused the password or the code of a sign-in at another site |
 | `FED_RELAY_RULE` | this step of another site's cluster is done at that site; the answer names it |
 | `FED_RELAY_UNMAPPED`, `FED_RELAY_SYNCING`, `FED_RELAY_DISABLED`, `FED_RELAY_MFA` | the site that leads the cluster has not mapped your account yet, has not received it yet, has it disabled, or asks for a second factor you set up at your home |
+| `FED_RELAY_RELEASE` | the site you work from runs a release that names an account by its username only; bring it to the release of the site that leads the cluster |
 | `FED_RELAY_WRONG_HOME`, `FED_HOME_ELSEWHERE` | an account of another site works on other sites' clusters only when it signed in here through its home; sign in again, or work from the home |
 | `FED_ASSERT_EXPIRED` | the sign-in through the home ran out (twelve hours, or the home did not renew it); sign in again |
 | `FED_SIGN_IN_LOCKED` | too many refused sign-ins of this account from this site at its home; wait a quarter of an hour |
