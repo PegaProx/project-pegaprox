@@ -1790,7 +1790,8 @@ def _create_ct():
                         f'task {upid} did not end OK - no access granted')
         log_audit(username, 'portal.ct_create_failed',
                   f'Client portal: creating container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node} '
-                  f'failed (task {upid}); nothing was granted, check the node for a CT {new_vmid}')
+                  f'failed (task {upid}); nothing was granted, check the node for a CT {new_vmid}',
+                  cluster=mgr.config.name, cluster_id=cluster_id)
         return {'error': 'Container creation failed - contact your administrator'}, 500
 
     if holds:

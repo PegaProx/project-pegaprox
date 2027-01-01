@@ -24,7 +24,8 @@ def _acl(vmid):
 @pytest.fixture
 def audited(monkeypatch):
     seen = []
-    monkeypatch.setattr('pegaprox.utils.audit.log_audit', lambda user, action, *a, **kw: seen.append(action))
+    monkeypatch.setattr('pegaprox.utils.audit.log_audit',
+                        lambda user, action, *a, **kw: seen.append((action, kw.get('cluster_id'))))
     return seen
 
 
@@ -40,7 +41,9 @@ def test_a_container_whose_create_task_failed_is_granted_to_nobody(api, mgr, see
     assert 'failed' in res[0]['error']
     assert _acl(200) is None, 'the freed id was granted to the customer'
     assert _holds() == [], 'the quota still counts a container that is not there'
-    assert 'portal.ct_create_failed' in audited and 'portal.ct_created' not in audited
+    # the row is the cluster's, so whoever reads that cluster's audit sees it
+    assert ('portal.ct_create_failed', 'cluster_a') in audited
+    assert 'portal.ct_created' not in [action for action, _ in audited]
     if task:
         assert mgr._wait_for_task.call_args.args[:2] == ('pve1', task)
 
@@ -55,7 +58,7 @@ def test_a_container_whose_task_ended_ok_is_granted_to_the_customer(api, mgr, se
     assert mgr._wait_for_task.call_args.args[:2] == ('pve1', 'UPID:pve1:create')
     row = _acl(200)
     assert row and row['users'] == ['cust'] and not row.get('groups')
-    assert 'portal.ct_created' in audited
+    assert ('portal.ct_created', 'cluster_a') in audited
 
 
 def test_the_page_keeps_one_click_to_one_container():
