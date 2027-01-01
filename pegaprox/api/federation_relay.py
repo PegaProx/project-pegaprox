@@ -936,14 +936,17 @@ def _console_refusal(ws, message, code=1008):
         pass
 
 
-def _pump(ws, upstream):
+def _pump(ws, upstream, stands=None):
     """Bytes both ways until either side closes. One lock around every operation on the
-    upstream socket: a read and a write on one TLS object at once break its records (#713)."""
+    upstream socket: a read and a write on one TLS object at once break its records (#713).
+    stands() -> False ends it too, asked every CONSOLE_REAUTHZ_INTERVAL seconds (api/vms.py)."""
     import gevent
     import websocket
+    from pegaprox.api import vms as _vms
     io_lock = threading.Lock()
     upstream.settimeout(0.05)
     running = {'on': True}
+    due = time.monotonic() + _vms.CONSOLE_REAUTHZ_INTERVAL
 
     def down():
         while running['on']:
@@ -967,6 +970,11 @@ def _pump(ws, upstream):
     reader = gevent.spawn(down)
     try:
         while running['on']:
+            if stands is not None and time.monotonic() >= due:
+                due = time.monotonic() + _vms.CONSOLE_REAUTHZ_INTERVAL
+                if stands() is False:
+                    _console_refusal(ws, 'Your session ended')
+                    break
             try:
                 data = ws.receive(timeout=0.1)
             except Exception as e:
@@ -1077,13 +1085,25 @@ def federation_console(ws):
             from pegaprox.api.vms import _console_full
             upstream.close()
             return _console_refusal(ws, *_console_full(held))
+        # MK Jan 2027 - the session it was opened under, asked once it is held and again while
+        # it relays. A sign-out during the two calls to the other site above found nothing to
+        # end (the token was spent, the socket not held yet), and the tunnel relayed for as
+        # long as the page kept it open
+        from pegaprox.utils.auth import session_alive
+        sid = auth.get('sid')
+
+        def stands():
+            return session_alive(sid) if sid else True
+        if not stands():
+            upstream.close()
+            return _console_refusal(ws, 'Your session ended')
         log_audit(username, 'federation.console',
                   f'{kind} console of {path.split("/clusters/", 1)[1]} at {site["site"]} opened',
                   ip_address=get_client_ip())
         # and like theirs it relays without the database connection it signed in with
         from pegaprox.core.db import get_db
         get_db().release_connection()
-        _pump(ws, upstream)
+        _pump(ws, upstream, stands)
     finally:
         relay.give_tunnel(username, iid)
 

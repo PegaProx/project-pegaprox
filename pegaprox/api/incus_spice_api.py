@@ -486,7 +486,8 @@ def _open_main(session, mgr):
     from pegaprox.utils.auth import resolve_authz_user
     from pegaprox.utils.realtime import hold_console
 
-    key, room = hold_console(session.username, session.hang_up, sid=session.bound.get('sid'))
+    key, room = hold_console(session.username, session.hang_up, sid=session.bound.get('sid'),
+                             token_id=session.bound.get('token_id'))
     if key is None:
         why, code = _console_full(room)
         return code, why

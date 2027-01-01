@@ -3128,6 +3128,9 @@ class PegaProxManager:
                         tpl.append('{id}')
                     elif i > 0 and segs[i - 1] in ('nodes', 'storage', 'pools', 'sdn'):
                         tpl.append('{name}')
+                    elif s.upper().startswith('UPID') or (i > 0 and segs[i - 1] == 'tasks'):
+                        # MK Jan 2027 - a task id is a handle to cancel the task with, not a path
+                        tpl.append('{upid}')
                     else:
                         tpl.append(s)
                 ep = '/' + '/'.join(tpl) if tpl else p.path[:60]
@@ -4983,6 +4986,7 @@ class PegaProxManager:
                 return {'violation': False}
 
         vid = str(vmid)
+        from pegaprox.api.helpers import affinity_rule_in_force
 
         for rule in rules:
             if not rule.get('enabled', True):
@@ -4993,6 +4997,9 @@ class PegaProxManager:
             rule_vms = [str(v) for v in (rule.get('vm_ids') or rule.get('vms', []))]
 
             if vid not in rule_vms:
+                continue
+            # MK Jan 2027 - only while its author may still migrate every member
+            if not affinity_rule_in_force(self.id, rule):
                 continue
 
             # where are the other VMs/CTs in this rule?
@@ -5259,11 +5266,16 @@ class PegaProxManager:
 
         migrations = 0
         balance_ct = getattr(self.config, 'balance_containers', False)
+        from pegaprox.api.helpers import affinity_rule_in_force
 
         for rule in rules:
             if not rule.get('enabled', True) or not rule.get('enforce', False):
                 continue
             if rule.get('type') != 'separate':
+                continue
+            # MK Jan 2027 - its author had vm.migrate on every member when it was stored and
+            # nobody looked again: a guest taken from that account was moved cycle after cycle
+            if not affinity_rule_in_force(self.id, rule):
                 continue
 
             rule_vms = [str(v) for v in (rule.get('vm_ids') or rule.get('vms', []))]
@@ -5275,7 +5287,9 @@ class PegaProxManager:
                     node_groups.setdefault(nd, []).append(vid)
 
             # find nodes with >1 VM from the same anti-affinity rule
-            for nd, vids in node_groups.items():
+            # over a copy: a move below adds its target to node_groups, which ended the pass
+            # with "dictionary changed size during iteration" after the first migration
+            for nd, vids in list(node_groups.items()):
                 if len(vids) < 2:
                     continue
 
@@ -21762,25 +21776,34 @@ echo "AGENT_INSTALLED_OK"
             return {'success': False, 'error': 'Not connected'}
         host = self.host
         url = f"https://{host}:{self.api_port}/api2/json/pools/{poolid}"
+        def _members(members):
+            out = {}
+            vms = [str(m) for m in members if isinstance(m, int) or str(m).isdigit()]
+            storages = [m for m in members if not str(m).isdigit()]
+            if vms: out['vms'] = ','.join(vms)
+            if storages: out['storage'] = ','.join(storages)
+            return out
+
         try:
             data = {}
             if comment is not None:
                 data['comment'] = comment
             if members_to_add:
-                vms = [str(m) for m in members_to_add if isinstance(m, int) or str(m).isdigit()]
-                storages = [m for m in members_to_add if not str(m).isdigit()]
-                if vms: data['vms'] = ','.join(vms)
-                if storages: data['storage'] = ','.join(storages)
+                data.update(_members(members_to_add))
+            # MK Jan 2027 - a removal sent with an add is a PUT of its own: in one, its vms
+            # replaced the ones of the add and 'delete' took the storages of the add as well
+            puts = [data]
             if members_to_remove:
-                data['delete'] = 1
-                vms = [str(m) for m in members_to_remove if isinstance(m, int) or str(m).isdigit()]
-                storages = [m for m in members_to_remove if not str(m).isdigit()]
-                if vms: data['vms'] = ','.join(vms)
-                if storages: data['storage'] = ','.join(storages)
-            resp = self._api_put(url, data=data)
-            if resp.status_code == 200:
-                return {'success': True}
-            return {'success': False, 'error': f'PVE {resp.status_code}'}
+                drop = dict(_members(members_to_remove), delete=1)
+                if members_to_add:
+                    puts.append(drop)
+                else:
+                    data.update(drop)
+            for put in puts:
+                resp = self._api_put(url, data=put)
+                if resp.status_code != 200:
+                    return {'success': False, 'error': f'PVE {resp.status_code}'}
+            return {'success': True}
         except Exception as e:
             self.logger.error(f"update_pool({poolid}): {e}")
             return {'success': False, 'error': str(e)}

@@ -264,10 +264,12 @@ def validate_sse_token(token: str) -> dict:
 # These are single-use and expire after 60s
 WS_TOKEN_TTL = 60
 
-def create_ws_token(username: str, role: str, api_token: bool = False, sid: str = None) -> str:
+def create_ws_token(username: str, role: str, api_token: bool = False, sid: str = None,
+                    token_id=None) -> str:
     """Create a short-lived single-use WebSocket auth token. api_token: minted by an API
     token, whose role then bounds every console the ws token opens (#1116). sid: the
-    session it was minted under, see end_session_channels."""
+    session it was minted under, see end_session_channels. token_id: the API token it was
+    minted with, see end_token_channels: a console it opens ends with that token."""
     token = base64.urlsafe_b64encode(os.urandom(24)).decode('utf-8')
     expires = time.time() + WS_TOKEN_TTL
 
@@ -284,6 +286,7 @@ def create_ws_token(username: str, role: str, api_token: bool = False, sid: str 
             'api_token': bool(api_token),
             'expires': expires,
             'sid': sid,
+            'token_id': token_id,
         }
 
     return token
@@ -368,6 +371,29 @@ def end_session_channels(username: str, sids=None, keep: str = None) -> int:
     return n + len(socks)
 
 
+def end_token_channels(token_id) -> int:
+    """end_session_channels for an API token: the ws and SSE tokens minted with it and the
+    WebSockets opened with those.
+
+    MK Jan 2027 - revoking an API token only set its row revoked, and a console opened with
+    a ws token it minted went on relaying: the console never asked about the token again.
+    The consoles ask now (vms._RecheckedConsole, every 30 s); this ends them at once."""
+    if token_id is None:
+        return 0
+    n = 0
+    for store, lock in ((ws_tokens, ws_tokens_lock), (sse_tokens, sse_tokens_lock)):
+        with lock:
+            gone = [k for k, d in store.items() if isinstance(d, dict) and d.get('token_id') == token_id]
+            for k in gone:
+                store.pop(k, None)
+        n += len(gone)
+    with _held_ws_lock:
+        socks = _hang_up_held([k for k in _held_ws if _held_ws_token.get(k) == token_id])
+    for _ws in socks:
+        logging.info(f"[WS] hung up a WebSocket opened with API token id={token_id} - the token was revoked")
+    return n + len(socks)
+
+
 # MK Nov 2026 - a browser stream taken out of sse_clients (a cap superseded it, its session
 # ended) is not over yet. Its generator waits up to 30 s on its queue before it looks, or
 # longer on a client that reads nothing, and since streams left the request pool nothing
@@ -420,6 +446,7 @@ def dropped_streams(username=None):
 MAX_WS_PER_USER = 10
 _held_ws = {}
 _held_ws_sid = {}      # key -> the session a socket was opened under, when one was
+_held_ws_token = {}    # key -> the API token it was opened with, when one was (end_token_channels)
 _held_ws_lock = threading.Lock()
 _held_ws_seq = itertools.count()
 # NS Oct 2026 (#1052) - request bodies taken off their clock, key -> account. A body that
@@ -577,7 +604,7 @@ class HeldConsole:
         self.end = end
 
 
-def hold_console(username, end, sid=None):
+def hold_console(username, end, sid=None, token_id=None):
     """MK Dec 2026 - a polling console on the budgets of the console sockets: it opened
     another PVE console with none of them counted, so an account at its limit, or an instance
     at MAX_CONSOLES, opened as many as it liked this way. Past MAX_CONSOLES_PER_SESSION the
@@ -593,6 +620,8 @@ def hold_console(username, end, sid=None):
             _held_ws[key] = (username, HeldConsole(end))
             if sid:
                 _held_ws_sid[key] = sid
+            if token_id is not None:
+                _held_ws_token[key] = token_id
     if not room:
         logging.warning(f"[WS] refused a polling console of '{_sl(username)}' - "
                         + (f"the account holds {MAX_CONSOLES_PER_USER} consoles" if room is None
@@ -603,10 +632,11 @@ def hold_console(username, end, sid=None):
     return key, True
 
 
-def hold_websocket(username, ws, sid=None, console=False):
+def hold_websocket(username, ws, sid=None, console=False, token_id=None):
     """Count this request's open WebSocket against its account until the route returns.
     Past MAX_WS_PER_USER the account's oldest socket is hung up. sid: the session it was
-    opened under, hung up with it (end_session_channels).
+    opened under, hung up with it (end_session_channels). token_id: the API token it was
+    opened with, hung up with it (end_token_channels).
 
     console: a console (VNC, shell, terminal). It leaves the request pool and counts
     against MAX_CONSOLES_PER_SESSION instead: past it the session's oldest console is hung
@@ -635,6 +665,8 @@ def hold_websocket(username, ws, sid=None, console=False):
             _held_ws[key] = (username, ws)
             if sid:
                 _held_ws_sid[key] = sid
+            if token_id is not None:
+                _held_ws_token[key] = token_id
     if refused:
         if room is None:
             logging.warning(f"[WS] refused a console of '{_sl(username)}' - the account holds "
@@ -669,6 +701,7 @@ def release_websocket(key):
     with _held_ws_lock:
         _held_ws.pop(key, None)
         _held_ws_sid.pop(key, None)
+        _held_ws_token.pop(key, None)
         _held_consoles.discard(key)
 
 
@@ -732,6 +765,7 @@ def _hang_up_held(keys):
             continue
         _held_ws.pop(k, None)
         _held_ws_sid.pop(k, None)
+        _held_ws_token.pop(k, None)
         _held_consoles.discard(k)
         done.append(entry[1])
     return done

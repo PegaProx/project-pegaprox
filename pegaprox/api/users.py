@@ -2526,8 +2526,15 @@ def set_vm_acl(cluster_id, vmid):
     # and grants a fixed ten-permission set (vm.config and vm.migrate among them) while
     # `permissions` goes unused - so the ceiling check was reading the wrong list, and a
     # delegate holding only vm.view could grant full VM control by leaving the default on.
-    from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS
-    _effective = list(ACL_INHERITED_VM_PERMISSIONS) if inherit_role else list(permissions)
+    # MK Jan 2027 - which fixed set depends on the key: the row of an ESXi guest is read by
+    # vmware_vm_access, where inheriting grants ACL_INHERITED_VMWARE_PERMISSIONS. It was
+    # weighed by the ten vm.* names here, so a delegate holding none of the ESXi permissions
+    # wrote itself the migrate of an ESXi guest (what /api/xhm/migrate asks before it copies
+    # the disks)
+    from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS, ACL_INHERITED_VMWARE_PERMISSIONS
+    _vmware_id = cluster_id[len('vmware:'):] if cluster_id.startswith('vmware:') else None
+    _inherited = ACL_INHERITED_VM_PERMISSIONS if _vmware_id is None else ACL_INHERITED_VMWARE_PERMISSIONS
+    _effective = list(_inherited) if inherit_role else list(permissions)
     # MK Dec 2026 - the members the row has now count as well: replacing the row takes the
     # VM from them, the way the delete route already weighs them (#635)
     _had_users = list(_existing.get('users') or [])
@@ -2541,7 +2548,13 @@ def set_vm_acl(cluster_id, vmid):
     from pegaprox.utils.auth import build_authz_user as _bau
     from pegaprox.utils.rbac import user_can_access_vm as _ucav
     _caller = _bau(request.session.get('user', ''), request.session)
-    if not _ucav(_caller, cluster_id, vmid, 'vm.config'):
+    if _vmware_id is None:
+        _controls = _ucav(_caller, cluster_id, vmid, 'vm.config')
+    else:
+        # vm.config is a Proxmox VE permission: an ESXi guest is controlled through its own gate
+        from pegaprox.utils.rbac import user_can_access_vmware_vm
+        _controls = user_can_access_vmware_vm(_caller, _vmware_id, str(vmid), 'vmware.vm.manage')
+    if not _controls:
         return jsonify({'error': 'Access denied to this VM'}), 403
     # MK Dec 2026 - and the row the caller's editor showed, when it says which: weighed only
     # against the row as it stood here, an editor opened before another admin took a group
@@ -3061,6 +3074,42 @@ def create_pool_api(cluster_id):
     return jsonify({'success': True, 'message': f"Pool '{poolid}' created"})
 
 
+def _pool_members_refusal(cluster_id, pool_id, data):
+    """Why add_members / remove_members of a pool edit may not go to the manager, as an
+    error response, or None.
+
+    MK Jan 2027 - a grant on a pool reaches every guest in it, so a guest that goes into a
+    pool is handed to whoever holds a grant there and one that leaves is taken from them.
+    The members routes (static_files.py) ask pool.assign and put each guest through
+    _authorize_pool_assignment; this edit took whole lists on admin.users and asked about no
+    guest, so a delegate put a guest it could not even see into a pool another account
+    holds pool.admin on. It asks what those routes ask now. A comment alone needs neither."""
+    from pegaprox.api.static_files import _authorize_pool_assignment
+    caller = build_authz_user(request.session.get('user', ''), request.session)
+    for key in ('add_members', 'remove_members'):
+        # an empty value is what the managers skip as well
+        members = data.get(key) or []
+        if not isinstance(members, list):
+            return jsonify({'error': f'{key} must be a list'}), 400
+        if members and not has_permission(caller, 'pool.assign'):
+            return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                            'required': 'pool.assign'}), 403
+        for member in members:
+            # a guest is what either manager reads as one: XCP-ng's update_pool takes int() of
+            # every entry, the Proxmox VE one sends an int or a digit string as a vmid and the
+            # rest as storage ids. Only an entry that neither reads as a guest is passed over.
+            try:
+                int(member)
+            except (TypeError, ValueError, OverflowError):
+                if not str(member).isdigit():
+                    continue
+            ok, err = _authorize_pool_assignment(cluster_id, pool_id, member,
+                                                 removing=key == 'remove_members')
+            if not ok:
+                return err
+    return None
+
+
 @bp.route('/api/clusters/<cluster_id>/pools/<pool_id>', methods=['PUT'])
 @require_auth(perms=['admin.users'])
 def update_pool_api(cluster_id, pool_id):
@@ -3076,6 +3125,11 @@ def update_pool_api(cluster_id, pool_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     data = request.json or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'The body must be an object'}), 400
+    _merr = _pool_members_refusal(cluster_id, pool_id, data)
+    if _merr:
+        return _merr
     mgr = cluster_managers[cluster_id]
     result = mgr.update_pool(pool_id, comment=data.get('comment', ''),
                              members_to_add=data.get('add_members'),

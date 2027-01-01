@@ -127,6 +127,29 @@ def _record_eval(alert_id, **fields):
     _last_eval[alert_id] = snap
 
 
+def rules_in_force(rules, record=None):
+    """`rules` without those whose author may no longer set them up
+    (helpers.alert_rule_in_force), in their order: they read nothing and send nothing, and
+    what they have open is escalated to nobody. Asked once per author and cluster a call.
+
+    MK Jan 2027 - what acts on stored rules takes them from here: the metric poll, the event
+    rules, the reboot notice of a rolling update and the escalation chain."""
+    from pegaprox.api.helpers import alert_rule_in_force
+    known, out = {}, []
+    for r in rules:
+        who = (str(r.get('created_by') or ''), str(r.get('cluster_id') or ''))
+        if who not in known:
+            known[who] = alert_rule_in_force(r)
+        if known[who]:
+            out.append(r)
+        elif record:
+            record(r.get('id', ''), reason='not evaluated: the account that set this rule up is gone or '
+                                          'may no longer configure the alerts of this cluster; an account '
+                                          'that may saves it again with its target or channels',
+                   cluster_id=r.get('cluster_id', ''), metric=r.get('metric', ''))
+    return out
+
+
 def _selected_channels(rule):
     # NS Apr 2026 (#213) - honour the per-rule channel selection.
     # `channels` (new, list) takes precedence; fall back to legacy `action`.
@@ -383,7 +406,7 @@ def check_and_send_alerts():
     # NS Apr 2026 (#213) — don't bail just because email isn't configured.
     # Webhook-only setups (ntfy, slack) were silently skipped because of this.
     current_time = time.time()
-    alerts_list = config.get('alerts', [])
+    alerts_list = rules_in_force(config.get('alerts', []), _record_eval)
     mutes = active_mutes()
     # the backup scan of each cluster a Backup SLA rule watches, looked at once a pass however
     # many rules watch it (_backup_sla_current)
@@ -1065,6 +1088,7 @@ def emit_rolling_update_reboot_event(cluster_id, node):
         logging.debug(f"[RollingUpdate] could not load alarm rules: {e}")
         return False
 
+    rules = rules_in_force(rules, _record_eval)
     if not rules:
         return False
 
@@ -1294,7 +1318,10 @@ def process_alert_lifecycle():
          metric, target_type, target_id, threshold, operator, object_key) = tuple(r)
         if rules_by_id is None:
             try:
-                rules_by_id = {a.get('id'): a for a in (load_alerts_config().get('alerts', []) or [])}
+                # a rule whose author lost the right to it is not in here: what it has open
+                # gets no escalation step and no resolved note
+                rules_by_id = {a.get('id'): a
+                               for a in rules_in_force(load_alerts_config().get('alerts', []) or [])}
             except Exception:
                 rules_by_id = {}
         # 1) auto-resolve incidents that stopped re-firing. An event incident is the

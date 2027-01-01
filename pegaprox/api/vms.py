@@ -6486,8 +6486,9 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
             # its session ended, or its next console needs the place
             ended.append(True)
             _poll.end_later(poll_id)
+        _sid, _tok = request_credential()
         console_key, room = hold_console(user.get('username') or request.session.get('user', ''),
-                                         _ended_from_outside, sid=request_credential()[0])
+                                         _ended_from_outside, sid=_sid, token_id=_tok)
         if console_key is None:
             reason, close_code = _console_full(room)
             return jsonify({'error': reason, 'code': 'CONSOLES_FULL' if room is False else 'ACCOUNT_CONSOLES_FULL',
@@ -13493,18 +13494,49 @@ def _vnc_refusal(ws, message, code=1008):
 CONSOLE_REAUTHZ_INTERVAL = 30
 
 
+def _console_bound(auth, by_session, session_id=None):
+    """{'sid', 'token_id'}: the session or API token a console was opened under, for
+    hold_websocket and _RecheckedConsole. A ?session= console has its session, one opened
+    with a ws token what that token was minted under."""
+    if by_session:
+        return {'sid': session_id, 'token_id': None}
+    return {'sid': (auth or {}).get('sid'), 'token_id': (auth or {}).get('token_id')}
+
+
+def _console_credential(bound):
+    """Whether the session or API token of `bound` still stands: True, False, or None when
+    it cannot be told now. One bound to neither answers True. A console that another site's
+    tunnel opened here carries that site's session (fed:<home>:<handle>), which only the
+    home site can tell about; it ends the tunnel there (federation_relay.federation_console)."""
+    sid = (bound or {}).get('sid')
+    if isinstance(sid, str) and sid.startswith('fed:'):
+        return True
+    from pegaprox.api.realtime import _credential_alive
+    return _credential_alive(bound or {})
+
+
 class _RecheckedConsole:
     """The browser's socket of a console, which asks `decide(user) -> (ok, why)` again for
     the account behind `auth`, read from its own row, at most every
     CONSOLE_REAUTHZ_INTERVAL seconds. On a no, refuse(ws) tells the page and receive()
     raises: the relay ends as for a browser that went away, and what came with that read
     never reaches the node or guest. An account that cannot be read is a no the second
-    time in a row, as for the streams."""
+    time in a row, as for the streams.
 
-    def __init__(self, ws, auth, decide, refuse):
+    bound: the session or API token it was opened under (_console_bound), asked first. MK
+    Jan 2027 - only the account was asked, so a console opened with a ws token of an API
+    token went on relaying after the token was revoked or ran out, and one whose session
+    ended while it opened (after its token was spent, before hold_websocket counted it,
+    where end_session_channels finds nothing) relayed on. Gone by the time the relay
+    starts: the first read hangs up."""
+
+    def __init__(self, ws, auth, decide, refuse, bound=None):
         self._ws, self._auth, self._decide, self._refuse = ws, auth, decide, refuse
+        self._bound = bound
         self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
         self._misses = 0
+        if bound is not None and _console_credential(bound) is False:
+            self._due = 0.0
 
     def __getattr__(self, name):
         return getattr(self._ws, name)
@@ -13530,13 +13562,19 @@ class _RecheckedConsole:
         self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
         username = (self._auth or {}).get('user')
         try:
-            # MK Dec 2026 - the socket is one request for as long as it is open: what its last
-            # check kept of the account's groups and pool grants is read again, or a member the
-            # directory dropped kept the console of its group's VM (#635)
-            from pegaprox.utils.rbac import forget_request_authz_memos
-            forget_request_authz_memos()
-            user = resolve_authz_user(self._auth)
-            ok, why = self._decide(user) if user else (None, 'account not readable')
+            alive = True if self._bound is None else _console_credential(self._bound)
+            if alive is False:
+                ok, why = False, 'its session or API token ended'
+            else:
+                # MK Dec 2026 - the socket is one request for as long as it is open: what its
+                # last check kept of the account's groups and pool grants is read again, or a
+                # member the directory dropped kept the console of its group's VM (#635)
+                from pegaprox.utils.rbac import forget_request_authz_memos
+                forget_request_authz_memos()
+                user = resolve_authz_user(self._auth)
+                ok, why = self._decide(user) if user else (None, 'account not readable')
+                if ok and alive is None:
+                    ok, why = None, 'its session or API token could not be read'
         except Exception as e:
             ok, why = None, type(e).__name__
         # the relays hold no database connection while they run, see _vnc_relay
@@ -13609,8 +13647,9 @@ def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
     # NS Oct 2026 (#988) - counted against the account until the request ends, and hung up
     # with the session it was opened under (#1038). As a console it leaves the request
     # pool, on budgets of its own
-    held = hold_websocket(user['username'], ws, sid=auth.get('sid') if ws_token else session_id,
-                          console=True)
+    bound = _console_bound(auth, not ws_token, session_id)
+    held = hold_websocket(user['username'], ws, sid=bound['sid'], console=True,
+                          token_id=bound['token_id'])
     if not held:
         return _vnc_refusal(ws, *_console_full(held))
 
@@ -13635,7 +13674,7 @@ def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
 
     ws = _RecheckedConsole(
         ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=not ws_token),
-        lambda w: _vnc_refusal(w, 'Permission denied'))
+        lambda w: _vnc_refusal(w, 'Permission denied'), bound=bound)
     _vnc_relay(ws, manager, cluster_id, node, vm_type, vmid, crypto_session)
 
 
@@ -14207,8 +14246,9 @@ def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
         return _text_console_refusal(ws, f"Host {pve_host!r} is not a known node of cluster {cluster_id}.")
 
     # on the console budgets before anything logs in to PVE
-    held = hold_websocket(user['username'], ws, sid=auth.get('sid') if not by_session
-                          else request.args.get('session'), console=True)
+    bound = _console_bound(auth, by_session, request.args.get('session'))
+    held = hold_websocket(user['username'], ws, sid=bound['sid'], console=True,
+                          token_id=bound['token_id'])
     if not held:
         return _text_console_refusal(ws, *_console_full(held))
 
@@ -14223,7 +14263,7 @@ def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
         return _text_console_refusal(ws, 'Console auth unavailable for this cluster (needs user/password auth)', 1011)
     ws = _RecheckedConsole(
         ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=by_session),
-        lambda w: _text_console_refusal(w, 'Permission denied'))
+        lambda w: _text_console_refusal(w, 'Permission denied'), bound=bound)
     _terminal_relay(ws, mgr, node, vm_type, vmid, pve_host, pve_port, pve_ticket, pve_user, pve_auth)
 
 
@@ -14567,8 +14607,9 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
     # #988 - counted against the account until the request ends, the credential wait included,
     # and hung up with its session (#1038), the one the token was minted under. As a console
     # it leaves the request pool, so the five minutes the login dialog may take hold no slot
-    held = hold_websocket(session['user'], ws, sid=session.get('sid') if ws_token else session_id,
-                          console=True)
+    bound = _console_bound(session, not ws_token, session_id)
+    held = hold_websocket(session['user'], ws, sid=bound['sid'], console=True,
+                          token_id=bound['token_id'])
     if not held:
         try:
             ws.send(json.dumps({'status': 'error', 'message': _console_full(held)[0]}))
@@ -14577,7 +14618,7 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         return
     # asked again while the login dialog waits and while the shell runs
     ws = _RecheckedConsole(ws, session, lambda u: _node_shell_authz(u, cluster_id),
-                           lambda w: _shell_say(w, 'Permission denied'))
+                           lambda w: _shell_say(w, 'Permission denied'), bound=bound)
 
     logging.info(f"")
     logging.info(f"========================================")

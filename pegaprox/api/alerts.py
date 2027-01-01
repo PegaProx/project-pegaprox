@@ -324,6 +324,16 @@ def _threshold_error(data):
     return None
 
 
+def _rule_says(rule):
+    """What of an alert rule decides what it reads and whom it tells: the metric, the target
+    (100 and '100' are one guest, a cluster rule has none) and the channels and escalation
+    (missing is empty). An edit that changes it makes the editor the rule's author."""
+    ttype = rule.get('target_type') or 'cluster'
+    tid = rule.get('target_id')
+    return (rule.get('metric'), ttype, '' if ttype == 'cluster' or tid is None else str(tid),
+            rule.get('channels') or [], rule.get('escalation') or [])
+
+
 def _sanitize_channels(raw):
     if not isinstance(raw, list):
         return []
@@ -397,7 +407,11 @@ def create_cluster_alert(cluster_id):
         'escalation': _sanitize_escalation(data.get('escalation')),  # NS #501 (F1: bounded chain)
         'action': data.get('action', 'log'),  # legacy fallback
         'enabled': data.get('enabled', True),
-        'created_at': datetime.now().isoformat()
+        'created_at': datetime.now().isoformat(),
+        # MK Jan 2027 - the account that passed the gates above, from the session. The rule
+        # is read and sent for long after this request: the loops put the same gates to
+        # this account on every pass (helpers.alert_rule_in_force)
+        'created_by': request.session.get('user', ''),
     }
     bad = alert_events.normalize_rule(alert, data)
     if bad:
@@ -433,6 +447,7 @@ def update_cluster_alert(cluster_id, alert_id):
     for alert in cluster_alerts:
         if alert['id'] == alert_id:
             before = {k: alert.get(k) for k in alert_events.MATCH_FIELDS}
+            before_says = _rule_says(alert)
             for k in ('enabled', 'name', 'threshold', 'metric', 'operator',
                       'target_type', 'target_id', 'action', 'severity'):
                 if k in data:
@@ -469,6 +484,12 @@ def update_cluster_alert(cluster_id, alert_id):
                 return jsonify({'error': bad}), 400
             # ensure cluster_id is always present for older rows
             alert.setdefault('cluster_id', cluster_id)
+            # the loops ask the account that chose what the rule reads and where it sends it
+            # (helpers.alert_rule_in_force): a new target or channel is the editor's choice.
+            # A name, a threshold or the switch is none, the rule would then send in the
+            # editor's name to channels somebody else picked
+            if _rule_says(alert) != before_says:
+                alert['created_by'] = request.session.get('user', '')
             save_cluster_alerts(alerts)
             # MK Oct 2026 - what the rule matches changed: what it reported under the old
             # terms is closed, and the next tick raises what still holds under the new ones
@@ -759,7 +780,8 @@ def load_cluster_affinity_rules():
                 'vm_ids': vms_list,  # NS: alias for frontend compatibility
                 'enabled': bool(row['enabled']),
                 'enforce': bool(row['enforce']) if 'enforce' in row.keys() else False,
-                'created_at': row['created_at']
+                'created_at': row['created_at'],
+                'created_by': (row['created_by'] if 'created_by' in row.keys() else '') or '',
             })
         
         return rules
@@ -791,10 +813,13 @@ def save_cluster_affinity_rules(rules):
                 rule_id = rule.get('id', str(uuid.uuid4()))
                 # NS: handle both 'vms' and 'vm_ids' field names
                 vms_data = rule.get('vms') or rule.get('vm_ids') or []
+                # MK Jan 2027 - created_by too: this writes every rule back, and a row
+                # written without it lost the author the balancer asks (affinity_rule_in_force)
                 cursor.execute('''
                     INSERT OR REPLACE INTO affinity_rules
-                    (id, cluster_id, name, type, vms, enabled, enforce, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, cluster_id, name, type, vms, enabled, enforce, created_at, created_by)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+                            COALESCE(?, (SELECT created_by FROM affinity_rules WHERE id = ?), ''))
                 ''', (
                     rule_id,
                     cluster_id,
@@ -803,7 +828,8 @@ def save_cluster_affinity_rules(rules):
                     json.dumps(vms_data),
                     1 if rule.get('enabled', True) else 0,
                     1 if rule.get('enforce', False) else 0,
-                    rule.get('created_at', now)
+                    rule.get('created_at', now),
+                    rule.get('created_by'), rule_id,
                 ))
         
         db.conn.commit()
@@ -873,7 +899,10 @@ def create_cluster_affinity_rule(cluster_id):
         'vm_ids': vms_data,  # alias for frontend
         'enforce': data.get('enforce', False),
         'enabled': True,
-        'created_at': datetime.now().isoformat()
+        'created_at': datetime.now().isoformat(),
+        # MK Jan 2027 - vm.migrate on the members holds now, the rule acts for long after:
+        # whatever applies it asks this account again (helpers.affinity_rule_in_force)
+        'created_by': request.session.get('user', ''),
     }
     
     rules[cluster_id].append(rule)

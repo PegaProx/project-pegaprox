@@ -423,8 +423,10 @@ def get_ws_token():
     """Get a single-use WebSocket auth token - avoids session_id in URLs"""
     user = request.session.get('user', 'unknown')
     role = request.session.get('role', 'viewer')
+    # MK Jan 2027 - the API token too, not only the session: a console it opens ends with it
+    _sid, _tok = request_credential()
     token = create_ws_token(user, role, api_token=bool(request.session.get('api_token')),
-                            sid=request_credential()[0])
+                            sid=_sid, token_id=_tok)
     return jsonify({'token': token, 'expires_in': 60})
 
 

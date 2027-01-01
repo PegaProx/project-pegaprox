@@ -988,9 +988,11 @@ def _vm_console():
             # floors its gates by exactly that stamp — so the ceiling was defeated at the source.
             from pegaprox.utils.auth import request_credential
             # NS Oct 2026 - and it ends with the portal session it is minted under
+            # MK Jan 2027 - or with the API token, when one signed this request
+            _sid, _tok = request_credential()
             ws_token = create_ws_token(username,
                                        user.get('effective_role', user.get('role', 'viewer')),
-                                       sid=request_credential()[0])
+                                       sid=_sid, token_id=_tok)
             result['ws_token'] = ws_token
             from pegaprox.utils.audit import log_audit
             log_audit(username, 'vm.console', f'Portal: VNC console opened for VM {vmid}', cluster=mgr.config.name, cluster_id=cluster_id)

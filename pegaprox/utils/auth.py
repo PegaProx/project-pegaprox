@@ -1507,11 +1507,22 @@ def revoke_api_token(token_id: int, username: str) -> bool:
         
         if cursor.rowcount > 0:
             logging.info(f"[APIToken] Revoked token id={token_id} for user '{username}'")
+            end_token_channels_of(token_id)
             return True
         return False
     except Exception as e:
         logging.error(f"[APIToken] Revoke error: {e}")
         return False
+
+
+def end_token_channels_of(token_id):
+    """MK Jan 2027 - what a revoked API token opened goes with it: the consoles it opened
+    relayed on after the revoke answered success (utils/realtime.end_token_channels)."""
+    try:
+        from pegaprox.utils.realtime import end_token_channels
+        end_token_channels(token_id)
+    except Exception as e:
+        logging.warning(f"could not end the live channels of API token id={token_id}: {e}")
 
 
 # where app.py's request handler hangs the clock on a request body (_BodyDeadline, #1052)

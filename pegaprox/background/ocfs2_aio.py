@@ -844,7 +844,8 @@ def _channels(cid):
     disk on io_uring goes, so does the notice that it was fixed."""
     try:
         from pegaprox.background import alerts as A
-        rules = A.load_alerts_config().get('alerts') or []
+        # MK Jan 2027 - of the rules whose author may still set them up (alerts.rules_in_force)
+        rules = A.rules_in_force([r for r in A.load_alerts_config().get('alerts') or [] if isinstance(r, dict)])
     except Exception:
         return []
     ids, every = set(), False

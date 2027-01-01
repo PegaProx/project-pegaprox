@@ -34,14 +34,15 @@ def _caller_scope():
     # MK Nov 2026 - same gate and scope as /api/audit: admin.audit is in the auditor and
     # monitoring templates, and a caller confined to some clusters reads the rows of the
     # clusters they see whole, plus their own. None = every row.
+    # MK Jan 2027 - a VM ACL row or a pool grant confines as a tenant's list does: an auditor
+    # of the default tenant held to one guest read every row of every guest here
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_clusters
-    from pegaprox.api.helpers import caller_is_scoped
+    from pegaprox.api.helpers import clusters_seen_whole
     au = build_authz_user(request.session.get('user', ''), request.session)
-    theirs = get_user_clusters(au, include_pools=False)
-    if theirs is None:
+    whole = clusters_seen_whole(au)
+    if whole is None:
         return None
-    return ([c for c in theirs if not caller_is_scoped(au, c)], au.get('username', ''))
+    return (whole, au.get('username', ''))
 
 
 @bp.route('/api/audit/search', methods=['GET'])

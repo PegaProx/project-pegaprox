@@ -6469,6 +6469,10 @@ def cancel_task(cluster_id, node, upid):
     if not task_ref_ok(getattr(mgr, 'cluster_type', 'proxmox'), node, upid):
         return jsonify({'error': 'Invalid node or task id'}), 400
     
+    from pegaprox.utils.auth import build_authz_user
+    _u = build_authz_user(request.session.get('user', ''), request.session)
+    # the starter of an Incus create of ours (or an admin) cancels it before it has a vmid
+    _starter_ok = False
     # NS Aug 2026 (Aikido #469089252) — the UPID encodes the task's VM; gate per-VM so a
     # pool-scoped user can't cancel another pool/tenant's VM task on a shared cluster.
     _p = str(upid).split(':')
@@ -6493,19 +6497,24 @@ def cancel_task(cluster_id, node, upid):
         # or ISO import of ours has no vmid while it runs: the account that started it, or an admin
         _new, _starter = mgr.new_task_owner(upid) if _tvmid is None else (False, None)
         if _new:
-            from pegaprox.utils.auth import build_authz_user
             from pegaprox.utils.rbac import acts_as_admin
-            _u = build_authz_user(request.session.get('user', ''), request.session)
             if not (acts_as_admin(_u) or (_starter and _starter == request.session.get('user'))):
                 return jsonify({'error': 'Only the account that started this task, or an admin, cancels it'}), 403
+            _starter_ok = True
         elif _tvmid is None:
             return jsonify({'error': 'This operation acts on no guest PegaProx knows, it is not cancelled '
                                      'from here', 'code': 'INCUS_TASK_NO_GUEST'}), 409
     if _tvmid is not None and str(_tvmid).isdigit():
-        from pegaprox.utils.auth import build_authz_user
-        _u = build_authz_user(request.session.get('user', ''), request.session)
         if not user_can_access_vm(_u, cluster_id, int(_tvmid), 'vm.stop'):
             return jsonify({'error': 'Access denied to this VM task'}), 403
+    elif not _starter_ok:
+        # MK Jan 2027 - a task of no one guest (a backup of several, an apt refresh, a download,
+        # an XCP-ng task tracked without a vmid) belongs to the node or the cluster. It went past
+        # the check above straight to stop_task, which cancels with the cluster's credentials,
+        # for a caller held to some guests here; its log and status refuse them (nodes.py)
+        _cerr = require_unconfined(cluster_id, user=_u)
+        if _cerr:
+            return _cerr
 
     try:
         result = mgr.stop_task(node, upid)

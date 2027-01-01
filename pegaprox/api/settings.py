@@ -4660,14 +4660,15 @@ def get_audit_log_api():
     # NS Oct 2026 - admin.audit is in the auditor and monitoring templates, so a tenant's
     # auditor read every tenant's trail here. A caller confined to some clusters gets the
     # rows of the clusters they see whole, and their own (#1044).
+    # MK Jan 2027 - and a VM ACL row or a pool grant confines as a tenant's list does
+    # (clusters_seen_whole, the search in audit_search.py asks the same)
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_clusters
-    from pegaprox.api.helpers import caller_is_scoped
+    from pegaprox.api.helpers import clusters_seen_whole
     _au = build_authz_user(request.session.get('user', ''), request.session)
-    _theirs = get_user_clusters(_au, include_pools=False)
+    _whole = clusters_seen_whole(_au)
     scope = None
-    if _theirs is not None:
-        scope = ([c for c in _theirs if not caller_is_scoped(_au, c)], _au.get('username', ''))
+    if _whole is not None:
+        scope = (_whole, _au.get('username', ''))
 
     # Get from database with optional integrity verification
     database = get_db()

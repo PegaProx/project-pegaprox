@@ -774,6 +774,37 @@ def caller_is_scoped(user, cluster_id):
     return False
 
 
+def clusters_seen_whole(user):
+    """The clusters `user` is confined in none of (caller_is_scoped), or None when nothing
+    confines them anywhere: every cluster, and what belongs to none.
+
+    MK Jan 2027 - None from get_user_clusters only says that no tenant narrows the caller:
+    an admin, or an account of the default tenant without a cluster list. A VM ACL row or a
+    pool grant still holds such an account to some guests, and the audit log and the
+    installation-wide features read that None as "sees everything". Every cluster the
+    installation knows is asked then: the stored ones, the loaded ones, and each ESXi host
+    by the key its guests' ACL rows have (<prefix>:<host id>). The rows of a cluster that is
+    gone confine nobody."""
+    from pegaprox.globals import vmware_managers
+    from pegaprox.utils.rbac import get_user_clusters, get_vm_acls
+    theirs = get_user_clusters(user, include_pools=False)
+    if theirs is not None:
+        return [c for c in theirs if not caller_is_scoped(user, c)]
+    if acts_as_admin(user):
+        return None
+    known = set(cluster_managers)
+    try:
+        known.update(r['id'] for r in get_db().conn.execute('SELECT id FROM clusters').fetchall())
+    except Exception as e:
+        # cannot tell which clusters there are: not the whole of them either
+        logging.warning(f"[authz] the clusters could not be read to scope a caller: {e}")
+        return [c for c in sorted(known) if not caller_is_scoped(user, c)]
+    known.update(k for k in (get_vm_acls() or {})
+                 if isinstance(k, str) and k.partition(':')[2] in vmware_managers)
+    whole = [c for c in sorted(known) if not caller_is_scoped(user, c)]
+    return None if len(whole) == len(known) else whole
+
+
 def affinity_rules_in_view(user, rules, cluster_id=None):
     """The affinity rules `user` may read. A rule names every guest it groups, so a caller
     confined in the rule's cluster (caller_is_scoped) only gets the rules whose members it
@@ -803,6 +834,76 @@ def affinity_rules_in_view(user, rules, cluster_id=None):
             return False
 
     return [r for r in rules if _visible(r)]
+
+
+_affinity_rules_off_said = set()
+
+
+def affinity_rule_in_force(cluster_id, rule):
+    """Whether a stored affinity rule may still act: its author, read by its own row as it
+    stands now, passes what create_cluster_affinity_rule asked (cluster.config, vm.migrate on
+    every member).
+
+    MK Jan 2027 - the route asked once and stored no author. The balancer migrates the
+    members of an enforced rule with the cluster's credentials on every cycle, and the
+    migrate routes refuse a move that breaks one, so a rule went on moving a guest that had
+    been taken from its author and given to another tenant's customer, and held that
+    customer's own moves back. Asked wherever a rule is applied, as a schedule asks its
+    creator before each run (#1093). Fails closed: a missing, disabled or unreadable author
+    and a check that raised mean the rule does not act. A rule with no author on record
+    (older than the column, or derived from ProxLB tags) acts as before. Logged once while off."""
+    name = rule.get('created_by') or ''
+    if not name:
+        return True
+    from pegaprox.utils.auth import resolve_authz_user
+    from pegaprox.utils.rbac import has_permission, user_can_access_vm
+    why = f"its author '{name}' is gone or may no longer make it"
+    try:
+        author = resolve_authz_user({'user': name})
+        ok = bool(author and author.get('enabled', True) and has_permission(author, 'cluster.config'))
+        if ok and not acts_as_admin(author):
+            for v in rule.get('vm_ids') or rule.get('vms') or []:
+                # the route takes vmids only; anything else is an admin's to name
+                if not (isinstance(v, int) or str(v).isdigit()) \
+                        or not user_can_access_vm(author, cluster_id, int(v), 'vm.migrate'):
+                    ok = False
+                    break
+    except Exception as e:
+        ok, why = False, f"the rights of its author '{name}' could not be read ({type(e).__name__})"
+    said = (cluster_id, rule.get('id'))
+    if ok:
+        _affinity_rules_off_said.discard(said)
+    elif said not in _affinity_rules_off_said:
+        _affinity_rules_off_said.add(said)
+        logging.warning(f"[AFFINITY] rule '{rule.get('name')}' ({rule.get('id')}) of {cluster_id} "
+                        f"is not applied: {why}")
+    return ok
+
+
+def alert_rule_in_force(rule):
+    """Whether a stored alert rule of a cluster may still read and send: its author, read by
+    its own row as it stands now, passes what create_cluster_alert asked (cluster.config,
+    and not confined in the rule's cluster, which a cluster its tenant no longer holds is).
+
+    MK Jan 2027 - the route asked once and stored no author, and the alert loops read the
+    rule's guest, node or cluster with the cluster's credentials and post names and values
+    to its channels for as long as it is stored. A cluster handed to another tenant went on
+    reporting the new tenant's guests into the channel of the old tenant's administrator.
+    Fails closed on an author that is gone, disabled or cannot be read. A rule with no
+    author on record (older than the field, or made through POST /api/alerts) acts as before."""
+    name = rule.get('created_by') or ''
+    if not name:
+        return True
+    from pegaprox.utils.auth import resolve_authz_user
+    from pegaprox.utils.rbac import has_permission
+    try:
+        author = resolve_authz_user({'user': name})
+        return bool(author and author.get('enabled', True)
+                    and has_permission(author, 'cluster.config')
+                    and not caller_is_scoped(author, rule.get('cluster_id') or ''))
+    except Exception as e:
+        logging.debug(f"[ALERTS] the author of rule {rule.get('id')} could not be read: {type(e).__name__}")
+        return False
 
 
 def alert_scope(user, cluster_id):

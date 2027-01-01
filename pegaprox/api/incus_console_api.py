@@ -128,7 +128,8 @@ def relay(ws, mgr, *, auth, user, by_session, cluster_id, node, vm_type, vmid):
     """Relay the console or exec shell of the Incus guest `vmid` to the page's socket `ws`.
     `node` is the one of the URL: the guest is found by its vmid."""
     from pegaprox.api.helpers import is_incus
-    from pegaprox.api.vms import STANDBY_CONSOLE_ERROR, _RecheckedConsole, _console_full, _text_console_refusal
+    from pegaprox.api.vms import (STANDBY_CONSOLE_ERROR, _RecheckedConsole, _console_bound, _console_full,
+                                  _text_console_refusal)
     from pegaprox.core.incus_policy import caller_of, caller_refusal
     from pegaprox.utils.realtime import hold_websocket
 
@@ -152,8 +153,8 @@ def relay(ws, mgr, *, auth, user, by_session, cluster_id, node, vm_type, vmid):
         return _refuse(ws, FORCE_REFUSED)
     if mgr is None or not is_incus(mgr) or not callable(getattr(mgr, 'open_terminal', None)):
         return _refuse(ws, 'Cluster not found')
-    held = hold_websocket(username, ws, sid=auth.get('sid') if not by_session else args.get('session'),
-                          console=True)
+    bound = _console_bound(auth, by_session, args.get('session'))
+    held = hold_websocket(username, ws, sid=bound['sid'], console=True, token_id=bound['token_id'])
     if not held:
         return _refuse(ws, *_console_full(held))
     if not _claim_relay():
@@ -175,7 +176,7 @@ def relay(ws, mgr, *, auth, user, by_session, cluster_id, node, vm_type, vmid):
                            1011 if (err.get('http_status') or 500) >= 500 else 1008, err.get('code'))
         _audit(mgr, username, cluster_id, mode, vm_type, vmid, force)
         page = _RecheckedConsole(ws, auth, _decide(mode, cluster_id, vmid, vm_type, by_session),
-                                 lambda w: _text_console_refusal(w, 'Permission denied'))
+                                 lambda w: _text_console_refusal(w, 'Permission denied'), bound=bound)
         guest_ended = _pump(page, session)
         session.close()
         if guest_ended:

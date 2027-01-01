@@ -20,7 +20,7 @@ from pegaprox.background.scheduler import (load_scheduled_tasks, save_scheduled_
                                             task_refusal)
 from pegaprox.utils.sanitization import validate_storage_name, validate_hostname, not_one_path_segment
 from pegaprox.api.helpers import bounded_limit, get_connected_manager, check_cluster_access, incus_side_refusal
-from pegaprox.api.helpers import is_incus
+from pegaprox.api.helpers import is_incus, affinity_rule_in_force
 
 bp = Blueprint('history', __name__)
 
@@ -538,6 +538,9 @@ def check_affinity_violation(cluster_id: str, vmid: int, target_node: str, vm_no
 
         if str(vmid) not in vm_ids:
             continue
+        # MK Jan 2027 - a rule holds a guest back only while its author may migrate every member
+        if not affinity_rule_in_force(cluster_id, rule):
+            continue
 
         # Get nodes of other VMs/CTs in this rule
         other_nodes = set()
@@ -627,7 +630,9 @@ def create_affinity_rule(cluster_id=None):
         'vm_ids': vms_data,  # keep both so frontend doesn't break
         'enabled': data.get('enabled', True),
         'enforce': data.get('enforce', False),
-        'created': datetime.now().isoformat()
+        'created': datetime.now().isoformat(),
+        # whatever applies the rule asks this account again (helpers.affinity_rule_in_force)
+        'created_by': request.session.get('user', ''),
     }
 
     config['rules'].append(new_rule)
@@ -654,6 +659,7 @@ def update_affinity_rule(rule_id, cluster_id=None):
             refused = incus_side_refusal((rule_cluster_id,))
             if refused:
                 return refused
+            _before = (rule.get('cluster_id', ''), {str(v) for v in (rule.get('vms') or rule.get('vm_ids') or [])})
             rule.update({
                 'name': data.get('name', rule['name']),
                 'cluster_id': rule_cluster_id,
@@ -663,6 +669,11 @@ def update_affinity_rule(rule_id, cluster_id=None):
                 'enabled': data.get('enabled', rule['enabled']),
                 'enforce': data.get('enforce', rule.get('enforce', False)),
             })
+            # MK Jan 2027 - the account asked before the rule acts is the one that chose its
+            # guests: an edit of the members or the cluster hands the rule to the editor,
+            # a new name or the switch does not
+            if (rule['cluster_id'], {str(v) for v in vms_data}) != _before:
+                rule['created_by'] = request.session.get('user', '')
             save_affinity_rules(config)
             return jsonify(rule)
 

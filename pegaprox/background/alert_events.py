@@ -2673,7 +2673,7 @@ def check_event_alerts(now=None):
     except Exception as e:
         logging.warning(f"[AlertEvents] rules unreadable: {e}")
         return
-    rules = qnetd_rules_allowed(rules, A._record_eval)
+    rules = A.rules_in_force(qnetd_rules_allowed(rules, A._record_eval), A._record_eval)
     _close_orphans(rules)
     prune_mutes(now)
     by_cluster = {}

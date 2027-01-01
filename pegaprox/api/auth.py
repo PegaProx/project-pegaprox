@@ -2398,6 +2398,9 @@ def revoke_api_token_endpoint(token_id):
                                                  'of the federation - revoke it there'}), 409
                 cursor.execute('UPDATE api_tokens SET revoked = 1 WHERE id = ?', (token_id,))
                 db.conn.commit()
+                # and its consoles, as revoke_api_token ends them for the owner
+                from pegaprox.utils.auth import end_token_channels_of
+                end_token_channels_of(token_id)
                 token_owner = dict(row)['username']
                 token_name = dict(row)['name']
                 log_audit(username, 'token.revoked', f"Revoked API token '{token_name}' (user: {token_owner})")

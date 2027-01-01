@@ -1198,9 +1198,13 @@ def _profile_usable(profile):
 
 def _sees_every_cluster(user):
     """The scope rule behind both the route gate and the UI flag, kept in one place
-    so the two cannot drift apart."""
-    from pegaprox.utils.rbac import get_user_clusters
-    return get_user_clusters(user, include_pools=False) is None
+    so the two cannot drift apart.
+
+    MK Jan 2027 - no tenant narrowing the account is not enough: a VM ACL row or a pool
+    grant holds it to a few guests, and a profile carries the root password of any host
+    installed from it (helpers.clusters_seen_whole)."""
+    from pegaprox.api.helpers import clusters_seen_whole
+    return clusters_seen_whole(user) is None
 
 
 def _caller():

@@ -1629,8 +1629,9 @@ def get_node_task_log_api(cluster_id, node, upid):
         return jsonify({'error': 'Invalid node or task id'}), 400
 
     # sec (private disclosure Sep 2026 — audit): the UPID names a guest (PVE field 6). A scoped
-    # caller must not read the task log of a VM outside their grant — the DELETE/cancel sibling
-    # already gates on exactly this. Non-guest (node-level) logs are not for a scoped caller.
+    # caller must not read the task log of a VM outside their grant. Non-guest (node-level) logs
+    # are not for a scoped caller. MK Jan 2027 - the cancel (clusters.cancel_task) holds to the
+    # same two rules: vm.stop on the task's guest, and no task of no guest for a scoped caller.
     from pegaprox.utils.auth import build_authz_user as _bau
     _au = _bau(request.session.get('user', ''), request.session)
     if caller_is_scoped(_au, cluster_id) and _scoped_task_denied(manager, cluster_id, upid, _au):

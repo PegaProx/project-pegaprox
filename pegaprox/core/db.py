@@ -707,7 +707,8 @@ class PegaProxDB:
                 vms TEXT NOT NULL DEFAULT '[]',
                 enabled INTEGER DEFAULT 1,
                 enforce INTEGER DEFAULT 0,
-                created_at TEXT
+                created_at TEXT,
+                created_by TEXT DEFAULT ''
             )
         ''')
         
@@ -1885,6 +1886,14 @@ class PegaProxDB:
                     logging.info("Added enforce column to affinity_rules table")
                 except Exception as e:
                     logging.error(f"Failed to add enforce column: {e}")
+            # MK Jan 2027 - who made a rule, asked again each time the rule acts
+            # (helpers.affinity_rule_in_force). Older rows keep '' and act as before
+            if 'created_by' not in affinity_columns:
+                try:
+                    cursor.execute("ALTER TABLE affinity_rules ADD COLUMN created_by TEXT DEFAULT ''")
+                    logging.info("Added created_by column to affinity_rules table")
+                except Exception as e:
+                    logging.error(f"Failed to add created_by column: {e}")
         except Exception as e:
             logging.error(f"Error checking affinity_rules schema: {e}")
 
@@ -9056,12 +9065,13 @@ class PegaProxDB:
                 'vm_ids': vms_list,  # MK: frontend expects vm_ids
                 'enabled': bool(row['enabled']),
                 'enforce': bool(row['enforce']) if 'enforce' in row.keys() else False,
+                'created_by': (row['created_by'] if 'created_by' in row.keys() else '') or '',
             })
 
         return rules
     
     def save_affinity_rule(self, rule_id: str, cluster_id: str, data: dict):
-        """Save affinity rule"""
+        """Save affinity rule. Without created_by in `data` the stored author stays."""
         cursor = self.conn.cursor()
         now = datetime.now().isoformat()
 
@@ -9069,8 +9079,9 @@ class PegaProxDB:
 
         cursor.execute('''
             INSERT OR REPLACE INTO affinity_rules
-            (id, cluster_id, name, type, vms, enabled, enforce, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM affinity_rules WHERE id = ?), ?))
+            (id, cluster_id, name, type, vms, enabled, enforce, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM affinity_rules WHERE id = ?), ?),
+                    COALESCE(?, (SELECT created_by FROM affinity_rules WHERE id = ?), ''))
         ''', (
             rule_id,
             cluster_id,
@@ -9079,7 +9090,8 @@ class PegaProxDB:
             json.dumps(vms_data),
             1 if data.get('enabled', True) else 0,
             1 if data.get('enforce', False) else 0,
-            rule_id, now
+            rule_id, now,
+            data.get('created_by'), rule_id,
         ))
         self.conn.commit()
     
