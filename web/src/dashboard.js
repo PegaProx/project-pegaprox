@@ -1645,7 +1645,8 @@
                         {cluster.auto_migrate && clusterHasTools(cluster) && (
                             <span className="text-[10px] bg-green-500/10 text-green-400 px-1.5 py-0.5 rounded">Auto</span>
                         )}
-                        {!cluster.enabled && (
+                        {/* LW Jan 2027 - the short record of a caller held to some guests has no enabled */}
+                        {cluster.enabled === false && (
                             <span className="text-[10px] bg-gray-500/10 text-gray-400 px-1.5 py-0.5 rounded">Paused</span>
                         )}
                     </div>

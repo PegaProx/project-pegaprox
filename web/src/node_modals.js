@@ -7858,7 +7858,11 @@
                 onClose?.();
             };
 
+            // LW Jan 2027 - the cluster list gives no host to a caller held to some guests there,
+            // so there is no Proxmox VE page to open for it
+            const proxmoxHost = consoleInfo?.host || '';
             const openInProxmox = () => {
+                if (!proxmoxHost) return;
                 // NS: IPv6 needs brackets in URLs
                 const h = consoleInfo.host.includes(':') && !consoleInfo.host.startsWith('[') ? `[${consoleInfo.host}]` : consoleInfo.host;
                 // #551: PVE noVNC expects console=kvm for QEMU VMs (vm.type is 'qemu'); lxc stays as-is
@@ -7971,9 +7975,11 @@
                                         <Icons.ExternalLink className="w-3.5 h-3.5" />
                                     </button>
                                 )}
-                                <button onClick={openInProxmox} className="corp-vm-btn corp-vm-btn-ghost">
-                                    External
-                                </button>
+                                {proxmoxHost && (
+                                    <button onClick={openInProxmox} className="corp-vm-btn corp-vm-btn-ghost">
+                                        External
+                                    </button>
+                                )}
                                 <button onClick={handleFullscreen} className="corp-vm-btn corp-vm-btn-ghost"
                                     title={isFullscreen ? (t('exitFullscreen') || 'Exit fullscreen') : (t('fullscreen') || 'Fullscreen')}>
                                     {isFullscreen ? <Icons.Minimize /> : <Icons.Maximize />}
@@ -8056,12 +8062,14 @@
                                         <Icons.ExternalLink className="w-3.5 h-3.5 inline" />
                                     </button>
                                 )}
-                                <button
-                                    onClick={openInProxmox}
-                                    className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-xs text-gray-300 hover:text-white hover:border-proxmox-orange transition-colors"
-                                >
-                                    External
-                                </button>
+                                {proxmoxHost && (
+                                    <button
+                                        onClick={openInProxmox}
+                                        className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-xs text-gray-300 hover:text-white hover:border-proxmox-orange transition-colors"
+                                    >
+                                        External
+                                    </button>
+                                )}
                                 <button
                                     onClick={handleFullscreen}
                                     className="p-2 rounded-lg hover:bg-proxmox-hover transition-colors"
@@ -8107,14 +8115,16 @@
                                             <p className="text-gray-300 text-sm mb-4" data-console-refused="">{refusedWhy}</p>
                                         )}
 
-                                        <div className="flex gap-3 justify-center">
-                                            <button
-                                                onClick={openInProxmox}
-                                                className="px-4 py-2 bg-proxmox-orange rounded-lg text-white hover:bg-orange-600 transition-colors text-sm"
-                                            >
-                                                {t('openInProxmox')}
-                                            </button>
-                                        </div>
+                                        {proxmoxHost && (
+                                            <div className="flex gap-3 justify-center">
+                                                <button
+                                                    onClick={openInProxmox}
+                                                    className="px-4 py-2 bg-proxmox-orange rounded-lg text-white hover:bg-orange-600 transition-colors text-sm"
+                                                >
+                                                    {t('openInProxmox')}
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
                             )}

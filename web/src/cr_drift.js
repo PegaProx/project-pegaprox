@@ -396,7 +396,9 @@
 
         function CrDriftActs({ ev, can, busy, onAck, onIncident, compact, t }) {
             const whole = crDriftWhole(ev);
-            const ackable = ev.status === 'open' && can.ack && (ev.category !== 'policy_violation' || can.config);
+            // LW Jan 2027 - a violation confirmed as an incident is still one, its scope says so
+            const isPolicy = ev.category === 'policy_violation' || String(ev.scope || '').startsWith('policy:');
+            const ackable = ev.status === 'open' && can.ack && (!isPolicy || can.config);
             const promotable = ev.status === 'open' && can.baseline && ev.category !== 'policy_violation' && ev.category !== 'incident';
             // LW Dec 2026 (#542) - a removal is promoted too: the server drops the baseline of the object then. Only a
             // finding of a node that did not answer has no state to take
