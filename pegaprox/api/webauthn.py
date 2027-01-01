@@ -24,7 +24,7 @@ from pegaprox.core.db import get_db
 # driver it picked for exactly this.
 from pegaprox.core.dbcrypto import IntegrityError
 from pegaprox.constants import DATABASE_FILE
-from pegaprox.utils.auth import validate_session, active_sessions, sessions_lock
+from pegaprox.utils.auth import validate_session, active_sessions, sessions_lock, take_body_in
 # MK 2026-06-04 (CWE-117): username comes from a login attempt = attacker-
 # controllable. Sanitise before logging.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
@@ -142,6 +142,9 @@ def _get_server_or_error():
 
 
 def _require_session():
+    # MK Jan 2027 - the body before the session, as in require_auth: it can end while the
+    # body is on its way. These routes keep the body's clock, so a large one is fetched too
+    take_body_in(large=True)
     sid = request.headers.get('X-Session-ID') or request.cookies.get('session_id')
     session = validate_session(sid)
     if not session:

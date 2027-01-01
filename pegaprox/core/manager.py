@@ -22854,6 +22854,11 @@ echo "AGENT_INSTALLED_OK"
     
     def get_node_summary(self, node: str) -> Dict[str, Any]:
         
+        # MK Jan 2027 - an alert rule hands its stored target here every minute, and it goes
+        # into the API path below: nothing but a host name is asked for
+        if not validate_hostname(node):
+            return {}
+
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}

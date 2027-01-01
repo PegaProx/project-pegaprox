@@ -960,6 +960,10 @@ def auth_login():
         # cleanup old attempts
         attempt_info['attempts'] = [t for t in attempt_info.get('attempts', []) 
                                     if current_time - t < attempt_window]
+        for _name, _times in list((attempt_info.get('by_user') or {}).items()):
+            _times[:] = [t for t in _times if current_time - t < attempt_window]
+            if not _times:
+                attempt_info['by_user'].pop(_name, None)
     
     data = request.get_json()
     if not data:
@@ -1005,9 +1009,7 @@ def auth_login():
     # Helper function to record failed attempt (both IP and username)
     # MK: Mar 2026 - also logs to audit trail now (was missing, security audit finding)
     def record_failed_attempt(target_username=None, also=()):
-        locked = False
-        log_audit(target_username or 'unknown', 'auth.login_failed',
-                  f"Failed login from {client_ip}" + (f" for user '{target_username}'" if target_username else ""))
+        locked = ip_locked = False
 
         # sec (audit): entries were removed only on a successful login from the same IP, so a
         # rotating source (an IPv6 /64 is free) grew these dicts without bound. Sweep anything
@@ -1023,13 +1025,17 @@ def auth_login():
         if client_ip not in login_attempts_by_ip:
             login_attempts_by_ip[client_ip] = {'attempts': [], 'locked_until': 0}
         login_attempts_by_ip[client_ip]['attempts'].append(current_time)
+        # MK Jan 2027 - and the account it was on: a sign-in takes its own failures back
+        # from the address, not those on anybody else's (see the end of the sign-in)
+        if target_username:
+            login_attempts_by_ip[client_ip].setdefault('by_user', {}).setdefault(
+                target_username, []).append(current_time)
         recent_ip = [t for t in login_attempts_by_ip[client_ip]['attempts']
                      if current_time - t < attempt_window]
         if len(recent_ip) >= max_attempts:
             login_attempts_by_ip[client_ip]['locked_until'] = current_time + lockout_time
             logging.warning(f"IP {client_ip} locked out after {len(recent_ip)} failed attempts")
-            log_audit(target_username or 'unknown', 'auth.ip_locked', f"IP {client_ip} locked for {lockout_time}s")
-            locked = True
+            locked = ip_locked = True
         
         # Track by username (if provided and valid)
         # MK Dec 2026 - `also`: the other accounts a directory entry has, where it has several
@@ -1045,16 +1051,33 @@ def auth_login():
                 logging.warning(f"User '{_name}' locked out after {len(recent_user)} failed attempts")
                 locked = True
         
+        # MK Jan 2027 - the counters before the audit trail: a write to the audit chain may
+        # wait, and a sign-in that goes on meanwhile has to find this failure counted
+        log_audit(target_username or 'unknown', 'auth.login_failed',
+                  f"Failed login from {client_ip}" + (f" for user '{target_username}'" if target_username else ""))
+        if ip_locked:
+            log_audit(target_username or 'unknown', 'auth.ip_locked', f"IP {client_ip} locked for {lockout_time}s")
         return locked
 
-    def locked_out(names):
-        """The lockout answer while one of `names` is locked, else None. The check above
-        read the typed name; a directory sign-in can end on an account of another name."""
-        for _name in names:
-            locked_until = login_attempts_by_user.get(_name, {}).get('locked_until', 0)
-            if _name != username and locked_until > current_time:
-                remaining = int(locked_until - current_time)
-                logging.warning(f"Login attempt for locked user: {_name} from {client_ip}, {remaining}s remaining")
+    def locked_out(names=()):
+        """The lockout answer while the address, the typed name or one of `names` is locked,
+        else None. A directory sign-in can end on an account of another name.
+
+        MK Jan 2027 - the checks above run when the request comes in, a failure is counted
+        once the credentials were judged, and the sign-in waits in between: for the
+        directory, for its turn in the threadpool to hash, for the home of a mirror. A burst
+        sent at once got past those checks before any of it had failed, and had every guess
+        judged. So this is asked again after each such wait, before what the wait returned is
+        used. Nothing may yield between this and record_failed_attempt counting. Right or
+        wrong credentials, the answer reads the same."""
+        now = time.time()
+        for _key, _store in ((client_ip, login_attempts_by_ip),
+                             *((_name, login_attempts_by_user) for _name in (username, *names))):
+            locked_until = _store.get(_key, {}).get('locked_until', 0)
+            if locked_until > now:
+                remaining = max(1, int(locked_until - now))
+                logging.warning(f"Login attempt for '{username}' from {client_ip} refused: "
+                                f"'{_key}' is locked, {remaining}s remaining")
                 resp = jsonify({'error': 'Invalid credentials', 'locked': True, 'retry_after': remaining})
                 resp.headers['Retry-After'] = str(remaining)
                 return resp, 401
@@ -1071,6 +1094,9 @@ def auth_login():
     # =================================================================
     ldap_config = get_ldap_settings()
     ldap_authenticated = False
+    # MK Jan 2027 - the directory found the typed name's entry and refused its password
+    ldap_refused_entry = False
+    ldap_refused_names = []
     # MK Sep 2026 (#625) - set when a standby let a directory login in on the synced row
     ldap_row_untouched = False
     from pegaprox.core import ha
@@ -1085,7 +1111,9 @@ def auth_login():
             # and the lockout of the other (ldap_entry_account). From here on username is
             # the entry's account, for the standby branch and the provisioning as well.
             ldap_name, refused, holders = ldap_entry_account(ldap_result, users_db, username)
-            locked = locked_out(holders)
+            # MK Jan 2027 - a first sign-in has no holder yet: the entry's own names then,
+            # which its failures under another spelling were counted against as well
+            locked = locked_out(holders or (ldap_result.get('entry_names') or [])[:5])
             if locked:
                 return locked
             if refused == 'several':
@@ -1170,6 +1198,17 @@ def auth_login():
                     resp.headers['Retry-After'] = str(lockout_time)
                     return resp, 401
                 return jsonify({'error': 'Invalid credentials'}), 401
+            # MK Jan 2027 - no account holds the entry yet, a person who never signed in: the
+            # failure counts against the name as typed (and the entry's own names) all the
+            # same, in the unknown-user branch below with its dummy hash, or the lockout never
+            # started for them. A blank password is refused before the directory is asked
+            # and names no entry
+            if ldap_result.get('user_dn'):
+                ldap_refused_entry = True
+                ldap_refused_names = [n for n in (ldap_result.get('entry_names') or [])[:5] if n != username]
+                locked = locked_out(ldap_refused_names)
+                if locked:
+                    return locked
             # User found in LDAP but wrong password - check if also local user
             if username in users_db and users_db[username].get('auth_source') == 'ldap':
                 # Pure LDAP user - don't fall through to local auth
@@ -1202,8 +1241,12 @@ def auth_login():
             # returns in <1ms while verify_password() takes ~100ms, which is a free
             # username-enumeration oracle via response-time measurement.
             dummy_verify_password(password)
+            locked = locked_out(ldap_refused_names)
+            if locked:
+                return locked
             logging.warning(f"Login attempt for unknown user: {username} from {client_ip}")
-            locked = record_failed_attempt()  # Don't track by username for unknown users
+            # Don't track by username for unknown users - one the directory found is not unknown
+            locked = record_failed_attempt(username if ldap_refused_entry else None, also=ldap_refused_names)
             if locked:
                 # NS: uniform 401 — retry via header (audit #5, username enum prevention)
                 resp = jsonify({'error': 'Invalid credentials', 'locked': True, 'retry_after': lockout_time})
@@ -1228,7 +1271,11 @@ def auth_login():
             return jsonify({'error': 'Please use LDAP credentials to sign in'}), 401
         
         # Verify password
-        if not verify_password(password, user['password_salt'], user['password_hash']):
+        password_ok = verify_password(password, user['password_salt'], user['password_hash'])
+        locked = locked_out()
+        if locked:
+            return locked
+        if not password_ok:
             logging.warning(f"Failed login attempt for user: {username} from {client_ip}")
             locked = record_failed_attempt(username)
             if locked:
@@ -1291,6 +1338,9 @@ def auth_login():
         from pegaprox.core import federation as _fed_core, federation_signin
         if _fed_core.enabled():
             fed_signin = federation_signin.at_home(username, password, totp_code or None, user)
+            locked = locked_out()
+            if locked:
+                return locked
     if fed_signin:
         if fed_signin['state'] == 'denied':
             record_failed_attempt(username)
@@ -1317,6 +1367,10 @@ def auth_login():
                                      'instance of the federation - sign in there'}), 409
 
     if (has_totp or has_webauthn) and not home_checked_2fa:
+        # a directory sign-in wrote its account since the bind, and that may have waited
+        locked = locked_out()
+        if locked:
+            return locked
         # Path A: caller submitted a WebAuthn proof (from /api/webauthn/auth/finish)
         if webauthn_proof and has_webauthn:
             from pegaprox.api.webauthn import consume_webauthn_proof
@@ -1369,8 +1423,18 @@ def auth_login():
             }), 200
     
     # Clear failed attempts on successful login (both IP and username)
-    if client_ip in login_attempts_by_ip:
-        del login_attempts_by_ip[client_ip]
+    # MK Jan 2027 - of the address's failures only this account's own: the record adds up the
+    # failures on every account tried from here, and a sign-in vouches for one. Dropped whole,
+    # anybody with an account signed in between guesses on other people's and never reached
+    # the limit. The record, its lock with it, goes once nothing is left in it
+    ip_attempt_info = login_attempts_by_ip.get(client_ip)
+    if ip_attempt_info:
+        ip_attempts = ip_attempt_info.get('attempts', [])
+        for t in (ip_attempt_info.get('by_user') or {}).pop(username, ()):
+            if t in ip_attempts:
+                ip_attempts.remove(t)
+        if not ip_attempts:
+            login_attempts_by_ip.pop(client_ip, None)
     if username in login_attempts_by_user:
         del login_attempts_by_user[username]
     

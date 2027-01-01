@@ -1583,6 +1583,56 @@ def lift_body_deadline(owner=None):
     clock.lift(release=lambda: release_body(key))
 
 
+# set on a request once take_body_in has fetched its body, ahead of the look at its caller
+BODY_IN_ENVIRON = 'pegaprox.body_in'
+
+
+def take_body_in(large=False):
+    """Fetch the request body now and keep it for the route. True if it was a large one.
+
+    MK Jan 2027 - when the body comes is up to the client. A route that asked for it only
+    after require_auth had passed the caller went on for the caller as the gate had seen
+    them, however long ago that was: a token request sent without its body sat through the
+    password change that ended its session and revoked the account's tokens, then got its
+    body and made a new token. An admin lowered meanwhile still made an admin account the
+    same way. So the body is here before the caller is judged. A small one with its length
+    told is fetched ahead of every check, its clock on. A large or chunked one only with
+    large=True, where the caller is known and its clock lifted, and whoever fetches it
+    there judges the caller once more. An upload is left to its route, which writes it away
+    as it comes (the paths validate_request gives an upload's ceiling) and judges the
+    caller again itself (judge_caller_again).
+    """
+    try:
+        env = request.environ
+    except RuntimeError:
+        return False
+    if env.get(BODY_IN_ENVIRON) or request.path.endswith('/upload'):
+        return False
+    chunked = 'chunked' in (request.headers.get('Transfer-Encoding') or '').lower()
+    small = not chunked and (request.content_length or 0) <= _SMALL_BODY
+    if not (small or large):
+        return False
+    env[BODY_IN_ENVIRON] = True
+    if chunked or request.content_length:
+        request.get_data(cache=True)
+    return not small
+
+
+def judge_caller_again():
+    """None while require_auth still lets this request's caller onto its route, else the
+    refusal to return.
+
+    MK Jan 2027 - for a route that reads its body itself, an upload: require_auth judged
+    the caller when the headers came, and an upload parked with its body held back went to
+    the cluster's storage after its account had been disabled or lowered and its sessions
+    ended. Called with the body in hand, this asks the session or the token, the account,
+    its role and what the route demands (_pp_auth) as they stand now; request.session is
+    the caller of now afterwards."""
+    from flask import current_app
+    demands = getattr(current_app.view_functions.get(request.endpoint), '_pp_auth', None) or {}
+    return require_auth(roles=demands.get('roles'), perms=demands.get('perms'))(lambda: None)()
+
+
 def require_auth(roles: list = None, perms: list = None):
     """auth decorator for protected routes
 
@@ -1593,6 +1643,9 @@ def require_auth(roles: list = None, perms: list = None):
         from functools import wraps
         @wraps(f)
         def decorated_function(*args, **kwargs):
+            # MK Jan 2027 - the body before the caller: a session can end, a token be revoked
+            # or an account be lowered in the time it takes to come (take_body_in)
+            take_body_in()
             session = None
             
             # MK: Feb 2026 - Check API token first (Authorization: Bearer pgx_...)
@@ -1727,9 +1780,13 @@ def require_auth(roles: list = None, perms: list = None):
                 if _tr and _tr not in (ROLE_ADMIN, ROLE_USER, ROLE_VIEWER):
                     _eff_pub = _tr
             session = {**session, 'effective_role': _eff_pub}
-            request.session = session
             # signed in and allowed: the body is no longer an anonymous one (#1052)
             lift_body_deadline(session['user'])
+            if take_body_in(large=True):
+                # off its clock the client chose how long that read took: the whole gate once
+                # more with the body here, session or token, account, role and permissions
+                return decorated_function(*args, **kwargs)
+            request.session = session
 
             return f(*args, **kwargs)
         # MK Sep 2026 - publish what this route demands so the OpenAPI generator can

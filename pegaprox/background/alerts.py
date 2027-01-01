@@ -150,18 +150,25 @@ def rules_in_force(rules, record=None):
     return out
 
 
+# MK Jan 2027 - "every enabled channel of the installation", made up here for a rule from
+# before `channels` whose action is 'all', and nowhere else. A stored `channels` list is what
+# the rule's author picked, and the channels are shared by all tenants: the word in there is
+# no channel (the write routes drop it, and a list stored earlier is read without it).
+ALL_WEBHOOKS = '__all_webhooks__'
+
+
 def _selected_channels(rule):
     # NS Apr 2026 (#213) - honour the per-rule channel selection.
     # `channels` (new, list) takes precedence; fall back to legacy `action`.
     sel = rule.get('channels')
     if isinstance(sel, list):
-        return [str(s) for s in sel]
+        return [str(s) for s in sel if str(s) != ALL_WEBHOOKS]
     legacy = (rule.get('action') or 'log').lower()
     if legacy == 'email':
         return ['email']
     if legacy == 'all':
         # old "fire everything" - keep broadcast (None = all webhooks)
-        return ['email', '__all_webhooks__']
+        return ['email', ALL_WEBHOOKS]
     return []  # 'log' or anything unknown
 
 
@@ -183,8 +190,8 @@ def dispatch_alert(rule, alert_data, subject, body, html_body, recipients):
     alert_id = rule.get('id', '')
     selected = _selected_channels(rule)
     want_email = 'email' in selected
-    webhook_ids = [s for s in selected if s not in ('email', 'log', '__all_webhooks__')]
-    fire_all_webhooks = '__all_webhooks__' in selected
+    webhook_ids = [s for s in selected if s not in ('email', 'log', ALL_WEBHOOKS)]
+    fire_all_webhooks = ALL_WEBHOOKS in selected
 
     sent_anywhere = False
     email_status = 'not selected'
@@ -502,7 +509,10 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
         sla_note, no_value, not_measured = None, None, False
 
         if cluster_id not in cluster_managers:
-            _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
+            # MK Jan 2027 - the loaded clusters in a key of their own: the reason is read by a
+            # caller limited to some clusters too, and the list names all of them
+            _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded",
+                         loaded_clusters=sorted(cluster_managers.keys()),
                          cluster_id=cluster_id, metric=metric, target_type=target_type)
             logging.info(f"[AlertCheck]   skip {alert_id}: cluster '{cluster_id}' not in cluster_managers")
             continue
@@ -1134,11 +1144,12 @@ def emit_rolling_update_reboot_event(cluster_id, node):
                 logging.debug(f"[RollingUpdate] notification handler failed: {e}")
 
         selected = rule.get('channels') if isinstance(rule.get('channels'), list) else []
-        webhook_ids = [str(c) for c in selected if c not in ('email', 'log', '__all_webhooks__')]
-        if webhook_ids or '__all_webhooks__' in selected:
+        # the ids the rule names and no more: ALL_WEBHOOKS in a stored list is no channel
+        webhook_ids = [str(c) for c in selected if str(c) not in ('email', 'log', ALL_WEBHOOKS)]
+        if webhook_ids:
             try:
                 from pegaprox.utils.webhooks import send_to_channels
-                send_to_channels(alert_data, channel_ids=None if '__all_webhooks__' in selected else webhook_ids)
+                send_to_channels(alert_data, channel_ids=webhook_ids)
             except Exception as e:
                 logging.debug(f"[RollingUpdate] webhook dispatch failed: {e}")
     return True

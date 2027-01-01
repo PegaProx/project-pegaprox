@@ -438,6 +438,12 @@ def _forward(session):
         return too_large
     if len(body) > ha.FORWARD_MAX_BODY:
         return too_large
+    # MK Jan 2027 - the client chose how long that read took, and the active carries the
+    # envelope out for the account we put in it: a session that ended meanwhile is no longer
+    # vouched for, and nothing is handed on
+    from pegaprox.utils.auth import validate_session
+    if not validate_session(request.headers.get('X-Session-ID') or request.cookies.get('session_id')):
+        return None
 
     envelope = _envelope_for(session, body)
     del body

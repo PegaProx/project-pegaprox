@@ -1488,6 +1488,26 @@ def delete_datastore_content(cluster_id, storage_name, volid):
         return jsonify({'error': safe_error(e, 'Failed to delete datastore content')}), 500
 
 
+def _uploader_still_may(cluster_id):
+    """None while the caller of an upload may still write to this cluster, else the refusal.
+
+    MK Jan 2027 - the checks of the upload route are asked when the headers come, so that
+    nobody without the right spools a body of up to 100 GB, and the body comes when the
+    client sends it. An upload parked with its body held back went to the node after its
+    account had been disabled, lowered, confined or moved to another tenant and its sessions
+    ended. So with the body spooled (request.files, as the form below reads it) the gate and
+    the cluster's checks are asked once more, before anything goes to the cluster."""
+    request.files
+    from pegaprox.utils.auth import judge_caller_again
+    refused = judge_caller_again()
+    if refused is not None:
+        return refused
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    return require_unconfined(cluster_id)
+
+
 def _incus_upload(cluster_id, manager, storage_name):
     """The Incus arm of the upload: an ISO into a pool as a custom volume of type iso, streamed
     from the request's file to Incus (IncusClient.upload), never read into memory. The size
@@ -1528,6 +1548,9 @@ def _incus_upload_claimed(cluster_id, manager, storage_name, _ist):
         return jsonify({'error': f'PegaProx has {free // _ist.MIB} MiB free in its temp dir, where the upload '
                                  f'is held while it goes to Incus: not enough for this one',
                         'code': 'INCUS_NO_TEMP_SPACE'}), 507
+    _late = _uploader_still_may(cluster_id)
+    if _late:
+        return _late
     node = request.form.get('node') or request.args.get('node') or None
     _bad = _bad_node_or_storage(node, storage_name)
     if _bad:
@@ -1580,6 +1603,9 @@ def upload_to_datastore(cluster_id, storage_name):
         return _incus_upload(cluster_id, manager, storage_name)
     # XCP-ng upload handled separately
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
+        _late = _uploader_still_may(cluster_id)
+        if _late:
+            return _late
         if 'file' not in request.files:
             return jsonify({'error': 'No file provided'}), 400
         file = request.files['file']
@@ -1592,6 +1618,9 @@ def upload_to_datastore(cluster_id, storage_name):
 
     tmp_path = None
     try:
+        _late = _uploader_still_may(cluster_id)
+        if _late:
+            return _late
         host, port = manager.host, manager.api_port
         node = request.form.get('node') or request.args.get('node')
         _bad = _bad_node_or_storage(node, storage_name)

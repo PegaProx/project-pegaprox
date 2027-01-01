@@ -18,7 +18,7 @@ from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.api.helpers import (bounded_limit, check_cluster_access, safe_error, scope_vm_rows,
                                   require_unconfined, alert_scope, refuse_confined)
-from pegaprox.background.alerts import load_alerts_config, save_alerts_config
+from pegaprox.background.alerts import load_alerts_config, save_alerts_config, ALL_WEBHOOKS
 from pegaprox.background import alert_events
 
 bp = Blueprint('alerts', __name__)
@@ -343,10 +343,35 @@ def _rule_says(rule):
             rule.get('channels') or [], rule.get('escalation') or [])
 
 
+def _target_error(rule, cluster_id):
+    """A 400 when the rule's target would not stay one segment of an API path of its cluster.
+
+    MK Jan 2027 - the alert loop writes a node rule's target_id into /nodes/<node>/status
+    once a minute, with the credential stored for the cluster. The request hook
+    (app.refuse_odd_route_arguments) knows a node as `node`, `target` and their kin, never as
+    target_id, so it is judged here, on the finished rule: a value kept from before must not
+    become a node's name by a change of target_type alone. An XCP-ng pool and an ESXi host
+    name their hosts freely and put none of it into a path, as in the hook."""
+    from pegaprox.utils.sanitization import not_one_path_segment
+    target = rule.get('target_id')
+    if target is None or target == '':
+        return None
+    mgr = cluster_managers.get(cluster_id) if isinstance(cluster_id, str) else None
+    if getattr(mgr, 'cluster_type', 'proxmox') in ('xcpng', 'esxi'):
+        return None
+    # a list or an object would go into the path as its text, slashes and all
+    if isinstance(target, bool) or not isinstance(target, (str, int)) or not_one_path_segment(target):
+        return jsonify({'error': "'target_id' must be a node name or a VMID"}), 400
+    return None
+
+
 def _sanitize_channels(raw):
     if not isinstance(raw, list):
         return []
-    return [str(c) for c in raw if isinstance(c, (str, int))][:MAX_STEP_CHANNELS]
+    # MK Jan 2027 - ALL_WEBHOOKS is no channel but the alert loop's word for every channel of
+    # the installation: a rule (or an escalation step) lists the channels it goes to
+    return [str(c) for c in raw
+            if isinstance(c, (str, int)) and str(c) != ALL_WEBHOOKS][:MAX_STEP_CHANNELS]
 
 
 def _sanitize_escalation(raw):
@@ -425,6 +450,9 @@ def create_cluster_alert(cluster_id):
     bad = alert_events.normalize_rule(alert, data)
     if bad:
         return jsonify({'error': bad}), 400
+    _te = _target_error(alert, cluster_id)
+    if _te:
+        return _te
 
     alerts[cluster_id].append(alert)
     save_cluster_alerts(alerts)
@@ -455,6 +483,14 @@ def update_cluster_alert(cluster_id, alert_id):
 
     for alert in cluster_alerts:
         if alert['id'] == alert_id:
+            # MK Jan 2027 - a rule from before `channels` goes by its action, and 'all' there
+            # is every channel of the installation. One that has it keeps it; an edit does
+            # not make another
+            if ('channels' not in data and not isinstance(alert.get('channels'), list)
+                    and str(alert.get('action') or '').lower() != 'all'
+                    and str(data.get('action') or '').lower() == 'all'):
+                return jsonify({'error': "'action' can no longer be set to 'all': name the "
+                                         "rule's channels in 'channels'"}), 400
             before = {k: alert.get(k) for k in alert_events.MATCH_FIELDS}
             before_says = _rule_says(alert)
             for k in ('enabled', 'name', 'threshold', 'metric', 'operator',
@@ -491,6 +527,9 @@ def update_cluster_alert(cluster_id, alert_id):
             bad = alert_events.normalize_rule(alert, data, prev_metric=before.get('metric'))
             if bad:
                 return jsonify({'error': bad}), 400
+            _te = _target_error(alert, cluster_id)
+            if _te:
+                return _te
             # ensure cluster_id is always present for older rows
             alert.setdefault('cluster_id', cluster_id)
             # the loops ask the account that chose what the rule reads and where it sends it
@@ -889,10 +928,6 @@ def create_cluster_affinity_rule(cluster_id):
     if not data:
         return jsonify({'error': 'No data provided'}), 400
     
-    rules = load_cluster_affinity_rules()
-    if cluster_id not in rules:
-        rules[cluster_id] = []
-    
     # NS: get vms from either 'vm_ids' or 'vms' field
     vms_data = data.get('vm_ids') or data.get('vms') or []
 
@@ -911,7 +946,7 @@ def create_cluster_affinity_rule(cluster_id):
     
     rule = {
         'id': str(uuid.uuid4())[:8],
-        'name': data.get('name', f"Rule {len(rules[cluster_id]) + 1}"),
+        'name': data.get('name', f"Rule {len(load_cluster_affinity_rules().get(cluster_id, [])) + 1}"),
         'type': data.get('type', 'together'),  # 'together' or 'separate'
         'vms': vms_data,
         'vm_ids': vms_data,  # alias for frontend
@@ -923,8 +958,10 @@ def create_cluster_affinity_rule(cluster_id):
         'created_by': request.session.get('user', ''),
     }
     
-    rules[cluster_id].append(rule)
-    save_cluster_affinity_rules(rules)
+    # MK Jan 2027 - the new rule and no other row: the member check above waits on the
+    # cluster, and every cluster's rules as read before that put back what another admin
+    # deleted, disabled or changed in the meantime (save only upserts, as DELETE knows)
+    save_cluster_affinity_rules({cluster_id: [rule]})
     
     return jsonify({'success': True, 'rule': rule})
 
@@ -1010,6 +1047,9 @@ def create_alert():
         'enabled': data.get('enabled', True),
         'created': datetime.now().isoformat()
     }
+    _te = _target_error(new_alert, new_alert['cluster_id'])
+    if _te:
+        return _te
     if new_alert['metric'] == 'qnetd':
         # MK Oct 2026 - the QNetd host rule is an administrator's here too, not only on the
         # cluster routes (alert_events.normalize_rule stamps who saved it)
@@ -1065,6 +1105,9 @@ def update_alert(alert_id):
                 'threshold': data.get('threshold', alert['threshold']),
                 'enabled': data.get('enabled', alert['enabled']),
             })
+            _te = _target_error(alert, alert.get('cluster_id'))
+            if _te:
+                return _te
             if 'qnetd' in (alert.get('metric'), _prev_metric):
                 bad = alert_events.normalize_rule(alert, data, prev_metric=_prev_metric)
                 if bad:
@@ -1264,6 +1307,35 @@ def test_alert_channel(cid):
     return jsonify({'success': ok, 'detail': detail})
 
 
+# MK Jan 2027 - the keys of a rule's last evaluation that are the rule's own: what the loop
+# measured and what it decided. The rest is the installation's: how the alert went out (the
+# mail error names every refused recipient, the sender and the relay, the webhook text the
+# channels) and which clusters are loaded. A key added to the record later stays out until
+# it is listed here.
+_OWN_EVAL = ('ts', 'alert_id', 'cluster_id', 'metric', 'target_type', 'target_id', 'current_value',
+             'threshold', 'operator', 'triggered', 'severity', 'sent', 'muted', 'fired', 'firing',
+             'fine', 'notices', 'reason')
+
+
+def _sees_delivery():
+    """Whether the caller reads the whole record, delivery included: an account that holds
+    admin.settings and is not limited to a tenant or to some clusters, the line the unmasked
+    channel list draws (_require_settings_admin). The recipients live in the server settings."""
+    from pegaprox.utils.rbac import has_permission
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import caller_unconfined
+    _caller = build_authz_user(request.session.get('user', ''), request.session)
+    return has_permission(_caller, 'admin.settings') and caller_unconfined()
+
+
+def _evaluation_for(ev, whole):
+    """A rule's last evaluation as the caller reads it: whole for one who sees the delivery,
+    else only the _OWN_EVAL keys."""
+    if whole or not isinstance(ev, dict):
+        return ev
+    return {k: ev[k] for k in _OWN_EVAL if k in ev}
+
+
 # NS May 2026 — when customers report "alerts don't fire", the previous
 # diagnostic story was: nothing. The check loop ran silently every 60s and
 # you couldn't tell *why* a rule didn't trigger. These two endpoints give
@@ -1286,6 +1358,7 @@ def alerts_diagnostics():
     # NS Oct 2026 - the count, the recipients and the channels were the whole installation's
     # for a caller confined to some clusters; they get their own rules and nothing global
     _whole = _allowed is None
+    _delivery = _sees_delivery()
     _sources = alert_events.source_status(None if _allowed is None else set(_allowed))
     # MK Nov 2026 - what was read on a cluster's nodes, for whom alert_scope lets through that
     # cluster's node alerts: not for a caller confined there, nor one without node.view
@@ -1321,7 +1394,7 @@ def alerts_diagnostics():
              'target_id': a.get('target_id'),
              'channels': a.get('channels'),
              'enabled': a.get('enabled', True),
-             'last_evaluation': A._last_eval.get(a.get('id'))}
+             'last_evaluation': _evaluation_for(A._last_eval.get(a.get('id')), _delivery)}
             for a in _rules
         ],
         # what the event sources last read per cluster (failed tasks, Ceph, replication,
@@ -1352,7 +1425,8 @@ def alerts_force_check():
         # what the loop read for the rules the diagnostics list the caller, nothing of the
         # others (a guest's it does not see, a node's) nor of a rule no longer configured
         _shown = {a.get('id') for a in _visible_rules(_all_rules)}
-        _ev_only = {k: v for k, v in list(A._last_eval.items()) if k in _shown}
+        _delivery = _sees_delivery()
+        _ev_only = {k: _evaluation_for(v, _delivery) for k, v in list(A._last_eval.items()) if k in _shown}
         return jsonify({'ok': True, 'evaluations': _ev_only, 'forced': False,
                         'note': 'a forced run fires every tenant\'s rules — global admin only'})
     if (request.args.get('reset_cooldown', '').lower() in ('1', 'true', 'yes')):
@@ -1370,6 +1444,8 @@ def alerts_force_check():
             _rule_cluster = {a.get('id'): a.get('cluster_id')
                              for a in (A.load_alerts_config().get('alerts') or [])}
             _ev = {k: v for k, v in _ev.items() if _rule_cluster.get(k) in _allowed}
+        _delivery = _sees_delivery()
+        _ev = {k: _evaluation_for(v, _delivery) for k, v in list(_ev.items())}
         return jsonify({'ok': True, 'evaluations': _ev})
     except Exception as e:
         return jsonify({'ok': False, 'error': safe_error(e)}), 500

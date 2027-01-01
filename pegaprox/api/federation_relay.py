@@ -37,7 +37,7 @@ from pegaprox.core import migration_tunnel
 from pegaprox.api.realtime import sock
 from pegaprox.constants import PEGAPROX_VERSION
 from pegaprox.utils.audit import get_client_ip, log_audit
-from pegaprox.utils.auth import RELAY_ENVIRON, lift_body_deadline, require_auth
+from pegaprox.utils.auth import RELAY_ENVIRON, judge_caller_again, lift_body_deadline, require_auth
 
 bp = Blueprint('federation_relay', __name__)
 
@@ -224,6 +224,11 @@ def _relay_upload(iid, raw, rule, path, session, site, principal):
             spooled, digest = relay.spool(request.stream, request.content_length)
         except relay.UploadRefused as e:
             return _fail(e.status, e.code, e.error)
+        # MK Jan 2027 - the body came when the client sent it, and this site signs for the
+        # account it names: one signed out, disabled or lowered meanwhile is not vouched for
+        refused = judge_caller_again()
+        if refused is not None:
+            return refused
         # the site's slot once the file is here: a body that comes slowly, or never, holds
         # its own account's upload only, not one of the two this site sends to that one
         holding = relay.take_upload_slot(iid)

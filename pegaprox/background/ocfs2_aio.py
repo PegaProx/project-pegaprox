@@ -853,8 +853,10 @@ def _channels(cid):
         if not isinstance(r, dict) or r.get('metric') != 'ocfs2_health' or not r.get('enabled', True) \
                 or (r.get('cluster_id') or '') != cid:
             continue
-        for c in r.get('channels') if isinstance(r.get('channels'), list) else ():
-            if c == '__all_webhooks__':
+        # MK Jan 2027 - read as the alert loop reads them: every channel only for a rule from
+        # before `channels` whose action is 'all', never for the word stored in a list
+        for c in A._selected_channels(r):
+            if c == A.ALL_WEBHOOKS:
                 every = True
             elif isinstance(c, str) and c not in ('email', 'log'):
                 ids.add(c)

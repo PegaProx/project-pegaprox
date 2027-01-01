@@ -609,7 +609,6 @@ def get_affinity_rules(cluster_id=None):
 def create_affinity_rule(cluster_id=None):
     """Create a new affinity rule"""
     data = request.json or {}
-    config = load_affinity_rules()
 
     import uuid
     # MK: frontend sends vm_ids, db column is vms - accept both
@@ -635,8 +634,8 @@ def create_affinity_rule(cluster_id=None):
         'created_by': request.session.get('user', ''),
     }
 
-    config['rules'].append(new_rule)
-    save_affinity_rules(config)
+    # MK Jan 2027 - this rule only: all of them as loaded put back one removed meanwhile
+    save_affinity_rules({'rules': [new_rule]})
 
     user = request.session.get('user', 'unknown')
     log_audit(user, 'affinity_rule.created', f"Created affinity rule: {new_rule['name']}")
@@ -674,7 +673,7 @@ def update_affinity_rule(rule_id, cluster_id=None):
             # a new name or the switch does not
             if (rule['cluster_id'], {str(v) for v in vms_data}) != _before:
                 rule['created_by'] = request.session.get('user', '')
-            save_affinity_rules(config)
+            save_affinity_rules({'rules': [rule]})   # the edited rule only, as on create
             return jsonify(rule)
 
     return jsonify({'error': 'Rule not found'}), 404
