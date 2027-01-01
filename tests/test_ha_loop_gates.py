@@ -45,7 +45,7 @@ GATES = [
      ['check_password_expiry'], ['sleep']),
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check',
      ['get_db', 'compute_cluster_score', 'find_migration_candidate', 'create_api_token',
-      'remote_migrate_vm', 'log_audit'], []),
+      'remote_migrate_vm', '_audit_both'], []),
     # the jobs query is the gate here; a standby gets no jobs, so nothing below it starts
     ('pegaprox/background/cross_cluster_replication.py', '_xcrepl_loop', ['query'], ['sleep']),
     ('pegaprox/background/site_recovery.py', 'heartbeat_loop', ['_heartbeat_check'], ['sleep']),
@@ -568,7 +568,7 @@ def test_cross_cluster_balance_does_nothing_on_a_standby(which, role, monkeypatc
     monkeypatch.setattr(xclb, 'cluster_managers', {'c1': 'mgr1', 'c2': 'mgr2'})
     monkeypatch.setattr(xclb, 'compute_cluster_score', {'mgr1': 85.0, 'mgr2': 20.0}.get)
     audits = []
-    monkeypatch.setattr(xclb, 'log_audit', lambda *a, **k: audits.append(a[1]))
+    monkeypatch.setattr(xclb, 'log_audit', lambda *a, **k: audits.append((a[1], k.get('cluster_id'))))
     group = {'id': 'g1', 'name': 'grp', 'cross_cluster_threshold': 10, 'cross_cluster_dry_run': 1}
 
     assert xclb.run_cross_cluster_balance_check(group) is None
@@ -576,7 +576,8 @@ def test_cross_cluster_balance_does_nothing_on_a_standby(which, role, monkeypatc
     if which == 'standby':
         assert got_db == [] and audits == []
     else:
-        assert audits == ['xclb.dry_run']
+        # one row for each cluster of the move, under its own id
+        assert audits == [('xclb.dry_run', 'c1'), ('xclb.dry_run', 'c2')]
 
 
 @pytest.mark.parametrize('which', ROLES)
