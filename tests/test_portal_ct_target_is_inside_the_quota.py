@@ -72,7 +72,7 @@ def estate(api, seed, monkeypatch):
         m.is_connected = True
         m.host, m.api_port = '10.0.0.1', 8006
         m._api_get.side_effect = _next_id
-        m.create_container.return_value = {'success': True, 'vmid': 200}
+        m.create_container.return_value = {'success': True, 'vmid': 200, 'task': 'UPID:pve1:create'}
         api.set_manager(cid, m)
         made.append(m)
 

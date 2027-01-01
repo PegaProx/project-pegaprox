@@ -68,6 +68,9 @@ class _Ssh:
         self.cmds.append(cmd)
         if self.fail_wget and cmd.startswith('wget'):
             return None, _Out('', 4), _Out(f'{URL}: Connection refused', 4)
+        if cmd.startswith('od '):
+            from tests.conftest import QCOW2_HEAD_OD
+            return None, _Out(QCOW2_HEAD_OD), _Out()
         return None, _Out(), _Out()
 
     def close(self):

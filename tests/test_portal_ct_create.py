@@ -203,7 +203,7 @@ def test_the_check_and_the_holds_are_under_the_quota_lock_and_the_create_is_not(
     monkeypatch.setattr(rbac, 'check_tenant_quota', check)
     mgr.create_container.side_effect = lambda node, config: (
         during.append((rbac.quota_tenant_lock('t_cust')._is_owned(), len(_holds()))),
-        {'success': True, 'vmid': 200})[1]
+        {'success': True, 'vmid': 200, 'task': 'UPID:pve1:create'})[1]
     with _as(api, 'cust', CT_FORM):
         res = portal._create_ct()
 

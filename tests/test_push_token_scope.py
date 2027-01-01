@@ -13,10 +13,15 @@ not help - a public attacker-controlled host passes it, which is what a push ser
 
 A subscription comes from a service worker in a browser and a token has no browser, so
 these three routes are interactive-session only. The inbox is the same content through a
-different door and goes with them. Delivery, unsubscribe and the fixed-text test push are
-untouched.
+different door and goes with them. Delivery and unsubscribe are untouched.
 
 Aikido ai_pentest 700487533. MK
+
+MK Jan 2027 - the list of subscriptions and the test push go with them too. The list
+handed a token every endpoint of its owner, and unsubscribe takes no more than one; the
+test push goes to each of them, and a subscription is dropped after a few failed
+deliveries. Either way a viewer token removed the owner's subscriptions and with them the
+owner's push alerts. With neither route open a token learns no endpoint to unsubscribe.
 """
 import contextlib
 

@@ -101,14 +101,18 @@ class _Chan:
 class _Out:
     channel = _Chan()
 
+    def __init__(self, text=''):
+        self.text = text
+
 
 class _Ssh:
     def __init__(self):
         self.cmds = []
 
     def exec_command(self, cmd, **kw):
+        from tests.conftest import QCOW2_HEAD_OD
         self.cmds.append(cmd)
-        return None, _Out(), _Out()
+        return None, _Out(QCOW2_HEAD_OD if cmd.startswith('od ') else ''), _Out()
 
     def close(self):
         pass
@@ -124,7 +128,7 @@ def deploy_rig(monkeypatch):
     mgr._get_node_ip.return_value = '10.0.0.5'
     monkeypatch.setitem(tpl.cluster_managers, 'cl_cat', mgr)
     monkeypatch.setattr(tpl, '_update_dep', lambda *a, **kw: None)
-    monkeypatch.setattr(tpl, '_read_capped', lambda f: '')
+    monkeypatch.setattr(tpl, '_read_capped', lambda f: f.text)
     monkeypatch.setattr(us, 'sanitize_outbound_url', lambda url, **kw: url)
     return ssh
 

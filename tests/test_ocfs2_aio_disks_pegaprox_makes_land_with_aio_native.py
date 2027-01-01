@@ -334,7 +334,7 @@ def test_an_xcpng_import_attaches_with_aio_on_ocfs2(rig, policy):
 def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch, policy):
     import pegaprox.api.templates_lib as tpl
     import pegaprox.utils.url_security as us
-    from tests.conftest import make_fake_manager
+    from tests.conftest import QCOW2_HEAD_OD, make_fake_manager
 
     if policy:
         _trim_and_pause()
@@ -343,14 +343,20 @@ def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch, pol
     class Out:
         channel = types.SimpleNamespace(recv_exit_status=lambda: 0)
 
-    ssh = types.SimpleNamespace(exec_command=lambda cmd, **kw: cmds.append(cmd) or (None, Out(), Out()),
-                                close=lambda: None)
+        def __init__(self, text=''):
+            self.text = text
+
+    def exec_command(cmd, **kw):
+        cmds.append(cmd)
+        return None, Out(QCOW2_HEAD_OD if cmd.startswith('od ') else ''), Out()
+
+    ssh = types.SimpleNamespace(exec_command=exec_command, close=lambda: None)
     mgr = make_fake_manager(CID)
     mgr._ssh_connect.return_value = ssh
     mgr._get_node_ip.return_value = '10.0.0.5'
     monkeypatch.setitem(tpl.cluster_managers, CID, mgr)
     monkeypatch.setattr(tpl, '_update_dep', lambda *a, **kw: None)
-    monkeypatch.setattr(tpl, '_read_capped', lambda f: '')
+    monkeypatch.setattr(tpl, '_read_capped', lambda f: f.text)
     monkeypatch.setattr(us, 'sanitize_outbound_url', lambda url, **kw: url)
     # Proxmox VE lists its storages: local-lvm is none below an OCFS2 mount
     monkeypatch.setattr(H, 'pve_list', lambda m, path, timeout=None: [dict(e) for e in N.STORAGES]
@@ -382,7 +388,7 @@ def test_the_template_attaches_the_volume_importdisk_named(storage, out, vol):
 def test_a_template_on_a_directory_storage_attaches_the_volume_it_got(rig, monkeypatch):
     import pegaprox.api.templates_lib as tpl
     import pegaprox.utils.url_security as us
-    from tests.conftest import make_fake_manager
+    from tests.conftest import QCOW2_HEAD_OD, make_fake_manager
 
     cmds = []
 
@@ -395,7 +401,7 @@ def test_a_template_on_a_directory_storage_attaches_the_volume_it_got(rig, monke
     def exec_command(cmd, **kw):
         cmds.append(cmd)
         said = "Successfully imported disk as 'unused0:ocfsdata:9103/vm-9103-disk-0.qcow2'" \
-            if cmd.startswith('qm importdisk') else ''
+            if cmd.startswith('qm importdisk') else QCOW2_HEAD_OD if cmd.startswith('od ') else ''
         return None, Out(said), Out()
 
     mgr = make_fake_manager(CID)

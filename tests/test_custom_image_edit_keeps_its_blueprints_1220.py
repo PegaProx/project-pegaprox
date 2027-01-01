@@ -22,7 +22,7 @@ import pytest
 
 import pegaprox.api.templates_lib as tpl
 import pegaprox.utils.url_security as us
-from tests.conftest import make_fake_manager
+from tests.conftest import QCOW2_HEAD_OD, make_fake_manager
 from tests.test_vm_blueprints_1220 import GOOD
 
 IMG = {'name': 'Company Ubuntu', 'image_url': 'https://mirror.example.org/ubuntu.qcow2', 'distro': 'ubuntu',
@@ -446,6 +446,8 @@ class _Node:
         toks = shlex.split(cmd)
         if toks[0] == 'sha256sum':
             return None, _Out(f'{self.digest}  {toks[-1]}\n'), _Out()
+        if toks[0] == 'od':
+            return None, _Out(QCOW2_HEAD_OD), _Out()
         if toks[0] == 'qm' and toks[1] == 'importdisk':
             return None, _Out(f"Successfully imported disk as 'unused0:local-lvm:vm-{toks[2]}-disk-0'"), _Out()
         return None, _Out(), _Out()

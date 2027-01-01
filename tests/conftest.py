@@ -617,6 +617,11 @@ def seed(db):
 
 from unittest.mock import MagicMock
 
+# MK Jan 2027 - what `od -An -v -tx1 -N 512` prints for the first sector of a qcow2 that
+# names no other file. A template deploy reads it before qm is given the download, so a
+# fake node answers it where the deploy is to go on to qm create
+QCOW2_HEAD_OD = ' 51 46 49 fb 00 00 00 03' + ' 00' * 504
+
 
 def make_fake_manager(cluster_id='cluster_1', cluster_type='proxmox', **method_returns):
     """A stand-in cluster manager. Any attribute access works (MagicMock); the

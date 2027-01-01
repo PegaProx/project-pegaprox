@@ -19,7 +19,7 @@ import pytest
 
 import pegaprox.api.templates_lib as tpl
 import pegaprox.utils.url_security as us
-from tests.conftest import make_fake_manager
+from tests.conftest import QCOW2_HEAD_OD, make_fake_manager
 
 DNS = {
     'images.example.org': '203.0.113.7',
@@ -73,6 +73,8 @@ class _Node:
     def exec_command(self, cmd, **kw):
         self.cmds.append(cmd)
         toks = shlex.split(cmd)
+        if toks[0] == 'od':
+            return None, _Out(QCOW2_HEAD_OD), _Out()
         if 'wget' not in toks:
             return None, _Out(), _Out()
         spider = '--spider' in toks

@@ -16,7 +16,7 @@ import types
 import pytest
 
 import pegaprox.api.templates_lib as tpl
-from tests.conftest import make_fake_manager
+from tests.conftest import QCOW2_HEAD_OD, make_fake_manager
 
 CID = 'cluster_1'
 
@@ -30,14 +30,20 @@ def node(monkeypatch):
     class Out:
         channel = types.SimpleNamespace(recv_exit_status=lambda: 0)
 
-    ssh = types.SimpleNamespace(exec_command=lambda cmd, **kw: cmds.append(cmd) or (None, Out(), Out()),
-                                close=lambda: None)
+        def __init__(self, text=''):
+            self.text = text
+
+    def exec_command(cmd, **kw):
+        cmds.append(cmd)
+        return None, Out(QCOW2_HEAD_OD if cmd.startswith('od ') else ''), Out()
+
+    ssh = types.SimpleNamespace(exec_command=exec_command, close=lambda: None)
     mgr = make_fake_manager(CID)
     mgr._ssh_connect.return_value = ssh
     mgr._get_node_ip.return_value = '10.0.0.5'
     monkeypatch.setitem(tpl.cluster_managers, CID, mgr)
     monkeypatch.setattr(tpl, '_update_dep', lambda dep_id, **kw: deps.append(kw))
-    monkeypatch.setattr(tpl, '_read_capped', lambda f: '')
+    monkeypatch.setattr(tpl, '_read_capped', lambda f: f.text)
     monkeypatch.setattr(us, 'sanitize_outbound_url', lambda url, **kw: url)
     return types.SimpleNamespace(cmds=cmds, deps=deps, mgr=mgr)
 
