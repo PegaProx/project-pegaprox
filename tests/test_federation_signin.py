@@ -19,7 +19,7 @@ from pegaprox.core import federation_relay as relay
 from pegaprox.core import federation_signin as fsign
 from tests.test_federation import (  # noqa: F401 - fixtures by name
     _add_local_user, _code, _db_of, _defaults_out_of_the_config_dir, _fresh_budgets, _join,
-    _map, _settled, _wire, at, iid)
+    _map, _pull, _settled, _wire, at, iid)
 from tests.test_federation_relay import (  # noqa: F401
     CID, _fresh_relay, _get, _relay_side, _session, linked)
 
@@ -255,14 +255,67 @@ def test_an_assertion_holds_for_its_holder_and_session_only(three):
     assert (status, body['code']) == (403, 'FED_RELAY_WRONG_HOME')
 
 
+def test_an_assertion_is_for_the_account_and_not_for_its_name(three, monkeypatch):
+    """MK Jan 2027 - alice is signed in at b through her home. The home deletes her and gives
+    her name to a new account. Her assertion does not serve the new one: not at the home, not
+    at a third site, not for a renewal. And the new one's assertion does not make her the
+    first alice at a site whose mirror is still the first."""
+    a, b, c = three
+    sid = _signed_in_at(b)
+    with at(b):
+        good = fsign.principal(sid, 'alice', '')
+    assert _as(b, a, good)[0] == 200
+    made = '2026-11-02T09:05:00.000003'
+    _add_local_user(a, 'alice', role='viewer', created_at=made)
+    status, body = _as(b, a, good)
+    assert (status, body['code']) == (403, 'FED_RELAY_DISABLED')
+    with at(a):
+        status, body = fsign.renew_at_home(iid(b), {'assertion': good['asr']})
+    assert (status, body['code']) == (403, 'FED_ASSERT_REFUSED')
+    # what b says beside the assertion does not turn it into one for the new account
+    status, body = _as(b, c, dict(good, born=made))
+    assert (status, body['code']) == (403, 'FED_RELAY_WRONG_HOME')
+    # the new account signs in at b through the home, while c has the mirror of the first
+    # alice, an admin: at c it is told to wait for the pull and does not run as her
+    _password(a, 'alice')
+    with at(b):
+        second = fsign.principal(_signed_in_at(b), 'alice', '')
+    assert second['born'] == made
+    with monkeypatch.context() as m:
+        m.setattr(federation, 'pull_identities', lambda home: None)
+        status, body = _as(b, c, second)
+    assert (status, body['code']) == (503, 'FED_RELAY_SYNCING')
+    _pull(c, a)
+    assert _as(b, c, second)[0] == 200
+
+
+def test_an_assertion_that_names_no_born_reads_as_none():
+    """One a home signed before it named the account by when it was made as well."""
+    import base64
+    import json
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    key = Ed25519PrivateKey.generate()
+    now = int(time.time())
+
+    def signed(**more):
+        text = json.dumps(dict({'v': 1, 'user': 'alice', 'home': 'a' * 32, 'holder': 'b' * 32,
+                                'sh': 'c' * 32, 'iat0': now, 'iat': now, 'exp': now + 300},
+                               **more), separators=(',', ':'), sort_keys=True)
+        sig = key.sign(fsign.ASSERT_DOMAIN + b'\n' + text.encode())
+        return {'a': text, 's': base64.b64encode(sig).decode()}
+    assert fsign.read(signed(), key.public_key()) is None
+    assert fsign.read(signed(born=None), key.public_key()) is None
+    assert fsign.read(signed(born=''), key.public_key())['born'] == ''
+
+
 def test_an_assertion_runs_out_and_its_renewal_ends_with_a_password_change(three, monkeypatch):
     a, b, c = three
     sid = _signed_in_at(b)
     from pegaprox.utils.auth import active_sessions
     first = active_sessions[sid]['fed_assert']
     with at(c):
-        call = {'user': 'alice', 'home': iid(a), 'sh': active_sessions[sid]['fed_sh'],
-                'asr': first}
+        call = {'user': 'alice', 'born': '', 'home': iid(a),
+                'sh': active_sessions[sid]['fed_sh'], 'asr': first}
         exp = __import__('json').loads(first['a'])['exp']
         assert fsign.refusal(iid(b), call, now=exp + fsign.SKEW + 1)[1] == 'FED_ASSERT_EXPIRED'
         assert fsign.refusal(iid(b), call, now=exp) is None

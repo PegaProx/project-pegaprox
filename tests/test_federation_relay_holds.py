@@ -148,7 +148,7 @@ def _relay_sessions():
 
 def test_a_path_that_does_not_encode_leaves_no_relay_session(linked):
     a, b = linked
-    principal = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': ''}
+    principal = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'ip': ''}
     for _ in range(3):
         with at(a):
             relay.relay_call(iid(b), 'POST', f'/api/clusters/{CID}/vms/n1\ud800/qemu/101/start',

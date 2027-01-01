@@ -74,6 +74,7 @@ PEER_ROUTES = [
     ('POST', '/api/ha/peer/member-removed'),
     ('POST', '/api/ha/peer/tombstones'),
     ('POST', '/api/ha/peer/forward'),
+    ('POST', '/api/ha/peer/totp-used'),
     ('POST', '/api/ha/peer/changed'),
     ('POST', '/api/ha/peer/vote'),
     ('POST', '/api/ha/peer/renew'),

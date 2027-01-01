@@ -189,7 +189,7 @@ def test_the_address_is_looked_up_once_before_the_ssh_read(api, admin, monkeypat
 
 def test_a_fresh_cached_address_needs_no_lookup(api, admin, monkeypatch):
     m = _cluster(api, 'warm', 1)
-    sshmod._node_ip_cache[('warm', 'pve1')] = ('10.9.9.9', time.time())
+    sshmod._node_ip_cache[('warm', 'pve1')] = ('10.9.9.9', time.time(), sshmod._node_ip_endpoint(m))
     monkeypatch.setattr(sshmod, '_pve_node_exec', _Probes())
 
     checks = _checks(admin.post(URL, json={'cluster_ids': ['warm']}))

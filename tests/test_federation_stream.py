@@ -32,7 +32,7 @@ def _fresh_streams():
 
 
 def _principal(a, user='alice'):
-    return {'user': user, 'home': iid(a), 'sh': 'ab' * 16, 'ip': '192.0.2.7'}
+    return {'user': user, 'born': '', 'home': iid(a), 'sh': 'ab' * 16, 'ip': '192.0.2.7'}
 
 
 def _open(a, b, principal=None, clusters=CID):
@@ -104,7 +104,8 @@ def test_a_stream_closed_before_its_first_frame_lets_its_slot_go(linked):
     a, b = linked
     from pegaprox.core.db import get_db
     from pegaprox.utils.realtime import sse_clients
-    call = {'user': 'alice', 'home': iid(a), 'sh': '', 'tok': None, 'query': f'clusters={CID}'}
+    call = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'tok': None,
+            'query': f'clusters={CID}'}
     with at(b):
         row = dict(get_db().get_user('alice'), username='alice')
         body = fstream.leading_stream(iid(a), call, row, 'n' * 24, 'f' * 32)
@@ -131,7 +132,8 @@ def test_a_feed_leaves_the_request_pool_when_it_starts(linked, monkeypatch):
     monkeypatch.setattr(rtu, '_request_pools', [])
     pool = gevent.pool.Pool(2)
     rtu.register_request_pool(pool)
-    call = {'user': 'alice', 'home': iid(a), 'sh': '', 'tok': None, 'query': f'clusters={CID}'}
+    call = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'tok': None,
+            'query': f'clusters={CID}'}
     seen = {}
 
     def serve_feed():
@@ -205,7 +207,7 @@ def test_the_leading_site_streams_only_what_the_account_may_see(linked, monkeypa
 
 def test_an_open_stream_ends_when_the_account_goes_there(linked):
     a, b = linked
-    call = {'user': 'alice', 'home': iid(a), 'tok': None}
+    call = {'user': 'alice', 'born': '', 'home': iid(a), 'tok': None}
     with at(b):
         assert fstream._recheck(iid(a), call, [CID], [CID])[0] == [CID]
     _db_of(b).conn.execute("UPDATE users SET enabled = 0 WHERE username = 'alice'")

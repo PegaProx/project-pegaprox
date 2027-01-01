@@ -428,7 +428,7 @@ EXITS = {
     ('pegaprox/api/nodes.py', 'get_smbios_autoconfig_status_all', 'ssh-exec'): (2, 'client'),
     ('pegaprox/api/nodes.py', 'deploy_smbios_autoconfig_all', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/nodes.py', 'starlvm_plugin_status._probe', 'ssh-exec'): (1, 'client'),
-    ('pegaprox/api/nodes.py', 'run_custom_script._exec_on_node', 'ssh-exec'): (3, 'client'),
+    ('pegaprox/api/nodes.py', 'run_custom_script._exec_on_node', 'ssh-exec'): (4, 'client'),
     ('pegaprox/api/templates_lib.py', '_run_deploy.run', 'ssh-exec'): (1, 'client'),
     # the clients of routes, from secure_ssh_client
     ('pegaprox/api/storage.py', 'rescan_storage', 'ssh-exec'): (5, 'client'),
@@ -587,15 +587,16 @@ def test_the_inventory_counts_what_the_report_says():
     # session, its certificate probe and its TLS socket, and (Incus phase 2) its websockets and
     # the catalogue of the image remotes, (Incus phase 3a) the SSH login of a member with
     # its three execs, and the probe of a node's DNS answer in the HA address fallback (MK Dec
-    # 2026), and (Incus phase 4a) the streams of the VM and the container moves, and whether a
-    # ZFS dataset is there before an incremental seed makes it (MK Jan 2027), less the disk
-    # export and the chart read of an XCP-ng pool, in one helper now that takes no redirect out
-    # of the pool: 266 calls out of this process, 174 (function, kind) pairs in 160 functions;
-    # 46 of them guarded at the exit and 94 execs on a client from a guarded factory. No route
-    # relies on the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 266 and len(EXITS) == 174
+    # 2026), and (Incus phase 4a) the streams of the VM and the container moves, whether a ZFS
+    # dataset is there before an incremental seed makes it, and the mktemp by which a node makes
+    # the file of a custom script before its text goes in (MK Jan 2027), less the disk export and
+    # the chart read of an XCP-ng pool, in one helper now that takes no redirect out of the pool:
+    # 267 calls out of this process, 174 (function, kind) pairs in 160 functions; 46 of them
+    # guarded at the exit and 95 execs on a client from a guarded factory. No route relies on the
+    # write gate alone any more
+    assert sum(n for n, _v in EXITS.values()) == 267 and len(EXITS) == 174
     assert len({(f, q) for f, q, _k in EXITS}) == 160
-    assert by['guard'] == 46 and by['client'] == 94
+    assert by['guard'] == 46 and by['client'] == 95
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),

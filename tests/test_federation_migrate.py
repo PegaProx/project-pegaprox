@@ -16,7 +16,7 @@ import pytest
 from pegaprox.core import federation_migrate as fmig
 from pegaprox.core import federation_relay as relay
 from tests.test_federation import (  # noqa: F401 - fixtures by name
-    _add_local_user, _db_of, _defaults_out_of_the_config_dir, _fresh_budgets, at, iid)
+    _add_local_user, _db_of, _defaults_out_of_the_config_dir, _fresh_budgets, _pull, at, iid)
 from tests.test_federation_relay import (  # noqa: F401 - fixtures by name
     CID, MIGRATE_ANSWER, MIGRATIONS, _fresh_relay, _post, _session, linked)
 
@@ -279,6 +279,54 @@ def test_the_target_site_checks_the_user_itself(linked, pve, monkeypatch):
     assert r.status_code == 403 and pve['post'] == [] and MIGRATIONS == []
 
 
+def _held_to_one_guest(a, b, monkeypatch, site, cluster_id):
+    """The session of uma, a user of a's that b knows too, to whom `site` gives one guest of
+    `cluster_id` and no more of that cluster."""
+    from pegaprox.utils import rbac
+    # both sites share this process and its ACL cache: without this each reads its own db
+    monkeypatch.setattr(rbac, '_VM_ACLS_TTL', 0)
+    _add_local_user(a, 'uma', role='user')
+    assert _pull(b, a)
+    _db_of(site).save_vm_acl(cluster_id, '300', {'users': ['uma'], 'inherit_role': True,
+                                                'permissions': []})
+    return _session(a, 'uma')
+
+
+def test_a_caller_held_to_one_guest_of_the_target_gets_no_token(linked, pve, monkeypatch):
+    """MK Jan 2027 - a VM ACL confines the caller, and it is stored under the username. The
+    target site asked about the account record, which has none, and nobody was confined."""
+    a, b = linked
+    r = _migrate(a, b, _held_to_one_guest(a, b, monkeypatch, b, CID), delete_source=False)
+    assert r.status_code == 403 and 'target cluster' in r.get_json()['error'], r.data
+    assert pve['post'] == [] and MIGRATIONS == []
+    # counterproof: the same role with nothing confining it there, and the guest moves
+    _add_local_user(a, 'otto', role='user')
+    assert _pull(b, a)
+    assert _migrate(a, b, _session(a, 'otto'), delete_source=False).status_code == 200
+
+
+def test_a_caller_held_to_one_guest_of_a_target_here_gets_no_token(linked, pve, monkeypatch):
+    """The other way: the guest comes from the other site into a cluster this one leads."""
+    a, b = linked
+    from pegaprox import globals as g
+    g.cluster_managers['tgt0'] = g.cluster_managers[CID]
+    config = {'raw': {'cores': 2, 'memory': 4096, 'scsi0': 'local:vm-101-disk-0,size=32G'}}
+    monkeypatch.setattr(relay, 'relay_call', _answer_config(relay.relay_call, config))
+    try:
+        sid = _held_to_one_guest(a, b, monkeypatch, a, 'tgt0')
+        r = _migrate(a, b, sid, source_cluster=f'{CID}~{iid(b)}', target_cluster='tgt0',
+                     delete_source=False)
+        assert r.status_code == 403 and 'target cluster' in r.get_json()['error'], r.data
+        assert pve['post'] == [] and MIGRATIONS == []
+        _add_local_user(a, 'otto', role='user')
+        assert _pull(b, a)
+        r = _migrate(a, b, _session(a, 'otto'), source_cluster=f'{CID}~{iid(b)}',
+                     target_cluster='tgt0', delete_source=False)
+        assert r.status_code == 200, r.data
+    finally:
+        g.cluster_managers.pop('tgt0', None)
+
+
 def test_a_token_is_dropped_only_for_the_site_that_asked_for_it(linked, pve):
     """By that site's signed call, whoever's session it was: a drop only takes rights away,
     and it has to work after the user's sign-in has run out. Kept over a restart."""
@@ -331,12 +379,95 @@ def test_a_migration_from_another_site_takes_the_token_of_this_one(linked, pve, 
         g.cluster_managers.pop('tgt0', None)
 
 
+# what the site of guest 101 reports as its status when nothing else is given: stopped, and
+# of the size its config has in the tests above
+STATUS = {'status': 'stopped', 'cpus': 2, 'maxmem': 4 * 2 ** 30}
+
+
 def _answer_config(real, config):
+    config = dict({'status': STATUS}, **config)
+
     def call(iid_, method, path, *args, **kw):
         if method == 'GET' and path.endswith('/config'):
             return 'answer', 200, {}, json.dumps(config).encode()
         return real(iid_, method, path, *args, **kw)
     return call
+
+
+@pytest.mark.parametrize('vm_type, config, status, asked_for', [
+    # a running VM whose cores and memory were lowered: the change waits, the status counts
+    ('qemu', {'cores': 1, 'memory': 1024, 'scsi0': 'local:vm-101-disk-0,size=32G'},
+     {'status': 'running', 'cpus': 16, 'maxmem': 64 * 2 ** 30, 'maxdisk': 32 * 2 ** 30},
+     {'cores': 16, 'memory_gb': 64.0, 'disk_gb': 32.0}),
+    # one whose cores and memory were raised takes the new size along: the config counts
+    ('qemu', {'cores': 16, 'memory': 65536, 'scsi0': 'local:vm-101-disk-0,size=32G'},
+     {'status': 'running', 'cpus': 1, 'maxmem': 2 ** 30},
+     {'cores': 16, 'memory_gb': 64.0, 'disk_gb': 32.0}),
+    # a container with no cores= in its config has all the cores of its node
+    ('lxc', {'memory': 2048, 'unprivileged': 1, 'rootfs': 'local:vm-101-disk-0,size=8G'},
+     {'status': 'running', 'cpus': 64, 'maxmem': 2 * 2 ** 30},
+     {'cores': 64, 'memory_gb': 2.0, 'disk_gb': 8.0}),
+    # no status, or one that names no cores: the size is not known
+    ('qemu', {'cores': 1, 'memory': 1024}, {}, None),
+    ('qemu', {'cores': 1, 'memory': 1024}, None, None),
+    ('qemu', {'cores': 1, 'memory': 1024}, {'status': 'running', 'cpus': 'many'}, None),
+])
+def test_a_guest_from_another_site_counts_what_it_runs_with(
+        linked, pve, monkeypatch, vm_type, config, status, asked_for):
+    """MK Jan 2027 - the config Proxmox VE answers has the pending changes in it, so the
+    tenant quota at the target is asked about the bigger of that config and the status sent
+    along with it, what the live view says for a guest of this site. No status, no token."""
+    a, b = linked
+    from pegaprox import globals as g
+    g.cluster_managers['tgt0'] = g.cluster_managers[CID]
+    monkeypatch.setattr(relay, 'relay_call', _answer_config(
+        relay.relay_call, {'raw': config, 'status': status}))
+    asked, mint = [], fmig.mint_target
+    monkeypatch.setattr(fmig, 'mint_target', lambda cid, data, *args, **kw: (
+        asked.append(data['footprint']), mint(cid, data, *args, **kw))[1])
+    try:
+        r = _migrate(a, b, _session(a, 'alice'), source_cluster=f'{CID}~{iid(b)}',
+                     target_cluster='tgt0', vm_type=vm_type)
+    finally:
+        g.cluster_managers.pop('tgt0', None)
+    if asked_for is None:
+        assert r.status_code == 502 and asked == [] and pve['post'] == [], r.data
+        assert MIGRATIONS == []
+    else:
+        assert r.status_code == 200, r.data
+        assert asked == [asked_for]
+
+
+@pytest.mark.parametrize('vm_type, node_cpus, cores', [
+    ('lxc', 64, 64),           # the node it lands on has more cores than its source node
+    ('lxc', 1, 2),             # fewer: the source's figure stays
+    ('lxc', None, 10 ** 9),    # not known there: QUOTA_UNKNOWN, no quota takes it
+    ('qemu', 64, 2),           # a VM has the cores its config gives, wherever it runs
+])
+def test_a_container_without_a_core_limit_counts_the_cores_of_the_node_it_lands_on(
+        linked, pve, monkeypatch, vm_type, node_cpus, cores):
+    """MK Jan 2027 - a container with no cores= runs on every core of its node. The asking
+    site only knows the source node; the quota hold at the target site counts the node the
+    guest lands on. Guest 101 of the asking site here has no config to tell, as no limit."""
+    from pegaprox import globals as g
+    from pegaprox.core import migration_tunnel
+    a, b = linked
+    monkeypatch.setattr(migration_tunnel, 'landing_nodes', lambda mgr, node=None, **kw: ['pve-b1'])
+    status = {'pve-b1': {'cpuinfo': {'cpus': node_cpus}}} if node_cpus else {}
+    g.cluster_managers[CID].get_node_status.return_value = status
+    held, real = [], fmig._mint
+
+    def _mint(mgr, cluster_id, user, username, name, node, vm_type_, vmid, storages, bridges,
+              footprint, *args, **kw):
+        held.append(dict(footprint))
+        return real(mgr, cluster_id, user, username, name, node, vm_type_, vmid, storages,
+                    bridges, footprint, *args, **kw)
+    monkeypatch.setattr(fmig, '_mint', _mint)
+
+    r = _migrate(a, b, _session(a, 'alice'), vm_type=vm_type)
+
+    assert r.status_code == 200, r.data
+    assert [h['cores'] for h in held] == [cores]
 
 
 def test_both_clusters_of_this_site_are_not_a_federation_migration(linked, pve):

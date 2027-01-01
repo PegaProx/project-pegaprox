@@ -37,7 +37,7 @@ def home_down(monkeypatch):
 
     def session(name, exp):
         sid = f'fed-renew-{name}'
-        asr = {'a': json.dumps({'home': HOME, 'exp': exp}), 's': 'x'}
+        asr = {'a': json.dumps({'home': HOME, 'born': '', 'exp': exp}), 's': 'x'}
         with auth.sessions_lock:
             auth.active_sessions[sid] = {'user': name, 'fed_assert': asr, 'fed_sh': 'sh'}
         made.append(sid)

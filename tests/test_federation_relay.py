@@ -26,7 +26,7 @@ from pegaprox.core import federation, ha_wire
 from pegaprox.core import federation_relay as relay
 from tests.test_federation import (  # noqa: F401 - fixtures by name
     Side, URL, _add_local_user, _code, _db_of, _defaults_out_of_the_config_dir, _fresh_budgets,
-    _join, _map, _settled, _wire, at, iid)
+    _join, _map, _pull, _row, _settled, _wire, at, iid)
 
 CID = 'pve1'
 # what the stand-in upload route of the leading site took
@@ -298,7 +298,7 @@ def test_a_rule_that_never_crosses_is_refused_before_any_dial(linked, method, ta
 def test_the_leading_site_refuses_such_a_rule_on_its_own(linked):
     """A member that skips its own check still meets the leading site's."""
     a, b = linked
-    principal = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': '10.0.0.9'}
+    principal = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'ip': '10.0.0.9'}
     with at(a):
         kind, status, _h, body = relay.relay_call(iid(b), 'PUT', f'/api/clusters/{CID}',
                                                   body=b'{}', ctype='application/json',
@@ -308,7 +308,7 @@ def test_the_leading_site_refuses_such_a_rule_on_its_own(linked):
 
 def test_only_cluster_routes_cross(linked):
     a, b = linked
-    principal = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': ''}
+    principal = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'ip': ''}
     with at(a):
         kind, status, _h, body = relay.relay_call(iid(b), 'GET', '/api/federation/status',
                                                   principal=principal)
@@ -318,7 +318,7 @@ def test_only_cluster_routes_cross(linked):
 # --- who a site speaks for --------------------------------------------------------------------------
 
 def _as(a, b, **principal):
-    p = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': ''}
+    p = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'ip': ''}
     p.update(principal)
     with at(a):
         kind, status, _h, body = relay.relay_call(iid(b), 'GET', f'/api/clusters/{CID}/status',
@@ -362,6 +362,61 @@ def test_a_disabled_mirror_is_refused(linked):
     _db_of(b).conn.commit()
     status, body = _as(a, b)
     assert (status, body['code']) == (403, 'FED_RELAY_DISABLED')
+
+
+def test_a_name_is_not_the_account(linked, monkeypatch):
+    """MK Jan 2027 - alice, an admin, is deleted at her home and her name goes to a new
+    account there, a viewer. The leading site keeps the admin's mirror, with her role and
+    her grants, until it pulls again: in that time the viewer is told to wait and never runs
+    as the admin."""
+    a, b = linked
+    _add_local_user(a, 'alice', role='admin', created_at='2026-11-02T09:00:00.000001')
+    _pull(b, a)
+    sid = _session(a, 'alice')
+    assert _post(a, _relay_path(b, '/vms/n1/qemu/101/start'), sid, {}).status_code == 200
+    site = _get(a, '/api/federation/linked', sid).get_json()['sites'][0]
+    assert site['state'] == 'ok' and site['admin'] is True
+    # deleted and made anew: INSERT OR REPLACE is both in one
+    _add_local_user(a, 'alice', role='viewer', created_at='2026-11-02T09:05:00.000003')
+    assert _row(b, 'alice')['role'] == 'admin'
+    with monkeypatch.context() as m:
+        m.setattr(federation, 'pull_identities', lambda home: None)
+        r = _post(a, _relay_path(b, '/vms/n1/qemu/101/start'), sid, {})
+        assert r.status_code == 503 and r.get_json()['code'] == 'FED_RELAY_SYNCING', r.data
+        r = _get(a, _relay_path(b, '/status'), sid)
+        assert r.status_code == 503 and r.get_json()['code'] == 'FED_RELAY_SYNCING', r.data
+        # the list the sending site kept for the admin is not handed to the viewer either
+        site = _get(a, '/api/federation/linked', sid).get_json()['sites'][0]
+        assert site['state'] == 'syncing' and not site.get('admin'), site
+    # after the pull the viewer is known there and works as a viewer (a new session: the
+    # pull ended those of the admin's mirror, and both sites use one session store here)
+    _pull(b, a)
+    sid = _session(a, 'alice')
+    assert _get(a, _relay_path(b, '/status'), sid).status_code == 200
+    r = _post(a, _relay_path(b, '/vms/n1/qemu/101/start'), sid, {})
+    assert r.status_code == 403 and r.get_json()['code'] == 'MISSING_PERMISSION', r.data
+
+
+def test_a_site_that_names_no_more_than_the_account_is_refused(linked):
+    """What a sender of an older release sends: a principal with no word on which account
+    of that name it is."""
+    a, b = linked
+    status, body = _as(a, b, born=None)
+    assert (status, body['code']) == (403, 'FED_RELAY_RELEASE')
+    p = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': ''}
+    with at(a):
+        _k, status, _h, body = relay.relay_call(iid(b), 'GET', f'/api/clusters/{CID}/status',
+                                                principal=p)
+    assert (status, json.loads(body)['code']) == (403, 'FED_RELAY_RELEASE')
+
+
+def test_a_born_that_is_no_string_is_no_envelope():
+    base = {'v': relay.RELAY_VERSION, 'method': 'GET', 'path': '/api/clusters/x/status',
+            'query': '', 'ctype': '', 'rid': 'a' * 32,
+            'principal': {'user': 'alice', 'home': 'b' * 32, 'born': ''}}
+    assert relay.valid_envelope(base)['born'] == ''
+    for born in (5, ['x'], 'x' * 65):
+        assert relay.valid_envelope(dict(base, principal=dict(base['principal'], born=born))) is None
 
 
 def _with_token(monkeypatch, role, user='alice'):
@@ -613,7 +668,7 @@ def test_an_upload_comes_only_over_its_own_path(linked):
     """The plain relay refuses the upload rule (its body limit is not an upload's), and a
     signature made for one of the two paths does not hold on the other."""
     a, b = linked
-    p = {'user': 'alice', 'home': iid(a), 'sh': '', 'ip': ''}
+    p = {'user': 'alice', 'born': '', 'home': iid(a), 'sh': '', 'ip': ''}
     with at(a):
         kind, status, _h, body = relay.relay_call(
             iid(b), 'POST', f'/api/clusters/{CID}/datastores/local/upload', body=b'x',
@@ -948,6 +1003,39 @@ def test_the_list_names_the_clusters_the_caller_may_see_there(linked):
     assert 'vm.start' in sites[0]['perms']
 
 
+def test_the_list_counts_nothing_for_a_caller_held_to_one_guest(linked, monkeypatch):
+    """How many nodes and guests a cluster has is told to who works on all of it. MK Jan 2027 -
+    a VM ACL stored under the username confines the caller, and the account record the list
+    asked about has none."""
+    a, b = linked
+    from pegaprox import globals as g
+    from pegaprox.utils import rbac
+    # both sites share this process and its ACL cache: without this each reads its own db
+    monkeypatch.setattr(rbac, '_VM_ACLS_TTL', 0)
+    mgr = g.cluster_managers[CID]
+    mgr.is_connected = True
+    mgr.get_node_status.return_value = {'n1': {}, 'n2': {}}
+    mgr.get_vm_resources.return_value = [{'vmid': 300}, {'vmid': 301}, {'vmid': 302}]
+    _db_of(b).conn.execute("INSERT INTO clusters (id, name, host, user, pass_encrypted, "
+                           "fed_owner, cluster_type) VALUES (?, 'Prod', 'h', 'u', '', '', "
+                           "'proxmox')", (CID,))
+    _db_of(b).conn.commit()
+    with at(b):
+        federation._runtime['clusters_body'] = None
+    for name in ('uma', 'otto'):
+        _add_local_user(a, name, role='user')
+    assert _pull(b, a)
+    _db_of(b).save_vm_acl(CID, '300', {'users': ['uma'], 'inherit_role': True, 'permissions': []})
+
+    def row(name):
+        site = _get(a, '/api/federation/linked', _session(a, name)).get_json()['sites'][0]
+        (cluster,) = site['clusters']
+        return cluster
+    assert row('uma')['name'] == 'Prod' and not {'nodes', 'vms'} & set(row('uma'))
+    # counterproof: the same role with nothing confining it there gets both counts
+    assert (row('otto')['nodes'], row('otto')['vms']) == (2, 3)
+
+
 def test_the_list_says_why_a_site_shows_nothing(linked):
     a, b = linked
     _db_of(b).conn.execute("UPDATE users SET tenant = ?, role = ? WHERE username = 'vic'",
@@ -1003,7 +1091,7 @@ def test_the_list_cache_stays_bounded():
         assert len(relay._list_cache) == relay.MAX_LISTS
         # the expired go first: one more, later, leaves only the fresh one
         relay.site_list('c' * 32, rec, {'user': 'late'}, now=1000.0 + relay.LIST_SECONDS + 1)
-        assert list(relay._list_cache) == [('c' * 32, 'late', '', '')]
+        assert list(relay._list_cache) == [('c' * 32, 'late', '', '', '')]
     finally:
         relay.relay_call = orig
         relay.reset_for_tests()

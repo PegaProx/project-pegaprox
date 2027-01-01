@@ -1588,7 +1588,7 @@ def _vouching_home(monkeypatch, priv, answers):
         got = answers(body or {})
         if got == 'assert':
             now = int(time.time())
-            text = _json.dumps({'v': 1, 'user': body['user'], 'home': FOREIGN,
+            text = _json.dumps({'v': 1, 'user': body['user'], 'born': '2026', 'home': FOREIGN,
                                 'holder': federation.instance_id(), 'sh': body['sh'],
                                 'iat0': now, 'iat': now, 'exp': now + 300},
                                separators=(',', ':'), sort_keys=True)
@@ -1652,7 +1652,7 @@ def test_only_a_second_factor_the_home_checked_spares_the_one_here(fed, db, monk
 
     def unchecked(body):
         now = int(time.time())
-        text = _json.dumps({'v': 1, 'user': 'tess', 'home': FOREIGN,
+        text = _json.dumps({'v': 1, 'user': 'tess', 'born': '2026', 'home': FOREIGN,
                             'holder': federation.instance_id(), 'sh': body['sh'], 'iat0': now,
                             'iat': now, 'exp': now + 300}, separators=(',', ':'), sort_keys=True)
         sig = priv.sign(fsign.ASSERT_DOMAIN + b'\n' + text.encode())
@@ -1670,7 +1670,8 @@ def test_an_assertion_for_another_site_or_session_is_not_kept(fed, db, monkeypat
 
     def answers(body):
         now = int(time.time())
-        text = _json.dumps({'v': 1, 'user': 'nils', 'home': FOREIGN, 'holder': 'e' * 32,
+        text = _json.dumps({'v': 1, 'user': 'nils', 'born': '2026', 'home': FOREIGN,
+                            'holder': 'e' * 32,
                             'sh': body['sh'], 'iat0': now, 'iat': now, 'exp': now + 300},
                            separators=(',', ':'), sort_keys=True)
         sig = priv.sign(fsign.ASSERT_DOMAIN + b'\n' + text.encode())

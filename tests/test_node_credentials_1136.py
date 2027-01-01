@@ -884,6 +884,10 @@ def test_moving_the_endpoint_clears_the_node_passwords(api, seed, admin, db, mon
     db.save_node_credential(CID, 'pve3', PW_C, 'alice')
     db.set_node_credential_address(CID, 'pve2', B)
     _placed()
+    import time
+    import pegaprox.utils.ssh as ssh_mod
+    # and the node address a command took from there (MK Jan 2027)
+    ssh_mod._node_ip_cache[(CID, 'pve2')] = (B, time.time(), ())
 
     r = getattr(api.as_user(admin), method)(path, json=body)
 
@@ -894,6 +898,7 @@ def test_moving_the_endpoint_clears_the_node_passwords(api, seed, admin, db, mon
     assert rows['pve2']['address'] in ('', None) and rows['pve2']['updated_by'] == 'root'
     # what the manager placed where came from the old endpoint
     assert node_creds.nodes_at(CID, B) == set()
+    assert (CID, 'pve2') not in ssh_mod._node_ip_cache
     removed = _audit(db, 'cluster.node_credential_removed')
     assert removed and 'pve2, pve3' in removed[-1]['details']
     every = json.dumps([dict(x) for x in db.query("SELECT details FROM audit_log")])
