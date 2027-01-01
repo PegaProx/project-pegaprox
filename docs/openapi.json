@@ -52582,7 +52582,7 @@
             "description": "No such event, or one on a cluster the caller does not reach"
           },
           "409": {
-            "description": "DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its scope superseded, or that was acknowledged; the baseline stays as it is"
+            "description": "DRIFT_EVENT_NOT_OPEN: a Promote of an event a reset or a Promote of another event of its scope superseded, or that was acknowledged; the baseline stays as it is. Also an acknowledgement of an event that is not open: who acknowledged it and when stay"
           },
           "500": {
             "description": "The new baseline of a Promote could not be written; the event was not acknowledged"
@@ -52592,7 +52592,7 @@
           }
         },
         "summary": "Mark event acknowledged. If body has promote=true, also rebase the baseline so the same change won't trigger again next scan.",
-        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open deviation is promoted (a policy violation\nhas no baseline, 400): one a reset or a promote of another event of its scope superseded, or\nthat was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its\nread. A promote supersedes the other open deviations of the scope found before its read,\nraised against the baseline it replaces. A promote of an object that was read and is gone\ndrops its baseline. A presence-unknown event is acknowledged without a read and keeps\nits baseline. Done, it answers rebased (whether the baseline became the current state)\nand writes the audit row drift.baseline_promoted when it did, else drift.acknowledged.",
+        "description": "A promote whose new baseline cannot be written answers 500, and one whose object this\nread could not see, or whose cluster no manager here reads, answers 502; both leave the\nbaseline and the event as they were. Only an open deviation is promoted (a policy violation\nhas no baseline, 400): one a reset or a promote of another event of its scope superseded, or\nthat was acknowledged, answers 409 DRIFT_EVENT_NOT_OPEN, also when that happened during its\nread. Only an open event is acknowledged either: one that is not answers the same 409 and\nkeeps who acknowledged it and when. A promote supersedes the other open deviations of the\nscope found before its read, raised against the baseline it replaces. A promote of an\nobject that was read and is gone drops its baseline. A presence-unknown event is\nacknowledged without a read and keeps its baseline. Done, it answers rebased (whether the\nbaseline became the current state) and writes the audit row drift.baseline_promoted when\nit did, else drift.acknowledged.",
         "parameters": [
           {
             "name": "eid",
