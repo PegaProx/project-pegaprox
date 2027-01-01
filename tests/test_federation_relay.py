@@ -664,6 +664,27 @@ def test_an_account_that_may_not_upload_there_writes_nothing_to_either_disk(link
     assert len(spooled) == 1 and UPLOADED == []
 
 
+def test_an_upload_whose_session_ended_while_it_came_goes_nowhere(linked, monkeypatch):
+    """The body comes when the browser sends it, and this site signs for the account it
+    names: an upload still on its way when the account signed out is sent to no site."""
+    from pegaprox.utils.auth import invalidate_session
+    a, b = linked
+    sid = _session(a, 'alice')
+    before = _spool_files()
+    real = relay.spool
+
+    def spooled_then_signed_out(stream, size):
+        out = real(stream, size)
+        with at(a):
+            invalidate_session(sid)
+        return out
+    monkeypatch.setattr(relay, 'spool', spooled_then_signed_out)
+    r = _upload(a, b, sid)
+    assert r.status_code == 401, r.data
+    assert UPLOADED == [] and _relayed_upload_calls(a) == []
+    assert _spool_files() == before
+
+
 def test_one_upload_at_a_time_per_account(linked):
     a, b = linked
     assert relay.take_upload('alice') is True

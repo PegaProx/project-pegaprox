@@ -844,6 +844,43 @@ def test_a_body_over_50_mb_is_refused_on_the_standby_unread(fwd, seed):
     assert r.status_code == 409 and stream.read_bytes == 0
 
 
+
+def test_a_session_that_ended_while_the_body_arrived_is_not_forwarded(fwd, seed):
+    """A standby found the session and then read the body, and the browser decides when
+    that comes. The active carries the envelope out for whichever account the standby
+    puts in it, so a request that was waiting when its user signed out was handed over
+    after the sign-out all the same, and a token came back."""
+    import pegaprox.utils.auth as authmod
+    g = fwd
+    _built(g, seed, 'b')
+    sid = g.api.as_user({'username': 'root', 'role': 'admin'}).session_id
+    body = b'{"name": "updater"}'
+
+    class _Arriving(io.RawIOBase):
+        left = body
+
+        def readable(self):
+            return True
+
+        def readinto(self, buf):
+            authmod.invalidate_session(sid)
+            n = min(len(buf), len(self.left))
+            buf[:n], self.left = self.left[:n], self.left[n:]
+            return n
+
+    g.calls.clear()
+    r = _streamed(g, 'b', '/api/auth/tokens',
+                  {'X-Session-ID': sid, 'Origin': 'http://localhost',
+                   'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/json'},
+                  _Arriving(), len(body))
+
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_STANDBY', r.data
+    assert _forward_calls(g) == []
+    from pegaprox.core.db import get_db
+    authmod.ensure_api_tokens_table()
+    assert get_db().conn.execute('SELECT COUNT(*) FROM api_tokens').fetchone()[0] == 0
+
+
 # --- no loops ---------------------------------------------------------------------------------
 
 def _stepped_down(g, name='a', follows='b'):

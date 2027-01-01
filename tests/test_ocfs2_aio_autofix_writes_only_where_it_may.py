@@ -298,7 +298,11 @@ def test_the_notice_goes_to_the_channels_of_the_clusters_ocfs2_rules(rig, monkey
              {'metric': 'zfs_health', 'cluster_id': CID, 'enabled': True, 'channels': ['hook-c']}]
     monkeypatch.setattr(alerts, 'load_alerts_config', lambda: {'alerts': rules})
     assert CHANNELS(CID) == ['hook-a']
-    rules.append({'metric': 'ocfs2_health', 'cluster_id': CID, 'channels': ['__all_webhooks__']})
     import pegaprox.api.helpers as helpers
     monkeypatch.setattr(helpers, 'load_server_settings', lambda: {'alert_webhooks': [{'id': 'w1'}, {'id': 'w2'}]})
+    # the alert loop's word for every channel is no channel in a stored list; a rule from
+    # before `channels` whose action is 'all' still reaches every one
+    rules.append({'metric': 'ocfs2_health', 'cluster_id': CID, 'channels': ['__all_webhooks__']})
+    assert CHANNELS(CID) == ['hook-a']
+    rules.append({'metric': 'ocfs2_health', 'cluster_id': CID, 'action': 'all'})
     assert CHANNELS(CID) == ['hook-a', 'w1', 'w2']

@@ -239,10 +239,14 @@ def corp(api, seed, tmp_path, monkeypatch):
     def login(name, password=BOB_PW, **extra):
         return api.anon().post('/api/auth/login', json=dict(username=name, password=password, **extra))
 
+    def login_from(name, password, address):
+        return api.anon().post('/api/auth/login', json=dict(username=name, password=password),
+                               environ_base={'REMOTE_ADDR': address})
+
     def accounts():
         return sorted(u for u, row in seed.db.get_all_users().items() if row.get('auth_source') == 'ldap')
 
-    ns.use, ns.login, ns.accounts = use, login, accounts
+    ns.use, ns.login, ns.accounts, ns.login_from = use, login, accounts, login_from
     # one secret in every test: a code accepted in the last one would read as replayed
     stores = (auth_api.login_attempts_by_ip, auth_api.login_attempts_by_user, auth_api._totp_used)
     for store in stores:
@@ -411,6 +415,27 @@ def test_a_wrong_password_counts_against_the_account_under_either_name(corp):
         answers.append({k: v for k, v in r.get_json().items() if k != 'retry_after'})
     assert answers[0] == answers[1]
     assert auth_api.login_attempts_by_user['bob']['attempts'] == []
+
+
+def test_before_the_first_sign_in_a_wrong_password_counts_for_every_spelling(corp):
+    """No account holds the entry yet: the failure is counted against the name as typed and
+    the entry's own name, and a first sign-in under another spelling answers to that lock."""
+    import pegaprox.api.auth as auth_api
+    corp.use('ad')
+    for n in range(10):
+        r = corp.login_from('bob@corp.example', 'wrong-pw', f'198.51.100.{n + 1}')
+        assert r.status_code == 401
+    assert auth_api.login_attempts_by_user['bob']['locked_until'] > auth_api.time.time()
+    for name in ('bob', 'bob@corp.example'):
+        r = corp.login_from(name, BOB_PW, '203.0.113.9')
+        assert r.status_code == 401 and r.get_json().get('locked') is True, r.get_data(as_text=True)
+    assert corp.accounts() == []
+    # locked under the entry's own name only, and the mail address typed with the right password
+    auth_api.login_attempts_by_user.clear()
+    auth_api.login_attempts_by_user['bob'] = {'attempts': [], 'locked_until': auth_api.time.time() + 300}
+    r = corp.login_from('bob@corp.example', BOB_PW, '203.0.113.10')
+    assert r.status_code == 401 and r.get_json().get('locked') is True, r.get_data(as_text=True)
+    assert corp.accounts() == []
 
 
 def test_the_password_checks_of_a_session_go_by_the_account_name(corp):
