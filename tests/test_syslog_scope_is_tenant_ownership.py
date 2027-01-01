@@ -60,9 +60,11 @@ def test_the_own_tenant_and_an_admin_read_as_before(api, seed, syslog_rows):
     _estate(api, seed, syslog_rows)
     aud = seed.user('aud_a', role='viewer', tenant_id='tenant_a', permissions=['admin.audit'])
     assert _hosts(api.as_user(aud)) == ['pvea', 'pvea.a.example']
-    # a default-tenant auditor with no cluster list sees every cluster, pool grant or not
+    # a default-tenant auditor with no cluster list sees every cluster; a pool grant on
+    # cluster_b confines them there as it confines a tenant's auditor (clusters_seen_whole)
     plain = seed.user('aud_all', role='viewer', permissions=['admin.audit'])
-    seed.pool('cluster_b', 'shop', 'aud_all', ['vm.start'])
     assert _hosts(api.as_user(plain)) == ['pve9', 'pve9.b.example', 'pvea', 'pvea.a.example']
+    seed.pool('cluster_b', 'shop', 'aud_all', ['vm.start'])
+    assert _hosts(api.as_user(plain)) == ['pvea', 'pvea.a.example']
     assert _hosts(api.as_user(seed.user('root', role='admin'))) == \
         ['pve9', 'pve9.b.example', 'pvea', 'pvea.a.example']
