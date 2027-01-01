@@ -35336,7 +35336,9 @@
                                                     <div className="divide-y divide-proxmox-border/50">
                                                         {xhmMigrations.map(m => {
                                                             const isActive = m.status === 'running';
-                                                            const phases = ['planning','transfer','creating','attaching','completed'];
+                                                            // LW Jan 2027 - onto Proxmox VE the VM is made before its disks are copied
+                                                            const vmFirst = ['xcpng_to_pve', 'esxi_to_pve'].includes(m.direction) || (m.direction === 'incus_to_pve' && m.vm_type !== 'lxc');
+                                                            const phases = vmFirst ? ['planning','creating','transfer','attaching','completed'] : ['planning','transfer','creating','attaching','completed'];
                                                             const phaseLabel = {planning: t('phasePlanning'), transfer: t('phaseTransfer'), creating: t('phaseCreating'), attaching: t('phaseAttaching'), completed: t('done'), failed: t('failed')};
                                                             // LW Dec 2026 - each direction by its own label (an ESXi run said PVE→XCP); one with an Incus
                                                             // side says a container, its project and member, and is cancelled while it runs (phase 4a)
