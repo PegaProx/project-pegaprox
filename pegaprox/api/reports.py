@@ -493,12 +493,14 @@ def get_integrated_syslog_events():
     # of whether a cluster_id filter was supplied. Omitting cluster_id previously returned EVERY
     # cluster's syslog to a tenant-scoped admin.audit holder.
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_clusters
+    from pegaprox.api.helpers import clusters_seen_whole
     # NS Oct 2026 - a node's syslog is the whole node's, so only clusters the caller's tenant
     # owns count. A pool grant on a foreign cluster reaches that pool's guests, not its hosts (#1010).
-    _acc = get_user_clusters(build_authz_user(request.session.get('user', ''), request.session),
-                             include_pools=False)
-    if _acc is not None:  # None = global-admin / all-cluster; a list = confine to it
+    # MK Jan 2027 - and of those only the ones no pool grant or VM ACL row confines them in, as
+    # the timeline's syslog asks. An auditor of the default tenant has no cluster list, so an
+    # ACL row on one guest left them reading every node of every cluster here
+    _acc = clusters_seen_whole(build_authz_user(request.session.get('user', ''), request.session))
+    if _acc is not None:  # None = nothing confines them anywhere; a list = confine to it
         _allowed_hosts = set()
         for _cid in _acc:
             _allowed_hosts.update(_syslog_cluster_hostnames(_cid))
