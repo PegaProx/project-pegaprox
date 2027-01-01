@@ -23181,7 +23181,7 @@
                 // LW Dec 2026 - an Incus cluster has no backup jobs or PBS behind it: not asked (incusViewShown), and the
                 // guest list shows no backup state of it
                 const sel = selectedClusterRef.current;
-                const cl = sel && sel.id === clusterId ? sel : clusters.find(c => c && c.id === clusterId);
+                const cl = sel && sel.id === clusterId ? sel : allClusters.find(c => c && c.id === clusterId);
                 if (cl && !incusViewShown(cl, 'backupStatus')) {
                     if (sel && sel.id === clusterId) { setVmsBackupStatus({}); setVmsBackupFor(null); }
                     return;
