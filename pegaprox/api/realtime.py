@@ -88,7 +88,8 @@ def ws_live_updates(ws):
         # slot back when one is wanted, and then ends as if no message had come
         from pegaprox.app import waiting_for_the_client
         peer = request.environ.get('REMOTE_ADDR') if has_request_context() else None
-        auth_msg = waiting_for_the_client(peer, lambda: ws.receive(timeout=3))
+        auth_msg = waiting_for_the_client(peer, lambda: ws.receive(timeout=3),
+                                          sock=getattr(ws, 'sock', None))
         auth_data = json.loads(auth_msg)
         session_id = auth_data.get('session_id')
 

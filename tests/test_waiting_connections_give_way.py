@@ -17,6 +17,12 @@ behind one NAT address: 32 handshakes at 31 ms each, less than a round trip, whi
 waited. A route at work and an answer on its way are no wait. The handshake has one clock for
 the whole of it.
 
+A wait's age also went on while the server did not get round to reading, behind a route
+that held the loop or in a process that did not get the CPU, and a client whose request
+waited unread in its socket was cut as a slow one. A wait whose client has sent what is still
+unread starts its clock again; one that sends nothing, or a byte now and then that is read as
+it comes, still gives way.
+
 The real server runs in a subprocess with a pool of four and a handshake timeout of two
 seconds. MK Jan 2027
 """
@@ -38,11 +44,15 @@ POOL = 4
 # loopback, another address than the one the test asks from
 OTHER = '127.0.0.9'
 BIG = 4 * 1024 * 1024
+# how long /hold keeps the server's loop to itself, past the grace of 1 s
+HOLD = 1.5
 
 _SERVER = r'''
 import gevent.monkey; gevent.monkey.patch_all()
 import sys
-from flask import Flask
+import time
+import gevent
+from flask import Flask, Response
 import pegaprox.app as app_mod
 
 app_mod._start_console_servers = lambda *a, **k: None
@@ -59,9 +69,22 @@ def big():
     return b'x' * %d
 
 
+@web.route('/hold')
+def hold():
+    # says so, keeps the loop for HOLD seconds without a turn, then waits a second in its slot
+    def steps():
+        yield b'holding\n'
+        end = time.monotonic() + %r
+        while time.monotonic() < end:
+            pass
+        gevent.sleep(1.0)
+        yield b'done'
+    return Response(steps())
+
+
 app_mod._start_gevent_server(web, '127.0.0.1', int(sys.argv[1]), (sys.argv[2], sys.argv[3]),
                              None, int(sys.argv[4]))
-''' % BIG
+''' % (BIG, HOLD)
 
 
 @pytest.fixture(scope='module')
@@ -250,12 +273,95 @@ def test_more_clients_of_one_address_than_slots_are_all_served(server):
     assert results.count(True) == 3 * POOL, results
 
 
+def _answer(s):
+    data = b''
+    try:
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                return data
+            data += chunk
+    except OSError as e:
+        return data + repr(e).encode()
+
+
+def test_requests_sent_while_the_loop_was_held_are_not_cut(server):
+    """Three connections of one address wait in the pool for their request line, a route of
+    the fourth keeps the loop for longer than the grace, and meanwhile the three send their
+    requests. When the loop comes round, the look for a slot runs before their reads: their
+    requests wait unread in the server's sockets, the time was the server's, and all three
+    are answered."""
+    ctx = _ctx()
+    waiting = []
+    hold = None
+    try:
+        for _ in range(POOL - 1):
+            raw = socket.socket()
+            raw.bind((OTHER, 0))
+            raw.settimeout(15)
+            raw.connect(('127.0.0.1', server))
+            waiting.append(ctx.wrap_socket(raw))
+        hold = ctx.wrap_socket(socket.create_connection(('127.0.0.1', server), timeout=15))
+        hold.sendall(b'GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+        head = b''
+        while b'holding' not in head:
+            chunk = hold.recv(4096)
+            assert chunk, head
+            head += chunk
+        # the loop is held from here on, the requests wait in the server's socket buffers
+        for s in waiting:
+            s.sendall(b'GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+        answers = [_answer(s) for s in waiting]
+        assert all(a.endswith(b'pong') for a in answers), \
+            f'a request sent within the grace was cut while the loop was held: {answers}'
+        assert b'done' in head + _answer(hold)
+    finally:
+        for s in waiting + [hold]:
+            if s is not None:
+                s.close()
+
+
+def test_clients_that_drip_or_stop_halfway_through_their_headers_still_give_way(server):
+    """What the server read of them is all they sent: half of them stop after their first
+    header line, the other half send a byte of the next one every 0.2 s. Nothing of theirs
+    waits unread when a slot is wanted, so past the grace they give way as silent ones do."""
+    ctx = _ctx()
+    socks = []
+
+    def slow(drips):
+        raw = socket.socket()
+        raw.bind((OTHER, 0))
+        raw.settimeout(10)
+        socks.append(raw)
+        try:
+            raw.connect(('127.0.0.1', server))
+            s = ctx.wrap_socket(raw)
+            socks.append(s)
+            s.sendall(b'GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n')
+            while drips:
+                gevent.sleep(0.2)
+                s.sendall(b'X')
+        except OSError:
+            pass
+    clients = [gevent.spawn(slow, i % 2 == 1) for i in range(2 * POOL)]
+    try:
+        gevent.sleep(0.5)
+        answer, took = _asked(server, timeout=10)
+        assert answer.endswith(b'pong'), f'{2 * POOL} slow heads held a pool of {POOL}: {answer[:120]!r}'
+        assert took < 4, f'answered after {took:.1f}s'
+    finally:
+        gevent.killall(clients, timeout=5)
+        for s in socks:
+            s.close()
+
+
 # --- which wait gives way ----------------------------------------------------------------------
 
 @pytest.fixture
 def waits(monkeypatch):
-    """(pool, wait) on a pool of `size` with a grace of 0.2 s. wait(address, name, hold) waits
-    in the pool as a connection waits for its client; names that gave way are in pool.ended."""
+    """(pool, wait) on a pool of `size` with a grace of 0.2 s. wait(address, name, hold, sock,
+    reads) waits in the pool as a connection waits for its client, on `sock` if given and
+    reading it if `reads`; names that gave way are in pool.ended."""
     import gevent.pool
     import pegaprox.app as app_mod
     W = app_mod._ClientWait
@@ -273,11 +379,16 @@ def waits(monkeypatch):
         monkeypatch.setattr(W, 'slots', pool)
         made.append(pool)
 
-        def wait(address, name, hold=3.0):
+        def wait(address, name, hold=3.0, sock=None, reads=False):
             cut = _Cut(name)
             try:
-                with W((address, 1), cut):
-                    gevent.sleep(hold)
+                with W((address, 1), cut, sock=sock):
+                    if reads:
+                        # reads what comes as it comes, as a connection reads its client
+                        while sock.recv(1):
+                            pass
+                    else:
+                        gevent.sleep(hold)
             except _Cut:
                 pool.ended.append(name)
                 # a connection that gave way does not get to wait again
@@ -364,3 +475,53 @@ def test_a_websocket_waiting_for_its_session_gives_its_slot_back(api, waits):
     assert done and done[0] < 1, f'the websocket held its slot for {done}'
     assert done[1:] == [None]
     assert pool.ended == [] and ws.sent == []
+
+
+def test_a_wait_whose_client_has_sent_is_not_the_one_cut(waits):
+    """Two waits of one address past the grace. The older one's client has sent what nobody
+    has read yet, the younger one's nothing: the silent one gives way, and the other's clock
+    starts again."""
+    pool, wait = waits(3)
+    sent, sent_client = socket.socketpair()
+    silent, silent_client = socket.socketpair()
+    try:
+        sent_client.sendall(b'GET /ping HTTP/1.1\r\n')
+        pool.spawn(wait, '10.0.0.9', 'sent', 3.0, sent)
+        gevent.sleep(0.05)
+        pool.spawn(wait, '10.0.0.9', 'silent', 3.0, silent)
+        gevent.sleep(0.25)                          # both past the grace now
+        pool.spawn(wait, '10.0.0.5', 'new')         # the pool is full with this one
+        gevent.sleep(0.1)
+        assert pool.ended == ['silent'], f'gave way: {pool.ended}'
+        # and while its request waits unread, past its new grace too, a silent one goes
+        pool.spawn(wait, '10.0.0.5', 'newer')       # full again
+        gevent.sleep(0.35)
+        assert pool.ended == ['silent', 'new'], f'gave way: {pool.ended}'
+    finally:
+        for s in (sent, sent_client, silent, silent_client):
+            s.close()
+
+
+def test_a_client_that_sends_a_byte_now_and_then_still_gives_way(waits):
+    """A byte every 50 ms keeps the connection reading, and each is read as it comes: nothing
+    waits unread when a slot is wanted, so past the grace it gives way."""
+    pool, wait = waits(2)
+    conn, client = socket.socketpair()
+
+    def drip():
+        while True:
+            client.sendall(b'x')
+            gevent.sleep(0.05)
+    dripper = gevent.spawn(drip)
+    try:
+        pool.spawn(wait, '10.0.0.9', 'drip', 3.0, conn, True)
+        gevent.sleep(0.275)                         # past the grace, between two bytes
+        pool.spawn(wait, '10.0.0.5', 'new')         # the pool is full with this one
+        end = time.monotonic() + 1.5
+        while not pool.ended and time.monotonic() < end:
+            gevent.sleep(0.02)
+        assert pool.ended == ['drip'], f'gave way: {pool.ended}'
+    finally:
+        dripper.kill()
+        conn.close()
+        client.close()

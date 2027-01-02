@@ -2815,19 +2815,24 @@ class _ClientWait:
     address had 31 ms each, less than a round trip: they were cut although nobody else
     waited, and a few waits of an office went before the sockets of a client spread over
     many addresses. A route working on a request and the writing of an answer are no wait
-    and never cut short.
+    and never cut short. Nor is a wait whose client has sent what its socket still holds
+    unread: that time is the server's, its clock starts again (_restart_the_answered).
     """
     slots = None                     # the main port's pool, set when the server starts
     _waiting = {}                    # address -> {wait: None}, in the order they began
     _of = {}                         # greenlet -> the wait it is in now
     _gave_way = weakref.WeakSet()    # greenlets whose slot was taken back
     _later = None                    # the timer of the next look, while no wait is old enough
+    _poll = None                     # select.poll as it was before gevent patched it
 
-    def __init__(self, address, ends_with, kept=False):
+    def __init__(self, address, ends_with, kept=False, sock=None):
         self.address = address[0] if isinstance(address, tuple) and address else address
         self.ends_with = ends_with
         # kept: a slot held on purpose (an HA or federation peer between its lease calls)
         self.kept = kept
+        # the connection's socket, where what the client sent waits to be read
+        self.sock = sock
+        self.fd = None
         self.greenlet = None
         self.since = None
 
@@ -2841,6 +2846,12 @@ class _ClientWait:
         if self.kept or slots is None or me not in slots:
             return self
         self.greenlet, self.since = me, time.monotonic()
+        # the number, taken now: the handshake's wrap_socket detaches the raw socket
+        try:
+            fd = self.sock.fileno() if self.sock is not None else -1
+        except (OSError, ValueError, AttributeError):
+            fd = -1
+        self.fd, self.sock = (fd if fd >= 0 else None), None
         self._waiting.setdefault(self.address, {})[self] = None
         self._of[me] = self
         self.wanted()
@@ -2883,6 +2894,7 @@ class _ClientWait:
         # dead greenlet in it is a slot on its way
         while slots is not None and slots.full() and not any(g.dead for g in slots.greenlets):
             now, due, most, soonest = time.monotonic(), None, 0, None
+            cls._restart_the_answered(now)
             for its in cls._waiting.values():
                 # in the order they began: those past the grace come first
                 over = 0
@@ -2907,6 +2919,44 @@ class _ClientWait:
                 continue
             cls._gave_way.add(due.greenlet)
             due.greenlet.throw(due.ends_with)
+
+    @classmethod
+    def _restart_the_answered(cls, now):
+        """NS Jan 2027 - a wait past its grace whose client has sent what its socket still
+        holds unread waits for the server, so its clock starts again. A wait's age went on
+        while the loop was held by a busy route or the process did not get the CPU, and the
+        look for a slot runs before the reads of the same round: a client that had answered
+        in time was cut as a slow one. Asked without waiting, all of them in one call, and
+        with poll: select() refuses a descriptor past 1023. A client that sends nothing, or
+        a byte now and then that is read as it comes, has nothing waiting and gives way as
+        before."""
+        over = [wait for its in cls._waiting.values() for wait in its
+                if wait.fd is not None and now - wait.since >= _SLOT_GRACE]
+        if not over:
+            return
+        if cls._poll is None:
+            try:
+                from gevent.monkey import get_original
+                cls._poll = get_original('select', 'poll')
+            except (ImportError, AttributeError):
+                cls._poll = False        # no poll on this platform: ages count as before
+        if not cls._poll:
+            return
+        import select
+        asked = cls._poll()
+        for wait in over:
+            asked.register(wait.fd, select.POLLIN)
+        try:
+            sent = {fd for fd, events in asked.poll(0) if events & select.POLLIN}
+        except OSError:
+            return
+        for wait in over:
+            if wait.fd in sent:
+                # to the end of its address's waits, which stay in the order of their clocks
+                its = cls._waiting[wait.address]
+                del its[wait]
+                its[wait] = None
+                wait.since = now
 
 
 # MK Nov 2026 - and the wait for the next request held a slot all along. A connection is
@@ -2973,9 +3023,10 @@ class _BodyDeadline:
     the wire, so nothing after it can be read as the next request.
     """
 
-    def __init__(self, body, seconds, address=None):
+    def __init__(self, body, seconds, address=None, sock=None):
         self._body = body
         self._address = address
+        self._sock = sock
         self._raw = getattr(body, 'rfile', None)
         if self._raw is not None:
             # the turns are taken in the reads, where the Timeout of _timed can fire then
@@ -3015,7 +3066,7 @@ class _BodyDeadline:
         t = gevent.Timeout(max(self._until - time.monotonic(), 0.01))
         t.start()
         try:
-            with _ClientWait(self._address, t):
+            with _ClientWait(self._address, t, sock=self._sock):
                 return read(*args)
         except gevent.Timeout as ex:
             if ex is not t:
@@ -3094,14 +3145,15 @@ def _note_websocket_servers():
     return True
 
 
-def waiting_for_the_client(address, wait):
+def waiting_for_the_client(address, wait, sock=None):
     """wait() as a wait for the client inside a route, while the connection still holds its
     slot of the request pool (_ClientWait): what it returns, or None once the slot is wanted,
     as from a client that sent nothing in time. MK Jan 2027 - the first message of
     /api/ws/updates, which carries the session: until it comes nobody is signed in on the
-    socket, and 64 silent ones held the pool as silent handshakes did."""
+    socket, and 64 silent ones held the pool as silent handshakes did. sock: the socket the
+    message comes on, so a message not read yet is not the client's delay."""
     import gevent
-    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut):
+    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut, sock=sock):
         return wait()
     return None
 
@@ -3116,7 +3168,8 @@ def _settle_websocket(ws, timeout=_WS_SETTLE_TIMEOUT, address=None):
     import gevent
     # a wait for the client too (_ClientWait): when its slot is wanted the join ends early,
     # and what follows runs as for a close left unanswered
-    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut):
+    sock = getattr(ws, 'sock', None)
+    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut, sock=sock):
         reader.join(timeout=timeout)
     if reader.is_alive():
         try:
@@ -3154,7 +3207,8 @@ class _IdleTimeoutMixin:
             # there, off the clock. Neither WebSocket library reads frames from wsgi.input
             # (geventwebsocket uses the handler's rfile, simple-websocket the socket behind
             # clock.rfile), so every request gets the clock.
-            clock = _BodyDeadline(self.wsgi_input, to, self.client_address)
+            clock = _BodyDeadline(self.wsgi_input, to, self.client_address,
+                                  getattr(self, 'socket', None))
             env['wsgi.input'] = clock
             self.wsgi_input = clock
             env[BODY_DEADLINE_ENVIRON] = clock
@@ -3238,7 +3292,7 @@ class _IdleTimeoutMixin:
         t = gevent.Timeout(to)
         t.start()
         try:
-            with _ClientWait(self.client_address, t):
+            with _ClientWait(self.client_address, t, sock=getattr(self, 'socket', None)):
                 return super().read_request(raw_requestline)
         except gevent.Timeout as ex:
             if ex is t:
@@ -3311,7 +3365,8 @@ class _IdleTimeoutMixin:
         t = gevent.Timeout(to)
         t.start()
         try:
-            with _ClientWait(self.client_address, t, kept=kept):
+            with _ClientWait(self.client_address, t, kept=kept,
+                             sock=getattr(self, 'socket', None)):
                 return super().read_requestline()
         except gevent.Timeout as ex:
             if ex is t:
@@ -3560,7 +3615,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
             try:
                 # a full pool may take this slot back (_ClientWait), the handshake then ends as
                 # on its timeout. The call covers the whole connection: handle() ends the wait
-                with _ClientWait(address, socket.timeout('timed out')):
+                with _ClientWait(address, socket.timeout('timed out'), sock=client_socket):
                     return super().wrap_socket_and_handle(client_socket, address)
             except (socket.timeout, OSError) as e:
                 if isinstance(e, socket.timeout) or 'timed out' in str(e).lower():
@@ -3636,7 +3691,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 _pk = (_HANDSHAKE_TIMEOUT if _HANDSHAKE_TIMEOUT > 0
                        else _KEEPALIVE_IDLE_TIMEOUT if _KEEPALIVE_IDLE_TIMEOUT > 0 else None)
                 try:
-                    with _gv.Timeout(_pk) as _t, _ClientWait(address, _t):
+                    with _gv.Timeout(_pk) as _t, _ClientWait(address, _t, sock=client_socket):
                         first_byte = client_socket.recv(1, socket.MSG_PEEK)
                 except _gv.Timeout:
                     client_socket.close()
@@ -3678,7 +3733,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 return
             # a plain head that stops halfway holds its slot as a hello that stops does; given
             # back, it ends as on a socket timeout, which _answer_plain_http takes quietly
-            with _ClientWait(address, socket.timeout('timed out')):
+            with _ClientWait(address, socket.timeout('timed out'), sock=client_socket):
                 _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
                                    same_port=True)
 
