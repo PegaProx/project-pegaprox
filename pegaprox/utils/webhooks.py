@@ -18,6 +18,7 @@ A single channel config looks like::
 send_to_channels(alert) loops enabled channels and POSTs a provider-shaped body.
 Short timeout + per-channel try/except so one dead webhook can't block the rest.
 """
+import copy
 import json
 import logging
 from pegaprox.utils.sanitization import redact_url
@@ -277,7 +278,7 @@ def send_to_channels(alert, channel_ids=None):
             logging.debug(f"[webhooks] channel {ch.get('id')} dispatch error: {_redact_webhook_url(str(e))}")
 
 
-def notify_lifecycle(event, title, message, cluster_id=None, severity='info', channel_ids=None):
+def notify_lifecycle(event, title, message, cluster_id=None, severity='info', channel_ids=None, data=None):
     """Fire a maintenance-lifecycle event at the chosen alert channels (#716).
 
     Alert channels already carry the URL guard, the per-type body builders and the
@@ -289,24 +290,52 @@ def notify_lifecycle(event, title, message, cluster_id=None, severity='info', ch
     inside maintenance threads, so this never raises: a webhook that is down must not
     be able to stop a node update halfway through an evacuation.
     MK Sep 2026
+
+    The handlers in pegaprox.globals._lifecycle_handlers (a plugin appends its own in
+    register()) get every rolling_update.* event with `data`, the structured fields of the run, whether
+    channels were picked or not, and before the channels. They are called synchronously and
+    in order, so "node finished" always arrives before the next "node started": a handler
+    must return quickly and bring its own timeouts. A handler of a plugin is called only
+    while the plugin runs here and its cluster scope covers the cluster.
     """
+    alert = {
+        'event': event,
+        'alert_name': title,
+        'message': message,
+        'severity': severity,
+        'target_type': 'cluster',
+        'target_name': cluster_id or '',
+        'cluster_id': cluster_id or '',
+        'metric': 'lifecycle',
+        'current_value': event,
+        'data': data or {},
+    }
+    if str(event).startswith('rolling_update.'):
+        _dispatch_lifecycle(alert)
     if not channel_ids:
         return
     try:
-        alert = {
-            'event': event,
-            'alert_name': title,
-            'message': message,
-            'severity': severity,
-            'target_type': 'cluster',
-            'target_name': cluster_id or '',
-            'cluster_id': cluster_id or '',
-            'metric': 'lifecycle',
-            'current_value': event,
-        }
         send_to_channels(alert, channel_ids)
     except Exception as e:
         logging.debug(f"[webhooks] lifecycle {event} dispatch failed: {_redact_webhook_url(str(e))}")
+
+
+def _dispatch_lifecycle(alert):
+    """Hand a lifecycle alert to the lifecycle handlers. Never raises."""
+    try:
+        from pegaprox.globals import _lifecycle_handlers
+        from pegaprox.api.plugins import lifecycle_handler_applies
+        handlers = list(_lifecycle_handlers)
+    except Exception as e:
+        logging.debug(f"[webhooks] lifecycle handlers unavailable: {_redact_webhook_url(str(e))}")
+        return
+    for handler in handlers:
+        try:
+            if lifecycle_handler_applies(handler, alert.get('cluster_id')):
+                handler(copy.deepcopy(alert))
+        except Exception as e:
+            who, what = getattr(handler, '__module__', '?'), alert.get('event')
+            logging.warning(f"[webhooks] lifecycle handler {who} failed on {what}: {type(e).__name__}")
 
 
 def new_channel(payload):
