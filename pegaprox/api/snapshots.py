@@ -877,6 +877,10 @@ def _run_policies(cluster_id, policy_ids):
             if not ha.is_active():
                 return
             try:
+                # and the cluster may have been paused while an earlier policy of this pass
+                # ran: the pause is looked at right before each run, as the serial loop did
+                if _skipped_while_paused(get_db(), {'id': pid, 'cluster_id': cluster_id}):
+                    continue
                 _execute_policy(pid)
             except Exception as e:
                 logging.warning(f"[snap-sched] policy {pid} run failed: {e}")

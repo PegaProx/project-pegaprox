@@ -56,9 +56,9 @@ def _bound_xapi(session):
     (and the one loop that runs every cluster's snapshot policies) as long as it kept the
     socket open; one that sent a few KB of gzip holding megabytes of white space stopped
     PegaProx for every tenant. Each connection now gives up after XAPI_TIMEOUT silent
-    seconds, no gzip is asked for or taken, an answer past _XAPI_ANSWER_CAP is refused, and
-    every read lets the hub in. The session's own transport is changed: one handed to
-    XenAPI.Session would lose its ignore_ssl."""
+    seconds, no gzip is asked for or taken, an answer past _XAPI_ANSWER_CAP or with a DTD is
+    refused, and every read lets the hub in. The session's own transport is changed: one
+    handed to XenAPI.Session would lose its ignore_ssl."""
     if not isinstance(session, xmlrpc.client.ServerProxy):
         return session
     from pegaprox.utils.concurrent import HubTurns
@@ -70,12 +70,18 @@ def _bound_xapi(session):
         conn.timeout = XAPI_TIMEOUT
         return conn
 
+    def refuse_dtd(*args):
+        raise ValueError('the pool master answered with a DTD, which XML-RPC does not allow')
+
     def parse_response(response):
         encoding = (response.getheader('Content-Encoding', '') or '').strip().lower()
         if encoding not in ('', 'identity'):
             raise ValueError(f'the pool master answered with Content-Encoding {encoding[:20]}, '
                              f'which was not asked for')
         parser, unmarshaller = transport.getparser()
+        # the entities of a DTD make as much text out of a few KB as gzip does, and expat
+        # only steps in past 8 MB of it at 100 times the input: no DTD is taken at all
+        parser._parser.StartDoctypeDeclHandler = refuse_dtd
         size, turns = 0, HubTurns()
         while True:
             data = response.read(65536)
@@ -1161,7 +1167,9 @@ class XcpngManager:
         try:
             ref = self._resolve_vm(vmid)
             clone_name = name or f"clone-of-{vmid}"
-            new_ref = api.VM.clone(ref, clone_name)
+            # NS Jan 2027 - a clone on an SR without fast clone copies every disk and is
+            # answered only then: as a task, or the timeout gave up on one the pool still made
+            new_ref = self._task_result(api, api.Async.VM.clone(ref, clone_name))
             new_uuid = api.VM.get_uuid(new_ref)
             db = get_db()
             new_vmid = db.xcpng_get_vmid(self.id, new_uuid)
@@ -1332,8 +1340,9 @@ class XcpngManager:
             if not api.VM.get_is_a_template(tpl_ref) or api.VM.get_is_a_snapshot(tpl_ref):
                 return {'success': False, 'error': 'Specified VM is not a template'}
 
-            # clone from template
-            new_ref = api.VM.clone(tpl_ref, vm_name)
+            # clone from template, as a task: a template's disks are copied with it, longer
+            # than XAPI_TIMEOUT on slow storage, and a clone given up on stayed unaudited
+            new_ref = self._task_result(api, api.Async.VM.clone(tpl_ref, vm_name))
 
             # provision (instantiates template disks on default SR)
             api.VM.provision(new_ref)
@@ -1490,8 +1499,8 @@ class XcpngManager:
                 if not builtin_ref:
                     return {'success': False, 'error': f'Built-in template not found: {tpl_name}'}
 
-            # clone + unmark as template
-            new_ref = api.VM.clone(builtin_ref, vm_name)
+            # clone + unmark as template (a task, as in create_vm)
+            new_ref = self._task_result(api, api.Async.VM.clone(builtin_ref, vm_name))
             api.VM.set_is_a_template(new_ref, False)
 
             # clean up template disk specs
@@ -3383,7 +3392,9 @@ class XcpngManager:
                             sr_refs.append(found[0])
 
             config = {'timeout': '30'}
-            api.pool.enable_ha(sr_refs, config)
+            # NS Jan 2027 - the pool answers only once every host runs HA, on a large pool
+            # past XAPI_TIMEOUT: as a task, so the tolerance is set once it is on
+            self._task_result(api, api.Async.pool.enable_ha(sr_refs, config))
             pool_refs = api.pool.get_all()
             if pool_refs:
                 api.pool.set_ha_host_failures_to_tolerate(pool_refs[0], host_failures_to_tolerate)
@@ -3398,7 +3409,7 @@ class XcpngManager:
         if not api:
             return {'success': False, 'error': 'Not connected'}
         try:
-            api.pool.disable_ha()
+            self._task_result(api, api.Async.pool.disable_ha())
             self.logger.info("Pool HA disabled")
             return {'success': True}
         except Exception as e:
