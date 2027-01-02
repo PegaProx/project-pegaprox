@@ -324,8 +324,14 @@ def test_node_cmd_is_subprocess_run_as_it_was_outside_an_automatic_group(monkeyp
     seen = []
     monkeypatch.setattr(subprocess, 'run', lambda argv, **kw: seen.append((argv, kw)) or 'done')
     argv = ['ssh', '-o', 'BatchMode=yes', 'root@10.0.0.11', 'qm list']
-    assert hx.node_cmd(argv, capture_output=True, text=True, timeout=30, host='10.0.0.11') == 'done'
-    assert seen == [(argv, {'capture_output': True, 'text': True, 'timeout': 30})]
+    assert hx.node_cmd(argv, text=True, timeout=30, host='10.0.0.11') == 'done'
+    assert seen == [(argv, {'text': True, 'timeout': 30})]
+    # a captured stream goes to a pipe node_cmd keeps and bounds (_CappedPipe), the rest as sent
+    done = subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(subprocess, 'run', lambda argv, **kw: seen.append((argv, kw)) or done)
+    assert hx.node_cmd(argv, capture_output=True, text=True, timeout=30, host='10.0.0.11') is done
+    assert seen[-1][0] == argv and sorted(seen[-1][1]) == ['stderr', 'stdout', 'text', 'timeout']
+    assert (done.stdout, done.stderr) == ('', '')
 
 
 def test_the_guard_costs_nothing_worth_measuring_outside_an_automatic_group():

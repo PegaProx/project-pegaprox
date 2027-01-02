@@ -223,5 +223,6 @@ def test_console_does_not_replace_a_pin_with_its_first_use_key(api, seed, monkey
     said = _run_shell(api, seed, monkeypatch, _key('racer'),
                       on_connect=lambda: _pin(known_hosts, NODE, _key('genuine')))
 
-    assert 'the test opens no shell' in said, said
+    # the pin recorded meanwhile decides: another key is turned away before the login
+    assert 'does not match' in said and 'the test opens no shell' not in said, said
     assert _disk(known_hosts).lookup(NODE)['ssh-rsa'] == _key('genuine')

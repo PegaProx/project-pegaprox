@@ -836,7 +836,7 @@ def test_join_takes_the_chain_and_holds_no_field_key(tmp_path):
     assert ha_wire.public_of(ha_wire.private_key(st['signing_key'])) == req['public_key']
     assert set(st) == {'role', 'instance_id', 'signing_key', 'own_url', 'paired', 'epoch', 'voted_for',
                        'gen', 'cfg', 'cfg_chain', 'floor_cv', 'led', 'released', 'campaign_after',
-                       'promised'}
+                       'promised', 'committed'}
     assert oct(os.stat(w.path).st_mode & 0o777) == '0o600'
     assert oct(os.stat(w.dir).st_mode & 0o777) == '0o700'
     with pytest.raises(wm.WitnessError, match='paired already'):

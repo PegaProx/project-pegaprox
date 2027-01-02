@@ -793,4 +793,4 @@ def test_nothing_secret_ends_up_on_the_witness(auto, host, seed):
     # what the witness holds besides the vote: its own key, its id, its addresses
     assert set(st) <= {'role', 'instance_id', 'signing_key', 'own_url', 'paired', 'epoch', 'voted_for',
                        'gen', 'cfg', 'cfg_chain', 'floor_cv', 'led', 'released', 'campaign_after',
-                       'promised'}
+                       'promised', 'committed'}

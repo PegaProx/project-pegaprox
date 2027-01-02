@@ -84,6 +84,9 @@ def test_the_role_on_disk_is_leader_and_an_unreadable_lease_block_keeps_it_passi
 
 def test_the_leader_renews_and_a_renewal_costs_a_voter_no_write(auto, seed):
     auto.form(seed)
+    # the first renewals name the config a majority holds now, which each voter writes
+    # down once (ha_vote newer_chain); none after that
+    auto.run(2 * T.R, dt=1.0)
     gens = {n: auto.file(n)['lease']['gen'] for n in 'abc'}
     before = auto.node('a').lease_until
     auto.g.calls.clear()

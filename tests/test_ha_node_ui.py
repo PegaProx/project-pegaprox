@@ -217,7 +217,10 @@ class _NodeHaServer(_FakeServer):
                 for key in ('host', 'user'):
                     if entry.get(key):
                         fence[key] = entry[key]
-                password = entry.get('password') or (stored.get('password') if stored.get('type') == kind else None)
+                # as _fence_entry: the stored password for the same type at the same BMC only
+                same = stored.get('type') == kind \
+                    and str(stored.get('host') or '').lower() == str(fence.get('host') or '').lower()
+                password = entry.get('password') or (stored.get('password') if same else None)
                 if password:
                     fence['password'] = password
                 if kind == 'ipmi' and not (fence.get('host') and fence.get('password')):
@@ -497,7 +500,10 @@ def test_the_fence_form_sends_what_changed_and_never_shows_a_password(node_ui):
                  'data-bwignore="true"', "placeholder={keeps ? t('haNodeFenceUnchanged') : ''}",
                  'value={row.password}'):
         assert attr in field, attr
-    assert 'const keeps = !!was?.password_set && row.type === was.type;' in body
+    # "unchanged" only where the server keeps the password: the same type at the same BMC
+    assert ('const keeps = !!was?.password_set && row.type === was.type\n'
+            "                                            && row.host.trim().toLowerCase() === "
+            "String(was.host || '').toLowerCase();") in body
     assert 'disabled={!changed.length || busy || locked}' in body
     # a typed BMC password goes with the request: after a refusal the rows keep the rest
     request = body[body.index('const save = async () => {'):body.index('if (!res.ok) {')]
@@ -1140,7 +1146,12 @@ def test_runtime_fencing_per_node(open_node_app):
     assert pw2.input_value() == ''
     assert save.is_disabled()
 
-    # another type does not keep the stored password: the field says nothing then
+    # the stored password is for that one BMC: another host and the field says nothing
+    page.fill('input[aria-label="Host pve1"]', '10.0.0.201')
+    assert pw1.get_attribute('placeholder') == ''
+    page.fill('input[aria-label="Host pve1"]', '10.0.0.101')
+    assert pw1.get_attribute('placeholder') == 'unchanged'
+    # nor for another type
     page.select_option('select[aria-label="Type pve1"]', 'ssh')
     assert pw1.get_attribute('placeholder') == ''
     # no fence takes it away

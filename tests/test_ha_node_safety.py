@@ -940,9 +940,9 @@ def test_the_bmc_password_never_leaves_and_is_kept_when_a_form_leaves_it_out(clu
     assert 'bmc-pw' not in changed[0]['details']
 
     # the form sends back what the status gave it: no password
-    r = cluster.client.put(URL, json={'fencing': {'pve2': {'type': 'ipmi', 'host': '10.8.0.9', 'user': 'ADMIN'}}})
+    r = cluster.client.put(URL, json={'fencing': {'pve2': {'type': 'ipmi', 'host': '10.8.0.2', 'user': 'fence'}}})
     assert r.status_code == 200
-    assert _stored(cluster)['fencing'] == {'pve1': FENCING['pve1'], 'pve2': dict(IPMI, host='10.8.0.9')}
+    assert _stored(cluster)['fencing'] == {'pve1': FENCING['pve1'], 'pve2': dict(IPMI, user='fence')}
 
     # null takes a node's fence away, the others stay
     assert cluster.client.put(URL, json={'fencing': {'pve1': None}}).status_code == 200

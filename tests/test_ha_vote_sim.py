@@ -1471,8 +1471,12 @@ def test_a_voter_binds_to_the_winner_of_its_term(monkeypatch):
     orig = hv.Node._save
 
     def keep_the_loser(self, chain=None, promised=-math.inf, **changes):
-        if chain is None and set(changes) == {'voted_for'}:
-            return True
+        if chain is None and 'voted_for' in changes and set(changes) <= {'voted_for', 'committed'}:
+            # the vote of record stays on the loser; the leader's word on a committed
+            # config that comes with the same renewal is written as it would be
+            changes.pop('voted_for')
+            if not changes:
+                return True
         return orig(self, chain=chain, promised=promised, **changes)
     monkeypatch.setattr(hv.Node, '_save', keep_the_loser)
     hits = set()

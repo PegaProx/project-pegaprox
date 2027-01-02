@@ -744,7 +744,8 @@ def test_in_a_manual_group_and_on_an_instance_of_its_own_none_of_this_asks(auto,
         session._session = 'OpaqueRef:s'
         assert session.xenapi.VM.hard_shutdown('OpaqueRef:vm') == 'ok' and wire == ['VM.hard_shutdown']
         assert _ssh_exec('10.0.0.30', 'root', 'pw', 'vim-cmd vmsvc/power.off 12')[0] == 0
-        assert [kw for _argv, kw in ran] == [['capture_output', 'env', 'text', 'timeout']]
+        # stdout and stderr are node_cmd's own pipes, which bound what a node can answer
+        assert [kw for _argv, kw in ran] == [['env', 'stderr', 'stdout', 'text', 'timeout']]
         assert ran[0][0][0] == 'sshpass' and ran[0][0][-1] == 'vim-cmd vmsvc/power.off 12'
         assert hx.http_action('POST', '/api/vcenter/vm/vm-12/console/tickets')[1] == 'console'
         assert ha.recovery_end(None) is None

@@ -869,6 +869,9 @@ AUTOMATIONS = {
     # the watch over what is under way on an enrolled cluster: it only stops node commands
     # and closes SSH clients of a cluster whose federation lease is gone, nothing goes out
     ('pegaprox/core/ha_transport.py', '_watch_start'): (1, 'local'),
+    # the reader that empties a node command's pipe: it keeps at most the SSH output cap
+    # of the answer, nothing goes out
+    ('pegaprox/core/ha_transport.py', '_CappedPipe.__init__'): (1, 'local'),
     # the lease loop, the etag tick and when_active (the deferred boot gates)
     ('pegaprox/core/ha.py', '_lease_spawn'): (1, 'lease'),
     # the group's virtual IP: its tick, its probes and, in manual mode, a look at the group
