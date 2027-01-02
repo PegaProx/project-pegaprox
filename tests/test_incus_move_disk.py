@@ -263,7 +263,9 @@ def test_a_disk_move_is_pending_for_a_migration_from_its_check_until_its_operati
     out = m.move_root_pool(vmid, 'lxc', 'l0pool', restart=True, caller=ADMIN)
     assert out['success'] and seen == ['pending'], (out, seen)
     assert m.pool_move_running(vmid) in (out['task'], None)
-    assert _ended(m, out['task']) and m.pool_move_running(vmid) is None
+    # with restart the move counts until its done-hook started the guest again, a moment
+    # after the task says it ended
+    assert _ended(m, out['task']) and wait_for(lambda: m.pool_move_running(vmid) is None, timeout=15)
 
 
 def test_a_migration_that_started_after_the_route_checked_stops_the_disk_move(m, lab):
