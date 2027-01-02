@@ -789,6 +789,40 @@ def test_the_storage_content_of_any_node_for_an_operator(who, mgr):
     assert who['operator'].get(f'{BASE}/nodes/n2/storage/local/content').status_code == 200
 
 
+# NS Jan 2027 - what Proxmox VE lists for an ESXi import storage: a row per VM of the ESXi host,
+# none with a vmid, and so none cut by the vmid filter above
+ESXI_CONTENT = [{'volid': 'esxi-10-0-0-5:ha-datacenter/datastore1/payroll-db/payroll-db.vmx',
+                 'content': 'import', 'format': 'vmx', 'size': 0},
+                {'volid': 'esxi-10-0-0-5:ha-datacenter/datastore1/hr-archive/hr-archive.vmx',
+                 'content': 'import', 'format': 'vmx', 'size': 0}]
+# beside it what a confined caller keeps: an uploaded appliance, an ISO, a disk of their own
+SHARED_CONTENT = [{'volid': 'local:import/appliance.ova', 'content': 'import', 'format': 'ova', 'size': 5},
+                  {'volid': 'local:iso/debian.iso', 'content': 'iso', 'size': 123},
+                  {'volid': 'local:100/vm-100-disk-0.qcow2', 'content': 'images', 'vmid': 100, 'size': 7}]
+CONTENT_ROUTES = ('/nodes/n1/storage/esxi-10-0-0-5/content', '/datastores/esxi-10-0-0-5/content?node=n1',
+                  '/datastores/esxi-10-0-0-5/content')
+
+
+@pytest.mark.parametrize('kind', CONFINED)
+def test_the_guests_of_an_esxi_host_are_not_in_the_storage_content_of_a_confined_caller(who, mgr, kind):
+    mgr._create_session.return_value.get.return_value = _resp(200, ESXI_CONTENT + SHARED_CONTENT)
+    for path in CONTENT_ROUTES:
+        r = who[kind].get(BASE + path)
+        assert r.status_code == 200, (kind, path, r.data)
+        body = r.get_data(as_text=True)
+        assert 'payroll-db' not in body and 'hr-archive' not in body, (kind, path, body)
+        assert [row['volid'] for row in r.get_json()] == [row['volid'] for row in SHARED_CONTENT], (kind, path)
+
+
+@pytest.mark.parametrize('kind', WHOLE)
+def test_the_guests_of_an_esxi_host_are_in_the_storage_content_of_an_operator(who, mgr, kind):
+    mgr._create_session.return_value.get.return_value = _resp(200, ESXI_CONTENT + SHARED_CONTENT)
+    for path in CONTENT_ROUTES:
+        r = who[kind].get(BASE + path)
+        assert r.status_code == 200, (kind, path, r.data)
+        assert [row['volid'] for row in r.get_json()] == [row['volid'] for row in ESXI_CONTENT + SHARED_CONTENT]
+
+
 @pytest.mark.parametrize('kind', CONFINED)
 def test_the_maintenance_and_update_of_a_node_are_read_on_their_nodes_only(who, mgr, kind):
     from pegaprox.models.tasks import UpdateTask

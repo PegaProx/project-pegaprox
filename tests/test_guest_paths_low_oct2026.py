@@ -455,10 +455,11 @@ def test_a_retargeted_policy_runs_as_whoever_retargeted_it(api, seed, db):
     m = _policy_cluster(api, [_vm(100)])
     _boss, pid = _boss_policy(api, seed, '100')
     # every current target is in her pool; the new one matches nothing yet
-    r = api.as_user(mal).put(f'/api/clusters/cluster_1/snapshot-policies/{pid}', json={'target_value': '999'})
+    r = api.as_user(mal).put(f'/api/clusters/cluster_1/snapshot-policies/{pid}',
+                             json={'target_type': 'tag', 'target_value': 'later'})
     assert r.status_code == 200, r.get_data(as_text=True)
     assert r.get_json()['policy']['created_by'] == 'mallory'
-    m.get_vm_resources.return_value = [_vm(100), _vm(999)]
+    m.get_vm_resources.return_value = [_vm(100), _vm(999, 'later')]
     snaps._execute_policy(pid, force=True)
     assert _snapped(m) == [], 'guest 999 was snapshotted on the authority of the old creator'
 

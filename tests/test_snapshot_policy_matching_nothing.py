@@ -104,8 +104,10 @@ def test_her_own_policy_that_matches_nothing_stays_hers(api, seed, db, started):
     _policy_cluster(api, [_vm(100)])
     _policy(db, 'mine', 'vm', '999', 'mallory')
     assert mal.put(f'{URL}/mine', json={'enabled': 0}).status_code == 200
-    # a new target that is not there yet is still fine
-    r = mal.put(f'{URL}/mine', json={'target_value': '998'})
+    # a new target that matches nothing yet is still fine: a tag. A vmid she holds no grant
+    # on is refused, a guest behind it or not, as the answer may not say which it is
+    assert mal.put(f'{URL}/mine', json={'target_value': '998'}).status_code == 403
+    r = mal.put(f'{URL}/mine', json={'target_type': 'tag', 'target_value': 'notyet'})
     assert r.status_code == 200 and r.get_json()['policy']['created_by'] == 'mallory'
     assert mal.post(f'{URL}/mine/run').status_code == 200 and started == ['mine']
     assert mal.delete(f'{URL}/mine').status_code == 200 and _stored(db, 'mine') is None

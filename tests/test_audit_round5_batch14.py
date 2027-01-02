@@ -152,7 +152,7 @@ def _backup_mgr(api, job):
 def _pool_backup_user(seed):
     seed.tenant('tenant_x', clusters=['cluster_1'])
     u = seed.user('mallory', role='viewer', tenant_id='tenant_x',
-                  permissions=['backup.delete', 'backup.view', 'cluster.view', 'vm.backup'])
+                  permissions=['backup.delete', 'backup.schedule', 'backup.view', 'cluster.view', 'vm.backup'])
     seed.pool('cluster_1', 'pool_1', 'mallory', ['pool.view', 'vm.view', 'vm.backup'])
     _seed_pool_membership('cluster_1', {100: ('qemu', 'pool_1')})
     return u

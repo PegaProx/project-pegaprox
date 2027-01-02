@@ -59,7 +59,7 @@ def test_unconfined_tenant_admin_can_delete_the_clusterwide_backup_job(api, seed
     # out of their own default job.
     seed.tenant('acme', clusters=['cluster_1'])
     u = seed.user('tadmin', role='user', tenant_id='acme',
-                  permissions=['backup.delete', 'backup.view', 'cluster.view'])
+                  permissions=['backup.delete', 'backup.schedule', 'backup.view', 'cluster.view'])
     _backup_mgr(api, {'id': 'job-all', 'all': 1, 'schedule': 'daily'})
     r = api.as_user(u).delete('/api/clusters/cluster_1/datacenter/backup/job-all')
     assert r.status_code == 200, r.get_data(as_text=True)
@@ -67,11 +67,11 @@ def test_unconfined_tenant_admin_can_delete_the_clusterwide_backup_job(api, seed
 
 def test_backup_operator_without_vm_backup_can_still_delete(api, seed):
     # a role made from the backup_operator template before it carried vm.backup holds
-    # backup.delete but NOT vm.backup, so the per-VM loop inside the write gate refused it
+    # backup.schedule but NOT vm.backup, so the per-VM loop inside the write gate refused it
     # every single job
     seed.tenant('acme', clusters=['cluster_1'])
     u = seed.user('bkop', role='user', tenant_id='acme',
-                  permissions=['backup.delete', 'backup.view', 'cluster.view', 'vm.view'])
+                  permissions=['backup.delete', 'backup.schedule', 'backup.view', 'cluster.view', 'vm.view'])
     _backup_mgr(api, {'id': 'job-1', 'vmid': '100', 'schedule': 'daily'})
     r = api.as_user(u).delete('/api/clusters/cluster_1/datacenter/backup/job-1')
     assert r.status_code == 200, r.get_data(as_text=True)
@@ -81,7 +81,7 @@ def test_scoped_caller_still_cannot_delete_a_foreign_backup_job(api, seed):
     # ...and the actual security property still holds
     seed.tenant('tenant_x', clusters=['cluster_1'])
     u = seed.user('mallory', role='viewer', tenant_id='tenant_x',
-                  permissions=['backup.delete', 'cluster.view', 'vm.backup'])
+                  permissions=['backup.delete', 'backup.schedule', 'cluster.view', 'vm.backup'])
     seed.pool('cluster_1', 'pool_1', 'mallory', ['pool.view', 'vm.view', 'vm.backup'])
     _pool_membership('cluster_1', {100: ('qemu', 'pool_1')})
     _backup_mgr(api, {'id': 'job-f', 'vmid': '200', 'schedule': 'daily'})

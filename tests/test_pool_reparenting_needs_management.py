@@ -150,3 +150,89 @@ def test_a_managing_grant_on_the_source_still_moves_it(api, estate):
 
     ok, err = _authorize(api, 'rory', pool_id='pool_dst')
     assert ok is True, err
+
+
+# --- the destination side: a move may not widen what the caller holds on the guest ------
+# NS Jan 2027 - vm.config where the guest sits was all a move asked, and of the grant on
+# the target pool only that it was not empty. A wider grant there came with the guest.
+
+POWER_USER = ['pool.view', 'vm.view', 'vm.config', 'vm.console', 'vm.start', 'vm.stop', 'vm.snapshot']
+
+
+def _two_pools(estate, src, dst, name='carol'):
+    estate.tenant('t_elsewhere', [])
+    estate.user(name, role='user', tenant_id='t_elsewhere', permissions=['pool.assign'])
+    estate.pool(CL, 'pool_src', name, src)
+    estate.pool(CL, 'pool_dst', name, dst)
+    _seed_membership(CL, {VMID: ('qemu', 'pool_src')})
+
+
+@pytest.mark.parametrize('dst', [['pool.admin'], POWER_USER, ['pool.view', 'vm.config', 'vm.console']])
+def test_a_move_into_a_wider_grant_is_refused(api, estate, dst):
+    _two_pools(estate, ['pool.view', 'vm.config'], dst)
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is False, f'the guest was moved under {dst}'
+    assert err[1] == 403
+    assert 'exceed' in err[0].get_json()['error']
+
+
+@pytest.mark.parametrize('src,dst', [
+    (['pool.admin'], ['pool.admin']),
+    (POWER_USER, POWER_USER),
+    (POWER_USER, ['pool.view', 'vm.config']),
+    (['pool.admin'], POWER_USER),
+])
+def test_a_move_into_an_equal_or_a_narrower_grant_goes_through(api, estate, src, dst):
+    _two_pools(estate, src, dst)
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is True, err
+
+
+def test_taking_a_guest_out_and_adding_it_where_it_is_are_not_moves(api, estate):
+    _two_pools(estate, ['pool.view', 'vm.config'], ['pool.admin'])
+    with _as(api, 'carol'):
+        ok, err = sf._authorize_pool_assignment(CL, 'pool_src', VMID, 'qemu', removing=True)
+    assert ok is True, err
+    ok, err = _authorize(api, 'carol', pool_id='pool_src')
+    assert ok is True, err
+
+
+def test_a_guest_in_no_pool_counts_as_moved(api, estate):
+    _two_pools(estate, ['pool.view', 'vm.config'], ['pool.admin'])
+    estate.vm_acl(CL, VMID, ['carol'], permissions=['vm.view', 'vm.config'], inherit_role=False)
+    _seed_membership(CL, {})
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is False and err[1] == 403
+
+
+def test_a_vm_acl_row_is_what_the_caller_holds_on_the_guest(api, estate):
+    """The row decides the guest before any pool: it gives vm.view and vm.config, the target
+    pool would give everything once the row is gone."""
+    _two_pools(estate, ['pool.view'], ['pool.admin'])
+    estate.vm_acl(CL, VMID, ['carol'], permissions=['vm.view', 'vm.config'], inherit_role=False)
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is False and 'exceed' in err[0].get_json()['error']
+
+
+@contextlib.contextmanager
+def _as_token(api, username, role):
+    from flask import request as _rq
+    with api.app.test_request_context('/', base_url='http://localhost', json={}):
+        _rq.session = {'user': username, 'role': role, 'api_token': True}
+        yield
+
+
+def test_a_token_on_a_narrower_role_moves_between_pools_it_holds_alike(api, estate):
+    """A token is held to its role on the guest before and after a move; pool.admin is in
+    no role, and counted against that role it would read as gained on every move."""
+    estate.user('boss', role='admin')
+    estate.pool(CL, 'pool_src', 'boss', ['pool.admin'])
+    estate.pool(CL, 'pool_dst', 'boss', ['pool.admin'])
+    _seed_membership(CL, {VMID: ('qemu', 'pool_src')})
+    with _as_token(api, 'boss', 'user'):
+        ok, err = sf._authorize_pool_assignment(CL, 'pool_dst', VMID, 'qemu')
+    assert ok is True, err
+    estate.pool(CL, 'pool_src', 'boss', ['pool.view', 'vm.config'])
+    with _as_token(api, 'boss', 'user'):
+        ok, err = sf._authorize_pool_assignment(CL, 'pool_dst', VMID, 'qemu')
+    assert ok is False and 'exceed' in err[0].get_json()['error']
