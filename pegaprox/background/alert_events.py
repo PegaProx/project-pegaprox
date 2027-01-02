@@ -2289,6 +2289,7 @@ def _eval_own_replication(rule, seen, cname, now):
     if jobs is None:
         return None
     from pegaprox.background.cross_cluster_replication import is_job_inflight
+    from pegaprox.core.migration_tunnel import unnamed
     guests = seen.get('guests')
     minutes = _int_in(rule.get('threshold'), 0, _THRESHOLDS['replication_rpo'][2]) or 0
     p = _Pass()
@@ -2323,7 +2324,11 @@ def _eval_own_replication(rule, seen, cname, now):
             when = f"last ran successfully {_span(age)} ago"
         else:
             when = f"has no successful run on record since it was created {_span(age)} ago"
-        err = j['last_error'].rstrip('.') if j['last_status'] == 'error' else ''
+        # NS Jan 2027 - a tunnel refusal names the node the copy lands on and the version installed
+        # there. The incident is one row for every reader of the source cluster's alerts, a guest's
+        # confined viewer and a tenant without the target among them, so it is worded without
+        # them, in full before the cut: the replication list hands the wording to who may read it
+        err = unnamed(j['last_error']).rstrip('.') if j['last_status'] == 'error' else ''
         message = f"Replication job {jid} ({route}) {when}; the RPO is {_span(rpo)}"
         if err:
             message += f". The last run failed: {err[:SUBJECT_MAX]}"
@@ -2343,6 +2348,26 @@ def _eval_own_replication(rule, seen, cname, now):
             'severity': 'critical' if age > 2 * rpo else 'warning', 'details': rows,
         }
     return p
+
+
+_RUN_FAILED = '. The last run failed: '
+# a tunnel refusal unnamed() could not word: cut at SUBJECT_MAX before the part it matches on
+_REFUSAL_LEFT = re.compile(r"Proxmox VE refuses this move: (?!the source node runs)"
+                           r"|The (?:qemu-server|pve-container) version of (?!the source node or of the target cluster)")
+
+
+def incident_message(metric, message):
+    """The message of a stored incident as it is handed out: an RPO incident written before
+    _eval_own_replication worded the failed run without nodes has it worded now, and one
+    whose refusal was cut too short for that says only that the last run failed. NS Jan 2027"""
+    if metric != 'replication_rpo' or not isinstance(message, str) or _RUN_FAILED not in message:
+        return message
+    from pegaprox.core.migration_tunnel import unnamed
+    head, err = message.split(_RUN_FAILED, 1)
+    err = unnamed(err)
+    if _REFUSAL_LEFT.search(err):
+        return f"{head}. The last run failed."
+    return f"{head}{_RUN_FAILED}{err}"
 
 
 def _restore_marks(cid):

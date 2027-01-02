@@ -22077,7 +22077,7 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"Error reading pools: {e}")
             return None
 
-    def get_pool_members(self, pool_id: str) -> Dict:
+    def get_pool_members(self, pool_id: str, strict=False) -> Dict:
         """Get pool details including members.
 
         MK #634 — nested/hierarchical pools (poolid like 'teamA/servers/db', PVE 8.2+)
@@ -22085,10 +22085,14 @@ echo "AGENT_INSTALLED_OK"
         never resolved and those pools came back with 0 members. For a nested id we use
         the index filter `GET /pools?poolid=<id>` (added alongside nested pools in 8.2);
         flat pools keep the classic path form so their behaviour is unchanged.
-        (Owes a live nested-pool retest.)"""
+        (Owes a live nested-pool retest.)
+
+        NS Jan 2027 - strict: None when the pool was not read (no connection, a refused or
+        failed request), which the default answers with {} like a pool without members"""
+        unread = None if strict else {}
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return {}
+                return unread
 
         from urllib.parse import quote, urlencode
         host = self.host
@@ -22100,16 +22104,16 @@ echo "AGENT_INSTALLED_OK"
         try:
             response = self._api_get(url)
             if response.status_code != 200:
-                return {}
-            data = response.json().get('data', {})
+                return unread
+            data = response.json().get('data')
             # the ?poolid= filter can hand back a single-item list instead of a dict
             if isinstance(data, list):
                 data = next((p for p in data if isinstance(p, dict) and p.get('poolid') == pool_id),
                             (data[0] if data and isinstance(data[0], dict) else {}))
-            return data if isinstance(data, dict) else {}
+            return data if isinstance(data, dict) else unread
         except Exception as e:
             self.logger.error(f"Error getting pool members: {e}")
-            return {}
+            return unread
     
     def get_vm_pool(self, vmid: int, vm_type: str = 'qemu') -> str:
         """Get the pool a VM belongs to (if any)"""

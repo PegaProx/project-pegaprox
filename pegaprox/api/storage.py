@@ -1551,6 +1551,32 @@ def get_storage_balancing_stats(cluster_id):
     })
 
 
+def _granted_pool_vmids(manager, granted):
+    """The VMIDs of the guests in the pools of `granted`, as the cluster lists them now.
+
+    NS Jan 2027 - read for the balance worker, not from the pool cache: that one reads a pool
+    whose member list did not come as a pool without members, so the guests of that one pool
+    went unfenced while the others answered. A granted pool that is not there (deleted, the
+    grant left behind) or has no guests fences nothing. Raises when the pool list or the
+    members of a granted pool could not be read."""
+    pools = manager.get_pools_strict()
+    if pools is None:
+        raise RuntimeError('the pools could not be read')
+    there = {p.get('poolid') for p in pools if isinstance(p, dict)}
+    out = set()
+    for pool_id in sorted(p for p in granted if p and p in there):
+        got = manager.get_pool_members(pool_id, strict=True)
+        if got is None:
+            raise RuntimeError(f'the members of pool {pool_id} could not be read')
+        for m in got.get('members') or []:
+            if isinstance(m, dict) and m.get('type') in ('qemu', 'lxc'):
+                try:
+                    out.add(int(m.get('vmid')))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
 def run_auto_storage_balance():
     """background worker for auto storage balancing - LW Dec 2025"""
     from pegaprox.background import ocfs2_aio
@@ -1752,8 +1778,7 @@ def run_auto_storage_balance():
                         # per cycle, like the two skip-sets above.
                         restricted_vmids = set()
                         try:
-                            from pegaprox.utils.rbac import (get_vm_acls, get_pool_membership_cache,
-                                                             acls_unavailable)
+                            from pegaprox.utils.rbac import get_vm_acls, acls_unavailable
                             _acls = get_vm_acls()
                             # NS Jan 2027 - an ACL store that was not read answers with an empty
                             # snapshot: no row is not the same as no fence
@@ -1767,22 +1792,11 @@ def run_auto_storage_balance():
                             _granted_pools = {r.get('pool_id') for r
                                               in (get_db().get_pool_permissions(cluster_id) or [])}
                             if _granted_pools:
-                                # NS Jan 2027 - the map is {'vmid:type': pool}, one entry per guest
-                                # (rbac.get_pool_membership_cache). Walked as {pool: [vmids]}, no
-                                # key ever was a granted pool and no pool guest was fenced, so
-                                # whoever armed a group had the disks of other tenants' pools moved
-                                _members = get_pool_membership_cache(cluster_id) or {}
-                                if not _members:
-                                    # pools handed out and not one guest known in any pool: a read
-                                    # that failed (the pool cache counts it suspect), not a fence-free
-                                    # cluster
-                                    raise RuntimeError('the pool members could not be read')
-                                for _guest, _pool in _members.items():
-                                    if _pool in _granted_pools:
-                                        try:
-                                            restricted_vmids.add(int(str(_guest).split(':', 1)[0]))
-                                        except (TypeError, ValueError):
-                                            pass
+                                # NS Jan 2027 - the pool cache map is {'vmid:type': pool}; walked as
+                                # {pool: [vmids]}, no granted pool guest was ever fenced, and whoever
+                                # armed a group had the disks of other tenants' pools moved. The
+                                # members are read pool by pool now, an unread one stops the cycle
+                                restricted_vmids |= _granted_pool_vmids(manager, _granted_pools)
                         except Exception as e:
                             # a skip-set we could not build is not a reason to move MORE, so
                             # sit this cycle out rather than run unrestricted

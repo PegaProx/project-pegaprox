@@ -30,6 +30,7 @@ from pegaprox.core import timeline as tl
 from pegaprox.core import node_history
 from pegaprox.core.db import get_db
 from pegaprox.utils.audit import masked_details
+from pegaprox.background.alert_events import incident_message
 from pegaprox.utils.auth import require_auth
 from pegaprox.api.helpers import bounded_limit, caller_is_scoped, check_cluster_access
 
@@ -303,7 +304,8 @@ def _alerts(ask):
                 continue
             sev = 'info' if resolved else tl.severity_of(r['severity'], 'warning')
             ev = tl.event('alert', f"{r['id']}:resolved" if resolved else r['id'], at, cluster=ask.cid,
-                          severity=sev, title=r['message'] or r['metric'] or '', node=node,
+                          severity=sev, title=incident_message(r['metric'], r['message']) or r['metric'] or '',
+                          node=node,
                           nodes=(host,) if host and not ask.scoped else (), guest=guest,
                           guest_name=r['target_name'] if guest is not None else '',
                           what='alert.resolved' if resolved else 'alert.fired',

@@ -611,6 +611,7 @@ def get_active_alerts(cluster_id):
         out = []
         for i in incidents:
             row = {k: i[k] for k in cols}
+            row['message'] = alert_events.incident_message(i.get('metric'), i.get('message'))
             m = alert_events.mute_for(mutes, cluster_id, i.get('alert_id') or '', i.get('object_key') or '',
                                       _incident_target_key(i))
             row['muted_until'] = m['until'] if m else None
@@ -641,9 +642,9 @@ def ack_active_alert(cluster_id, fired_id):
         db.conn.commit()
         if cur.rowcount > 0:
             # NS Nov 2026 - an ack stops the escalation, so it goes into the audit like a mute
-            row = cur.execute("SELECT message FROM active_alerts WHERE id=? AND cluster_id=?",
+            row = cur.execute("SELECT message, metric FROM active_alerts WHERE id=? AND cluster_id=?",
                               (fired_id, cluster_id)).fetchone()
-            msg = row['message'] if row else None
+            msg = alert_events.incident_message(row['metric'], row['message']) if row else None
             log_audit(user, 'alert.acknowledged', f"Acknowledged incident {fired_id}" + (f": {msg}" if msg else ''),
                       cluster=cluster_id)
             return jsonify({'success': True, 'acked_by': user})
