@@ -1286,7 +1286,7 @@ def broadcast_sse(update_type: str, data: dict, cluster_id: str = None, target_c
         # NS: Added 'tasks' and 'resources' - broadcast loop sends these types
         cluster_specific_events = ['node_status', 'vm_update', 'task_update', 'tasks',
                                    'metrics', 'resources', 'migration', 'maintenance',
-                                   'ha_event', 'alert', 'ha_status']
+                                   'ha_event', 'alert', 'ha_status', 'xcpng_task']
         is_cluster_specific = update_type in cluster_specific_events or cluster_id is not None
 
         # #736 — cache each scoped user's filtered 'resources' frame within this broadcast, so we
@@ -1368,9 +1368,11 @@ def broadcast_sse(update_type: str, data: dict, cluster_id: str = None, target_c
                             client_message = _filtered_resources_frame(data, cluster_id, uname,
                                                                        timestamp, _eff, _res_frames)
                             _res_frame_cache[uname, _eff] = client_message
-                    elif update_type == 'vm_config' and cluster_id is not None and not client_info.get('is_admin', False):
+                    elif (update_type in ('vm_config', 'xcpng_task') and cluster_id is not None
+                          and not client_info.get('is_admin', False)):
                         # audit M1 — vm_config carries the full VM config (disks/net/cloud-init);
                         # deliver only to a scoped client that may view this vmid.
+                        # NS Jan 2027 - an xcpng_task frame is about one guest too, like a 'tasks' row
                         uname, _eff = client_info.get('user'), client_info.get('effective_role')
                         _ok_cfg = _cfg_access_cache.get((uname, _eff), _SSE_FILTER_MISSING)
                         if _ok_cfg is _SSE_FILTER_MISSING:

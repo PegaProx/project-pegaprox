@@ -1498,11 +1498,13 @@ def _run_pve_to_xcpng(task):
         task.log(f"Creating XCP-ng VM from template: {xcp_template}")
 
         # find template
+        # NS Jan 2027 - not a snapshot: XAPI flags those as templates too, and their name is
+        # whatever the guest's owner typed, so the new VM could have been a copy of that guest
         vm_template_ref = None
         try:
             all_vms = xapi.VM.get_all()
             for tpl_ref in all_vms:
-                if xapi.VM.get_is_a_template(tpl_ref):
+                if xapi.VM.get_is_a_template(tpl_ref) and not xapi.VM.get_is_a_snapshot(tpl_ref):
                     label = xapi.VM.get_name_label(tpl_ref)
                     if label == xcp_template:
                         vm_template_ref = tpl_ref
@@ -1510,7 +1512,7 @@ def _run_pve_to_xcpng(task):
             if not vm_template_ref:
                 # fallback to 'Other install media'
                 for tpl_ref in all_vms:
-                    if xapi.VM.get_is_a_template(tpl_ref):
+                    if xapi.VM.get_is_a_template(tpl_ref) and not xapi.VM.get_is_a_snapshot(tpl_ref):
                         label = xapi.VM.get_name_label(tpl_ref)
                         if label == 'Other install media':
                             vm_template_ref = tpl_ref
@@ -3209,17 +3211,18 @@ def _run_esxi_to_xcpng(task):
         is_win = 'win' in guest_os.lower()
         memory_bytes = memory_mb * 1024 * 1024
 
+        # snapshots passed over as in _run_pve_to_xcpng
         vm_template_ref = None
         try:
             for tpl_ref in xapi.VM.get_all():
-                if xapi.VM.get_is_a_template(tpl_ref):
+                if xapi.VM.get_is_a_template(tpl_ref) and not xapi.VM.get_is_a_snapshot(tpl_ref):
                     label = xapi.VM.get_name_label(tpl_ref)
                     if label == xcp_template:
                         vm_template_ref = tpl_ref
                         break
             if not vm_template_ref:
                 for tpl_ref in xapi.VM.get_all():
-                    if xapi.VM.get_is_a_template(tpl_ref):
+                    if xapi.VM.get_is_a_template(tpl_ref) and not xapi.VM.get_is_a_snapshot(tpl_ref):
                         if xapi.VM.get_name_label(tpl_ref) == 'Other install media':
                             vm_template_ref = tpl_ref
                             break

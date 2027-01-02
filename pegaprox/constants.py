@@ -263,3 +263,10 @@ HA_MIGRATE_SETTLE_POLL = _bounded_float_env('PEGAPROX_HA_MIGRATE_SETTLE_POLL', 3
 # send buffer, or a hub busy elsewhere for that long - timed out halfway. What that does to
 # the stream is in vnc_polling.write_with_deadline.
 VNC_PVE_SEND_TIMEOUT = _bounded_float_env('PEGAPROX_VNC_SEND_TIMEOUT', 10.0, 1.0, 120.0)
+
+# NS Jan 2027 - the longest an XCP-ng pool master may stay silent inside an XAPI call. XenAPI
+# brings no timeout of its own, so a call it read and never answered kept its thread for good
+# (core/xcpng.py, _bound_xapi). Well above a Proxmox node's api_timeout: a pool answers a
+# snapshot or a clone once it is made. The calls a healthy pool is silent on for longer
+# (emptying a host, copying a disk) go out as tasks and are polled (XcpngManager._task_result).
+XAPI_TIMEOUT = _bounded_float_env('PEGAPROX_XAPI_TIMEOUT', 120.0, 5.0, 3600.0)

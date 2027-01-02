@@ -606,7 +606,9 @@ def diagnose_vmware_connection(vmware_id):
     # opt-out is in effect we log it so the cert posture is observable in
     # the audit/SIEM forward.
     try:
-        from pyVim.connect import SmartConnect
+        # NS Jan 2027 - PegaProx's own, which bounds what the host answers: this is a
+        # second session to the same host
+        from pegaprox.core.vmware import SmartConnect
         import ssl
         verify_tls = bool(getattr(mgr, 'ssl_verify', False))
         if verify_tls:

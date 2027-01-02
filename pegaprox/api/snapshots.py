@@ -861,12 +861,36 @@ def _stamp_skip(db, policy_id, at):
     return True
 
 
+# NS Jan 2027 - cluster id -> True while a pass over its due policies runs. The policies of
+# every cluster ran one after another in this one loop, so a cluster that did not answer (an
+# XCP-ng pool master that read a VM.snapshot and kept silent, or sent a byte now and then)
+# held every other tenant's scheduled snapshots as long. Each cluster's pass runs in a
+# thread of its own now, and a cluster whose pass is still out gets no second one.
+_policy_passes = {}
+
+
+def _run_policies(cluster_id, policy_ids):
+    """One pass over the due policies of one cluster, in their order."""
+    try:
+        for pid in policy_ids:
+            # the instance may have become a standby meanwhile
+            if not ha.is_active():
+                return
+            try:
+                _execute_policy(pid)
+            except Exception as e:
+                logging.warning(f"[snap-sched] policy {pid} run failed: {e}")
+    finally:
+        _policy_passes.pop(cluster_id, None)
+
+
 def _scheduler_loop():
     while _scheduler_running:
         try:
             db = get_db()
             c = db.conn.cursor()
             c.execute("SELECT * FROM snapshot_policies WHERE enabled = 1")
+            due = {}
             for row in c.fetchall():
                 p = _row_to_policy(row)
                 owed = _skips_owed.get(p['id'])
@@ -874,14 +898,23 @@ def _scheduler_loop():
                     # a skipped slot not stored yet: stored first, and nothing runs for it
                     _stamp_skip(db, p['id'], owed)
                     continue
+                # a busy cluster: its policy stays due and is looked at again next tick
+                if _policy_passes.get(p.get('cluster_id')):
+                    continue
                 # a standby takes no snapshots, the policies run on the active instance
                 if _is_due(p) and ha.is_active():
                     if _skipped_while_paused(db, p):
                         continue
+                    due.setdefault(p.get('cluster_id'), []).append(p['id'])
+            if due and ha.is_active():
+                for cid, ids in due.items():
+                    _policy_passes[cid] = True
                     try:
-                        _execute_policy(p['id'])
-                    except Exception as e:
-                        logging.warning(f"[snap-sched] policy {p['id']} run failed: {e}")
+                        threading.Thread(target=_run_policies, args=(cid, ids), daemon=True,
+                                         name=f'snapshot-policies-{cid}').start()
+                    except Exception:
+                        _policy_passes.pop(cid, None)
+                        raise
         except Exception as e:
             logging.debug(f"[snap-sched] loop iter err: {e}")
         # check every 60s

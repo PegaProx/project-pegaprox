@@ -7706,12 +7706,29 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
 
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
-        changes = _config_changes_text(config_updates)
+        # NS Jan 2027 - an XCP-ng pool says which keys it set: the line names those, so keys it
+        # ignores cannot push a rename out of the first five
+        changes = _config_changes_text(_applied_keys(result, config_updates))
         log_audit(user, 'vm.config_changed', f"{vm_type.upper()} {vmid} config updated: {changes}", cluster=manager.config.name)
         return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
                         **_subclusters_said(result)})
     else:
+        if result.get('applied'):
+            # an XCP-ng pool is written key by key: a request it turned down halfway has
+            # changed the guest all the same, and that goes into the trail
+            log_audit(getattr(request, 'session', {}).get('user', 'system'), 'vm.config_changed',
+                      f"{vm_type.upper()} {vmid} config partly updated: "
+                      f"{_config_changes_text(_applied_keys(result, config_updates))}",
+                      cluster=manager.config.name)
         return _manager_failed(result, **_subclusters_said(result))
+
+
+def _applied_keys(result, updates):
+    """The keys of updates the manager says it set, all of them when it does not say."""
+    applied = result.get('applied')
+    if not isinstance(applied, list):
+        return updates
+    return {k: updates[k] for k in applied if k in updates}
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/sanitize-boot-order', methods=['POST'])
@@ -17523,6 +17540,13 @@ def _create_guest(cluster_id, node, kind):
         _let_go_picks()
         if is_incus(flight.manager):
             return incus_failed(result)
+        if result.get('left_behind'):
+            # NS Jan 2027 - an XCP-ng create that broke off after the clone and could not take
+            # it back: that VM is on the pool, so the audit log names it and who asked
+            log_audit(getattr(request, 'session', {}).get('user', 'unknown'), 'vm.create_failed',
+                      f"Create of VM {_sl(str(result['left_behind']))[:63]} on {_sl(node)} failed and "
+                      f"left a part of it on the pool: {_sl(str(result.get('error') or ''))[:200]}",
+                      cluster=flight.manager.config.name)
         return jsonify(result), _create_failed_status(result)
 
     config, manager = flight.config, flight.manager

@@ -12,9 +12,11 @@ import threading
 import ssl
 import base64
 import re
+import http.client
 import requests
 from datetime import datetime
 from urllib.parse import urlparse, urlunparse
+from xml.parsers import expat
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -24,7 +26,7 @@ from pegaprox.globals import vmware_managers
 # MK Jan 2027 - each REST call below waits for its complete answer connect plus read timeout
 # long and no more: requests counts its timeout per read, and a host that let a byte out
 # every few seconds held the live VM lists of every ESXi server behind it, and the login
-from pegaprox.utils.concurrent import whole_answer
+from pegaprox.utils.concurrent import whole_answer, HubTurns
 
 
 # MK Dec 2026 - the socket layer refuses a timeout past about 9.2e9 s (it counts in
@@ -83,6 +85,147 @@ def verified_key_pin(host, port=443):
     # what requests does with verify=True
     ca = os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE') or requests.certs.where()
     return pinned_key(host, port, verify=ca)
+
+
+# --- a SOAP session that bounds what the ESXi host may answer ------------------------------
+#
+# NS Jan 2027 - the session pyVim's SmartConnect builds offers gzip and hands every answer to
+# pyvmomi's parser as it comes, of any length. pyvmomi goes by the answer's Content-Encoding,
+# so it unpacks gzip it never asked for, and its parser adds each 8 KB piece of text to all
+# the text since the last opening tag, copying it each time. All of that runs on the hub
+# without a turn for anybody: 25 KB of gzip holding 24 MB of white space stopped PegaProx for
+# every user of every tenant for seconds at each poll. SmartConnect has no argument for any
+# of it, so the session is built here in pyVim's steps, over connections that bound the answer.
+
+def _soap_mb_env(name, default):
+    try:
+        return max(1, int(os.environ.get(name, '').strip() or default))
+    except ValueError:
+        return default
+
+
+SOAP_ANSWER_CAP = _soap_mb_env('PEGAPROX_VMWARE_SOAP_ANSWER_MB', 32) * 1024 * 1024
+# per value, in characters: the text pyvmomi copies again with every piece, so its cost grows
+# with the square; far under the cap on the answer, which a large inventory of short values needs
+SOAP_TEXT_CAP = _soap_mb_env('PEGAPROX_VMWARE_SOAP_TEXT_KB', 1024) * 1024
+SOAP_VERSIONS_CAP = 256 * 1024      # /sdk/vimServiceVersions.xml, a real host sends a few KB
+
+
+def _soap_watch():
+    """A parser of its own for one answer, which sees each piece before pyvmomi's does. It
+    refuses a DTD (its entities make much text out of a few KB, as gzip does, and SOAP has no
+    use for one) and a value with more than SOAP_TEXT_CAP of text, counted as pyvmomi keeps it:
+    from the last opening tag, not the last closing one."""
+    run = [0]
+
+    def tag(name, attrs):
+        run[0] = 0
+
+    def text(data):
+        run[0] += len(data)
+        if run[0] > SOAP_TEXT_CAP:
+            raise http.client.HTTPException(
+                f'the host answered with more than {SOAP_TEXT_CAP >> 10} KB of text in one value '
+                f'(PEGAPROX_VMWARE_SOAP_TEXT_KB)')
+
+    def doctype(*args):
+        raise http.client.HTTPException('the host answered with a DTD, which SOAP does not allow')
+
+    parser = expat.ParserCreate()
+    parser.buffer_text = True
+    parser.StartElementHandler = tag
+    parser.CharacterDataHandler = text
+    parser.StartDoctypeDeclHandler = doctype
+    return parser
+
+
+class _SoapResponse(http.client.HTTPResponse):
+    """One answer of the host on the SOAP session: uncompressed, so the host pays for each
+    byte there is to parse, no longer than SOAP_ANSWER_CAP, each piece past _soap_watch first,
+    and a turn for the hub on every read, since pyvmomi reads a few KB at a time and finds
+    them waiting."""
+
+    def begin(self):
+        super().begin()
+        self._unread, self._watch, self._turns = SOAP_ANSWER_CAP, _soap_watch(), HubTurns()
+        encoding = (self.getheader('Content-Encoding') or 'identity').strip().lower()
+        if encoding != 'identity':
+            raise http.client.HTTPException(
+                f'the host answered with Content-Encoding {encoding[:20]}, which was not asked for')
+
+    def read(self, amt=None):
+        if amt is None or amt < 0:
+            # all that is left, piece by piece, so none of it goes round the limits
+            return b''.join(iter(lambda: self.read(65536), b''))
+        data = super().read(amt)
+        self._unread -= len(data)
+        if self._unread < 0:
+            raise http.client.HTTPException(
+                f'the host answered with more than {SOAP_ANSWER_CAP >> 20} MB (PEGAPROX_VMWARE_SOAP_ANSWER_MB)')
+        if data:
+            self._watch.Parse(data, False)
+            # an opening tag still open is held back by expat and no handler sees it: one tag
+            # of megabytes cost pyvmomi as much as that much text
+            if SOAP_ANSWER_CAP - self._unread - self._watch.CurrentByteIndex > SOAP_TEXT_CAP:
+                raise http.client.HTTPException('the host answered with too long a tag')
+        self._turns.take()
+        return data
+
+
+class _SoapConnection(http.client.HTTPSConnection):
+    response_class = _SoapResponse
+
+
+def _soap_versions(host, port, ssl_context, timeout):
+    """The API versions the host's /sdk/vimServiceVersions.xml lists, an empty set without one.
+    pyVim reads the file unbounded and with no timeout; here it is read through the bounded
+    answer and under a much smaller cap, since it becomes an element tree."""
+    from xml.etree import ElementTree
+
+    conn = _SoapConnection(host, port=port, timeout=timeout, context=ssl_context)
+    try:
+        conn.request('GET', '/sdk/vimServiceVersions.xml')
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return set()
+        body = resp.read(SOAP_VERSIONS_CAP + 1)
+        if len(body) > SOAP_VERSIONS_CAP:
+            raise http.client.HTTPException(
+                f'the host answered with more than {SOAP_VERSIONS_CAP >> 10} KB of API versions')
+        root = ElementTree.fromstring(body)
+    except (ElementTree.ParseError, expat.ExpatError):
+        return set()
+    finally:
+        conn.close()
+    if root.tag != 'namespaces' or root.get('version') != '1.0':
+        return set()
+    return {v.text for ns in root.findall('namespace')
+            for v in ns.findall('version') + ns.findall('priorVersions/version')}
+
+
+def SmartConnect(host, user, pwd, port=443, sslContext=None, disableSslCertValidation=False,
+                 httpConnectionTimeout=None):
+    """pyVim.connect.SmartConnect with the arguments PegaProx passes it, over connections that
+    bound what the host answers (see above). Logged in, on the newest API version the host and
+    pyvmomi share."""
+    from pyVim.connect import getSslContext, parse_hostport
+    from pyVmomi import SoapStubAdapter, vim
+    from pyVmomi.VmomiSupport import GetServiceVersions, versionIdMap
+
+    timeout = httpConnectionTimeout or _soap_call_timeout()
+    host, port = parse_hostport(host, port)
+    sslContext = getSslContext(host, sslContext, disableSslCertValidation)
+    offered = _soap_versions(host, port, sslContext, timeout)
+    version = next((v for v in GetServiceVersions('vim25') if versionIdMap[v] in offered), None)
+    if version is None:
+        raise Exception(f'{host}:{port} is down or is not a VIM server')
+
+    stub = SoapStubAdapter(host, int(port), version=version, sslContext=sslContext,
+                           acceptCompressedResponses=False, httpConnectionTimeout=timeout)
+    stub.scheme = _SoapConnection
+    si = vim.ServiceInstance('ServiceInstance', stub)
+    si.RetrieveContent().sessionManager.Login(user, pwd, None)
+    return si
 
 
 # the guest families of the REST guest identity, as the SOAP API names them
@@ -327,7 +470,6 @@ class VMwareManager:
                 self.last_error = f"host unreachable ({_pe})"
                 logging.debug(f"[VMware:{self.id}] SOAP pre-flight TCP probe failed: {_pe}")
                 return False
-            from pyVim.connect import SmartConnect
             from pyVmomi import vim
             import ssl
             

@@ -12,11 +12,12 @@ import threading
 import time
 import uuid as _uuid
 import re
+import xmlrpc.client
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, urlunparse, urlencode
 
-from pegaprox.constants import LOG_DIR
+from pegaprox.constants import LOG_DIR, XAPI_TIMEOUT
 from pegaprox import globals as _g
 from pegaprox.core.db import get_db
 from pegaprox.core import ha
@@ -41,6 +42,57 @@ _POWER_STATE_MAP = {
     'Suspended': 'suspended',
     'Paused': 'paused',
 }
+
+# the longest answer a pool master may send to one call, some 250,000 references
+_XAPI_ANSWER_CAP = 16 * 1024 * 1024
+
+
+def _bound_xapi(session):
+    """A XenAPI session whose calls end and whose answers are bounded. Returns the session.
+
+    NS Jan 2027 - XenAPI.Session makes its connections without a timeout, and xmlrpc's
+    transport asks for gzip and unpacks and parses whatever comes back on the hub, giving
+    nobody else a turn. A pool master that read a call and never answered held its thread
+    (and the one loop that runs every cluster's snapshot policies) as long as it kept the
+    socket open; one that sent a few KB of gzip holding megabytes of white space stopped
+    PegaProx for every tenant. Each connection now gives up after XAPI_TIMEOUT silent
+    seconds, no gzip is asked for or taken, an answer past _XAPI_ANSWER_CAP is refused, and
+    every read lets the hub in. The session's own transport is changed: one handed to
+    XenAPI.Session would lose its ignore_ssl."""
+    if not isinstance(session, xmlrpc.client.ServerProxy):
+        return session
+    from pegaprox.utils.concurrent import HubTurns
+    transport = session('transport')
+    make = transport.make_connection
+
+    def make_connection(host):
+        conn = make(host)
+        conn.timeout = XAPI_TIMEOUT
+        return conn
+
+    def parse_response(response):
+        encoding = (response.getheader('Content-Encoding', '') or '').strip().lower()
+        if encoding not in ('', 'identity'):
+            raise ValueError(f'the pool master answered with Content-Encoding {encoding[:20]}, '
+                             f'which was not asked for')
+        parser, unmarshaller = transport.getparser()
+        size, turns = 0, HubTurns()
+        while True:
+            data = response.read(65536)
+            if not data:
+                break
+            size += len(data)
+            if size > _XAPI_ANSWER_CAP:
+                raise ValueError(f'the pool master answered with more than {_XAPI_ANSWER_CAP >> 20} MB')
+            parser.feed(data)
+            turns.take()
+        parser.close()
+        return unmarshaller.close()
+
+    transport.accept_gzip_encoding = False
+    transport.make_connection = make_connection
+    transport.parse_response = parse_response
+    return session
 
 
 def _sanitize_str(val):
@@ -362,8 +414,8 @@ class XcpngManager:
                 return False
             try:
                 url = self._get_xapi_url()
-                session = ha_transport.guard_xapi(
-                    XenAPI.Session(url, ignore_ssl=not self.config.ssl_verification))
+                session = ha_transport.guard_xapi(_bound_xapi(
+                    XenAPI.Session(url, ignore_ssl=not self.config.ssl_verification)))
                 session.xenapi.login_with_password(
                     self.config.user, self.config.pass_,
                     '1.0', 'PegaProx'
@@ -799,11 +851,27 @@ class XcpngManager:
     # Storage
     # ──────────────────────────────────────────
 
+    def _host_pbds(self, node):
+        """The PBD refs of the host called node, None when the pool has no such host. A PBD
+        plugs an SR into one host: a local SR has one, a shared SR one per host."""
+        api, href = self._resolve_host_ref(node)
+        if not href:
+            return None
+        return set(api.host.get_PBDs(href) or [])
+
     def get_storages(self, node=None) -> list:
         api = self._api()
         if not api:
             return []
         try:
+            # NS Jan 2027 - node was never read: the list of one host was the pool's, and the
+            # route lets a confined account ask for the host its guest runs on only. A node
+            # now gets the SRs plugged into it, no node the pool as before.
+            host_pbds = None
+            if node:
+                host_pbds = self._host_pbds(node)
+                if host_pbds is None:
+                    return []
             sr_refs = api.SR.get_all()
             storages = []
             for ref in sr_refs:
@@ -811,6 +879,8 @@ class XcpngManager:
                 sr_type = rec.get('type', '')
                 # skip internal/udev SRs
                 if sr_type in ('udev', 'iso'):
+                    continue
+                if host_pbds is not None and host_pbds.isdisjoint(rec.get('PBDs') or []):
                     continue
                 total = int(rec.get('physical_size', 0))
                 used = int(rec.get('physical_utilisation', 0))
@@ -1174,7 +1244,12 @@ class XcpngManager:
         for ref in api.VM.get_all():
             try:
                 rec = api.VM.get_record(ref)
-                if rec.get('is_a_template') and not rec.get('is_control_domain'):
+                # NS Jan 2027 - XAPI sets is_a_template on every snapshot too. A snapshot is one
+                # guest's saved state (get_snapshots shows it with that guest), no pool template:
+                # listed here it went to every account of the pool, and a snapshot named like a
+                # real template stood next to it in Create VM
+                if (rec.get('is_a_template') and not rec.get('is_a_snapshot')
+                        and not rec.get('is_control_domain')):
                     templates.append({
                         'uuid': rec.get('uuid', ''),
                         'name': rec.get('name_label', ''),
@@ -1225,7 +1300,16 @@ class XcpngManager:
             return {'success': False, 'error': 'Template UUID or name is required'}
         if not vm_name:
             return {'success': False, 'error': 'VM name is required'}
+        # NS Jan 2027 - the sizes were read after the clone: a memory of 1.5 raised there and
+        # the new VM stayed on the pool, while the route took the failure for "nothing made"
+        # (no audit entry, the quota hold given back). Read first, and undo what a later step
+        # leaves half made.
+        try:
+            vcpus, mem_bytes = self._create_sizing(vm_config)
+        except (TypeError, ValueError, OverflowError):
+            return {'success': False, 'error': 'vcpus must be a whole number and memory a number of GiB or bytes'}
 
+        new_ref = None
         try:
             # resolve template - try UUID first, then name_label
             tpl_ref = None
@@ -1235,7 +1319,7 @@ class XcpngManager:
                 # not a UUID, search by name
                 refs = api.VM.get_by_name_label(tpl_ident)
                 for r in refs:
-                    if api.VM.get_is_a_template(r):
+                    if api.VM.get_is_a_template(r) and not api.VM.get_is_a_snapshot(r):
                         tpl_ref = r
                         break
 
@@ -1244,7 +1328,8 @@ class XcpngManager:
 
             # NS: security - verify it IS actually a template, not a regular VM someone
             # is trying to clone through the create endpoint
-            if not api.VM.get_is_a_template(tpl_ref):
+            # NS Jan 2027 - nor a snapshot, which has the template flag as well
+            if not api.VM.get_is_a_template(tpl_ref) or api.VM.get_is_a_snapshot(tpl_ref):
                 return {'success': False, 'error': 'Specified VM is not a template'}
 
             # clone from template
@@ -1259,24 +1344,12 @@ class XcpngManager:
                 api.VM.set_name_description(new_ref, _sanitize_str(desc))
 
             # vCPUs
-            vcpus = vm_config.get('vcpus')
             if vcpus:
-                vcpus = int(vcpus)
-                if vcpus < 1 or vcpus > 256:
-                    self.logger.warning(f"create_vm: vcpus {vcpus} out of range, clamping")
-                    vcpus = max(1, min(vcpus, 256))
                 api.VM.set_VCPUs_max(new_ref, str(vcpus))
                 api.VM.set_VCPUs_at_startup(new_ref, str(vcpus))
 
-            # memory - accept bytes or string with G suffix
-            memory = vm_config.get('memory')
-            if memory:
-                mem_bytes = int(str(memory).replace('G', '').replace('g', ''))
-                # if value looks like GB (< 1024), convert
-                if mem_bytes < 4096:
-                    mem_bytes = mem_bytes * 1024 * 1024 * 1024
-                if mem_bytes < 128 * 1024 * 1024:  # min 128MB
-                    mem_bytes = 128 * 1024 * 1024
+            # memory
+            if mem_bytes:
                 s = str(mem_bytes)
                 api.VM.set_memory_limits(new_ref, s, s, s, s)
 
@@ -1309,7 +1382,52 @@ class XcpngManager:
             return {'success': True, 'vmid': new_vmid, 'uuid': new_uuid}
         except Exception as e:
             self.logger.error(f"create_vm failed: {e}")
-            return {'success': False, 'error': str(e)}
+            return self._undo_create(api, new_ref, vm_name, e)
+
+    def _create_sizing(self, vm_config):
+        """(vcpus, memory in bytes) of a create body, None for one it leaves out. Memory is bytes,
+        or GiB below 4096, with or without a G; 1.5 is 1.5 GiB. Raises ValueError, TypeError or
+        OverflowError for a value that is no such number."""
+        vcpus = vm_config.get('vcpus') or None
+        if vcpus:
+            vcpus = int(vcpus)
+            if vcpus < 1 or vcpus > 256:
+                self.logger.warning(f"create_vm: vcpus {vcpus} out of range, clamping")
+                vcpus = max(1, min(vcpus, 256))
+        mem_bytes = None
+        memory = vm_config.get('memory')
+        if memory:
+            n = float(str(memory).replace('G', '').replace('g', ''))
+            # NaN and infinity end in int() as ValueError and OverflowError
+            mem_bytes = int(n * 1024 ** 3) if n < 4096 else int(n)
+            mem_bytes = max(mem_bytes, 128 * 1024 * 1024)  # min 128MB
+        return vcpus, mem_bytes
+
+    def _undo_create(self, api, vm_ref, vm_name, err, vdi_ref=None):
+        """The answer of a create that failed with err after the clone (vm_ref), with the clone
+        and its disks removed again: a VM the route was told is not there has no audit entry and
+        no quota hold. vdi_ref: a new disk that may not hang on a VBD yet. A CD's ISO is shared
+        and stays. What could not be removed is named under left_behind."""
+        result = {'success': False, 'error': str(err)}
+        if not vm_ref:
+            return result
+        try:
+            vdis = [vdi_ref] if vdi_ref else []
+            for vbd_ref in api.VM.get_VBDs(vm_ref):
+                rec = api.VBD.get_record(vbd_ref)
+                vdi = rec.get('VDI', 'OpaqueRef:NULL')
+                if rec.get('type') == 'Disk' and vdi != 'OpaqueRef:NULL' and vdi not in vdis:
+                    vdis.append(vdi)
+            api.VM.destroy(vm_ref)
+            for vdi in vdis:
+                api.VDI.destroy(vdi)
+        except Exception as ue:
+            from pegaprox.utils.sanitization import sanitize_log_message as _sl
+            self.logger.error(f"create of {_sl(vm_name)} failed and left a part on the pool: {ue}")
+            result['left_behind'] = vm_name
+            result['error'] += ' (what was made of the VM could not be removed from the pool)'
+        self._cached_vms = None
+        return result
 
     def _create_vm_from_scratch(self, node, vm_config):
         """Create VM from built-in template + ISO boot or PXE.
@@ -1328,14 +1446,25 @@ class XcpngManager:
         method = vm_config.get('install_method', 'iso')
         os_type = vm_config.get('os_type', 'linux')
         tpl_name = self._OS_TEMPLATE_MAP.get(os_type, 'Other install media')
+        # NS Jan 2027 - as in create_vm: the numbers before the clone
+        try:
+            vcpus, mem_bytes = self._create_sizing(vm_config)
+            disk_gb = float(vm_config.get('disk_size', 32))
+            if not 0 < disk_gb < float('inf'):
+                raise ValueError('disk_size')
+        except (TypeError, ValueError, OverflowError):
+            return {'success': False,
+                    'error': 'vcpus must be a whole number, memory a number of GiB or bytes, disk_size a number of GiB'}
 
+        new_ref = new_vdi = None
         try:
             # find built-in template by name_label
             builtin_ref = None
             for ref in api.VM.get_all():
                 try:
                     rec = api.VM.get_record(ref)
-                    if not rec.get('is_a_template'):
+                    # a snapshot has the flag too, under whatever name its taker gave it
+                    if not rec.get('is_a_template') or rec.get('is_a_snapshot'):
                         continue
                     # built-in templates have empty other_config['default_template'] or are
                     # simply the ones that ship with XCP-ng - match by name
@@ -1352,7 +1481,8 @@ class XcpngManager:
                     for ref in api.VM.get_all():
                         try:
                             rec = api.VM.get_record(ref)
-                            if rec.get('is_a_template') and rec.get('name_label') == 'Other install media':
+                            if (rec.get('is_a_template') and not rec.get('is_a_snapshot')
+                                    and rec.get('name_label') == 'Other install media'):
                                 builtin_ref = ref
                                 break
                         except Exception:
@@ -1387,19 +1517,12 @@ class XcpngManager:
                 api.VM.set_name_description(new_ref, _sanitize_str(desc))
 
             # vCPUs
-            vcpus = vm_config.get('vcpus')
             if vcpus:
-                vc = max(1, min(int(vcpus), 256))
-                api.VM.set_VCPUs_max(new_ref, str(vc))
-                api.VM.set_VCPUs_at_startup(new_ref, str(vc))
+                api.VM.set_VCPUs_max(new_ref, str(vcpus))
+                api.VM.set_VCPUs_at_startup(new_ref, str(vcpus))
 
             # memory
-            memory = vm_config.get('memory')
-            if memory:
-                mem_bytes = int(str(memory).replace('G', '').replace('g', ''))
-                if mem_bytes < 4096:
-                    mem_bytes *= 1024 * 1024 * 1024
-                mem_bytes = max(mem_bytes, 128 * 1024 * 1024)
+            if mem_bytes:
                 s = str(mem_bytes)
                 api.VM.set_memory_limits(new_ref, s, s, s, s)
 
@@ -1425,8 +1548,7 @@ class XcpngManager:
                         break
 
             # create new VDI on target SR
-            disk_gb = int(vm_config.get('disk_size', 32))
-            disk_bytes = disk_gb * 1024 * 1024 * 1024
+            disk_bytes = int(disk_gb * 1024 * 1024 * 1024)
             vdi_rec = {
                 'name_label': f'{vm_name} disk 0',
                 'name_description': 'Created by PegaProx',
@@ -1502,7 +1624,7 @@ class XcpngManager:
             return {'success': True, 'vmid': new_vmid, 'uuid': new_uuid}
         except Exception as e:
             self.logger.error(f"_create_vm_from_scratch failed: {e}")
-            return {'success': False, 'error': str(e)}
+            return self._undo_create(api, new_ref, vm_name, e, vdi_ref=new_vdi)
 
     def get_os_types(self):
         """Available OS types for the 'from scratch' VM creation wizard."""
@@ -1538,7 +1660,7 @@ class XcpngManager:
                 current_sr = api.VDI.get_SR(vdi_ref)
                 if current_sr == target_sr:
                     continue
-                api.VDI.pool_migrate(vdi_ref, target_sr, {})
+                self._task_result(api, api.Async.VDI.pool_migrate(vdi_ref, target_sr, {}))
             except Exception as e:
                 # LW: non-fatal, disk stays on original SR
                 self.logger.warning(f"Failed to move VDI to target SR: {e}")
@@ -1673,74 +1795,89 @@ class XcpngManager:
         if not api:
             return {'success': False, 'error': 'Not connected to XCP-ng'}
 
+        # NS Jan 2027 - XAPI takes one key per call, and each value was read just before its
+        # own call: a memory of 'x' or a hot-add past VCPUs_max was refused with name and
+        # vCPUs already on the guest, and the route audits no refusal and gives the quota hold
+        # back. Every value is read and checked before the first write now. A call XAPI turns
+        # down after that still fails the request, and the answer names what went through.
+        changed = {}
+
+        def failed(error):
+            if not changed:
+                return {'success': False, 'error': error}
+            self._cached_vms = None
+            self.logger.warning(f"VM {vmid} config partly updated ({', '.join(changed.values())}): {error}")
+            return {'success': False, 'applied': list(changed),
+                    'error': f'{error} (already set: {", ".join(changed.values())})'}
+
         try:
             ref = self._resolve_vm(vmid)
             power = api.VM.get_power_state(ref)
-            changed = []
+
+            vcpus = mem = None
+            if 'vcpus' in config_updates:
+                vcpus = max(1, int(config_updates['vcpus']))
+                current_max = int(api.VM.get_VCPUs_max(ref))
+                if power == 'Running' and vcpus > current_max:
+                    return {'success': False,
+                            'error': f'Cannot hot-add beyond VCPUs_max ({current_max}). '
+                                     f'Shut down VM first or increase VCPUs_max while halted.'}
+            if 'memory' in config_updates:
+                mem = xapi_memory_bytes(config_updates['memory'])
+                if mem is None:
+                    raise ValueError(f"memory {config_updates['memory']!r}")
 
             # name
             if 'name' in config_updates:
                 new_name = _sanitize_str(config_updates['name'])
                 if new_name:
                     api.VM.set_name_label(ref, new_name)
-                    changed.append('name')
+                    changed['name'] = 'name'
 
             if 'description' in config_updates:
                 api.VM.set_name_description(ref, _sanitize_str(config_updates['description']))
-                changed.append('description')
+                changed['description'] = 'description'
 
             # vCPUs
-            if 'vcpus' in config_updates:
-                vcpus = int(config_updates['vcpus'])
-                if vcpus < 1:
-                    vcpus = 1
-                current_max = int(api.VM.get_VCPUs_max(ref))
-
+            if vcpus is not None:
                 if power == 'Running':
-                    if vcpus <= current_max:
-                        # hot-change within max - XAPI allows this live
-                        api.VM.set_VCPUs_number_live(ref, str(vcpus))
-                        changed.append(f'vcpus={vcpus} (live)')
-                    else:
-                        return {'success': False,
-                                'error': f'Cannot hot-add beyond VCPUs_max ({current_max}). '
-                                         f'Shut down VM first or increase VCPUs_max while halted.'}
+                    # hot-change within max - XAPI allows this live
+                    api.VM.set_VCPUs_number_live(ref, str(vcpus))
+                    changed['vcpus'] = f'vcpus={vcpus} (live)'
                 else:
                     # halted - can change both max and startup
                     api.VM.set_VCPUs_max(ref, str(vcpus))
+                    changed['vcpus'] = f'vcpus={vcpus}'
                     api.VM.set_VCPUs_at_startup(ref, str(vcpus))
-                    changed.append(f'vcpus={vcpus}')
 
             # memory
-            if 'memory' in config_updates:
-                mem = xapi_memory_bytes(config_updates['memory'])
-                if mem is None:
-                    raise ValueError(f"memory {config_updates['memory']!r}")
+            if mem is not None:
                 s = str(mem)
 
                 if power == 'Running':
                     # dynamic range only when running
                     try:
                         api.VM.set_memory_dynamic_range(ref, s, s)
-                        changed.append('memory (dynamic)')
+                        changed['memory'] = 'memory (dynamic)'
                     except Exception as e:
                         # some XCP-ng builds don't support dynamic range change
-                        return {'success': False, 'error': f'Cannot change memory while running: {e}'}
+                        return failed(f'Cannot change memory while running: {e}')
                 else:
                     api.VM.set_memory_limits(ref, s, s, s, s)
-                    changed.append('memory')
+                    changed['memory'] = 'memory'
 
             if not changed:
                 return {'success': True, 'message': 'No recognized config keys to update'}
 
             self._cached_vms = None
-            self.logger.info(f"VM {vmid} config updated: {', '.join(changed)}")
-            return {'success': True, 'message': f'Configuration updated ({", ".join(changed)})'}
+            self.logger.info(f"VM {vmid} config updated: {', '.join(changed.values())}")
+            return {'success': True, 'applied': list(changed),
+                    'message': f'Configuration updated ({", ".join(changed.values())})'}
         except ValueError as e:
-            return {'success': False, 'error': f'Invalid value: {e}'}
+            return failed(f'Invalid value: {e}')
         except Exception as e:
             self.logger.error(f"update_vm_config {vmid}: {e}")
-            return {'success': False, 'error': str(e)}
+            return failed(str(e))
 
     # ──────────────────────────────────────────
     # Snapshots
@@ -1902,6 +2039,39 @@ class XcpngManager:
             }
         return task_id
 
+    def _task_result(self, api, task_ref):
+        """Wait for a task of the pool to end and return its result; a task that did not
+        succeed raises the XenAPI.Failure the plain call would have raised.
+
+        NS Jan 2027 - emptying a host or copying a disk is answered only once the work is
+        done, and as a plain call that is silent far longer than XAPI_TIMEOUT. Sent as an
+        Async call the pool answers at once with a task, read here until it is over."""
+        def read(call):
+            # the loop and the requests share this session and its one connection: two calls
+            # that meet there fail (CannotSendRequest, ResponseNotReady), and a wait makes many
+            # reads where the plain call made one. A read that failed so is tried again, an
+            # answer of the pool itself (XenAPI.Failure) is final
+            for left in (4, 3, 2, 1, 0):
+                try:
+                    return call(task_ref)
+                except XenAPI.Failure:
+                    raise
+                except Exception:
+                    if not left:
+                        raise
+                    time.sleep(1)
+
+        while True:
+            status = read(api.task.get_status)
+            if status not in ('pending', 'cancelling'):
+                break
+            time.sleep(2)
+        if status != 'success':
+            raise XenAPI.Failure(read(api.task.get_error_info))
+        # a task's result is XML-RPC text: a reference reads <value>OpaqueRef:...</value>
+        result = read(api.task.get_result) or ''
+        return re.sub(r'^<value>(.*)</value>$', r'\1', result.strip(), flags=re.S)
+
     def _poll_tasks(self):
         """Check status of active XAPI tasks and clean up old ones."""
         api = self._api()
@@ -1928,23 +2098,27 @@ class XcpngManager:
                     status = api.task.get_status(info['ref'])
                     if status == 'success':
                         info['status'] = 'completed'
-                        finished.append(task_id)
+                        finished.append((task_id, 'completed', info['action'], info.get('vmid')))
                         self._cached_vms = None
-                        # MK May 2026 (#413) — same signature fix as site_recovery
-                        broadcast_sse('xcpng_task', {'task_id': task_id,
-                                       'status': 'completed', 'action': info['action']})
                     elif status in ('failure', 'cancelled'):
                         info['status'] = 'failed'
                         err_info = api.task.get_error_info(info['ref'])
                         info['error'] = str(err_info) if err_info else 'Unknown error'
-                        finished.append(task_id)
-                        broadcast_sse('xcpng_task', {'task_id': task_id,
-                                       'status': 'failed', 'action': info['action']})
+                        finished.append((task_id, 'failed', info['action'], info.get('vmid')))
                 except Exception:
                     pass  # task ref might be gone already
 
             for tid in expired:
                 del self._active_tasks[tid]
+
+        # NS Jan 2027 - the frame went out without a cluster id, which broadcast_sse takes for a
+        # global event: every open stream of every tenant heard of this pool's tasks. It names
+        # the pool now, and the guest, so a confined account hears of its own guests only. That
+        # check reads the database per client, hence after _task_lock and not under it.
+        for task_id, status, action, vmid in finished:
+            # MK May 2026 (#413) - same signature fix as site_recovery
+            broadcast_sse('xcpng_task', {'task_id': task_id, 'status': status,
+                                         'action': action, 'vmid': vmid}, self.id)
 
     def get_tasks(self, limit=50) -> list:
         """Return active/recent tasks in PegaProx format."""
@@ -2275,9 +2449,9 @@ class XcpngManager:
             if current_sr == target_sr:
                 return {'success': False, 'error': 'Disk is already on the target storage'}
 
-            # copy VDI to new SR (synchronous - VM is off anyway)
+            # copy VDI to new SR (a task waited for - VM is off anyway)
             old_label = api.VDI.get_name_label(src_vdi)
-            new_vdi = api.VDI.copy(src_vdi, target_sr)
+            new_vdi = self._task_result(api, api.Async.VDI.copy(src_vdi, target_sr))
             api.VDI.set_name_label(new_vdi, old_label)
 
             # destroy old VBD
@@ -2632,7 +2806,7 @@ class XcpngManager:
 
             if not skip_evacuation:
                 try:
-                    api.host.evacuate(host_ref)
+                    self._task_result(api, api.Async.host.evacuate(host_ref))
                     self.logger.info(f"[MAINT] Host {node_name} evacuated")
                 except Exception as ev:
                     self.logger.warning(f"[MAINT] Evacuation of {node_name} failed: {ev}")
@@ -4800,8 +4974,8 @@ echo DONE""",
                                  'start it first, or move it with the pool tools'}
 
             tcfg = target_pool.config
-            remote_session = ha_transport.guard_xapi(XenAPI.Session(
-                target_pool._get_xapi_url(), ignore_ssl=not tcfg.ssl_verification))
+            remote_session = ha_transport.guard_xapi(_bound_xapi(XenAPI.Session(
+                target_pool._get_xapi_url(), ignore_ssl=not tcfg.ssl_verification)))
             remote_session.xenapi.login_with_password(
                 tcfg.user, tcfg.pass_, '1.0', 'PegaProx')
 
@@ -5063,11 +5237,17 @@ echo DONE""",
             return None
 
     def get_iso_list(self, node, storage=None):
-        """List ISOs on ISO-type SRs."""
+        """List ISOs on the ISO-type SRs of one host, of the pool without a node."""
         api = self._api()
         if not api:
             return []
         try:
+            # NS Jan 2027 - as in get_storages: the ISO SRs plugged into that host
+            host_pbds = None
+            if node:
+                host_pbds = self._host_pbds(node)
+                if host_pbds is None:
+                    return []
             isos = []
             for sr_ref in api.SR.get_all():
                 sr_type = api.SR.get_type(sr_ref)
@@ -5075,6 +5255,8 @@ echo DONE""",
                     continue
                 sr_name = api.SR.get_name_label(sr_ref)
                 if storage and sr_name != storage:
+                    continue
+                if host_pbds is not None and host_pbds.isdisjoint(api.SR.get_PBDs(sr_ref) or []):
                     continue
                 for vdi_ref in api.SR.get_VDIs(sr_ref):
                     rec = api.VDI.get_record(vdi_ref)

@@ -9684,16 +9684,18 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
             f"'https://{esxi_host}/folder?dcPath=ha-datacenter&dsName={ds_param}' 2>/dev/null",
             timeout=15)
 
-        # 8. DIAGNOSTIC: Test 1MB download to temp file
-        test_file = f"/tmp/v2p-{task.id}-test-{disk_index}"
+        # 8. DIAGNOSTIC: Test 1MB download
+        # NS Jan 2027 - only the size counts here and curl prints it itself, so the body (the
+        # first MiB of the guest's disk) goes to /dev/null. It used to land in /tmp under
+        # root's default umask, readable by every account on the node until a later rm.
+        # A size counts only when curl exited 0, as the old '&& echo' had it.
         task.log(f"  Testing 1MB download...")
 
         # Try cookie+auth (most likely to work)
         test_cmd = (
             f"curl -sk{pin} -b {cookie_jar} {curl_login} -r 0-1048575 "
-            f"-o {test_file} -w 'HTTP=%{{http_code}} DL=%{{size_download}}' "
-            f"'{url}' 2>/dev/null && "
-            f"echo ' FSIZE='$(stat -c%s {test_file} 2>/dev/null || echo 0)"
+            f"-o /dev/null -w 'HTTP=%{{http_code}} FSIZE=%{{size_download}}' "
+            f"'{url}' 2>/dev/null"
         )
         rc_t, out_t, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd, timeout=30)
         test_result = str(out_t or '').strip()
@@ -9701,20 +9703,19 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
 
         # If failed, try cookie only
         fsize_m = re.search(r'FSIZE=(\d+)', test_result)
-        test_bytes = int(fsize_m.group(1)) if fsize_m else 0
+        test_bytes = int(fsize_m.group(1)) if fsize_m and rc_t == 0 else 0
 
         if test_bytes == 0:
             test_cmd2 = (
                 f"curl -sk{pin} -b {cookie_jar} -r 0-1048575 "
-                f"-o {test_file} -w 'HTTP=%{{http_code}} DL=%{{size_download}}' "
-                f"'{url}' 2>/dev/null && "
-                f"echo ' FSIZE='$(stat -c%s {test_file} 2>/dev/null || echo 0)"
+                f"-o /dev/null -w 'HTTP=%{{http_code}} FSIZE=%{{size_download}}' "
+                f"'{url}' 2>/dev/null"
             )
             rc_t2, out_t2, _ = _pve_node_exec(pve_mgr, task.target_node, test_cmd2, timeout=30)
             test_result2 = str(out_t2 or '').strip()
             task.log(f"  Cookie-only test: {test_result2}")
             fsize_m2 = re.search(r'FSIZE=(\d+)', test_result2)
-            test_bytes = int(fsize_m2.group(1)) if fsize_m2 else 0
+            test_bytes = int(fsize_m2.group(1)) if fsize_m2 and rc_t2 == 0 else 0
 
         # If still 0, verbose diagnostic
         if test_bytes == 0:
@@ -9729,8 +9730,6 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
             if pin and 'pinned public key' in diag.lower():
                 task.log(f"  The node reached a TLS peer for {esxi_host} that does not show the key PegaProx "
                          f"verified: curl sent it nothing")
-
-        _pve_node_exec(pve_mgr, task.target_node, f"rm -f {test_file}", timeout=5)
     
     downloaded = 0
     dl_success = False
