@@ -6,7 +6,9 @@ subscription, and asked nothing about the caller's right to see a backup server:
 operator without pbs.view read what GET /api/pbs/<id>/apt/updates refuses it, and a cached
 answer went on naming a server that was removed or linked elsewhere. A server stays in the
 answer now only where that route would list its packages to the caller, asked as the answer
-leaves; the stored check stays whole for the overview.
+leaves; the stored check stays whole for the overview. The overview of all clusters keeps
+the same rule for its backup server rows: their counts, channel and subscription are what
+those routes refuse a caller confined on the server.
 
 MK Jan 2027
 """
@@ -75,5 +77,6 @@ def test_a_tenant_operator_gets_no_packages_of_a_server_other_tenants_share(esta
     body = r.get_json()
     assert body['pbs'] == {} and 'zstd' not in r.get_data(as_text=True)
     assert body['summary'] == {'total_nodes': 1, 'total_updates': 0, 'total_pbs': 0, 'pbs_with_updates': 0}
-    # the overview keeps its row, without the packages
-    assert ('c2', 'pbs', 'backup-shared') in _hosts(_updates(c)[1])
+    # nor the overview its counts, channel and subscription, which the admin's still has
+    assert not [h for h in _updates(c)[1]['hosts'] if h['kind'] == 'pbs']
+    assert [h['count'] for h in _updates(_admin(estate))[1]['hosts'] if h['pbs_id'] == 'p2'] == [1]

@@ -168,3 +168,87 @@ def test_a_range_that_cannot_be_read_starts_no_test(dr, monkeypatch):
     r = dr.test()
     assert r.status_code == 403 and 'Cannot verify the tenant VMID range' in r.get_json()['error']
     assert dr.spawned == [] and dr.status() == 'ready'
+
+
+# ---- an external plan: the provider builds the test guests --------------------------------
+# Its test guests were weighed as nothing and started on whatever VMID the provider chose.
+# Now each counts as a guest the size of its source guest, and one outside the tenant's
+# range is not started (its handle stays for the cleanup).
+
+class _Provider:
+    provider_id = 'pure'
+
+    def __init__(self, test_vmid):
+        self.test_vmid, self.ranges = test_vmid, []
+
+    def test_prepare(self, ctx, ref):
+        self.ranges.append(ctx.get('vmid_range'))
+        return {'test_vmid': self.test_vmid, 'node': 'd1', 'vm_type': 'qemu',
+                'name': f"SR-TEST-{ref['vm_name']}", 'vol': 'copy-of-web'}
+
+
+@pytest.fixture
+def external(dr, monkeypatch):
+    from pegaprox.core import replication_providers as rp
+    for name in ('_providers', '_plugin_providers', '_plugin_epoch', '_binding'):
+        monkeypatch.setattr(rp, name, {})
+    dr.db.execute("UPDATE site_recovery_plans SET replication_provider = 'external', provider_id = 'pure'")
+
+    def provider(test_vmid):
+        return rp.register_replication_provider(_Provider(test_vmid))
+    return provider
+
+
+def _started(dr):
+    return [c.args[1] for c in dr.tgt.vm_action.call_args_list if c.args[3] == 'start']
+
+
+def test_an_external_test_guest_counts_as_its_source_guest(dr, external, monkeypatch):
+    external(150)
+    dr.tenant(quota_max_vms=2, quota_enforcement='block')
+    r = dr.test()
+    assert r.status_code == 403, r.get_data(as_text=True)
+    assert 'quota exceeded (vms)' in r.get_json()['error']
+    assert dr.spawned == [] and dr.status() == 'ready'
+    dr.tenant(quota_max_vms=3, quota_max_cores=6, quota_enforcement='block')
+    runs = [None]
+    monkeypatch.setattr(srw, 'run_alive', lambda plan_id: runs[0])
+    assert dr.test().status_code == 200
+    runs[0] = 'test'
+    hold, = rbac._quota_holds.values()
+    # the source guest's 2 cores, 2 GB and 10 GB
+    assert (hold['cluster'], hold['adds']['vms'], hold['adds']['cores'], hold['adds']['memory_gb'],
+            hold['adds']['disk_gb']) == (TGT, 1, 2, 2.0, 10.0)
+
+
+def test_an_external_test_guest_outside_the_range_is_not_started(dr, external):
+    provider = external(90100)
+    dr.tenant(vmid_range_start=100, vmid_range_end=199)
+    assert dr.test().status_code == 200
+    dr.run()
+    assert provider.ranges == [[100, 199]]
+    assert 90100 not in _started(dr)
+    ev = dr.event()
+    assert ev['status'] == 'failed', ev
+    assert "test guest 90100 is outside the tenant's VMID range (100-199), not started" in ev['details']
+    # the cleanup still finds the guest and the provider's copy
+    assert '"vol": "copy-of-web"' in ev['details'] and '"vmid": 90100' in ev['details']
+
+
+def test_an_external_test_guest_inside_the_range_is_started(dr, external):
+    provider = external(150)
+    dr.tenant(vmid_range_start=100, vmid_range_end=199)
+    assert dr.test().status_code == 200
+    dr.run()
+    assert provider.ranges == [[100, 199]] and _started(dr) == [150]
+
+
+def test_an_admin_and_a_tenant_without_a_range_keep_what_the_provider_picks(dr, external):
+    provider = external(90100)
+    assert dr.test().status_code == 200
+    dr.run()
+    dr.spawned.clear()
+    dr.db.execute("UPDATE site_recovery_plans SET status = 'ready' WHERE id = 'p1'")
+    assert dr.test(dr.seed.user('root', role='admin')).status_code == 200
+    dr.run()
+    assert provider.ranges == [None, None] and _started(dr) == [90100, 90100]

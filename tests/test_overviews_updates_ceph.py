@@ -220,8 +220,10 @@ def test_a_backup_server_names_the_clusters_it_belongs_to(estate):
 
 
 def test_a_backup_server_names_only_the_clusters_the_caller_sees(estate):
-    # p1 belongs to c1 of acme as well: a user of initech reads it through c2, and the ID of
-    # acme's cluster stays out of the row
+    # p1 belongs to c1 of acme as well: the ID of acme's cluster stays out of what a user of
+    # initech reads. MK Jan 2027 - and so does the row: a server shared with another tenant's
+    # cluster is one the user is confined on, whose updates and subscription the PBS routes
+    # refuse them
     import pegaprox.globals as g
     estate.seed.tenant('acme', ['c1'])
     estate.seed.tenant('initech', ['c2'])
@@ -229,8 +231,7 @@ def test_a_backup_server_names_only_the_clusters_the_caller_sees(estate):
     settings_mod._update_check_cache['c2']['payload']['pbs']['backup-a'] = dict(_host([]), pbs_id='p1')
     code, body = _updates(estate.api.as_user(estate.seed.user('milton', role='user', tenant_id='initech')))
     assert code == 200, body
-    pbs = {h['name']: h for h in body['hosts'] if h['kind'] == 'pbs'}
-    assert pbs['backup-a']['linked_clusters'] == ['c2']
+    assert not [h for h in body['hosts'] if h['kind'] == 'pbs']
     assert not any('c1' in (h.get('linked_clusters') or []) for h in body['hosts'])
     # the admin still reads both
     pbs = {h['name']: h for h in _updates(_admin(estate))[1]['hosts'] if h['kind'] == 'pbs'}
@@ -248,9 +249,10 @@ def test_a_viewer_of_the_owning_tenant_sees_its_clusters(estate):
     code, body = _updates(estate.api.as_user(estate.seed.user('v', role='viewer', tenant_id='acme')))
     assert code == 200, body
     assert _states(body) == [('c1', 'ok')]
-    # the backup servers too: the one linked to c1, and the one linked to no cluster
-    assert _hosts(body) == [('c1', 'node', 'pve1'), ('c1', 'node', 'pve2'),
-                            ('c1', 'pbs', 'backup-a'), ('c1', 'pbs', 'backup-shared')]
+    # the backup server linked to c1 too. MK Jan 2027 - the one linked to no cluster backs up
+    # the clusters of the other tenants as well: its counts, channel and subscription are
+    # what /api/pbs/<id>/apt/updates and /subscription refuse the viewer
+    assert _hosts(body) == [('c1', 'node', 'pve1'), ('c1', 'node', 'pve2'), ('c1', 'pbs', 'backup-a')]
 
 
 def test_without_pbs_view_the_backup_servers_stay_out(estate):
@@ -261,14 +263,19 @@ def test_without_pbs_view_the_backup_servers_stay_out(estate):
 
 
 def test_a_backup_server_of_another_tenant_stays_out(estate):
-    """p1 is linked to c1 only: a user of c2 sees the shared one in c2's check, not p1."""
+    """p1 is linked to c1 only: a user of c2 does not see it in c2's check. Nor the shared
+    one, which backs up c1 as well (MK Jan 2027)."""
     import pegaprox.globals as g
     estate.seed.tenant('initech', ['c2'])
     g.pbs_managers['p1'].linked_clusters = ['c1']
     settings_mod._update_check_cache['c2']['payload']['pbs']['backup-a'] = dict(_host([]), pbs_id='p1')
-    code, body = _updates(estate.api.as_user(estate.seed.user('milton', role='user', tenant_id='initech')))
+    milton = estate.api.as_user(estate.seed.user('milton', role='user', tenant_id='initech'))
+    code, body = _updates(milton)
     assert code == 200 and _states(body) == [('c2', 'ok')]
-    assert _hosts(body) == [('c2', 'node', 'b1'), ('c2', 'pbs', 'backup-shared')]
+    assert _hosts(body) == [('c2', 'node', 'b1')]
+    # linked to c2 alone it is initech's, and its row is there
+    g.pbs_managers['p2'].linked_clusters = ['c2']
+    assert _hosts(_updates(milton)[1]) == [('c2', 'node', 'b1'), ('c2', 'pbs', 'backup-shared')]
 
 
 def test_a_pool_confined_user_sees_no_host_of_the_cluster(estate):
