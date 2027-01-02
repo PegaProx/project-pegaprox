@@ -6,8 +6,9 @@ gzip answer with GzipDecodedResponse (past the 20 MiB limit gzip_decode keeps), 
 all of it on the hub in one go. The loop asks every pool for host.get_all() every 15 s, so a
 pool master that answered with a few hundred KB of gzip holding white space stopped PegaProx
 for all tenants, nobody signed in or not. The session's own transport now asks for no gzip
-and refuses one, refuses an answer past the cap, and lets the hub in on every read; its TLS
-setting (ignore_ssl) stays as the session made it.
+and refuses one, refuses an answer past the cap or with a DTD (whose entities unpack a small
+answer as gzip does), and lets the hub in on every read; its TLS setting (ignore_ssl) stays
+as the session made it.
 """
 import gzip
 import http.server
@@ -115,6 +116,32 @@ def test_an_answer_past_the_cap_is_refused(master, monkeypatch):
     s = _session(master.url)
     master.answer['host.get_all'] = (_rpc('<string>' + ' ' * (2 << 20) + '</string>'), None)
     with pytest.raises(ValueError, match='more than 1 MB'):
+        s.xenapi.host.get_all()
+
+
+def _with_dtd(value, dtd):
+    return _rpc(value).replace(b'?>', b'?>' + dtd.encode(), 1)
+
+
+def test_an_answer_with_entities_is_refused(master):
+    """A DTD's entities unpack a small answer into a large one as gzip does, far under the cap:
+    expat lets it be until 8 MB of text at a hundred times the input."""
+    s = _session(master.url)
+    bomb = _with_dtd('<string>' + '&a;' * 400 + '</string>',
+                     '<!DOCTYPE methodResponse [<!ENTITY a "' + 'A' * 5000 + '">]>')
+    assert len(bomb) < 10000
+    master.answer['host.get_all'] = (bomb, None)
+    with pytest.raises(ValueError, match='DTD'):
+        s.xenapi.host.get_all()
+    # the connection it came on is gone, the session goes on
+    del master.answer['host.get_all']
+    assert s.xenapi.host.get_all() == 'OpaqueRef:sess'
+
+
+def test_an_answer_with_a_dtd_of_no_entities_is_refused_as_well(master):
+    s = _session(master.url)
+    master.answer['host.get_all'] = (_with_dtd('OpaqueRef:h', '<!DOCTYPE methodResponse>'), None)
+    with pytest.raises(ValueError, match='DTD'):
         s.xenapi.host.get_all()
 
 

@@ -23,26 +23,45 @@ class _Ns:
         self._pool, self._name = pool, name
 
     def __getattr__(self, method):
+        if self._name == 'Async':
+            return _Ns(self._pool, f'Async.{method}')
         return lambda *a: self._pool.call(f'{self._name}.{method}', *a)
 
 
 class _Pool:
-    """The part of XAPI a create uses: VMs, the VBDs they have and the VDIs those point at."""
+    """The part of XAPI a create uses: VMs, the VBDs they have and the VDIs those point at.
+    An Async call is a task that is over once asked about, with the plain call's answer."""
 
     def __init__(self, fail=()):
         self.vms = {'tpl': {'uuid': 'tpl-uuid', 'name_label': 'debian', 'is_a_template': True},
                     'builtin': {'uuid': 'b-uuid', 'name_label': 'Other install media', 'is_a_template': True}}
         self.vbds, self.vdis, self.calls, self.fail = {}, {'iso': 'iso-uuid'}, [], set(fail)
+        self.tasks = []
 
     def __getattr__(self, name):
         return _Ns(self, name)
 
     def call(self, method, *a):
+        if method.startswith('Async.'):
+            try:
+                self.tasks.append(('success', f'<value>{self.call(method[6:], *a)}</value>'))
+            except RuntimeError as e:
+                self.tasks.append(('failure', [str(e)]))
+            return f'task{len(self.tasks) - 1}'
         self.calls.append(method)
         if method in self.fail:
             raise RuntimeError(f'{method} refused')
         answer = getattr(type(self), method.replace('.', '_'), None)
         return answer(self, *a) if answer else ''
+
+    def task_get_status(self, ref):
+        return self.tasks[int(ref[4:])][0]
+
+    def task_get_result(self, ref):
+        return self.tasks[int(ref[4:])][1]
+
+    def task_get_error_info(self, ref):
+        return self.tasks[int(ref[4:])][1]
 
     def VM_get_by_uuid(self, uuid):
         return next(r for r, v in self.vms.items() if v['uuid'] == uuid)

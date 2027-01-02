@@ -527,6 +527,45 @@ def test_a_snapshot_policy_due_on_a_paused_cluster_is_skipped_and_not_kept(db, m
     assert said == 'skipped'
 
 
+def test_a_pause_while_a_pass_runs_skips_the_rest_of_the_pass(db, managers, monkeypatch):
+    """A cluster's due policies run one after another in a pass of their own. A pause that
+    came while the first of them ran held back the rest of the pass only once the serial loop
+    looked before each run; the pass looks before each run the same way."""
+    import time
+    import pegaprox.api.snapshots as snaps
+    from test_ha_loop_gates import _drive
+    for pid, cid in (('p1', 'c1'), ('p2', 'c1'), ('p3', 'c1'), ('q1', 'c2')):
+        db.execute("INSERT INTO snapshot_policies (id, cluster_id, name, target_type, target_value, "
+                   "schedule, enabled, created_at) VALUES (?, ?, 'daily', 'tag', 'web', 'daily', 1, 'x')",
+                   (pid, cid))
+    managers['c1'], managers['c2'] = _mgr('c1'), _mgr('c2')
+    ran = []
+
+    def execute(pid, force=False):
+        ran.append(pid)
+        if pid.startswith('p') and len([r for r in ran if r.startswith('p')]) == 1:
+            managers['c1'] = _held('c1')      # the admin pauses c1 while its first policy runs
+
+    monkeypatch.setattr(snaps, '_is_due', lambda p, now=None: True)
+    monkeypatch.setattr(snaps, '_execute_policy', execute)
+    monkeypatch.setattr(snaps, '_policy_passes', {})
+    monkeypatch.setattr(snaps, '_skips_owed', {})
+    monkeypatch.setattr(snaps, '_scheduler_running', True)
+
+    _drive(monkeypatch, snaps, snaps._scheduler_loop)
+    deadline = time.monotonic() + 10
+    while snaps._policy_passes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not snaps._policy_passes
+
+    first = [pid for pid in ran if pid.startswith('p')]
+    assert len(first) == 1 and 'q1' in ran, ran
+    said = dict(db.conn.execute("SELECT id, last_run_status FROM snapshot_policies").fetchall())
+    # the rest of the pass is used up as skipped, as a slot that came due while paused is
+    assert [pid for pid in ('p1', 'p2', 'p3') if said[pid] == 'skipped'] == \
+        sorted({'p1', 'p2', 'p3'} - set(first))
+
+
 def test_a_skip_that_could_not_be_stored_is_stored_before_the_policy_runs_again(db, managers, monkeypatch):
     """The stamp of a skip failed: a resume before the next tick ran the slot after all,
     a 'once' policy too. The skip is owed, stored on the next tick, and nothing runs for it."""

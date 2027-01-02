@@ -51,7 +51,8 @@ RECORDS = {
 
 
 class _Pool:
-    """As much XAPI as the template list and a create need; notes what gets cloned."""
+    """As much XAPI as the template list and a create need; notes what gets cloned. A clone
+    is a task, over at the first look."""
 
     def __init__(self, records=RECORDS):
         self.cloned = []
@@ -65,7 +66,7 @@ class _Pool:
 
         def clone(ref, name):
             self.cloned.append(ref)
-            return 'OpaqueRef:new'
+            return 'OpaqueRef:task'
 
         nothing = lambda *a: None
         self.VM = ns(
@@ -73,9 +74,11 @@ class _Pool:
             get_by_name_label=lambda name: [r for r, rec in records.items() if rec['name_label'] == name],
             get_is_a_template=lambda ref: records[ref]['is_a_template'],
             get_is_a_snapshot=lambda ref: records[ref]['is_a_snapshot'],
-            clone=clone, provision=nothing, set_is_a_template=nothing, remove_from_other_config=nothing,
+            provision=nothing, set_is_a_template=nothing, remove_from_other_config=nothing,
             get_VBDs=lambda ref: [], set_HVM_boot_params=nothing, set_HVM_boot_policy=nothing,
             get_uuid=lambda ref: 'u-new', destroy=nothing)
+        self.Async = ns(VM=ns(clone=clone))
+        self.task = ns(get_status=lambda ref: 'success', get_result=lambda ref: '<value>OpaqueRef:new</value>')
         self.pool = ns(get_all=lambda: ['OpaqueRef:pool'], get_default_SR=lambda ref: 'OpaqueRef:sr')
         self.VDI = ns(create=lambda rec: 'OpaqueRef:vdi')
         self.VBD = ns(create=nothing)

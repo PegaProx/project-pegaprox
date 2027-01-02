@@ -8,10 +8,11 @@ an answer stopped the scheduled snapshots of all tenants, Proxmox VE clusters in
 
 Each connection of a pool session now carries XAPI_TIMEOUT (PEGAPROX_XAPI_TIMEOUT, 120 s),
 the pool's own session and the one opened for a move to another pool. host.evacuate,
-VDI.copy and VDI.pool_migrate, which a healthy pool answers only after long work, go out as
-Async calls whose task is read till it ends. And each cluster's due policies run in a thread
-of their own: a master that drips a byte now and then, which no per-read timeout ends, holds
-its own cluster's policies and nobody else's.
+VDI.copy, VDI.pool_migrate, VM.clone and switching the pool's HA on or off, which a healthy
+pool answers only after long work, go out as Async calls whose task is read till it ends: a
+clone the timeout gave up on was made all the same, with no audit entry and no quota hold.
+And each cluster's due policies run in a thread of their own: a master that drips a byte now
+and then, which no per-read timeout ends, holds its own cluster's policies and nobody else's.
 """
 import ast
 import http.client
@@ -203,9 +204,78 @@ def test_the_long_calls_are_asked_as_tasks():
         return '.'.join(reversed(parts))
 
     calls = {dotted(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    for long_call in ('host.evacuate', 'VDI.copy', 'VDI.pool_migrate'):
+    for long_call in ('host.evacuate', 'VDI.copy', 'VDI.pool_migrate', 'VM.clone', 'pool.enable_ha',
+                      'pool.disable_ha'):
         assert long_call not in calls, long_call
         assert 'Async.' + long_call in calls, long_call
+
+
+class _BusyPool:
+    """A healthy pool at work: a clone or an HA switch is answered once it is done, later than
+    the timeout as a plain call, and at once as an Async call with a task, which reads pending
+    twice and is over then."""
+
+    LONG = ('VM.clone', 'pool.enable_ha', 'pool.disable_ha')
+
+    def __init__(self):
+        self.calls, self.reads = [], {}
+        self.release = threading.Event()
+
+    def _dispatch(self, method, params):
+        self.calls.append(method)
+        if method in self.LONG:
+            self.release.wait(30)
+        if method.startswith('Async.'):
+            return {'Status': 'Success', 'Value': 'OpaqueRef:task-' + method[6:]}
+        if method == 'task.get_status':
+            n = self.reads[params[1]] = self.reads.get(params[1], 0) + 1
+            return {'Status': 'Success', 'Value': 'pending' if n < 3 else 'success'}
+        value = {'session.login_with_password': 'OpaqueRef:sess', 'VM.get_by_uuid': 'OpaqueRef:vm',
+                 'VM.get_is_a_template': True, 'VM.get_is_a_snapshot': False, 'VM.get_uuid': 'new-uuid',
+                 'pool.get_all': ['OpaqueRef:pool'],
+                 'task.get_result': '<value>OpaqueRef:new</value>'}.get(method, '')
+        return {'Status': 'Success', 'Value': value}
+
+
+@pytest.fixture
+def busy(monkeypatch):
+    import gevent
+    p = _BusyPool()
+    srv = _Server(('127.0.0.1', 0), logRequests=False, allow_none=True)
+    srv.register_instance(p)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(xcpng_mod, 'XAPI_TIMEOUT', 0.5, raising=False)
+    monkeypatch.setattr(xcpng_mod.time, 'sleep', lambda s: gevent.sleep(0))
+    m = _manager(f'http://127.0.0.1:{srv.server_address[1]}', monkeypatch)
+    monkeypatch.setattr(xcpng_mod, 'get_db', lambda: types.SimpleNamespace(
+        xcpng_resolve_vmid=lambda cid, vmid: str(vmid), xcpng_get_vmid=lambda cid, uuid: 101))
+    assert m.connect()
+    yield p, m
+    p.release.set()
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.mark.parametrize('call, answer', [
+    (lambda m: m.clone_vm('h1', 100, name='copy'), {'success': True, 'vmid': 101}),
+    (lambda m: m.create_vm('h1', {'template': 'tpl-uuid', 'name': 'web'}),
+     {'success': True, 'vmid': 101, 'uuid': 'new-uuid'}),
+    (lambda m: m.enable_pool_ha(host_failures_to_tolerate=2), {'success': True}),
+    (lambda m: m.disable_pool_ha(), {'success': True}),
+], ids=['clone', 'create', 'enable-ha', 'disable-ha'])
+def test_work_a_healthy_pool_takes_longer_than_the_timeout_on_ends_as_done(busy, call, answer):
+    pool, m = busy
+    assert call(m) == answer
+    assert not set(pool.calls) & set(pool.LONG), pool.calls
+    assert max(pool.reads.values()) == 3
+
+
+def test_the_tolerance_of_pool_ha_is_set_once_ha_is_on(busy):
+    pool, m = busy
+    assert m.enable_pool_ha(host_failures_to_tolerate=2) == {'success': True}
+    calls = pool.calls
+    last_read = len(calls) - 1 - calls[::-1].index('task.get_status')
+    assert calls.index('Async.pool.enable_ha') < last_read < calls.index('pool.set_ha_host_failures_to_tolerate')
 
 
 # --- the scheduler ------------------------------------------------------------------------

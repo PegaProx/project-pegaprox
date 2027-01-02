@@ -171,6 +171,9 @@ def test_on_xcpng_start_off_as_text_starts_nothing(db, value, started):
     api.VM.get_uuid.return_value = '0c2b5a3e-0000-4000-8000-000000000001'
     # a template, not a snapshot (XAPI flags a snapshot a template as well)
     api.VM.get_is_a_snapshot.return_value = False
+    # the clone is a task of the pool, over at the first look
+    api.task.get_status.return_value = 'success'
+    api.task.get_result.return_value = '<value>OpaqueRef:new</value>'
     x._api = lambda: api
     res = x.create_vm('h1', {'template': 'tpl-uuid', 'name': 'a', 'start': value})
     assert res.get('success') is True, res

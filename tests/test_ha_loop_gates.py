@@ -58,7 +58,7 @@ GATES = [
     ('pegaprox/api/multi_sdn_checks.py', '_watch_loop', ['_watch_once'], ['sleep']),
     # NS Jan 2027 - each cluster's due policies in a thread of their own, which asks again
     ('pegaprox/api/snapshots.py', '_scheduler_loop', ['Thread'], ['sleep']),
-    ('pegaprox/api/snapshots.py', '_run_policies', ['_execute_policy'], []),
+    ('pegaprox/api/snapshots.py', '_run_policies', ['_skipped_while_paused', '_execute_policy'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager.run_balance_check',
      ['get_node_status', 'find_migration_candidate', 'migrate_vm'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager.connect_to_proxmox',
