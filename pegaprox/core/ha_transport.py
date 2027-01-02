@@ -33,8 +33,11 @@ write went out through it; a read that passed without the lease is left alone.
 
 MK Oct 2026 (#625)
 """
+import codecs
+import locale
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -431,14 +434,116 @@ def _kill_group(pgid):
         pass
 
 
+# --- how much a node command may answer ---------------------------------------------------
+#
+# NS Jan 2027 - subprocess.PIPE keeps every byte a command prints, and `timeout` bounds how
+# long a node command runs, not how much it says. A node somebody else holds answered the
+# temperature probe of the metrics collector with what its link moves in those seconds, and
+# we kept it all. The paramiko reads have read_capped (utils/ssh.py) for that; a node
+# command gets the same cap and note here, from a pipe of ours wherever it asks for PIPE.
+
+class _CappedPipe:
+    """The stdout or the stderr of one node command, emptied while it runs. The first
+    _SSH_OUTPUT_CAP bytes are kept, the rest is read and dropped so the command does not
+    hang on a full pipe. Past _SSH_DRAIN_FACTOR times the cap our end is shut, and the
+    command dies on its next write or at its timeout. A thread reads (a greenlet under
+    gevent) and waits in a selector, so it holds up nobody."""
+
+    def __init__(self):
+        r, w = os.pipe()
+        self.r, self.w = os.fdopen(r, 'rb', buffering=0), os.fdopen(w, 'wb', buffering=0)
+        self.blocks, self.seen, self.over = [], 0, False
+        self.reader = threading.Thread(target=self._read, name='node-cmd-pipe', daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        from pegaprox.utils import ssh as ssh_utils
+        cap = ssh_utils._SSH_OUTPUT_CAP
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(self.r, selectors.EVENT_READ)
+                while not self.over and self.seen < cap * ssh_utils._SSH_DRAIN_FACTOR:
+                    if not sel.select(1.0):
+                        continue
+                    block = self.r.read(65536)
+                    if not block:
+                        break
+                    if self.seen < cap:
+                        self.blocks.append(block[:cap - self.seen])
+                    self.seen += len(block)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.r.close()
+
+    def kept(self, mode):
+        """What was kept, as subprocess hands it back: str where `mode` is (encoding,
+        errors), bytes for None. Ends in read_capped's note when part was dropped."""
+        data = b''.join(self.blocks)
+        note = ''
+        if self.seen > len(data):
+            note = f"\n[... output truncated at {len(data)} of {self.seen}+ bytes ...]"
+        if not mode:
+            return data + note.encode()
+        # final only when nothing was cut: half a character at the cut is dropped, it is
+        # no decoding error
+        text = codecs.getincrementaldecoder(mode[0])(mode[1]).decode(data, not note)
+        return text.replace('\r\n', '\n').replace('\r', '\n') + note
+
+
+def _text_mode(kwargs):
+    """(encoding, errors) subprocess would decode with for these `kwargs`, None for bytes."""
+    if not any(kwargs.get(k) for k in ('text', 'universal_newlines', 'encoding', 'errors')):
+        return None
+    return kwargs.get('encoding') or locale.getpreferredencoding(False), kwargs.get('errors') or 'strict'
+
+
+def _capped(kwargs):
+    """A _CappedPipe in `kwargs` for stdout and for stderr where they ask for PIPE. Returns
+    [stdout pipe, stderr pipe], None for a stream left alone."""
+    if kwargs.pop('capture_output', False):
+        kwargs['stdout'] = kwargs['stderr'] = subprocess.PIPE
+    pipes = []
+    try:
+        for name in ('stdout', 'stderr'):
+            pipe = _CappedPipe() if kwargs.get(name) == subprocess.PIPE else None
+            pipes.append(pipe)
+            if pipe:
+                kwargs[name] = pipe.w
+    except BaseException:
+        _end(pipes)         # out of descriptors for the second: the first is closed
+        raise
+    return pipes
+
+
+def _end(pipes):
+    """Shut our writing ends and let the readers take in what is still in the pipes. A
+    process the command left behind can hold its end open: not waited for past KILL_AFTER."""
+    pipes = [p for p in pipes if p and not p.w.closed]
+    for p in pipes:
+        p.w.close()
+    until = time.monotonic() + KILL_AFTER
+    for p in pipes:
+        p.reader.join(max(0.0, until - time.monotonic()))
+        p.over = True
+
+
+def _kept(pipes, mode, out, err):
+    """(stdout, stderr) of a command that has ended. A stream subprocess gave something for
+    is left as it is: a pipe of ours gives None there, so that is one nobody captured."""
+    _end(pipes)
+    return tuple(p.kept(mode) if p and had is None else had for p, had in zip(pipes, (out, err)))
+
+
 def node_cmd(argv, *, timeout, host='', read=False, need=None, again=False, cluster_id=None,
              **kwargs):
     """subprocess.run() for ssh, sshpass and ipmitool on the way to a node or a BMC
     (design 5.4).
 
     Anywhere but in an automatic group it is subprocess.run(argv, timeout=timeout,
-    **kwargs) and nothing else. In an automatic group the guard is asked first (a read
-    passes): the step that confirmed must leave its need of lease time, or `need` where
+    **kwargs), except that a captured stdout and stderr keep no more than the SSH output
+    cap each (_CappedPipe), as they do in a group. In an automatic group the guard is
+    asked first (a read passes): the step that confirmed must leave its need of lease time, or `need` where
     the command asks for more (ha.NEED_STEP for a change inside /etc/pve or corosync);
     `again` for a command another way out asked for already (a fallback). The command
     then runs in a session of its own under `timeout -k 2 <timeout>`, so it is bounded
@@ -454,14 +559,22 @@ def node_cmd(argv, *, timeout, host='', read=False, need=None, again=False, clus
     # given up or run out kills (cut_cluster); a command that went out as a read does not
     fenced = wrote and federation.enabled() and federation.is_enrolled(cluster_id)
     guard_on = ha.guard_on()
-    if not guard_on and not fenced:
-        return subprocess.run(argv, timeout=timeout, **kwargs)
     if guard_on and not read:
         ha.guard(f'{os.path.basename(str(argv[0]))} {host} {_first_word(argv[-1]) if len(argv) > 1 else ""}'.strip(),
                  kind='ssh', need=need, again=again)
+    mode, pipes = _text_mode(kwargs), _capped(kwargs)
+    if not guard_on and not fenced:
+        try:
+            done = subprocess.run(argv, timeout=timeout, **kwargs)
+        except subprocess.TimeoutExpired as late:
+            late.output, late.stderr = _kept(pipes, mode, late.output, late.stderr)
+            raise
+        finally:
+            _end(pipes)
+        if any(pipes):
+            done.stdout, done.stderr = _kept(pipes, mode, done.stdout, done.stderr)
+        return done
     full, wrapped = _bounded(argv, timeout)
-    if kwargs.pop('capture_output', False):
-        kwargs['stdout'] = kwargs['stderr'] = subprocess.PIPE
     data = kwargs.pop('input', None)
     if data is not None:
         kwargs['stdin'] = subprocess.PIPE
@@ -478,6 +591,7 @@ def node_cmd(argv, *, timeout, host='', read=False, need=None, again=False, clus
     except BaseException:
         if gate:
             os.close(gate[1])
+        _end(pipes)
         raise
     finally:
         if gate:
@@ -500,14 +614,16 @@ def node_cmd(argv, *, timeout, host='', read=False, need=None, again=False, clus
             out, err = proc.communicate(data, timeout=float(timeout) + KILL_AFTER + 1)
         except subprocess.TimeoutExpired:
             _kill_group(proc.pid)
-            out, err = proc.communicate()
+            out, err = _kept(pipes, mode, *proc.communicate())
             raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err)
+        out, err = _kept(pipes, mode, out, err)
     finally:
         if gate:
             os.close(gate[1])
         if proc.poll() is None:
             _kill_group(proc.pid)
             proc.wait()
+        _end(pipes)
         ha.forget_child_group(proc.pid)
         if fenced:
             _untrack_group(cluster_id, proc.pid)

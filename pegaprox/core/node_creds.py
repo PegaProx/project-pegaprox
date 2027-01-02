@@ -43,6 +43,10 @@ ADDRESS_TTL = 1800.0
 # that misses it is no reason to forget its password
 LEAVE_GRACE = 600.0
 SWEEP_EVERY = 60.0
+# NS Jan 2027 - the book of one cluster: how many addresses, how many names at one. Far
+# past any cluster; what fills it is a node's API answer, and nothing else bounds that
+MAX_ADDRESSES = 1024
+MAX_NAMES = 64
 NODE_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}')
 
 # conncheck codes of a login that went through
@@ -55,6 +59,7 @@ _generation = {}    # cluster_id -> count of invalidations; None counts for all 
 _addresses = {}     # cluster_id -> {address: {node: monotonic}}
 _absent = {}        # (cluster_id, node) -> monotonic of the first listing without it
 _swept = {}         # cluster_id -> monotonic
+_pruned = {}        # cluster_id -> monotonic of the last look for addresses that ran out
 
 
 def _now():
@@ -148,6 +153,7 @@ def forget_cluster(cluster_id):
     with _lock:
         _addresses.pop(cluster_id, None)
         _swept.pop(cluster_id, None)
+        _pruned.pop(cluster_id, None)
         for key in [k for k in _absent if k[0] == cluster_id]:
             _absent.pop(key, None)
 
@@ -172,22 +178,35 @@ def note_address(cluster_id, node, address, primary=False):
 
     `primary`: its management address (_get_node_ip). That one is kept with the node's
     password as well, for a manager that starts while the registered host is down and
-    has resolved nothing yet. Written on a change only, and only where this instance acts."""
+    has resolved nothing yet. Written on a change only, and only where this instance acts.
+
+    A full book (MAX_ADDRESSES) takes no new address until one has run out; what ran out
+    is looked for at most once a SWEEP_EVERY. Nothing fresh is pushed out for a newcomer:
+    a node's answer could so clear another node's place and be offered its password. A
+    primary address gets in all the same, up to twice the bound."""
     a = _norm(address)
     if not isinstance(cluster_id, str) or not cluster_id or not a or not isinstance(node, str) or not node:
         return
     now = _now()
     with _lock:
         book = _addresses.setdefault(cluster_id, {})
-        book.setdefault(a, {})[node] = now
-        if len(book) > 1024:
-            # bounded by the cluster's own nodes; prune what ran out
+        if a not in book and len(book) >= MAX_ADDRESSES \
+                and now - _pruned.get(cluster_id, -SWEEP_EVERY) >= SWEEP_EVERY:
+            _pruned[cluster_id] = now
             for addr in list(book):
-                names = {n: t for n, t in book[addr].items() if now - t < ADDRESS_TTL}
-                if names:
-                    book[addr] = names
+                left = {n: t for n, t in book[addr].items() if now - t < ADDRESS_TTL}
+                if left:
+                    book[addr] = left
                 else:
                     del book[addr]
+        if a in book or len(book) < MAX_ADDRESSES * (2 if primary else 1):
+            names = book.setdefault(a, {})
+            if node not in names and len(names) >= MAX_NAMES:
+                for n in [n for n, t in names.items() if now - t >= ADDRESS_TTL]:
+                    del names[n]
+            # that many names at one address place it on nobody anyway
+            if node in names or len(names) < MAX_NAMES:
+                names[node] = now
     if not primary:
         return
     own, where = _loaded(cluster_id)
@@ -207,13 +226,16 @@ def note_address(cluster_id, node, address, primary=False):
 def nodes_at(cluster_id, address):
     """The node names the manager placed at `address` lately. Where it placed nobody
     there yet (a start with the registered host down), the address a node with a
-    password of its own was last seen at."""
+    password of its own was last seen at. Not with a full book, which may have turned
+    the placement away: nobody then."""
     a = _norm(address)
     now = _now()
     with _lock:
-        names = (_addresses.get(cluster_id) or {}).get(a) or {}
+        book = _addresses.get(cluster_id) or {}
+        names = book.get(a) or {}
         fresh = {n for n, t in names.items() if now - t < ADDRESS_TTL}
-    if fresh or not a:
+        full = len(book) >= MAX_ADDRESSES
+    if fresh or not a or full:
         return fresh
     own, where = _loaded(cluster_id)
     return {n for n, addr in where.items() if addr == a and n in own}

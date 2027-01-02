@@ -16,8 +16,14 @@ The rules, in the words of the design:
     voter config id)
   * a pre-vote asks the same and changes nothing, so a member that is only cut off
     never raises the term
-  * a leader renews only at the epoch it won by votes. Any higher epoch it sees ends
-    its leadership; there is no re-term
+  * a leader renews only at the epoch it won by votes. Any higher epoch a data member
+    names ends its leadership; there is no re-term
+  * the witness keeps no data and never leads: its word counts for its vote and its ack.
+    A higher epoch in its answer is no ack and ends no lead (a member that won that
+    epoch has a majority behind it, which renews nothing here, so the lease runs out),
+    a campaign it refuses for its term is followed by one a single term higher, and a
+    voter config it names ends a lead only when its answer shows that config, signed
+    and going on from the one held
   * the voter config is a chain: each config carries the digest of the one before it
     and is signed by a data voter of that one. One change at a time, and a new leader
     commits a config of its own epoch before it changes anything
@@ -41,6 +47,11 @@ The rules, in the words of the design:
     it. A leader that hears of a config of its own term it does not hold leaves (its
     state went back), and one that leaves before its switch back to manual mode was
     committed drops that config: the group stays automatic
+  * a committed config is never left behind. A leader names in its renewals the config
+    of its own term a majority holds, each member keeps the newest it was told of and
+    refuses a chain that would drop it (a voter a later config took out still signs a
+    branch off an older one). A sender that is known by nothing but the chain it
+    brings gets no branch at the witness at all
   * a manual active that takes an automatic config from a vote request is a standby
     from that write on
   * a member whose wall clock is off the majority of the members it measures starts
@@ -364,7 +375,7 @@ def link_error(prev, cfg, verify):
     return ''
 
 
-def newer_chain(held, segment, verify):
+def newer_chain(held, segment, verify, committed=None, branch=True):
     """This member's chain (oldest first) with the configs of `segment` that are newer
     than its newest one, each checked against the config before it; None when nothing
     in `segment` is newer.
@@ -373,7 +384,15 @@ def newer_chain(held, segment, verify):
     not be its newest: a config the leader before made and never committed is left
     behind when the next leader's chain goes another way, and it can only be left
     behind if it never reached a majority. A config that hangs off nothing held here
-    raises CfgRefused('CFG_GAP'), and the member has to pair again."""
+    raises CfgRefused('CFG_GAP'), and the member has to pair again.
+
+    NS Jan 2027 - a link is checked against the voters of the config it hangs off, so a
+    voter that a later config took out still signs a branch off an older one, and that
+    branch dropped the removal like any config nobody committed. `committed`: the digest
+    of the config a leader said a majority holds (st['committed']); a chain that would
+    leave it behind is refused with BAD_CFG. branch=False leaves nothing behind at all:
+    the chain has to go on from the newest config held (BAD_CFG otherwise), for a sender
+    that is known by this chain alone."""
     top = pair(held[-1]['id'])
     new = []
     for c in segment or ():
@@ -390,6 +409,10 @@ def newer_chain(held, segment, verify):
             at = i
     if at is None:
         raise CfgRefused('CFG_GAP')
+    if not branch and at != len(held) - 1:
+        raise CfgRefused('BAD_CFG')
+    if committed is not None and any(cfg_digest(c) == committed for c in held[at + 1:]):
+        raise CfgRefused('BAD_CFG')
     chain = list(held[:at + 1])
     for _, c in new:
         why = link_error(chain[-1], c, verify)
@@ -513,6 +536,9 @@ def new_state(cfg, *, role, epoch=0, kind=KIND_DATA, cv=ZERO):
         'campaign_after': None,
         # {boot_id, until, len}: a promise the configs on disk would not cover
         'promised': None,
+        # the digest of the newest config a leader of its own term said a majority holds:
+        # no chain leaves it behind (newer_chain)
+        'committed': None,
     }
 
 
@@ -544,6 +570,7 @@ def _normalized(st):
     st.setdefault('released', None)
     st.setdefault('campaign_after', None)
     st.setdefault('promised', None)
+    st.setdefault('committed', None)
     return st
 
 
@@ -958,7 +985,14 @@ class Node:
         if kind == 'vote':
             return self._on_vote(frm, body, now)
         if kind == 'renew':
-            return self._on_renew(frm, body, now)
+            ans = self._on_renew(frm, body, now)
+            # where the config held here is newer than the one the leader says it holds,
+            # the answer carries the configs after it: what the leader does not take on
+            # the witness's word it can check for itself (_ahead_of_me)
+            known = pair(body.get('cfg_id'))
+            if known is not None and known < self.view.id:
+                ans = dict(ans, chain=chain_after(self._chain, known))
+            return ans
         if kind == 'campaign':
             return self._on_campaign(frm, body, now)
         if kind == 'snapshot':
@@ -976,7 +1010,9 @@ class Node:
             ans = None
         if ans is not None:
             e = ans.get('epoch')
-            if _is_epoch(e) and e > self.epoch_seen:
+            # only a data member moves the term seen: what the witness names is a number
+            # nothing backs (_renew_answer, _vote_answer)
+            if _is_epoch(e) and e > self.epoch_seen and frm in self.view.records:
                 self.epoch_seen = e
         r = self._rounds.get(tag)
         if r is None or r.done:
@@ -985,9 +1021,9 @@ class Node:
             if ans is not None and self.st['role'] == ROLE_LEADER and self.lease_mode():
                 e = ans.get('epoch')
                 led = self.st['led']['epoch']
-                why = f'epoch {e} seen' if _is_epoch(e) and e > led else ''
+                why = f'epoch {e} seen' if _is_epoch(e) and e > led and frm in self.view.records else ''
                 if not why and (r is None or r.kind != 'switch'):
-                    why = self._ahead_of_me(ans, led)
+                    why = self._ahead_of_me(frm, ans, led)
                 if why:
                     if self._booting is not None:
                         self._boot_failed(now, f'{why} at boot')
@@ -1112,7 +1148,7 @@ class Node:
                     return self._no('LEADER')
                 self._boot_failed(now, f'vote request at epoch {T} at boot')
         try:
-            chain = newer_chain(self._chain, body.get('chain'), self.verify)
+            chain = newer_chain(self._chain, body.get('chain'), self.verify, self.st['committed'])
         except CfgRefused as e:
             return self._no(e.code)
         view = CfgView(chain[-1]) if chain else self.view
@@ -1177,7 +1213,7 @@ class Node:
         chain = None
         if self._booting is not None:
             try:
-                chain = newer_chain(self._chain, body.get('chain'), self.verify)
+                chain = newer_chain(self._chain, body.get('chain'), self.verify, self.st['committed'])
             except CfgRefused:
                 chain = None
         view = CfgView(chain[-1]) if chain else self.view
@@ -1241,7 +1277,7 @@ class Node:
         if T < st['epoch']:
             return self._no('OLD_EPOCH')
         try:
-            chain = newer_chain(self._chain, body.get('chain'), self.verify)
+            chain = newer_chain(self._chain, body.get('chain'), self.verify, st['committed'])
         except CfgRefused as e:
             return self._no(e.code)
         view = CfgView(chain[-1]) if chain else self.view
@@ -1281,6 +1317,10 @@ class Node:
             floor = pair(body.get('floor_cv'))
             if floor is not None and floor > (st['floor_cv'] or ZERO):
                 changes['floor_cv'] = floor
+        # the leader's word which config a majority holds, kept with the rest of this write
+        mark = self._committed_after(body.get('committed'), chain or self._chain)
+        if mark is not None:
+            changes['committed'] = mark
         until = now + 1.1 * max(self._asked_lease(body), view.lease_s)
         rec = self._promised_record(chain or self._chain, until)
         must = bool(chain or changes) or (rec is not None and rec != st['promised'])
@@ -1469,7 +1509,7 @@ class Node:
             seg = ans.get('chain')
             if seg:
                 try:
-                    chain = newer_chain(self._chain, seg, self.verify)
+                    chain = newer_chain(self._chain, seg, self.verify, self.st['committed'])
                 except CfgRefused:
                     chain = None
                 if chain:
@@ -1482,7 +1522,15 @@ class Node:
             else:
                 r.refusals.append((frm, ans))
                 e = ans.get('epoch')
-                if r.kind == 'vote' and _is_epoch(e) and e > r.epoch:
+                if frm not in self.view.records:
+                    # the witness: its no is a vote not given, and the round
+                    # is won or lost by counting. Where it names the term asked or a later
+                    # one, the next campaign asks for the term after this round's, whatever
+                    # the number: an honest witness k terms ahead is met after k tries, a
+                    # made-up term takes the group one term further and no more
+                    if _is_epoch(e) and e >= r.epoch:
+                        self.epoch_seen = max(self.epoch_seen, r.epoch)
+                elif r.kind == 'vote' and _is_epoch(e) and e > r.epoch:
                     return self._lost(now, f'epoch {e} seen')
         self._vote_progress(r, now)
 
@@ -1585,6 +1633,26 @@ class Node:
     def _is_committed(self):
         return self._committed is not None and self._committed >= self.view.id
 
+    def _committed_digest(self):
+        """The digest of the newest config once a majority holds it and this leader made
+        it in the term it leads, else None. A config of an earlier term can still lose to
+        one a later leader made off the config before it, a majority or not."""
+        led = self.st.get('led')
+        if led and self._is_committed() and self.view.id[0] == led['epoch']:
+            return self._digest
+        return None
+
+    def _committed_after(self, digest, chain):
+        """`digest` where it names a config of `chain` after the one st['committed'] names
+        (any of them, where that one is not in it), else None: the mark moves forward only,
+        and never to a config not held here."""
+        was = self.st.get('committed')
+        if not isinstance(digest, str) or digest == was:
+            return None
+        held = [cfg_digest(c) for c in chain]
+        at = held.index(was) if was in held else -1
+        return digest if digest in held[at + 1:] else None
+
     def _start_round(self, now, kind='renew', extra=None, skip=frozenset()):
         led_epoch = self.st['led']['epoch']
         v = self.view
@@ -1596,7 +1664,10 @@ class Node:
             r.acks.add(self.me)
         r.lease_s = lease_s = self._lease_s()
         base = {'epoch': led_epoch, 'leader': self.me, 'lease_s': lease_s, 'cv': self.st['cv'],
-                'wall': self.wall(), 'floor_cv': self.floor}
+                'wall': self.wall(), 'floor_cv': self.floor, 'cfg_id': v.id}
+        committed = self._committed_digest()
+        if committed is not None:
+            base['committed'] = committed
         if extra:
             base.update(extra)
         for to in sorted(r.targets):
@@ -1613,16 +1684,31 @@ class Node:
         self._event('round', tag=r.tag, kind=kind, epoch=led_epoch)
         return r
 
-    def _ahead_of_me(self, ans, epoch):
+    def _ahead_of_me(self, frm, ans, epoch):
         """Why this leader is not the one its members follow, '' when it is: an answer
         names a voter config of the term it leads that it does not hold. Only the leader
         of a term makes configs of it, so its state file went back (a backup put back,
         a VM snapshot reverted), or a second chain exists. Whatever it would make from
-        here has an id its members passed already."""
+        here has an id its members passed already.
+
+        The id a data member names is enough. The witness holds no data: a bare id from
+        it ends no lead, its answer has to show the configs (chain), going on from the
+        newest held here, and the id that counts is the newest of them."""
         cid = pair(ans.get('cfg_id'))
-        if cid is not None and cid > self.view.id and cid[0] >= epoch:
-            return f'a member holds voter config {list(cid)}, newer than the {list(self.view.id)} held here'
-        return ''
+        if cid is None or cid <= self.view.id or cid[0] < epoch:
+            return ''
+        if frm not in self.view.records:
+            seg = ans.get('chain')
+            try:
+                shown = newer_chain(self._chain, seg if isinstance(seg, list) else None, self.verify,
+                                    self.st['committed'], branch=False)
+            except Exception:
+                # CfgRefused, or a chain that is no chain at all
+                shown = None
+            cid = pair(shown[-1]['id']) if shown else None
+            if cid is None or cid[0] < epoch:
+                return ''
+        return f'a member holds voter config {list(cid)}, newer than the {list(self.view.id)} held here'
 
     def _renew_answer(self, r, frm, ans, now):
         r.answered.add(frm)
@@ -1634,10 +1720,16 @@ class Node:
         if ans is not None:
             e = ans.get('epoch')
             if r.kind != 'switch' and _is_epoch(e) and e > r.epoch:
-                if self._booting is not None:
-                    return self._boot_failed(now, f'epoch {e} seen at boot')
-                return self._step_down(now, f'epoch {e} seen')
-            why = self._ahead_of_me(ans, r.epoch) if r.kind != 'switch' else ''
+                if frm in self.view.records:
+                    if self._booting is not None:
+                        return self._boot_failed(now, f'epoch {e} seen at boot')
+                    return self._step_down(now, f'epoch {e} seen')
+                # not a data member, so the witness: it never leads and backs a term with
+                # nothing but the number. Had a member won a higher one, a majority voted
+                # for it and renews nothing here, so this lease ends by itself. No ack;
+                # the majority decides below
+                ans = dict(ans, ok=False)
+            why = self._ahead_of_me(frm, ans, r.epoch) if r.kind != 'switch' else ''
             if why:
                 if self._booting is not None:
                     return self._boot_failed(now, why)
@@ -1920,6 +2012,10 @@ class Node:
                 return
             self._committed = v.id
             self._event('cfg_committed', cfg=v.cfg)
+            mark = self._committed_after(self._committed_digest(), self._chain)
+            if mark is not None:
+                # best effort: the renewals say it again, and a write that fails costs no lease
+                self._save(committed=mark)
         if v.mode == MODE_MANUAL and self.st['role'] == ROLE_LEADER:
             # switched off: the role decides again (4.13). A write that fails is tried
             # again with the next answer, and until it is on disk the lease decides

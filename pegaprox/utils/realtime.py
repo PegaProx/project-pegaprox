@@ -790,6 +790,9 @@ _NODE_EVENT_PERMS = {'node_status': 'node.view', 'ha_status': 'ha.view'}
 # HA events whose message lists guests of the node by vmid, others' included
 _HA_EVENTS_NAMING_GUESTS = ('ha.recovery_left_guests', 'ha.recovery_node_back',
                             'ha.recovery_unclassified', 'ha.recovery_interrupted')
+# what a confined stream is sent of any other HA event about a node of its own. The message
+# is the text of the log and the audit log and may name other nodes, their fences or a guest
+_HA_EVENT_OWN_FIELDS = ('event', 'node', 'cluster_id', 'severity')
 
 
 def _node_scope_of(user, cluster_id, guests=None):
@@ -859,9 +862,10 @@ def _metrics_for_nodes(nodes, scope, cluster_id, timestamp):
 
 
 def _sse_may_see_node_event(username, update_type, data, cluster_ids, effective_role=None):
-    """Whether a non-admin stream gets this 'node_status' / 'ha_status' frame. It needs the
-    permission (node.view / ha.view); unconfined in one of `cluster_ids` it gets the frame
-    whole, confined only one about a node its own guests run on, and none that lists guests.
+    """How a non-admin stream gets this 'node_status' / 'ha_status' frame: 'whole', 'own' or
+    False for not at all. It needs the permission (node.view / ha.view); unconfined in one of
+    `cluster_ids` it gets the frame whole, confined only one about a node its own guests run
+    on ('own'), and none that lists guests. An 'own' HA event goes out as _ha_frame_for_own.
     Fails closed."""
     user = _sse_stored_user(username, effective_role)
     if not user or not cluster_ids:
@@ -869,7 +873,17 @@ def _sse_may_see_node_event(username, update_type, data, cluster_ids, effective_
     data = data if isinstance(data, dict) else {}
     view = _node_event_view(user, username, _NODE_EVENT_PERMS[update_type], data.get('node'),
                             cluster_ids, effective_role)
-    return view == 'whole' or (view == 'own' and data.get('event') not in _HA_EVENTS_NAMING_GUESTS)
+    if view == 'own' and data.get('event') in _HA_EVENTS_NAMING_GUESTS:
+        return False
+    return view if view in ('whole', 'own') else False
+
+
+def _ha_frame_for_own(data, cluster_id, timestamp):
+    """An 'ha_status' frame for a confined stream: which event, at which node, nothing of
+    the text (ha_status_answer keeps the same from this caller over REST)."""
+    cut = {k: data[k] for k in _HA_EVENT_OWN_FIELDS if k in data}
+    cut['message'] = f"{data.get('node')}: {data.get('event')}"
+    return _serialize_sse_message('ha_status', cut, cluster_id, timestamp)
 
 
 def _ws_node_action_view(username, node, cluster_id, effective_role=None):
@@ -1306,7 +1320,8 @@ def broadcast_sse(update_type: str, data: dict, cluster_id: str = None, target_c
         _metrics_cut = []         # the 'metrics' frame less those guests, made once
         _metrics_frame_cache = {}  # uname -> the 'metrics' frame cut to their node scope
         _metrics_by_scope = {}    # node set -> that frame, made once per distinct set
-        _node_event_cache = {}    # uname -> bool: gets THIS node_status / ha_status frame
+        _node_event_cache = {}    # uname -> 'whole' / 'own' / False for THIS node_status / ha_status frame
+        _ha_own = []              # the 'ha_status' frame for confined streams, made once
         # only while a node of the cluster is in maintenance, so a quiet cluster costs nothing
         _metrics_maint = False
         if update_type == 'metrics' and cluster_id is not None:
@@ -1423,6 +1438,11 @@ def broadcast_sse(update_type: str, data: dict, cluster_id: str = None, target_c
                             _node_event_cache[uname, _eff, _ids] = _ok_ev
                         if not _ok_ev:
                             continue
+                        # NS Jan 2027 - the text of an HA event is the administrator's
+                        if _ok_ev == 'own' and update_type == 'ha_status':
+                            if not _ha_own:
+                                _ha_own.append(_ha_frame_for_own(data, cluster_id, timestamp))
+                            client_message = _ha_own[0]
                     elif _metrics_maint:
                         # an admin client, asked all the same: is_admin does not know the tenant
                         # override that lowers an admin where they live (sees_whole_maintenance does)

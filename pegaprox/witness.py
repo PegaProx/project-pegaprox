@@ -105,7 +105,7 @@ DATA_FILES = ('pegaprox.db', 'syslog.db', 'ha_state.json', '.ha-member',
               '.pegaprox_aes256.key', '.pegaprox.key', '.pegaprox.lock')
 # what the node writes down, next to who this witness is
 _LEASE_KEYS = ('epoch', 'voted_for', 'gen', 'cfg', 'cfg_chain', 'floor_cv', 'led', 'released',
-               'campaign_after', 'promised')
+               'campaign_after', 'promised', 'committed')
 # how often the state file is written again as it is, to know it still can be (lease time)
 WRITE_CHECK = 10
 # the server (see _Server): deadlines in seconds and how many connections it holds
@@ -757,7 +757,12 @@ class Witness:
     def _key_of(self, sender, kind, data, node):
         """The public key `sender` signs with, as the voter config held here names it, or
         as a newer config names it that a vote or a renewal carries and that hangs off
-        the one held here (a data voter that joined while this witness missed it)."""
+        the one held here (a data voter that joined while this witness missed it).
+
+        NS Jan 2027 - off the newest one held and no config before it. A voter that a
+        later config took out still has its key and the configs that name it, and a
+        branch off one of those signs in whoever it names, under any id. Leaving a config
+        behind is up to a member the config held here names."""
         if not ha_wire.ID_RE.fullmatch(sender):
             return None
         rec = node.view.records.get(sender)
@@ -765,7 +770,8 @@ class Witness:
             return rec.get('public_key')
         if kind in ('vote', 'renew') and data.get('chain'):
             try:
-                chain = ha_vote.newer_chain(node.chain, data.get('chain'), ha_wire.cfg_signed)
+                chain = ha_vote.newer_chain(node.chain, data.get('chain'), ha_wire.cfg_signed,
+                                            branch=False)
             except Exception:
                 # CfgRefused, or a chain that is no chain at all
                 return None
@@ -820,7 +826,7 @@ class Witness:
             return None
         try:
             self.write(dict(self.st, cfg=new[-1], cfg_chain=new[:-1][-ha_vote.CFG_KEEP:],
-                            floor_cv=list(ha_vote.ZERO)))
+                            floor_cv=list(ha_vote.ZERO), committed=None))
         except Exception:
             # write() said so; the round gets the answer it had
             return None
@@ -1571,7 +1577,7 @@ class Witness:
                                          'code_digest': _code_digest(info['secret'])},
               'epoch': epoch, 'voted_for': None, 'gen': 0, 'cfg': chain[-1],
               'cfg_chain': chain[:-1][-ha_vote.CFG_KEEP:], 'floor_cv': list(floor), 'led': None,
-              'released': None, 'campaign_after': None, 'promised': None}
+              'released': None, 'campaign_after': None, 'promised': None, 'committed': None}
         self.write(st)
         self.node = None
         self.nonces.clear()

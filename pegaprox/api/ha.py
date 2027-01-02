@@ -2672,19 +2672,21 @@ def peer_vote():
 def peer_renew():
     """The leader of an automatic group renews its lease with this member.
 
-    The body is {epoch, leader, lease_s, cv, wall, floor_cv}, the voter configs this
-    member lacks (chain), leader_cv and leader_cv_at (where the leader's configuration
+    The body is {epoch, leader, lease_s, cv, wall, floor_cv, cfg_id}, the voter configs
+    this member lacks (chain), committed (the digest of the config of the leader's own
+    term a majority holds), leader_cv and leader_cv_at (where the leader's configuration
     is at), hold_s for a planned restart, and switch: true while a switch to automatic
     mode is pending. The answer is always 200 with {ok, reason, epoch, cv, cfg_id,
-    gen}. A member that takes it promises the leader its vote for the length of the
+    gen}, and chain, the configs after the leader's cfg_id, where the one held here is
+    newer. A member that takes it promises the leader its vote for the length of the
     lease and pulls from it from then on; a higher epoch than its own is on disk
     before the answer. reason says why not: MODE_MANUAL (with cfg_id [0, 0] and gen 0
     from a member that holds no voter config at all), NOT_SHIPPED, OLD_EPOCH, NOT_VOTER
     (the sender is no data voter of the config held here), PROMISED (holder: the
     leader this voter renewed in this very term), MODE_AUTO (a switch round to a
     member that is in automatic mode already), CFG_GAP or BAD_CFG (the voter configs
-    do not follow the ones held here), GONE. The answer to a switch round names the
-    config held here by its digest (cfg_digest). A switch round with taken_back: true
+    do not follow the ones held here, or would leave a committed one behind), GONE.
+    The answer to a switch round names the config held here by its digest (cfg_digest). A switch round with taken_back: true
     comes from a member that started a switch and took it back as it stopped leading:
     a member that holds its pending config takes the manual one, every other answers
     NOT_PENDING and takes nothing."""

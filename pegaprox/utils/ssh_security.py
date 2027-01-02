@@ -20,8 +20,9 @@ Model
   and it only works if known_hosts is *loaded* — which several call sites did not
   do. This module makes loading + persisting uniform, so a changed key is rejected
   everywhere on the next connection.
-* The *first* time a host is seen (missing key) this policy records the key and
-  continues — what a fleet tool needs. It logs every newly-recorded key for audit.
+* The *first* time a host is seen (missing key) this policy writes the key to
+  known_hosts before the login and continues, as a fleet tool needs it. A key that
+  cannot be written is not trusted. It logs every newly-recorded key for audit.
 * **Strict mode** (opt-in via ``PEGAPROX_SSH_STRICT_HOST_KEYS=1``) rejects any host
   not already in known_hosts, for high-assurance deployments that seed known_hosts
   out-of-band.
@@ -184,6 +185,37 @@ def cli_hostkey_opts(host=None, port=22, known_hosts=None):
     return 'accept-new', kh
 
 
+def _pin_first_use(paramiko, hostname, key):
+    """Write the key of a host without a pin into known_hosts, before any credential goes
+    out. None once it is on disk, else what the policy raises. The rules of
+    verify_transport_host_key: the file is read again inside the lock, and a pin that
+    landed there meanwhile decides (the same key needs no write, another key or key type
+    is refused); a key that cannot be written is not trusted."""
+    keytype = key.get_name()
+    try:
+        with _persist_lock:
+            fresh = paramiko.hostkeys.HostKeys()
+            try:
+                if os.path.exists(_KNOWN_HOSTS):
+                    fresh.load(_KNOWN_HOSTS)
+            except Exception as _le:
+                # a partial set written back would drop every pin behind the damaged line
+                _log.warning("known_hosts unreadable (%s) - not pinning %s this round", _le, hostname)
+                return paramiko.SSHException(_unreadable_refusal(hostname))
+            pinned = fresh.lookup(hostname)
+            if pinned is None:
+                fresh.add(hostname, keytype, key)
+                _write_known_hosts(fresh.save)
+            elif keytype not in pinned:
+                return _unpinned_type_refusal(paramiko, hostname, keytype)
+            elif pinned[keytype] != key:
+                return paramiko.BadHostKeyException(hostname, key, pinned[keytype])
+    except Exception as e:
+        _log.warning("could not write known_hosts (%s) - not trusting %s on first use", e, hostname)
+        return paramiko.SSHException(_unwritable_refusal(hostname))
+    return None
+
+
 def _make_policy(paramiko, unreadable=False):
     strict = strict_host_keys_enabled()
 
@@ -205,15 +237,20 @@ def _make_policy(paramiko, unreadable=False):
                 raise paramiko.SSHException(
                     "strict host-key checking: unknown SSH host key for "
                     f"{hostname} ({key.get_name()} {fp}); seed config/.ssh_known_hosts first")
-            # the key is only saved after login (persist_host_keys), so check now that it
-            # can be: a pin that never reaches the disk trusts any key next time
+            # a pin that never reaches the disk trusts any key next time
             if not _known_hosts_writable():
                 _log.warning("known_hosts %s is not writable - not trusting %s on first use",
                              _KNOWN_HOSTS, hostname)
                 raise paramiko.SSHException(_unwritable_refusal(hostname))
-            # TOFU: record the key on the client's in-memory store. The caller
-            # persists it via persist_host_keys() so the NEXT connection to this
-            # host verifies against it (reject-on-change).
+            # NS Jan 2027 - TOFU: the key goes to known_hosts here, between key exchange
+            # and the login. Left to the caller's persist_host_keys(), which runs once
+            # connect() returned, it was lost whenever the host turned the login down
+            # (PermitRootLogin prohibit-password, a wrong user) or the disk was full: the
+            # next connect was a first use again and sent the password to any key
+            refusal = _pin_first_use(paramiko, hostname, key)
+            if refusal is not None:
+                raise refusal
+            # and into the client's own set, which persist_host_keys() merges
             try:
                 client._host_keys.add(hostname, key.get_name(), key)
             except Exception:

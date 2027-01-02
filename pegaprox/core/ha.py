@@ -7789,7 +7789,7 @@ LEASE_RANGE_ERROR = (f'The lease is a whole number of seconds, {ha_vote.LEASE_MI
                      f'{ha_vote.LEASE_MAX}')
 # what the node writes down, as the 'lease' block keeps it next to mode and epoch
 _LEASE_KEYS = ('voted_for', 'gen', 'cfg', 'cfg_chain', 'floor_cv', 'led', 'released',
-               'campaign_after', 'promised')
+               'campaign_after', 'promised', 'committed')
 _WITNESS_KEYS = ('instance_id', 'url', 'fingerprint', 'public_key', 'site')
 # what a group decided, in the state file of each of its instances: gone when the
 # instance is on its own again, and never taken into the next group

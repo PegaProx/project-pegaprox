@@ -10547,9 +10547,11 @@ class PegaProxManager:
     def _fence_entry(cls, entry, stored=None):
         """One node's fence as it is stored. sec (audit): host and user end up on the
         command line of ipmitool or ssh and the password in its environment, so each
-        is checked for its shape. A password that is left out keeps the stored one:
-        the status never hands it out, so a form cannot send it back. Raises
-        ValueError."""
+        is checked for its shape. A password that is left out keeps the stored one
+        while the type and the host stay what they were: the status never hands it
+        out, so a form cannot send it back, and it belongs to the BMC it was typed for
+        (the rule of a restore, _keep_ha_secrets). A fence moved to another host brings
+        its own. Raises ValueError."""
         if not isinstance(entry, dict):
             raise ValueError('not a fence')
         kind = str(entry.get('type') or '').lower()
@@ -10567,7 +10569,10 @@ class PegaProxManager:
                 raise ValueError('user has characters that cannot be used')
             fence['user'] = user
         password = entry.get('password')
-        if password in (None, '') and isinstance(stored, dict) and stored.get('type') == kind:
+        # NS Jan 2027 - whoever saves a fence was never shown its password. Carried to a
+        # host they name, it would log in there and power off whatever answers
+        if password in (None, '') and isinstance(stored, dict) and stored.get('type') == kind \
+                and cls._fence_host_key(stored.get('host')) == cls._fence_host_key(fence.get('host')):
             password = stored.get('password')
         if password not in (None, ''):
             if not isinstance(password, str) or not cls._FENCE_PASSWORD_RE.fullmatch(password):
@@ -10576,6 +10581,10 @@ class PegaProxManager:
         if kind == 'ipmi' and not (fence.get('host') and fence.get('password')):
             raise ValueError('an IPMI fence needs the host and the password of the BMC')
         return fence
+
+    @staticmethod
+    def _fence_host_key(host):
+        return str(host or '').strip().strip('[]').lower()
 
     @classmethod
     def _stored_fencing(cls, saved):
@@ -13957,6 +13966,10 @@ echo "AGENT_INSTALLED_OK"
         finally:
             _ssh_track_connection('ha', -1)
     
+    # the largest honest answer of these reads is /proc/net/dev of a node with thousands of
+    # guest interfaces, some hundred KB
+    _SSH_READ_MAX = 1024 * 1024
+
     def _ssh_read_output(self, host: str, user: str, command: str, timeout: int = 30, node: str = None) -> str:
         """stdout of a read on a node with the cluster's own credentials, None when none of
         them got through: the configured key, then the keys ssh finds itself, then the
@@ -13967,19 +13980,25 @@ echo "AGENT_INSTALLED_OK"
         The key from the cluster settings never went along, so where the process has none
         (the Docker image) each of these reads failed, next to an sshd log full of logins
         with that key from everything else.
+
+        NS Jan 2027 - no more than _SSH_READ_MAX of it: the callers parse it line by line on
+        the hub, and the megabytes the output cap still lets a node send were seconds in
+        which nobody else got an answer.
         """
         ssh_key = getattr(self.config, 'ssh_key', '')
         if ssh_key:
             out = self._ssh_run_command_with_key_output(host, user, command, ssh_key, timeout=timeout, node=node)
             if out is not None:
-                return out
+                return out[:self._SSH_READ_MAX]
         out = self._ssh_run_command_output(host, user, command, timeout=timeout, node=node)
         if out is not None:
-            return out
+            return out[:self._SSH_READ_MAX]
         password = self.ssh_password_to_offer(host, node)
         if password:
-            return self._ssh_run_command_with_password_output(host, user, command, password, timeout=timeout,
-                                                              node=node)
+            out = self._ssh_run_command_with_password_output(host, user, command, password, timeout=timeout,
+                                                             node=node)
+            if out is not None:
+                return out[:self._SSH_READ_MAX]
         return None
 
     # Legacy storage-based functions kept for advanced users who want extra safety
@@ -15267,6 +15286,14 @@ echo "AGENT_INSTALLED_OK"
         For HA failover, we need to move the config to the new node.
         This is done via SSH since there's no API for this.
         """
+        # sec: both names and the id are the API's and go into a root shell as path
+        # components, so they are checked, not just quoted: a quoted ../.. still leaves
+        # /etc/pve/nodes
+        if not validate_hostname(source_node) or not validate_hostname(target_node) \
+                or not str(vmid).isdigit():
+            self.logger.error(f"[HA] Config of guest {vmid!r} not moved: {source_node!r} -> "
+                              f"{target_node!r} is no node name and guest id")
+            return False
         try:
             # Determine config paths
             if vm_type == 'qemu':
@@ -15290,7 +15317,8 @@ echo "AGENT_INSTALLED_OK"
             
             # Build the move command - use mv to atomically move the config
             # The /etc/pve filesystem (pmxcfs) is cluster-aware
-            move_cmd = self._ha_claimed(f"mv {source_path} {target_path}")
+            src, dst = shlex.quote(source_path), shlex.quote(target_path)
+            move_cmd = self._ha_claimed(f"mv {src} {dst}")
             
             # Try passwordless SSH first (a change inside /etc/pve: it wants the lease time of
             # a step left, whatever confirmed before it, #625)
@@ -15303,7 +15331,7 @@ echo "AGENT_INSTALLED_OK"
                 return True
             
             # Alternative: Try to copy instead of move (in case mv fails due to permissions)
-            copy_cmd = self._ha_claimed(f"cp {source_path} {target_path} && rm {source_path}")
+            copy_cmd = self._ha_claimed(f"cp {src} {dst} && rm {src}")
             
             if self._ssh_run_command(target_ip, ssh_user, copy_cmd, need=ha.NEED_STEP, node=ip_node):
                 return True
