@@ -54,7 +54,7 @@ def run(monkeypatch):
     monkeypatch.setattr(_ha, 'schedule_now', r.clock.now)
     monkeypatch.setattr(sched, 'load_schedules', lambda: {'actions': [dict(a) for a in r.actions]})
 
-    def record(aid, when, disable=False):
+    def record(aid, when, disable=False, **kw):
         for a in r.actions:
             if a['id'] == aid:
                 a['last_run'] = when

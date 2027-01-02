@@ -44,6 +44,8 @@ def _cluster(api, cid, name, host, *nodes):
     m.host = host
     m.config.host = host
     m.config.name = name
+    # logged in there: only such an address is a host name of the cluster (NS Jan 2027)
+    m.current_host = m._original_host = host
     return api.set_manager(cid, m)
 
 

@@ -362,7 +362,7 @@ def _actions(monkeypatch, r, acts):
     monkeypatch.setattr(actions_loop, 'time', _clock(lambda: r.wall))
     monkeypatch.setattr(actions_loop, 'load_schedules', lambda: {'actions': [dict(a) for a in acts]})
 
-    def record(aid, when, disable=False):
+    def record(aid, when, disable=False, **kw):
         next(a for a in acts if a['id'] == aid)['last_run'] = when
     monkeypatch.setattr(actions_loop, '_record_action_run', record)
     monkeypatch.setattr(actions_loop, 'execute_scheduled_action', lambda a: r.ran.append(a['name']))

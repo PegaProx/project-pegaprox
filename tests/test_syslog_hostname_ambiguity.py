@@ -90,8 +90,8 @@ def test_a_unique_short_name_keeps_its_prefix_match(estate):
 
 def test_nothing_left_to_match_denies_rather_than_opens(estate):
     """An allow-list that filters down to nothing must not become an unfiltered query.
-    (A cluster still contributes its own name and host, which are usually unique - this
-    is the degenerate case where every token it had was shared.)"""
+    (A cluster still contributes its other nodes and the address it logged in at, which are
+    usually unique - this is the degenerate case where every token it had was shared.)"""
     estate(cluster_a=['pve1'], cluster_b=['pve1'])
 
     sql, params = _clause({'pve1'})
@@ -101,13 +101,14 @@ def test_nothing_left_to_match_denies_rather_than_opens(estate):
 
 
 def test_an_unrelated_unique_token_is_unaffected_by_a_shared_one(estate):
-    """Dropping "pve1" must not drop the cluster's own name alongside it."""
-    estate(cluster_a=['pve1'], cluster_b=['pve1'])
+    """Dropping "pve1" must not drop the cluster's other node alongside it. (NS Jan 2027 -
+    a node name: the cluster's own name is no host name of it any more.)"""
+    estate(cluster_a=['pve1', 'pve7'], cluster_b=['pve1'])
 
     sql, params = _clause(reports._syslog_cluster_hostnames('cluster_a'))
 
     assert 'pve1' not in params
-    assert 'cluster_a' in params
+    assert 'pve7' in params
 
 
 def test_no_pattern_the_gate_emits_can_match_another_clusters_node(estate):
