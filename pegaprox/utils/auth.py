@@ -200,8 +200,9 @@ def dummy_verify_password(password: str) -> None:
 
 
 # MK Jan 2027 - the routes that ask a signed-in caller for the account password once
-# more (cluster re-configure, script run, config export and restore) share this budget,
-# per account: five tries in five minutes, like verify-password and change-password.
+# more (cluster re-configure, script run, config export and restore, and verify-password
+# beside its window per address) share this budget, per account: five tries in five
+# minutes, like change-password.
 # allow() goes before the comparison, reset() after a right password, so a right
 # guess after five wrong ones is refused too, and six script runs in a row are not.
 reauth_attempts = SlidingWindow(limit=5, window=300, max_keys=2048, name='password-reauth')

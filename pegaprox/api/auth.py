@@ -1908,14 +1908,23 @@ def verify_password_api():
     if not password and auth_source in ('local', 'ldap'):
         return jsonify({'error': 'Password required'}), 400
 
+    # MK Jan 2027 - the window above is per address, and a token tests its owner's password
+    # here from as many addresses as it is sent from. The account's tries count in the budget
+    # of the other password prompts too (utils.auth.reauth_attempts), before the comparison
+    from pegaprox.utils.auth import reauth_attempts
+    if auth_source in ('local', 'ldap') and not reauth_attempts.allow(username):
+        return jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429
+
     if auth_source == 'local':
         if not user.get('password_hash') or not verify_password(password, user.get('password_salt', ''), user['password_hash']):
             return jsonify({'error': 'Invalid password'}), 401
+        reauth_attempts.reset(username)
     elif auth_source == 'ldap':
         from pegaprox.utils.ldap import ldap_authenticate
         result = ldap_authenticate(username, password)
         if not result.get('success'):  # only a sign-in the directory confirmed, not "no error"
             return jsonify({'error': 'Invalid password'}), 401
+        reauth_attempts.reset(username)
     elif auth_source in ('oidc', 'entra'):
         # NS May 2026: stolen-cookie replay risk — the original "session valid → accept"
         # made re-auth a no-op for OIDC users. attacker with the cookie passes the gate

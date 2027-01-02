@@ -287,6 +287,13 @@ def create_cluster_group():
         tenant_id = _user_tenant(user)  # Force to user's tenant
         if tenant_id == UNRESOLVED_TENANT:
             return jsonify({'error': 'Your role does not resolve to one tenant'}), 403
+        # MK Jan 2027 - a default tenant held to a cluster list is scoped above, and the
+        # default tenant owns no group (_group_tenant): one of its own keeps every account of
+        # it on that group's clusters once the list is emptied. A global one would be out of
+        # this caller's reach right after it is made
+        if tenant_id == DEFAULT_TENANT_ID:
+            return jsonify({'error': 'The default tenant cannot own a group - '
+                                     'ask an administrator to create a global group'}), 403
     else:
         tenant_id, refused = _group_tenant(tenant_id)
         if refused:
