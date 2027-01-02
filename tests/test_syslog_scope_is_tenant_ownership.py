@@ -7,19 +7,8 @@ another tenant's cluster read every line that cluster's nodes logged. A pool gra
 reaches the guests in that pool, never the hosts under them: the confinement is by the
 clusters the caller's tenant owns.
 """
-import pytest
-
 import pegaprox.api.reports as reports
 from test_syslog_scope_has_no_wildcards import _cluster, _hosts, syslog_rows  # noqa: F401 (fixture)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_cache():
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-    yield
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
 
 
 def _estate(api, seed, syslog_rows):

@@ -739,8 +739,6 @@ def test_a_standby_reads_the_timeline_from_its_active():
 
 
 def test_the_route_reads_no_fresh_guest_list_and_the_tasks_from_the_cache(env):
-    from pegaprox.api import reports
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0       # cold, as after a minute: not filled by an earlier test
     _get(_admin_client(env))
     env.mgr.get_tasks.assert_called_with(limit=50)
     assert not env.mgr.get_vm_resources.called and not env.mgr.get_node_status.called

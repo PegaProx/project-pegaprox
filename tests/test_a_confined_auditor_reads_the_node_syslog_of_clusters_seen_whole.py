@@ -17,15 +17,6 @@ from test_syslog_scope_has_no_wildcards import _cluster, _hosts, syslog_rows  # 
 EVERY_LINE = ['pve9', 'pve9.b.example', 'pvea', 'pvea.a.example', 'stray.example']
 
 
-@pytest.fixture(autouse=True)
-def _fresh_cache():
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-    yield
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-
-
 @pytest.fixture
 def estate(api, syslog_rows):
     """Two clusters, no tenant cluster list, and a sender neither cluster claims."""
@@ -76,3 +67,16 @@ def test_a_tenant_auditor_held_to_a_guest_of_its_own_cluster_reads_the_others(es
 def test_an_auditor_nothing_confines_and_an_admin_read_every_line(estate, seed):
     assert _hosts(estate.as_user(_auditor(seed, 'dana'))) == EVERY_LINE
     assert _hosts(estate.as_user(seed.user('root', role='admin'))) == EVERY_LINE
+
+
+def test_a_pool_grant_in_the_own_tenants_cluster_confines_as_an_acl_row_does(estate, seed, syslog_rows):
+    """The tenant owns both clusters; the pool grant holds the auditor in one of them, and a
+    co-tenant auditor nothing holds keeps reading both."""
+    _cluster(estate, 'cluster_c', 'Gamma', 'pvec.a.example', 'pvec')
+    syslog_rows('pvec', 'pvec.a.example')
+    seed.tenant('tenant_a', clusters=['cluster_a', 'cluster_c'])
+    seed.pool('cluster_a', 'shop', 'pia', ['vm.view', 'vm.start'])
+    got = _hosts(estate.as_user(_auditor(seed, 'pia', tenant_id='tenant_a')))
+    assert got == ['pvec', 'pvec.a.example'], got
+    whole = _hosts(estate.as_user(_auditor(seed, 'otto', tenant_id='tenant_a')))
+    assert whole == ['pvea', 'pvea.a.example', 'pvec', 'pvec.a.example'], whole

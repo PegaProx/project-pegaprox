@@ -17,15 +17,6 @@ import pegaprox.api.reports as reports
 from tests.conftest import make_fake_manager
 
 
-@pytest.fixture(autouse=True)
-def _fresh_cache():
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-    yield
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-
-
 @pytest.fixture
 def syslog_rows(tmp_path, monkeypatch):
     import pegaprox.background.syslog_server as sl

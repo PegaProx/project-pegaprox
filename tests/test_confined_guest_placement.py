@@ -129,8 +129,9 @@ def test_a_confined_caller_restores_a_new_guest_only_where_theirs_live(api, seed
 
 
 def test_the_pbs_twin_asks_a_pool_caller_the_same(api, seed):
-    """Its node check knew the VM-ACLs only, so a pool grant read as no restriction at all."""
-    who = _who(api, seed, ['vm.backup', 'vm.view', 'cluster.view'])
+    """Its node check knew the VM-ACLs only, so a pool grant read as no restriction at all.
+    It asks backup.restore of the role as the guest's own route does (the test above)."""
+    who = _who(api, seed, ['backup.restore', 'vm.backup', 'vm.view', 'cluster.view'])
     m = _restore_manager(api)
     m._api_post.return_value = m._create_session.return_value.post.return_value
     body = {'mode': 'new', 'volid': 'pbs:backup/vm/100/2026-10-01T00:00:00Z', 'target_vmid': 555}

@@ -20,15 +20,6 @@ import pegaprox.globals as ppglobals
 from tests.conftest import make_fake_manager
 
 
-@pytest.fixture(autouse=True)
-def _fresh_cache():
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-    yield
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
-    reports._AMBIGUOUS_HOSTS['tokens'] = frozenset()
-
-
 def _cluster(cid, *nodes, host='10.0.0.1'):
     m = make_fake_manager(cid, get_node_status={n: {'status': 'online'} for n in nodes})
     m.host = host
@@ -117,20 +108,6 @@ def test_an_unrelated_unique_token_is_unaffected_by_a_shared_one(estate):
 
     assert 'pve1' not in params
     assert 'cluster_a' in params
-
-
-def test_the_answer_is_memoised(estate, monkeypatch):
-    """Working it out walks every cluster's node list, and the gate runs per query."""
-    estate(cluster_a=['pve1'], cluster_b=['pve2'])
-    calls = []
-    real = reports._syslog_cluster_hostnames
-    monkeypatch.setattr(reports, '_syslog_cluster_hostnames',
-                        lambda cid: (calls.append(cid), real(cid))[1])
-
-    for _ in range(10):
-        reports._syslog_ambiguous_hostnames()
-
-    assert len(calls) == 2, f'{len(calls)} cluster walks for 10 calls'
 
 
 def test_no_pattern_the_gate_emits_can_match_another_clusters_node(estate):

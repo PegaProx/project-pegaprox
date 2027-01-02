@@ -49,14 +49,12 @@ def test_a_node_filter_reads_no_syslog_of_a_host_outside_the_cluster(env):
     """The syslog source turns ?node= into host names without asking whether the node is one
     of the cluster's. An auditor of one tenant then reads another tenant's node logs by
     naming that node on their own cluster's timeline, which /api/syslog/events refuses."""
-    from pegaprox.api import reports
     env.seed.tenant('acme', clusters=[CID])
     env.seed.tenant('globex', clusters=['other'])
     other = env.api.make_fake_manager('other', get_tasks=[],
                                       get_node_status={'gx-pve9': {'status': 'online'}})
     other.config = types.SimpleNamespace(name='globex-prod', host='10.9.9.9')
     env.api.set_manager('other', other)
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
     _syslog_line(_local(3), '10.9.9.9', 'gx-pve9', 'zfs: pool tank of globex faulted')
     # the Auditor template of acme: admin.audit, their own cluster only
     c = env.api.as_user(env.seed.user('aud', role='user', tenant_id='acme', permissions=['admin.audit']))
@@ -173,13 +171,10 @@ def test_the_rolling_updates_are_cut_newest_first(env):
 
 # --- what the route reads -------------------------------------------------------------------------
 
-def test_the_route_reads_no_node_list_when_the_syslog_memo_is_cold(env):
+def test_the_route_reads_no_node_list_for_the_names_two_clusters_share(env):
     """The syslog source drops host names two clusters claim (reports._syslog_ambiguous_hostnames),
-    and working those out calls get_node_status() of every cluster once a minute. The test
-    that says the route reads no node list (test_timeline.py) passes only when an earlier
-    test in the same process filled that memo; on its own it fails."""
-    from pegaprox.api import reports
-    reports._AMBIGUOUS_HOSTS['at'] = 0.0
+    worked out on every request. The cluster asked about counts with the names the page
+    asks by, the others with the names their managers hold: no node list is read for it."""
     _get(_admin_client(env))
     assert not env.mgr.get_node_status.called
 
