@@ -38,7 +38,7 @@ def move(api, seed, monkeypatch):
 
     def run(perms, direction='xcpng_to_pve', **over):
         user = seed.user(f"mover_{len(seed.db.conn.execute('SELECT * FROM users').fetchall())}",
-                         role='viewer', permissions=['vm.migrate'] + list(perms))
+                         role='viewer', permissions=['vm.migrate', 'xapi.vm.migrate'] + list(perms))
         if direction == 'xcpng_to_pve':
             body = {'source_cluster': XCP, 'source_vmid': 300, 'target_cluster': PVE,
                     'target_storage': 'local-lvm', 'target_node': 'pve1'}

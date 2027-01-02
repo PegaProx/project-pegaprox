@@ -230,8 +230,9 @@ def test_a_standby_starts_no_apt_read(ssh_app, scrape, monkeypatch):
 
 
 def test_the_proxmox_apt_gauge_and_storage_rows_are_as_before(monkeypatch):
-    """Proxmox VE: the gauge asks the node in the scrape, cached as before, and a storage row
-    that is not active still says 0."""
+    """Proxmox VE: the gauge asks the node beside the scrape (a read that does not wait for
+    the node here is done at once), cached as before, and a storage row that is not active
+    still says 0."""
     calls = []
 
     class Pve:

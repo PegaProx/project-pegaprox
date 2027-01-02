@@ -74,7 +74,11 @@ def esxi_source(api, seed, monkeypatch):
         _tenant(seed.db, clusters=(CL, ESXI), quota_max_vms=10, quota_max_cores=64, quota_max_memory_gb=64,
                 quota_max_disk_gb=100)
         _mgr(api).nodes = {'pve1': {'node': 'pve1', 'status': 'online'}}
-        api.set_manager(ESXI, ESXiClusterManager(ESXI, _Host(disk_gb)))
+        host = _Host(disk_gb)
+        api.set_manager(ESXI, ESXiClusterManager(ESXI, host))
+        # the server behind the adapter, as a start registers both
+        import pegaprox.globals as g
+        monkeypatch.setitem(g.vmware_managers, ESXI, host)
         monkeypatch.setattr(xhm.threading, 'Thread', lambda *a, **k: types.SimpleNamespace(start=lambda: None))
         return api.as_user(us['tenant'])
     return _set
