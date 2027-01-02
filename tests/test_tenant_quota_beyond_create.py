@@ -475,7 +475,7 @@ def test_a_failed_deploy_frees_its_hold(api, seed, monkeypatch):
     assert api.as_user(us['tenant']).post(url, json=body).status_code == 200
 
 
-def test_a_replica_hold_goes_with_its_first_good_run(api, seed):
+def test_a_replica_hold_goes_with_the_first_run_that_ends(api, seed):
     from pegaprox.api import vms
     us = _users(seed)
     _tenant(seed.db, clusters=(CL, CL2), quota_max_vms=3, quota_max_cores=100,
@@ -485,9 +485,9 @@ def test_a_replica_hold_goes_with_its_first_good_run(api, seed):
     r = api.as_user(us['tenant']).post('/api/cross-cluster-replications', json=body)
     assert r.status_code == 200
     assert rbac.check_tenant_quota('acme', add_vms=0)['pending']['vms'] == 1
+    # MK Jan 2027 - a run that failed made no replica (or one the quota counts), and the next
+    # run asks the quota again: the promise of the create goes with it, as with a good one
     vms._update_repl_status(seed.db, r.get_json()['id'], 'error', 'x')
-    assert rbac.check_tenant_quota('acme', add_vms=0)['pending']['vms'] == 1
-    vms._update_repl_status(seed.db, r.get_json()['id'], 'ok')
     assert 'pending' not in rbac.check_tenant_quota('acme', add_vms=0)
 
 

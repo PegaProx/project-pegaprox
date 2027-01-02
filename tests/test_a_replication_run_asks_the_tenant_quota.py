@@ -182,12 +182,12 @@ def test_a_local_run_of_a_guest_grown_past_the_quota_makes_nothing_and_keeps_the
 
 
 def test_a_local_run_of_an_unchanged_guest_near_the_quota_still_replicates(lab, monkeypatch):
-    # 15 + 10 + 15 does not fit 30, in the place of the old replica it does: it runs as it always
-    # did, the old replica removed once the new one is there
+    # 15 + 10 + 15 does not fit 30, in the place of the old replica it does: the old replica
+    # goes first, then the new one is made
     lab.disks[100] = 15
     said, calls = _run_local(lab, monkeypatch)
     assert said == [('ok', '')]
-    assert calls[:2] == ['post snapshot', 'post clone'] and calls[-1] == 'delete 101', calls
+    assert calls[:3] == ['delete 101', 'post snapshot', 'post clone'], calls
 
 
 def test_a_local_run_after_the_replica_was_renamed_adds_no_guest_past_the_quota(lab, db, monkeypatch):
