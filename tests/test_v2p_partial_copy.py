@@ -48,7 +48,7 @@ class _World:
             if cmd.startswith('command -v sshpass'):
                 return (0 if sshpass else 1), '', ''
             if '-r 0-1048575' in cmd:
-                return 0, ('HTTP=206 DL=1048576 FSIZE=1048576' if self.https is not None else ''), ''
+                return 0, ('HTTP=206 FSIZE=1048576' if self.https is not None else ''), ''
             if '--connect-timeout' in cmd:
                 return _answer(self.https or '')
             if cmd.startswith('ls -la'):

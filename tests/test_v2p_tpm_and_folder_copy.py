@@ -340,7 +340,7 @@ class Node:
             path = _dd_input(cmd)
             return 0, _md5_lines(self.copied_from.get(path, path), n), ''
         if 'curl' in cmd and 'FSIZE' in cmd:
-            return 0, 'HTTP=000 DL=0 FSIZE=0', ''
+            return 0, 'HTTP=000 FSIZE=0', ''
         if 'sshpass -f ' in cmd and '| dd of=' in cmd:
             # the last word before the pipe is the command ESXi runs, quoted once more
             remote = shlex.split(cmd.split(' 2>/dev/null | dd of=')[0])[-1]

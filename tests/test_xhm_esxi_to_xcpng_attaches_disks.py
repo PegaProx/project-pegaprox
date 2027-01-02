@@ -31,14 +31,17 @@ class _Xapi:
     """What the runner asks of XAPI, with every VBD and VIF it creates kept."""
 
     def __init__(self):
-        self.vbds, self.vifs = [], []
+        self.vbds, self.vifs, self.cloned = [], [], []
         vdis = iter(['vdi-a', 'vdi-b'])
         self.SR = types.SimpleNamespace(get_all=lambda: ['sr'], get_record=lambda r: {'name_label': 'sr1'})
         self.VDI = types.SimpleNamespace(create=lambda rec: next(vdis), get_uuid=lambda r: f'uuid-{r}',
                                          destroy=lambda r: None)
         self.VM = types.SimpleNamespace(
-            get_all=lambda: ['tpl'], get_is_a_template=lambda r: True,
-            get_name_label=lambda r: 'Other install media', clone=lambda r, name: 'new-vm',
+            # 'snap' is a snapshot given the template's name: XAPI flags it a template as well
+            get_all=lambda: ['snap', 'tpl'], get_is_a_template=lambda r: True,
+            get_is_a_snapshot=lambda r: r == 'snap',
+            get_name_label=lambda r: 'Other install media',
+            clone=lambda r, name: self.cloned.append(r) or 'new-vm',
             set_is_a_template=lambda r, v: None, set_memory_limits=lambda *a: None,
             set_VCPUs_at_startup=lambda *a: None, set_VCPUs_max=lambda *a: None,
             get_platform=lambda r: {}, set_platform=lambda *a: None,

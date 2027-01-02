@@ -249,7 +249,8 @@ def test_a_pool_that_cannot_log_in_says_so():
 
 _TARGET = {'SR.get_all': ['OpaqueRef:sr'], 'SR.get_record': {'name_label': 'sr1', 'uuid': 'sr-uuid'},
            'VDI.get_uuid': lambda ref: f'uuid-{ref[-1]}', 'VM.get_all': ['OpaqueRef:tpl'],
-           'VM.get_is_a_template': True, 'VM.get_name_label': 'Other install media',
+           'VM.get_is_a_template': True, 'VM.get_is_a_snapshot': False,
+           'VM.get_name_label': 'Other install media',
            'VM.clone': 'OpaqueRef:new-vm', 'VM.get_VBDs': [], 'VM.get_VIFs': [], 'VM.get_platform': {},
            'VM.get_uuid': 'new-uuid', 'VM.get_power_state': 'Running',
            'network.get_by_uuid': 'OpaqueRef:net-0'}

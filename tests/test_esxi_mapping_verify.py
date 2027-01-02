@@ -309,7 +309,7 @@ class Node:
             path = shlex.split(re.search(r'dd if=(\S+)', cmd).group(1))[0]
             return 0, _md5_lines(path, n), ''
         if 'curl' in cmd and 'FSIZE' in cmd:
-            return 0, 'HTTP=000 DL=0 FSIZE=0', ''
+            return 0, 'HTTP=000 FSIZE=0', ''
         if _ssh_pipe(cmd):
             # sshpass reads the password from a file; the remote dd is quoted once more
             remote = next(t for t in shlex.split(cmd.split('|', 1)[0]) if t.startswith('dd if='))
@@ -450,7 +450,8 @@ class Run:
 # disk's job, copies every disk from ESXi with the guest running, gives the guest 5 minutes to
 # shut down and brings each copy up to the source by block checksums before it is attached.
 # Then the SSHFS mount with the remount that follows no symbolic link below it: only the
-# mount step changed.
+# mount step changed. Then the 1 MB probe of each disk, whose body goes to /dev/null instead
+# of a file in /tmp that a later rm -f removed: only the probe commands changed.
 LEGACY_SCENARIOS = {
     'offline': dict(mode='offline'),
     'vmkfstools_clone': dict(mode='vmkfstools_clone'),

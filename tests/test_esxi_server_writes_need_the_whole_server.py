@@ -51,6 +51,9 @@ def offline(monkeypatch):
     fake.SmartConnect = _no
     fake.Disconnect = lambda si: None
     monkeypatch.setitem(sys.modules, 'pyVim.connect', fake)
+    # diagnose logs in through the bounded session of the ESXi core module
+    import pegaprox.core.vmware as core
+    monkeypatch.setattr(core, 'SmartConnect', _no)
     return seen
 
 

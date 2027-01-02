@@ -243,6 +243,7 @@ def _xapi():
     x.VDI.get_uuid.return_value = 'vdi-uuid'
     x.VM.get_all.return_value = ['tpl']
     x.VM.get_is_a_template.return_value = True
+    x.VM.get_is_a_snapshot.return_value = False
     x.VM.get_name_label.return_value = 'Other install media'
     x.VM.clone.return_value = 'newvm'
     x.VM.get_VBDs.return_value = []

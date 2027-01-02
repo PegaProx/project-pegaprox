@@ -26,7 +26,7 @@ class _HttpsNode(farm.Node):
     def __call__(self, mgr, node, cmd, timeout=600, **kw):
         if 'curl' in cmd and 'FSIZE' in cmd:
             self.log.append(('node', node, cmd))
-            return 0, 'HTTP=206 DL=1048576 FSIZE=1048576', ''
+            return 0, 'HTTP=206 FSIZE=1048576', ''
         return super().__call__(mgr, node, cmd, timeout, **kw)
 
 

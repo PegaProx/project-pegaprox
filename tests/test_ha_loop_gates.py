@@ -56,7 +56,9 @@ GATES = [
     ('pegaprox/api/drift.py', '_scanner_loop', ['_scan_cluster'], ['sleep']),
     ('pegaprox/api/multi_sdn.py', '_msdn_scanner_loop', ['_msdn_scan_once'], ['sleep']),
     ('pegaprox/api/multi_sdn_checks.py', '_watch_loop', ['_watch_once'], ['sleep']),
-    ('pegaprox/api/snapshots.py', '_scheduler_loop', ['_execute_policy'], ['sleep']),
+    # NS Jan 2027 - each cluster's due policies in a thread of their own, which asks again
+    ('pegaprox/api/snapshots.py', '_scheduler_loop', ['Thread'], ['sleep']),
+    ('pegaprox/api/snapshots.py', '_run_policies', ['_execute_policy'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager.run_balance_check',
      ['get_node_status', 'find_migration_candidate', 'migrate_vm'], []),
     ('pegaprox/core/manager.py', 'PegaProxManager.connect_to_proxmox',
@@ -449,8 +451,13 @@ def test_snapshot_policies_do_not_fire_on_a_standby(which, role, monkeypatch):
     ran = []
     monkeypatch.setattr(snaps, '_execute_policy', ran.append)
     monkeypatch.setattr(snaps, '_scheduler_running', True)
+    monkeypatch.setattr(snaps, '_policy_passes', {})
 
     _drive(monkeypatch, snaps, snaps._scheduler_loop)
+    # the pass of a cluster runs in a thread of its own
+    deadline = time.monotonic() + 10
+    while snaps._policy_passes and time.monotonic() < deadline:
+        time.sleep(0.01)
 
     assert ran == ([] if which == 'standby' else ['p1', 'p2'])
 

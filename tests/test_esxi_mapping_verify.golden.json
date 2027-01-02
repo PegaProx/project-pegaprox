@@ -208,22 +208,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1023 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-0"
    ],
    [
     "node",
@@ -315,22 +310,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1023 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-1"
    ],
    [
     "node",
@@ -628,22 +618,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_0-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_0-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_0-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_0-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1023 'https://esx1.lab/folder/app01/_pegaprox_clone_120_0-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-0"
    ],
    [
     "node",
@@ -755,22 +740,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/_pegaprox_clone_120_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1023 'https://esx1.lab/folder/app01/_pegaprox_clone_120_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-1"
    ],
    [
     "node",
@@ -1114,22 +1094,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1023 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-0"
    ],
    [
     "node",
@@ -1221,22 +1196,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1023 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-1"
    ],
    [
     "node",
@@ -1556,22 +1526,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1023 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-0"
    ],
    [
     "node",
@@ -1663,22 +1628,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1023 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-1"
    ],
    [
     "node",
@@ -2898,22 +2858,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /tmp/v2p-t1-test-0 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-0 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-0 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-0 -K /run/pegaprox-v2p-t1-curl-0 -r 0-1023 'https://esx1.lab/folder/app01/app01-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-0"
    ],
    [
     "node",
@@ -3005,22 +2960,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /tmp/v2p-t1-test-1 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-1 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-1 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-1 -K /run/pegaprox-v2p-t1-curl-1 -r 0-1023 'https://esx1.lab/folder/app01/app01_1-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-1"
    ],
    [
     "node",
@@ -3112,22 +3062,17 @@
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-2 -K /run/pegaprox-v2p-t1-curl-2 -r 0-1048575 -o /tmp/v2p-t1-test-2 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_2-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-2 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-2 -K /run/pegaprox-v2p-t1-curl-2 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_2-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
-    "curl -sk -b /run/pegaprox-v2p-t1-cookies-2 -r 0-1048575 -o /tmp/v2p-t1-test-2 -w 'HTTP=%{http_code} DL=%{size_download}' 'https://esx1.lab/folder/app01/app01_2-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null && echo ' FSIZE='$(stat -c%s /tmp/v2p-t1-test-2 2>/dev/null || echo 0)"
+    "curl -sk -b /run/pegaprox-v2p-t1-cookies-2 -r 0-1048575 -o /dev/null -w 'HTTP=%{http_code} FSIZE=%{size_download}' 'https://esx1.lab/folder/app01/app01_2-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>/dev/null"
    ],
    [
     "node",
     "pve1",
     "curl -vsk -b /run/pegaprox-v2p-t1-cookies-2 -K /run/pegaprox-v2p-t1-curl-2 -r 0-1023 'https://esx1.lab/folder/app01/app01_2-flat.vmdk?dcPath=ha-datacenter&dsName=ds1' 2>&1 | head -40"
-   ],
-   [
-    "node",
-    "pve1",
-    "rm -f /tmp/v2p-t1-test-2"
    ],
    [
     "node",

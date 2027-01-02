@@ -825,6 +825,8 @@ AUTOMATIONS = {
     ('pegaprox/api/siem.py', 'start_worker'): (1, 'read'),
     ('pegaprox/api/site_recovery.py', '_safe_spawn_failover'): (1, 'job'),
     ('pegaprox/api/snapshots.py', 'start_scheduler'): (1, 'confirm'),
+    # the due policies of one cluster, the scheduler's steps (_execute_policy)
+    ('pegaprox/api/snapshots.py', '_scheduler_loop'): (1, 'confirm'),
     ('pegaprox/api/snapshots.py', 'run_policy_now'): (1, 'confirm'),
     ('pegaprox/api/storage.py', '<module>'): (1, 'confirm'),
     ('pegaprox/api/storage.py', 'iso_sync_trigger'): (1, 'job'),

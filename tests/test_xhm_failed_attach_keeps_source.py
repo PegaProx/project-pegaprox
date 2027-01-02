@@ -272,8 +272,10 @@ def _xapi():
     x.SR.get_record.return_value = {'name_label': 'sr1', 'uuid': 'sr-uuid'}
     x.VDI.create.return_value = 'vdi'
     x.VDI.get_uuid.return_value = 'vdi-uuid'
-    x.VM.get_all.return_value = ['tpl']
+    # 'snap' is a snapshot given the template's name: XAPI flags it a template as well
+    x.VM.get_all.return_value = ['snap', 'tpl']
     x.VM.get_is_a_template.return_value = True
+    x.VM.get_is_a_snapshot.side_effect = lambda ref: ref == 'snap'
     x.VM.get_name_label.return_value = 'Other install media'
     x.VM.clone.return_value = 'newvm'
     x.VM.get_VBDs.return_value = []
