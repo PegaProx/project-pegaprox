@@ -70,6 +70,15 @@ that repeats what does not change between snapshots only once. At 3,000 guests t
 takes about a tenth of the space it took, and Reports, Costs, Power, right-sizing and the
 charts read only the part they show.
 
+What a snapshot holds is what the cluster answered, and that is limited. A node name, a
+guest id, the node a guest runs on or a storage name of more than 255 characters is not
+recorded, nor more than 1,024 storages of one cluster. A node figure (CPU, cores, memory)
+that is no plain number is counted as 0. A cluster whose share of one snapshot would be
+over 2 MB is left out of that snapshot, as if it had not been connected, and the log says
+so (`[metrics] <cluster>: its snapshot is not kept ...`); one whose figures cannot be
+written at all is left out the same way (`... left out of the snapshot, it does not
+encode`). For comparison, 10,000 guests take about 0.25 MB.
+
 Snapshots written by an older version are converted in the background, starting a minute
 after PegaProx starts, newest first, one snapshot at a time and at most about a third of one
 CPU core. Until a snapshot is converted it is read as before, so every page shows the full
