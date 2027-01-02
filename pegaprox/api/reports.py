@@ -111,10 +111,12 @@ def _syslog_like_clause(search_text):
     )
 
 
-def _syslog_hostname_tokens(value):
+def _syslog_host_name(value):
+    """The host name in `value` (a node name, an address, a URL) as the logs spell it, lower
+    case, '' for none."""
     value = str(value or '').strip().lower()
     if not value:
-        return set()
+        return ''
     if '://' in value:
         parsed = urlparse(value)
         value = parsed.hostname or value
@@ -123,7 +125,17 @@ def _syslog_hostname_tokens(value):
         value = value[1:value.index(']')]
     elif ':' in value and value.count(':') == 1:
         value = value.rsplit(':', 1)[0]
-    value = value.strip('.')
+    return value.strip('.')
+
+
+def _syslog_is_address(value):
+    """An address or a part of one (10, 10.20, ::ffff:10): a name of it is matched as a whole,
+    never as a prefix, or LIKE '10.%' is every sender in 10/8 (#1119)."""
+    return bool(re.fullmatch(r'[0-9.]+', value)) or ':' in value
+
+
+def _syslog_hostname_tokens(value):
+    value = _syslog_host_name(value)
     if not value:
         return set()
     tokens = {value}
@@ -141,8 +153,8 @@ _SYSLOG_NAMES_MAX_AGE = 60.0
 def _syslog_recent_node_names(manager):
     """The node names another cluster counts with for the names two clusters share: the
     newer of its manager's node status cache and the last read made here
-    (_syslog_node_names) while that is younger than _SYSLOG_NAMES_MAX_AGE, else a read of
-    its nodes.
+    (manager._syslog_node_names) while that is younger than _SYSLOG_NAMES_MAX_AGE, else a
+    read of its nodes.
 
     MK Jan 2027 - the cache counted at any age. Nothing reads a cluster's nodes while no
     page is open and the balancer and the node alerts are off, so a node the cluster added
@@ -172,7 +184,7 @@ def _syslog_recent_node_names(manager):
     # taken before the read: a query that comes in meanwhile counts what is held
     manager._syslog_node_names = (now, list(held))
     try:
-        read = list(manager.get_node_status() or {})
+        read = [n for n in (manager.get_node_status() or {}) if isinstance(n, str) and n]
     except Exception as exc:
         logging.debug(f"[Syslog] Could not load the nodes of {getattr(manager, 'id', '?')} "
                       f"for the shared host names: {exc}")
@@ -183,40 +195,122 @@ def _syslog_recent_node_names(manager):
     return read
 
 
-def _syslog_cluster_hostnames(cluster_id, recent=False):
-    """recent: the node names another cluster counts with for the names two clusters
-    share (_syslog_recent_node_names), else a read of its nodes."""
+def _syslog_cached_node_names(manager):
+    """The node names a manager last read (its node status cache at any age, else what the
+    HA monitor keeps), None when it holds none."""
+    cached = getattr(manager, '_node_status_cache', None)
+    if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict) and cached[1]:
+        return list(cached[1])
+    nodes = getattr(manager, 'ha_node_status', None)
+    return list(nodes) if isinstance(nodes, dict) and nodes else None
+
+
+def _syslog_node_names(cluster_id, manager, recent=False):
+    """A cluster's node names, None when nothing says what they are.
+
+    NS Jan 2027 - a cluster that does not answer gets no exception out of get_node_status(),
+    it answers {}, which read as a cluster with no nodes: its node names left the names two
+    clusters claim, and another tenant with a node of the same name read its syslog while it
+    was down. An empty answer is no answer now. What the manager still holds comes next, then
+    the names its last read found, kept on the manager (a reconnect empties its node status
+    cache).
+
+    recent: the names another cluster counts with for the names two clusters share
+    (_syslog_recent_node_names), else a read of its nodes."""
+    if recent:
+        names = _syslog_recent_node_names(manager)
+    else:
+        try:
+            names = list(manager.get_node_status() or {})
+        except Exception as exc:
+            logging.debug(f"[Syslog] Could not load nodes for cluster filter {cluster_id}: {exc}")
+            names = []
+        names = [n for n in names if isinstance(n, str) and n]
+        if names:
+            # what the other queries count this cluster with from now on, also where the
+            # manager keeps no node status cache (PEGAPROX_NODE_STATUS_TTL=0)
+            manager._syslog_node_names = (time.monotonic(), list(names))
+        else:
+            names = _syslog_cached_node_names(manager)
+    names = [n for n in (names or ()) if isinstance(n, str) and n]
+    if names:
+        manager._syslog_node_names_seen = list(names)
+        return names
+    seen = getattr(manager, '_syslog_node_names_seen', None)
+    return list(seen) if isinstance(seen, list) and seen else None
+
+
+def _syslog_login_names(manager):
+    """The address the manager's stored credential logged in at, as the name it was given
+    and as the address it resolved to: set only once that login went through, and forgotten
+    by the edit that moves the cluster (clusters._forget_login)."""
+    names = set()
+    for value in (getattr(manager, 'current_host', None), getattr(manager, '_original_host', None)):
+        if isinstance(value, str):
+            names.add(_syslog_host_name(value))
+    names.discard('')
+    return names
+
+
+def _syslog_cluster_names(cluster_id, recent=False):
+    """The host names of a cluster in full: its nodes, and the address it logged in at.
+    recent: as _syslog_node_names.
+
+    NS Jan 2027 - not its name, nor the host it is configured with: both are text a
+    cluster.config holder types, and a cluster named after another tenant's node (or pointed
+    at it with any password) read that node's syslog. A node name of digits and dots is no
+    host name either, it was a prefix of every address."""
     manager = cluster_managers.get(cluster_id)
     if not manager:
         return set()
+    names = _syslog_login_names(manager)
+    for node_name in _syslog_node_names(cluster_id, manager, recent=recent) or ():
+        name = _syslog_host_name(node_name)
+        if not _syslog_is_address(name):
+            names.add(name)
+    names.discard('')
+    return names
 
-    hostnames = set()
-    config = getattr(manager, 'config', None)
-    for value in (
-        getattr(manager, 'host', ''),
-        getattr(config, 'host', '') if config else '',
-        getattr(config, 'name', '') if config else '',
-    ):
-        hostnames.update(_syslog_hostname_tokens(value))
 
-    if recent:
-        for node_name in _syslog_recent_node_names(manager):
-            hostnames.update(_syslog_hostname_tokens(node_name))
-        return hostnames
-    try:
-        node_status = manager.get_node_status() or {}
-        for node_name in node_status.keys():
-            hostnames.update(_syslog_hostname_tokens(node_name))
-        if node_status:
-            # what the other queries count this cluster with from now on, also where the
-            # manager keeps no node status cache (PEGAPROX_NODE_STATUS_TTL=0)
-            manager._syslog_node_names = (time.monotonic(), list(node_status))
-    except Exception as exc:
-        logging.debug(f"[Syslog] Could not load nodes for cluster filter {cluster_id}: {exc}")
-        for node_name in getattr(manager, 'ha_node_status', {}).keys():
-            hostnames.update(_syslog_hostname_tokens(node_name))
+def _syslog_name_tokens(names):
+    """The tokens of some host names (_syslog_hostname_tokens), the set a clause goes by."""
+    tokens = set()
+    for name in names:
+        tokens.update(_syslog_hostname_tokens(name))
+    return tokens
 
-    return hostnames
+
+def _syslog_cluster_hostnames(cluster_id, recent=False):
+    """recent: the node names another cluster counts with for the names two clusters
+    share (_syslog_recent_node_names), else a read of its nodes."""
+    return _syslog_name_tokens(_syslog_cluster_names(cluster_id, recent=recent))
+
+
+def _syslog_shared(claims, names, logins):
+    """The tokens of `claims` ({token: clusters}) whose match, the token itself or LIKE
+    'token.%', takes in a host name of another cluster: one that claims the token too, one
+    with a name beneath it (pve9 of pve9.beta.example), or one whose name in full (`names`,
+    {name: clusters}) has the token beneath it (pve9.beta.example of a node called pve9).
+    A short form derived from a name is not such a name, or pve1.a.example and
+    pve1.b.example would take each other out; nor does the last rule take a cluster's own
+    login address (`logins`), which a login there went through."""
+    wide = {n: cids for n, cids in names.items() if not _syslog_is_address(n)}
+    shared = set()
+    for tok, cids in claims.items():
+        if len(cids) > 1:
+            shared.add(tok)
+            continue
+        if _syslog_is_address(tok):
+            continue
+        under = tok + '.'
+        if any(n.startswith(under) and ncids - cids for n, ncids in wide.items()):
+            shared.add(tok)
+            continue
+        if cids <= logins.get(tok, set()):
+            continue
+        if any(tok.startswith(n + '.') and ncids - cids for n, ncids in wide.items()):
+            shared.add(tok)
+    return frozenset(shared)
 
 
 def _syslog_ambiguous_hostnames(held=None):
@@ -238,19 +332,45 @@ def _syslog_ambiguous_hostnames(held=None):
     read again once they are older (_syslog_recent_node_names), so a cluster that does
     not answer does not hold up every query.
 
-    held: {cluster_id: tokens}, the names the caller read and asks by. They stand as that
-    cluster's claim and it is not read again: a second read may say another name, and
-    the name asked by would then be claimed by the other cluster alone.
+    held: {cluster_id: host names}, the names the caller read and asks by (their tokens do
+    as well). They stand as that cluster's claim and it is not read again: a second read
+    may say another name, and the name asked by would then be claimed by the other
+    cluster alone.
+
+    NS Jan 2027 - a token is compared by what it matches, not as a word (_syslog_shared): a
+    node called pve9.beta.example took pve9.beta.example's lines from the cluster whose node
+    is pve9. Whether some cluster has no node names known at all is worked out with it
+    (_syslog_claims, _syslog_host_clause).
     """
+    return _syslog_claims(held=held)[0]
+
+
+def _syslog_claims(held=None):
+    """(the tokens _syslog_ambiguous_hostnames answers, whether the node names of some
+    cluster not in `held` are not known). A cluster asked by is the caller's: a node of it
+    nobody knows the name of hands them no other tenant's line."""
+    asked = set(held or ())
     read = dict(held or {})
     for _cid in list(cluster_managers.keys()):
         if _cid not in read:
-            read[_cid] = _syslog_cluster_hostnames(_cid, recent=True)
-    claims = {}
-    for _cid, _toks in read.items():
-        for _tok in _toks:
-            claims.setdefault(_tok, set()).add(_cid)
-    return frozenset(t for t, cids in claims.items() if len(cids) > 1)
+            read[_cid] = _syslog_cluster_names(_cid, recent=True)
+    claims, names, logins, unread = {}, {}, {}, []
+    for _cid, _names in read.items():
+        for _name in _names:
+            names.setdefault(_name, set()).add(_cid)
+            for _tok in _syslog_hostname_tokens(_name):
+                claims.setdefault(_tok, set()).add(_cid)
+        _mgr = cluster_managers.get(_cid)
+        if _mgr is None:
+            continue
+        for _name in _syslog_login_names(_mgr):
+            logins.setdefault(_name, set()).add(_cid)
+        if _cid not in asked and not isinstance(getattr(_mgr, '_syslog_node_names_seen', None), list):
+            unread.append(_cid)
+    if unread:
+        logging.debug(f"[Syslog] no node names known for {len(unread)} cluster(s) - a tenant-confined "
+                      f"syslog read matches nothing until they are read: {sorted(map(str, unread))[:5]}")
+    return _syslog_shared(claims, names, logins), bool(unread)
 
 
 def _syslog_like_literal(value):
@@ -258,20 +378,29 @@ def _syslog_like_literal(value):
     return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
-def _syslog_host_clause(values, params, held=None):
+def _syslog_host_clause(values, params, held=None, confined=True):
     """`(host = x OR host LIKE 'x.%' OR ...)` over the tokens that identify one cluster.
 
-    NS Oct 2026 - the tokens come from the cluster name and host, which a cluster.config
+    NS Oct 2026 - the tokens came from the cluster name and host, which a cluster.config
     holder sets on their own cluster. A name of '%' made the LIKE half match every host
     with a dot in it, so the caller read every tenant's syslog (#1119). Only the '.%' we
     add is a wildcard now.
 
-    held: {cluster_id: tokens} the caller read `values` from (_syslog_ambiguous_hostnames)."""
-    _ambiguous = _syslog_ambiguous_hostnames(held=held)
+    held: {cluster_id: host names} the caller read `values` from (_syslog_ambiguous_hostnames).
+
+    NS Jan 2027 - an address, or a part of one, is matched as a whole (_syslog_is_address).
+    confined: the clause is what holds the caller to these clusters, not a narrowing of rows
+    they may read anyway. While some cluster's node names are not known, none of the names
+    can be shown to be these clusters' alone, and a confined clause matches no row."""
+    _ambiguous, _unread = _syslog_claims(held=held)
+    if confined and _unread:
+        return "1 = 0"
     parts = []
     for value in sorted(set(values) - _ambiguous):
         parts.append("LOWER(logs.hostname) = ?")
         params.append(value)
+        if _syslog_is_address(value):
+            continue
         parts.append("LOWER(logs.hostname) LIKE ? ESCAPE '\\'")
         params.append(f"{_syslog_like_literal(value)}.%")
     return f"({' OR '.join(parts)})" if parts else "1 = 0"
@@ -526,8 +655,10 @@ def get_integrated_syslog_events():
         ok, err = check_cluster_access(cluster_id)
         if not ok:
             return err
-        _held = {cluster_id: _syslog_cluster_hostnames(cluster_id)}
-        where.append(_syslog_host_clause(_held[cluster_id], params, held=_held))
+        _held = {cluster_id: _syslog_cluster_names(cluster_id)}
+        # narrows the page only: what holds a confined caller is the clause below
+        where.append(_syslog_host_clause(_syslog_name_tokens(_held[cluster_id]), params, held=_held,
+                                         confined=False))
 
     # NS Aug 2026 (AI-pentest) — always confine a non-all-cluster caller to the hostnames of the
     # clusters they can actually reach, independent of the syslog_filter_by_selected_cluster flag and
@@ -542,8 +673,8 @@ def get_integrated_syslog_events():
     # ACL row on one guest left them reading every node of every cluster here
     _acc = clusters_seen_whole(build_authz_user(request.session.get('user', ''), request.session))
     if _acc is not None:  # None = nothing confines them anywhere; a list = confine to it
-        _held = {_cid: _syslog_cluster_hostnames(_cid) for _cid in _acc}
-        _allowed_hosts = set().union(*_held.values())
+        _held = {_cid: _syslog_cluster_names(_cid) for _cid in _acc}
+        _allowed_hosts = _syslog_name_tokens(set().union(*_held.values()))
         where.append(_syslog_host_clause(_allowed_hosts, params, held=_held))
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ''

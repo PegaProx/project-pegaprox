@@ -184,6 +184,32 @@ class _ScheduleSnapshot(dict):
         self.unavailable = unavailable
 
 
+def _action_of_row(row, row_keys):
+    """One row of scheduled_actions as the routes and the tick read it."""
+    # MK Apr 2026 (#337): name + vm_type are persisted via columns added in the
+    # db migration block. On legacy rows both come back as NULL - fall back
+    # to a sensible default so the frontend form doesn't render blank.
+    has_name = 'name' in row_keys
+    has_vm_type = 'vm_type' in row_keys
+    action = {
+        'id': row['id'],
+        'cluster_id': row['cluster_id'],
+        'vmid': row['vmid'],
+        'vm_type': (row['vm_type'] if has_vm_type and row['vm_type'] else 'qemu'),
+        'action': row['action'],
+        'schedule_type': row['schedule_type'],
+        'time': row['schedule_time'],
+        'days': json.loads(row['schedule_days'] or '[]'),
+        'date': row['schedule_date'],
+        'enabled': bool(row['enabled']),
+        'last_run': row['last_run'],
+        'name': (row['name'] if has_name and row['name'] else ''),
+        **_stored_creator(row),
+    }
+    _disable_bad_target(action)
+    return action
+
+
 def load_schedules():
     """Load scheduled actions from SQLite database
     
@@ -196,31 +222,21 @@ def load_schedules():
         
         actions = []
         last_id = 0
-        # MK Apr 2026 (#337): name + vm_type are persisted via columns added in the
-        # db migration block. On legacy rows both come back as NULL — fall back
-        # to a sensible default so the frontend form doesn't render blank.
         row_keys = [d[0] for d in cursor.description] if cursor.description else []
-        has_name = 'name' in row_keys
-        has_vm_type = 'vm_type' in row_keys
         for row in cursor.fetchall():
             if row['id'] > last_id:
                 last_id = row['id']
-            actions.append({
-                'id': row['id'],
-                'cluster_id': row['cluster_id'],
-                'vmid': row['vmid'],
-                'vm_type': (row['vm_type'] if has_vm_type and row['vm_type'] else 'qemu'),
-                'action': row['action'],
-                'schedule_type': row['schedule_type'],
-                'time': row['schedule_time'],
-                'days': json.loads(row['schedule_days'] or '[]'),
-                'date': row['schedule_date'],
-                'enabled': bool(row['enabled']),
-                'last_run': row['last_run'],
-                'name': (row['name'] if has_name and row['name'] else ''),
-                **_stored_creator(row),
-            })
-            _disable_bad_target(actions[-1])
+            actions.append(_action_of_row(row, row_keys))
+        # NS Jan 2027 - the highest id ever given out, not the highest left: the newest row
+        # deleted, its id went to the next schedule anybody created, while the tick or a page
+        # still held it for the old one. The table is AUTOINCREMENT, SQLite keeps the mark
+        try:
+            cursor.execute("SELECT seq FROM sqlite_sequence WHERE name = 'scheduled_actions'")
+            mark = cursor.fetchone()
+            if mark and (mark['seq'] or 0) > last_id:
+                last_id = mark['seq']
+        except Exception as e:
+            logging.warning(f"[Schedules] the id mark of scheduled_actions was not read: {e}")
         
         return _ScheduleSnapshot(actions=actions, last_id=last_id)
     except Exception as e:
@@ -240,33 +256,143 @@ def load_schedules():
     return _ScheduleSnapshot(actions=[], last_id=0, unavailable=True)
 
 
-def _record_action_run(action_id, last_run, disable=False):
+# NS Jan 2027 - which row a request or the tick was about: the id with the guest and the
+# action its checks looked at. The id alone does not say it, an edit meanwhile may have put
+# the row onto a guest the caller may not touch
+_CHECKED_ROW = ("id = ? AND cluster_id IS ? AND vmid IS ? "
+                "AND COALESCE(NULLIF(vm_type, ''), 'qemu') IS ? AND action IS ?")
+
+
+def _checked_row(row):
+    """What _CHECKED_ROW is asked with, from a row as load_schedules gave it."""
+    return (row.get('id'), row.get('cluster_id'), row.get('vmid'),
+            row.get('vm_type') or 'qemu', row.get('action'))
+
+
+def _record_action_run(action_id, last_run, disable=False, checked=None):
     """Record one action's run without rewriting the table around it.
 
     The tick used to reload every row, execute (which blocks on the cluster API for as long as
     a VM takes to start or stop), then hand the whole pre-tick snapshot to save_schedules —
     which is a DELETE followed by a re-INSERT. So a schedule an operator added during that
     window disappeared, and one they deleted came back and kept firing. Same shape, and the
-    same fix, as _touch_last_run in background/scheduler.py."""
+    same fix, as _touch_last_run in background/scheduler.py.
+
+    checked: the row as the tick ran it (_checked_row); only that row is written then."""
     if not action_id:
         return
+    where, args = ('id = ?', (action_id,)) if checked is None else (_CHECKED_ROW, tuple(checked))
     try:
         db = get_db()
         if disable:
-            db.conn.execute('UPDATE scheduled_actions SET last_run = ?, enabled = 0 WHERE id = ?',
-                            (last_run, action_id))
+            db.conn.execute(f'UPDATE scheduled_actions SET last_run = ?, enabled = 0 WHERE {where}',
+                            (last_run,) + args)
         else:
-            db.conn.execute('UPDATE scheduled_actions SET last_run = ? WHERE id = ?',
-                            (last_run, action_id))
+            db.conn.execute(f'UPDATE scheduled_actions SET last_run = ? WHERE {where}',
+                            (last_run,) + args)
         db.conn.commit()
     except Exception as e:
         logging.error(f"Failed to record run for scheduled action {action_id}: {e}")
+
+
+# NS Jan 2027 - a create, an edit and a delete write their own row and nothing else. They
+# handed save_schedules (DELETE, then the rows again) the table as read before their checks,
+# and the per-VM check can wait for the cluster: what another tenant deleted, switched off or
+# created meanwhile came back or went, and a stop somebody had deleted ran again
+
+# the API's name of a field -> its column
+_ACTION_COLUMNS = {'name': 'name', 'vmid': 'vmid', 'vm_type': 'vm_type', 'action': 'action',
+                   'schedule_type': 'schedule_type', 'time': 'schedule_time',
+                   'days': 'schedule_days', 'date': 'schedule_date', 'enabled': 'enabled',
+                   'created_by': 'created_by', 'created_token': 'created_token',
+                   'created_role': 'created_role'}
+
+
+def _stored(field, value):
+    """`value` of `field` as its column keeps it (as save_schedules writes it)."""
+    if field == 'days':
+        return json.dumps(value)
+    if field == 'enabled':
+        return 1 if value else 0
+    if field == 'name':
+        return value or None
+    if field == 'created_role':
+        return value or ''
+    return value
+
+
+def _write_action(sql, args):
+    """One statement on scheduled_actions: (rows it changed, the cursor), (None, None) when
+    it failed."""
+    try:
+        db = get_db()
+        cursor = db.conn.cursor()
+        cursor.execute(sql, args)
+        changed = cursor.rowcount
+        db.conn.commit()
+        return changed, cursor
+    except Exception as e:
+        try:
+            get_db().conn.rollback()
+        except Exception:
+            pass
+        logging.error(f"Error saving scheduled action: {e}")
+        return None, None
+
+
+def _insert_action(action):
+    """Add one action; SQLite gives it its id (AUTOINCREMENT, never one given out before).
+    The id, None when the row was not written."""
+    changed, cursor = _write_action(
+        'INSERT INTO scheduled_actions '
+        '(cluster_id, vmid, vm_type, action, schedule_type, schedule_time, '
+        'schedule_days, schedule_date, enabled, last_run, name, created_by, created_token, '
+        'created_role, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (
+            action.get('cluster_id'), action.get('vmid'), action.get('vm_type', 'qemu'),
+            action.get('action', ''), action.get('schedule_type', 'daily'), action.get('time', ''),
+            _stored('days', action.get('days', [])), action.get('date'),
+            _stored('enabled', action.get('enabled', True)), action.get('last_run'),
+            _stored('name', action.get('name')), action.get('created_by'),
+            action.get('created_token'), _stored('created_role', action.get('created_role')),
+            action.get('created_at') or datetime.now().isoformat()))
+    return cursor.lastrowid if changed == 1 else None
+
+
+def _update_action(checked, changes):
+    """Set `changes` (API field -> value) on the row `checked` (_checked_row) names. 1 when
+    written, 0 when the row went or is another one now, None when the write failed."""
+    if not changes:
+        # nothing to write: whether the row is still the one checked
+        try:
+            return 1 if get_db().conn.execute(f'SELECT 1 FROM scheduled_actions WHERE {_CHECKED_ROW}',
+                                              tuple(checked)).fetchone() else 0
+        except Exception as e:
+            logging.error(f"Error reading scheduled action {checked[0]}: {e}")
+            return None
+    sets = ', '.join(f'{_ACTION_COLUMNS[field]} = ?' for field in changes)
+    return _write_action(f'UPDATE scheduled_actions SET {sets} WHERE {_CHECKED_ROW}',
+                         tuple(_stored(f, v) for f, v in changes.items()) + tuple(checked))[0]
+
+
+def _delete_action(checked):
+    """Delete the row `checked` (_checked_row) names. 1, 0 or None as _update_action."""
+    return _write_action(f'DELETE FROM scheduled_actions WHERE {_CHECKED_ROW}', tuple(checked))[0]
+
+
+def _changed_meanwhile():
+    return jsonify({'error': 'This schedule was changed or deleted meanwhile - reload and retry',
+                    'code': 'SCHEDULE_CHANGED'}), 409
 
 
 def save_schedules(schedules):
     """Save scheduled actions to SQLite database. True when the table was rewritten.
 
     SQLite migration
+
+    NS Jan 2027 - every row is replaced with the snapshot passed in, so neither a request nor
+    the tick uses it: each writes the one row it is about (_insert_action, _update_action,
+    _delete_action, _record_action_run).
     """
     if getattr(schedules, 'unavailable', False):
         # the snapshot never loaded; writing it back would clear the table
@@ -378,6 +504,8 @@ def check_schedules():
                 at += timedelta(minutes=1)
 
             lost, through = [], True
+            # the table as read now; read again once an action ran (see below)
+            fresh = {a.get('id'): a for a in actions}
             for action in actions:
                 if not action.get('enabled', True):
                     continue
@@ -392,6 +520,20 @@ def check_schedules():
                 # a minute caught up that a new leader still holds (5.7)
                 if slot < now and ha.schedule_held(slot):
                     continue
+                # NS Jan 2027 - `actions` is the table as the pass began, and every action
+                # run before this one waited for its cluster: a row deleted, switched off or
+                # changed meanwhile went out all the same. As the table holds it after the last
+                # wait, it runs as stored now or not at all
+                if fresh is None:
+                    fresh = {a.get('id'): a for a in load_schedules().get('actions', [])}
+                current = fresh.get(action.get('id'))
+                if (current is None or not current.get('enabled', True) or not _due_minute(current, slot)
+                        or _stamp(current.get('last_run')) >= stamp):
+                    logging.info(f"[SCHEDULER] scheduled action {action.get('id')} left out: deleted, "
+                                 f"switched off or changed while the pass was under way")
+                    continue
+                action, fresh = current, None
+                checked = _checked_row(action)
                 if action.get('schedule_type') == 'once':
                     action['enabled'] = False  # Disable after running
 
@@ -403,7 +545,7 @@ def check_schedules():
                         break
                     # at most once: written and on its way to the members before it acts
                     _record_action_run(action.get('id'), stamp,
-                                       disable=not action.get('enabled', True))
+                                       disable=not action.get('enabled', True), checked=checked)
                     ha.schedule_fired()
                 if not ha.confirm_step(f"scheduled {action.get('action')} of {action.get('vmid')}"):
                     if not first_run:
@@ -415,8 +557,9 @@ def check_schedules():
                 # Execute the action
                 execute_scheduled_action(action)
                 action['last_run'] = stamp
+                # the row it ran, not whichever has its id by now
                 _record_action_run(action.get('id'), action['last_run'],
-                                   disable=not action.get('enabled', True))
+                                   disable=not action.get('enabled', True), checked=checked)
             if lost:
                 _report_lost(lost)
             if through:
@@ -1036,13 +1179,9 @@ def create_schedule():
         return jsonify({'error': 'Schedules are temporarily unavailable - check the '
                                  'server logs', 'code': 'SCHEDULE_STORE_UNAVAILABLE'}), 503
 
-    # Generate new ID
-    new_id = schedules.get('last_id', 0) + 1
-    schedules['last_id'] = new_id
-    
-    # Create the schedule
+    # Create the schedule (its id is the one the insert gets)
     new_schedule = {
-        'id': new_id,
+        'id': None,
         'cluster_id': data['cluster_id'],
         'vmid': _sv,
         'vm_type': _vm_type,
@@ -1060,11 +1199,8 @@ def create_schedule():
         'run_count': 0
     }
     
-    if 'actions' not in schedules:
-        schedules['actions'] = []
-    
-    schedules['actions'].append(new_schedule)
-    if not save_schedules(schedules):
+    new_schedule['id'] = _insert_action(new_schedule)
+    if new_schedule['id'] is None:
         # the write was refused or rolled back; do not audit it as done or tell the
         # caller it happened.
         return jsonify({'error': 'Could not save the schedule - check the server logs',
@@ -1170,11 +1306,19 @@ def update_schedule(schedule_id):
     # Update fields (vmid/vm_type added Mar 2026 - #133)
     _before = (schedule.get('vmid'), schedule.get('vm_type', 'qemu'), schedule.get('action'))
     _was_on, _ran_on = bool(schedule.get('enabled', True)), _run_days(schedule)
+    _checked = _checked_row(schedule)
+    # a stored row that names no guest was loaded switched off, and stays off unless the
+    # edit turns it on
+    _was_bad = bool(_schedule_target_error(schedule))
     updatable = ['name', 'vmid', 'vm_type', 'action', 'schedule_type', 'time', 'date', 'days', 'enabled']
     for field in updatable:
         if field in data:
             schedule[field] = data[field]
     schedule['vmid'] = _uv
+    # NS Jan 2027 - the fields this request sets, no others (see _update_action)
+    _changes = {field: schedule[field] for field in updatable if field in data}
+    if _was_bad:
+        _changes.setdefault('enabled', False)
     # NS Oct 2026 - a run asks its creator again (#1093); who picked the guest and the action
     # is the one to ask, so a retarget makes the editor the creator
     # MK Jan 2027 - and so does an edit that gives the row runs its creator never asked for:
@@ -1182,11 +1326,16 @@ def update_schedule(schedule_id):
     # to run on. A new time or name alone, or switching it off, keeps the creator
     if ((schedule.get('vmid'), schedule.get('vm_type', 'qemu'), schedule.get('action')) != _before
             or (schedule.get('enabled', True) and not _was_on) or _run_days(schedule) != _ran_on):
-        schedule.update(_request_creator())
+        _creator_now = _request_creator()
+        schedule.update(_creator_now)
+        _changes.update(_creator_now)
 
-    if not save_schedules(schedules):
+    _written = _update_action(_checked, _changes)
+    if _written is None:
         return jsonify({'error': 'Could not save the schedule - check the server logs',
                         'code': 'SCHEDULE_WRITE_FAILED'}), 500
+    if not _written:
+        return _changed_meanwhile()
 
     log_audit(request.session.get('user', 'system'), 'schedule.updated', 
              f"Updated schedule ID {schedule_id}")
@@ -1232,11 +1381,13 @@ def delete_schedule(schedule_id):
     if perm_err:
         return perm_err
 
-    schedules['actions'] = [s for s in schedules.get('actions', []) if s.get('id') != schedule_id]
-
-    if not save_schedules(schedules):
+    # this row alone, and only while it is the row the checks above were about
+    _deleted = _delete_action(_checked_row(schedule))
+    if _deleted is None:
         return jsonify({'error': 'Could not save the schedule - check the server logs',
                         'code': 'SCHEDULE_WRITE_FAILED'}), 500
+    if not _deleted:
+        return _changed_meanwhile()
 
     log_audit(request.session.get('user', 'system'), 'schedule.deleted', 
              f"Deleted schedule ID {schedule_id}")
@@ -1653,8 +1804,15 @@ def check_scheduled_updates(minutes=None):
         # again and stepped over the update without a word
         slots = list(minutes) if minutes else [now]
         
-        for cluster_id, schedule in schedules.items():
-            if not schedule.get('enabled'):
+        fresh = schedules
+        for cluster_id in list(schedules):
+            # NS Jan 2027 - as the table holds it after the last update this pass began: that
+            # one waited for its cluster's nodes, and a schedule switched off or removed
+            # meanwhile started all the same
+            if fresh is None:
+                fresh = load_all_update_schedules()
+            schedule = fresh.get(cluster_id)
+            if not schedule or not schedule.get('enabled'):
                 continue
             
             if cluster_id not in cluster_managers:
@@ -1693,6 +1851,8 @@ def check_scheduled_updates(minutes=None):
                 # a minute caught up that a new leader still holds (5.7)
                 if slot < _minute(now) and ha.schedule_held(slot):
                     continue
+                # what comes next may wait for this cluster
+                fresh = None
                 # Check if already ran that day (for recurring)
                 if schedule_type == 'recurring':
                     last_run = schedule.get('last_run')

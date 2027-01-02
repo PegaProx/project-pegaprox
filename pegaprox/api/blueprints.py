@@ -1370,7 +1370,8 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
     blueprint's settings, the disk size, the pool and the accounts the VM is handed to, HA,
     the start. extra: {ha, pool, access, cluster_name, changed, grant}, what the route
     checked (grant: what the account's grant is weighed against again, see grant_refused;
-    sender: who asked, helpers.job_sender)."""
+    sender: who asked, helpers.job_sender; holds: the route's quota holds, which name the
+    VMIDs once the clone was taken)."""
     extra = extra or {}
     ha, pool, access = extra.get('ha'), extra.get('pool') or '', extra.get('access')
     changed = extra.get('changed') or ()
@@ -1423,6 +1424,12 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
                            target_storage=storage, description=f"From blueprint {bp_row['name']}")
         if not res.get('success'):
             raise RuntimeError(f"clone refused: {str(res.get('error'))[:300]}")
+        # NS Jan 2027 - the node took the clone, so the VM's id is this deploy's from here, as is
+        # the template's it built on the way: only now the hold names them (see the route)
+        if extra.get('holds'):
+            from pegaprox.utils.rbac import quota_hold_update
+            for tok in extra['holds']:
+                quota_hold_update(tok, vmids=[vmid] + ([build['vmid']] if build else []))
         upid = res.get('data')
         if upid:
             from pegaprox.api.helpers import register_task_user
@@ -1745,16 +1752,20 @@ def deploy_blueprint(bp_id):
     # vCPUs are sockets x cores, as the other quota counts of a qemu guest have it
     cores = int(row['cores']) * (facts['_sockets'] if facts else 1)
     adds = {'vms': 1, 'cores': cores, 'memory_gb': int(row['memory']) / 1024.0, 'disk_gb': disk}
-    vmids = [vmid]
     if build:
         adds = {'vms': 2, 'cores': adds['cores'] + int(tpl.get('cores', 2)),
                 'memory_gb': adds['memory_gb'] + int(tpl.get('memory', 2048)) / 1024.0,
                 'disk_gb': adds['disk_gb'] + float(tpl.get('disk_gb', 10))}
-        vmids.append(build['vmid'])
+    # NS Jan 2027 - the numbers are free now, and a build and a clone can take an hour each: a
+    # guest taking them meanwhile and going again dropped a hold that named them. The hold names
+    # none and counts in full until run_deploy's clone was taken (a template it built counts
+    # twice from its qm create to the clone, on the safe side)
     qerr, qwarn = tenant_quota_gate(caller, f"blueprint deploy of {row['name']}", adds, cluster=cluster_name,
-                                    hold={'cluster_id': cluster_id, 'vmids': vmids, 'alive': _alive})
+                                    hold={'cluster_id': cluster_id, 'alive': _alive})
     if qerr:
         return qerr
+    from flask import g as request_g
+    holds = tuple(getattr(request_g, 'quota_holds', ()))
 
     user = _current_user()
     now = _now_iso()
@@ -1802,7 +1813,7 @@ def deploy_blueprint(bp_id):
         args=(dep_id, cluster_id, row, node, storage, vmid, name, template, build,
               ipconfig0, cipassword, start, user,
               {'ha': ha, 'pool': pool, 'access': access, 'cluster_name': cluster_name, 'changed': changed,
-               'grant': basis, 'sender': job_sender(request.session, caller)}),
+               'grant': basis, 'sender': job_sender(request.session, caller), 'holds': holds}),
         daemon=True, name=f"bp-deploy-{dep_id}",
     ).start()
 

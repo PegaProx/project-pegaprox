@@ -510,12 +510,13 @@ def _create(mgr, job, spec):
             if not ok:
                 raise _Failed(why)
             _set(job, vmid=vmid)
-        # the quota hold names the id only now, when the create takes it
-        from pegaprox.utils.rbac import quota_hold_update
-        quota_hold_update(job.get('_hold'), vmids=[vmid])
     _set(job, status='creating')
     upid = _start_task(mgr, job, f'/nodes/{node}/lxc', create_params(spec, vmid),
                        'The container was not created')
+    # NS Jan 2027 - the node took the create, so from here the id is this container's and the
+    # quota hold names it, picked or typed. A create it refused raised above and names nothing
+    from pegaprox.utils.rbac import quota_hold_update
+    quota_hold_update(job.get('_hold'), vmids=[vmid])
     _set(job, create_upid=upid)
     ok, status = _wait(mgr, node, upid, _CREATE_TIMEOUT_S)
     if not ok:
@@ -717,9 +718,10 @@ def deploy(cluster_id):
     _remember(job)
     # held until the container shows, or the job fails. A picked id is only a guess until
     # the create (nextid reserves nothing, a deploy next to this one gets the same), so
-    # until then the hold names no id and counts in full; _create pins it
-    _rbac.quota_hold_update(held, vmids=[] if auto_vmid else [vmid],
-                            alive=lambda: job['status'] != 'failed')
+    # until then the hold names no id and counts in full; _create pins it.
+    # NS Jan 2027 - a typed id as well: a guest may sit on it now, or take it during the pull
+    # and go again, and a hold naming it was dropped for that guest at the next check
+    _rbac.quota_hold_update(held, alive=lambda: job['status'] != 'failed')
     log_audit(username, 'container.create',
               f"Creating CT {vmid} ({spec['hostname']}) on {node} from OCI image {spec['reference']}",
               cluster=job['_cluster_name'])

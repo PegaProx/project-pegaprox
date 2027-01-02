@@ -51,7 +51,8 @@ from flask import Blueprint, jsonify, request
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
 from pegaprox.api.helpers import (check_cluster_access, load_metrics_window, scope_vm_rows, require_unconfined,
-                                  history_report, history_version, report_owner, run_off_hub, _history_stride)
+                                  history_report, history_version, report_owner, run_off_hub, _history_stride,
+                                  rates_for_caller)
 from pegaprox.background.metrics_store import need, guest_columns, FT, HERE, RUN, ELIGIBLE
 from pegaprox.utils.audit import log_audit
 from pegaprox.core.db import get_db
@@ -453,7 +454,8 @@ def list_rates():
         allowed = get_user_clusters(acting_user())
         if allowed is not None:
             rows = [r for r in rows if r['cluster_id'] == '__default__' or r['cluster_id'] in allowed]
-        return jsonify({'rates': rows})
+        # NS Jan 2027 - a row's note and author per row (helpers.rates_for_caller)
+        return jsonify({'rates': [rates_for_caller(r) for r in rows]})
     except Exception:
         logging.exception('list power rates')
         return jsonify({'error': 'internal error'}), 500
@@ -468,7 +470,7 @@ def get_one(cluster_id):
         ok, err = check_cluster_access(cluster_id)
         if not ok:
             return err
-    return jsonify(_get_rates(cluster_id))
+    return jsonify(rates_for_caller(_get_rates(cluster_id)))
 
 
 @bp.route('/api/power/rates/<cluster_id>', methods=['PUT'])
@@ -645,7 +647,8 @@ def cluster_summary(cluster_id):
     days = _days_arg()
     rates, snaps, res, rows, scoped, stamp = _report(cluster_id, days)
     if res is None:
-        return jsonify({'enough_data': False, 'cluster_id': cluster_id, 'rates': rates, 'days': days})
+        return jsonify({'enough_data': False, 'cluster_id': cluster_id, 'rates': rates_for_caller(rates),
+                        'days': days})
 
     covered_h = res['covered_h']
     factor = _monthly_factor(covered_h)
@@ -660,7 +663,7 @@ def cluster_summary(cluster_id):
         'cluster_id': cluster_id,
         'days': days,
         'snapshots_count': len(snaps),
-        'rates': rates,
+        'rates': rates_for_caller(rates),
         'scoped': scoped,
         'coverage': {
             'window_h': days * 24,
@@ -723,7 +726,7 @@ def per_vm(cluster_id):
     days = _days_arg()
     rates, _snaps, res, scoped_rows, _scoped, stamp = _report(cluster_id, days)
     if res is None:
-        return jsonify({'enough_data': False, 'rates': rates, 'rows': []})
+        return jsonify({'enough_data': False, 'rates': rates_for_caller(rates), 'rows': []})
     factor = _monthly_factor(res['covered_h'])
     rows = []
     for r in scoped_rows:
@@ -734,7 +737,7 @@ def per_vm(cluster_id):
         r['monthly_co2'] = round(kwh * rates['kg_co2_per_kwh'], 2)
         rows.append(r)
     return jsonify({'enough_data': True, 'cluster_id': cluster_id, 'days': days,
-                    'rates': rates, 'rows': rows, **stamp})
+                    'rates': rates_for_caller(rates), 'rows': rows, **stamp})
 
 
 # ── #965 per-host power profiles ─────────────────────────────────────────

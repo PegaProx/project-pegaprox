@@ -187,6 +187,8 @@ def run_scheduled_tasks(last=None):
         _report_skipped(tasks, *skipped)
 
     lost, through = [], True
+    # the table as read now; read again once a task ran (see below)
+    fresh = {t.get('id'): t for t in tasks}
     for task in tasks:
         if not task.get('enabled', True):
             continue
@@ -200,6 +202,22 @@ def run_scheduled_tasks(last=None):
         # a minute caught up that a new leader still holds (5.7)
         if slot < now and ha.schedule_held(slot):
             continue
+        # NS Jan 2027 - `tasks` is the table as the pass began, and every task run before this
+        # one waited for its cluster: one deleted, switched off or changed meanwhile ran all
+        # the same. As the table holds it after the last wait, it runs as stored now or not
+        if fresh is None:
+            fresh = {t.get('id'): t for t in load_scheduled_tasks().get('tasks', [])}
+        current = fresh.get(task.get('id'))
+        try:
+            due = (current is not None and current.get('enabled', True)
+                   and _last_due(current, first, now) == slot and not _ran_for(current, slot))
+        except Exception:
+            due = False     # edited into a time or a last run that does not read
+        if not due:
+            logging.info(f"[Scheduler] Scheduled task {_sl(task.get('id'))} left out: deleted, "
+                         f"switched off or changed while the pass was under way")
+            continue
+        task, fresh = current, None
         # one caught up is stamped with its own minute, or the next run comes late
         stamp = (current_time if slot == now else slot).isoformat()
 

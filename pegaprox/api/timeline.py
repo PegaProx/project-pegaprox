@@ -659,11 +659,16 @@ def _syslog(ask):
         names = [ask.node]
     tokens = set()
     for value in names:
-        tokens |= reports._syslog_hostname_tokens(value)
+        # NS Jan 2027 - a node name of digits and dots is no host name (reports._syslog_cluster_names)
+        if not reports._syslog_is_address(reports._syslog_host_name(value)):
+            tokens |= reports._syslog_hostname_tokens(value)
     if not tokens:
         return [], _note()
     params = []
-    hosts = reports._syslog_host_clause(tokens, params, held={ask.cid: tokens})
+    # the clause holds the caller to this cluster's nodes unless nothing confines them anywhere
+    from pegaprox.api.helpers import clusters_seen_whole
+    confined = not ask.admin and (theirs is not None or clusters_seen_whole(ask.user) is not None)
+    hosts = reports._syslog_host_clause(tokens, params, held={ask.cid: tokens}, confined=confined)
     from pegaprox.core import dbcrypto
     conn = dbcrypto.connect(os.path.abspath(DB_FILE))
     conn.row_factory = dbcrypto.Row

@@ -5393,17 +5393,27 @@ def get_status():
     # MK: don't show cluster details to unauthenticated users (was leaking infra info)
     session_id = request.headers.get('X-Session-ID') or request.cookies.get('session_id')
     session = validate_session(session_id) if session_id else None
-    if session:
+    # NS Jan 2027 - cluster_managers holds the clusters of every tenant, and a tenant's viewer
+    # read their number here, one coming and going, while /api/clusters listed their own. The
+    # count is of the clusters the account sees as that list has them, the SSH counters (of
+    # every cluster's nodes) only for who sees every cluster. A session whose account is gone
+    # or does not read gets the answer of no session
+    from pegaprox.utils.auth import resolve_authz_user
+    from pegaprox.utils.rbac import get_user_clusters, has_permission
+    user = resolve_authz_user(session) if session else None
+    if user:
+        reach = get_user_clusters(user) if has_permission(user, 'cluster.view') else []  # None: every one
         basic_status.update({
             'encryption': {
                 'available': ENCRYPTION_AVAILABLE,
                 'enabled': ENCRYPTION_AVAILABLE and os.path.exists(KEY_FILE),
                 'config_encrypted': os.path.exists(CONFIG_FILE_ENCRYPTED)
             },
-            'clusters_count': len(cluster_managers),
+            'clusters_count': len([c for c in cluster_managers if reach is None or c in reach]),
             'gevent_available': GEVENT_AVAILABLE,
-            'ssh': get_ssh_connection_stats(),
         })
+        if reach is None:
+            basic_status['ssh'] = get_ssh_connection_stats()
     
     return jsonify(basic_status)
 

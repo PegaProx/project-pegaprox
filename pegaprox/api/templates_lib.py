@@ -31,7 +31,7 @@ import logging
 import threading
 from datetime import datetime
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
@@ -472,11 +472,13 @@ def _image_format(head):
     raise RuntimeError('the download is neither a qcow2 nor a raw disk image - refusing')
 
 
-def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None, sender=None):
+def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None, sender=None,
+                holds=()):
     """Background worker: SSH into node, run the qm pipeline. tpl: the image as the route
     read it, whose cores, memory and disk the quota counted (MK Dec 2026: an image can be
     edited in place now, so the job does not read it again). sender: who asked for it
-    (helpers.job_sender), asked again once the image is down."""
+    (helpers.job_sender), asked again once the image is down. holds: the route's quota holds
+    (rbac.quota_hold), which name the VMID once qm create made the VM."""
     mgr = cluster_managers.get(cluster_id)
     tpl = tpl or _lookup_template(template_id)
     if not mgr or not tpl:
@@ -649,6 +651,11 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
         if tpl.get('cpu'):
             create_cmd += f" --cpu {shlex.quote(str(tpl['cpu']))}"
         run(create_cmd, 'qm create')
+        # NS Jan 2027 - qm create went through, so the VMID is this VM's now and the hold names it
+        if holds:
+            from pegaprox.utils.rbac import quota_hold_update
+            for tok in holds:
+                quota_hold_update(tok, vmids=[vmid_i])
         _update_dep(dep_id, progress=50, log_append='VM shell created')
 
         # 3. import disk
@@ -1184,14 +1191,18 @@ def deploy(cluster_id):
             return r is None or r['status'] != 'failed'
         except Exception:
             return True
+    # NS Jan 2027 - the VM is made after the download, minutes from now, and until then a guest
+    # may sit on the VMID or take it and go again. A hold naming it was dropped for that guest
+    # at the next check, so it names none and counts in full until _run_deploy's qm create
     from pegaprox.api.helpers import tenant_quota_gate
     _qerr, _qwarn = tenant_quota_gate(
         _caller, f"template deploy of {tpl['name']}",
         {'vms': 1, 'cores': _t_cores, 'memory_gb': _t_mem / 1024.0, 'disk_gb': _t_disk},
         cluster=getattr(getattr(mgr, 'config', None), 'name', '') or cluster_id,
-        hold={'cluster_id': cluster_id, 'vmid': vmid, 'alive': _deploy_alive})
+        hold={'cluster_id': cluster_id, 'alive': _deploy_alive})
     if _qerr:
         return _qerr
+    _holds = tuple(getattr(g, 'quota_holds', ()))
 
     user = _current_user()
 
@@ -1213,7 +1224,7 @@ def deploy(cluster_id):
     t = threading.Thread(
         target=ha.as_job(_run_deploy, f'template deploy {dep_id}'),
         args=(dep_id, cluster_id, node, template_id, storage, vmid, name, tpl),
-        kwargs={'sender': job_sender(request.session, _caller)},
+        kwargs={'sender': job_sender(request.session, _caller), 'holds': _holds},
         daemon=True, name=f"ci-deploy-{dep_id}"
     )
     t.start()

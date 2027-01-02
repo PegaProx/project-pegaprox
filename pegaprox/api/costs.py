@@ -40,7 +40,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.sanitization import sanitize_csv_field
 from pegaprox.api.helpers import (check_cluster_access, load_metrics_window, scope_vm_rows, run_off_hub,
-                                  history_report, history_version, is_incus, unread_failure)
+                                  history_report, history_version, is_incus, unread_failure, rates_for_caller)
 from pegaprox.background.metrics_store import need, guest_columns, FT, HERE, RUN, CPU_SET, MEM_SET
 from pegaprox.core.db import get_db
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -324,7 +324,8 @@ def list_rates():
         allowed = get_user_clusters(acting_user())
         if allowed is not None:
             rows = [r for r in rows if r['cluster_id'] == '__default__' or r['cluster_id'] in allowed]
-        return jsonify({'rates': rows})
+        # NS Jan 2027 - a row's note and author per row (helpers.rates_for_caller)
+        return jsonify({'rates': [rates_for_caller(r) for r in rows]})
     except Exception as e:
         logging.exception('handler error in costs.py'); return jsonify({'error': 'internal error'}), 500
 
@@ -338,7 +339,7 @@ def get_one_rate(cluster_id):
         ok, err = check_cluster_access(cluster_id)
         if not ok:
             return err
-    return jsonify(_get_rates(cluster_id))
+    return jsonify(rates_for_caller(_get_rates(cluster_id)))
 
 
 @bp.route('/api/cost/rates/<cluster_id>', methods=['PUT'])
@@ -416,7 +417,7 @@ def cluster_summary(cluster_id):
         return jsonify({
             'enough_data': False,
             'cluster_id': cluster_id,
-            'rates': rates,
+            'rates': rates_for_caller(rates),
             'days': days,
         })
 
@@ -451,7 +452,7 @@ def cluster_summary(cluster_id):
         'cluster_id': cluster_id,
         'days': days,
         'snapshots_count': len(snapshots),
-        'rates': rates,
+        'rates': rates_for_caller(rates),
         'total_window': round(total, 2),
         'monthly_total': round(monthly_total, 2),
         'monthly_breakdown': {
@@ -483,7 +484,7 @@ def per_vm(cluster_id):
     rates = _get_rates(cluster_id)
     snapshots = _load_history(cluster_id, days=days)
     if not snapshots:
-        return jsonify({'enough_data': False, 'rates': rates, 'rows': []})
+        return jsonify({'enough_data': False, 'rates': rates_for_caller(rates), 'rows': []})
     guests, bad = _incus_guests(cluster_id)
     if bad:
         return bad
@@ -497,7 +498,7 @@ def per_vm(cluster_id):
         'enough_data': True,
         'cluster_id': cluster_id,
         'days': days,
-        'rates': rates,
+        'rates': rates_for_caller(rates),
         'rows': rows,
         **stamp,
     })

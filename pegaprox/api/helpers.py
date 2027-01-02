@@ -1521,6 +1521,26 @@ def require_unconfined(cluster_id, user=None):
     return None
 
 
+def rates_for_caller(rates):
+    """A power or cost rates row as the caller of this request may read it.
+
+    NS Jan 2027 - the figures and the currency go to everyone who reached the row, their own
+    report is costed with them. The note, the time of the last save and the account that
+    made it are the operator's: they stay for a caller not confined in the row's cluster,
+    as the host profiles with the same three fields ask of their readers (require_unconfined),
+    and on the shared '__default__' row, which no tenant owns, for an administrator. The row
+    names its own cluster: one without rates of its own is answered with the default row.
+    Returns `rates` itself or a copy with the three emptied."""
+    if not isinstance(rates, dict):
+        return rates
+    cid = rates.get('cluster_id')
+    if cid == '__default__':
+        whole = caller_acts_as_admin()
+    else:
+        whole = not caller_is_scoped(_request_caller(), cid)
+    return rates if whole else dict(rates, notes='', updated_at=None, updated_by='')
+
+
 def confined_root_refusal(what):
     """The 403 for a caller confined on the cluster who asks for a change Proxmox keeps for
     root@pam (#1102). MK Jan 2027 - moved here from api/vms.py, the backup jobs answer with
