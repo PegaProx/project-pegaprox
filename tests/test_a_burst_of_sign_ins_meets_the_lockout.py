@@ -173,6 +173,36 @@ def test_a_burst_of_wrong_codes_has_no_more_judged_than_the_limit(burst, db):
     assert _judged(db, 'user.login') == 0
 
 
+def test_a_burst_of_codes_at_a_standby_is_held_to_the_limit_while_the_leader_answers(burst, db, monkeypatch):
+    """A standby hands a code to the leader before it relies on it (ha.totp_used_at_leader),
+    and that answer takes a round trip. Here the rest of the burst comes in during that wait,
+    not during the hash."""
+    from pegaprox.core import ha
+    secret = pyotp.random_base32()
+    _account(db, totp_enabled=True, totp_secret=secret)
+    right = pyotp.TOTP(secret)
+    wrong = [c for c in (f'{n:06d}' for n in range(100000, 100100))
+             if not right.verify(c, valid_window=3)]
+    guesses = [{'username': 'ops', 'password': PASSWORD, 'totp_code': c} for c in wrong[:30]]
+    guesses[15]['totp_code'] = right.now()
+    monkeypatch.setattr(auth_api, 'verify_password', lambda password, salt, pw_hash: password == PASSWORD)
+    asked = []
+
+    def the_leader_answers_late(username, code):
+        asked.append(code)
+        burst.the_rest_arrives()
+        return False
+    monkeypatch.setattr(ha, 'is_standby', lambda: True)
+    monkeypatch.setattr(ha, 'totp_used_at_leader', the_leader_answers_late)
+
+    answers = burst(guesses)
+
+    assert len(asked) == 30, 'the burst did not wait at the leader'
+    assert _judged(db) == LIMIT, 'the codes that came in while the leader was asked were all judged'
+    assert answers[15].status_code == 401 and answers[15].get_json()['locked'] is True
+    assert _judged(db, 'user.login') == 0
+
+
 def test_a_burst_from_many_addresses_has_the_accounts_limit_judged(burst, db):
     """Each address stays under its own limit here. Together they stop at the limit of the
     account, which is double that of an address."""

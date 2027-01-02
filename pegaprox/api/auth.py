@@ -1401,7 +1401,13 @@ def auth_login():
                 totp = pyotp.TOTP(user['totp_secret'])
                 # sec (audit): RFC 6238 5.2 — a code must be accepted once. valid_window=1
                 # gives a ~90s window in which an intercepted code was replayable.
-                if _totp_replayed(username, totp_code):
+                replayed = _totp_replayed(username, totp_code)
+                # MK Jan 2027 - on a standby that asked the leader, and waited for its answer:
+                # the rest of a burst came in meanwhile, all of it past the check above
+                locked = locked_out()
+                if locked:
+                    return locked
+                if replayed:
                     logging.warning(f"Replayed 2FA code for user: {username} from {client_ip}")
                     record_failed_attempt(username)
                     return jsonify({'error': 'Invalid 2FA code'}), 401
