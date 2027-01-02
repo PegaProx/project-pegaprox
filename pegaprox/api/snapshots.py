@@ -603,11 +603,13 @@ def _execute_policy(policy_id, force=False):
     pruned_total = 0
     skipped_authz = 0
 
+    # NS Jan 2027 - a run that ends before it reached a guest records none ('[]', see
+    # list_runs), so its author still reads it; NULL is a row of an older version
     mgr = cluster_managers.get(policy['cluster_id'])
     if not mgr:
         log_lines.append('cluster manager not found')
-        c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?, summary=?
-                     WHERE id=?''',
+        c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?, summary=?,
+                     targets='[]' WHERE id=?''',
                   (datetime.now().isoformat(), '\n'.join(log_lines), 'no manager', run_id))
         db.conn.commit()
         return
@@ -617,8 +619,8 @@ def _execute_policy(policy_id, force=False):
     except TargetResolutionFailed as e:
         # do not snapshot a guessed target set
         log_lines.append(f'could not resolve targets: {e}')
-        c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?, summary=?
-                     WHERE id=?''',
+        c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?, summary=?,
+                     targets='[]' WHERE id=?''',
                   (datetime.now().isoformat(), '\n'.join(log_lines),
                    'target resolution failed', run_id))
         c.execute("UPDATE snapshot_policies SET last_run_status='failed' WHERE id=?", (policy_id,))
@@ -650,7 +652,7 @@ def _execute_policy(policy_id, force=False):
                 log_lines.append(f"creator '{creator_name}' no longer exists - refusing to run "
                                  f"this policy unscoped")
                 c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?,
-                             summary=? WHERE id=?''',
+                             summary=?, targets='[]' WHERE id=?''',
                           (datetime.now().isoformat(), '\n'.join(log_lines),
                            'policy creator no longer exists', run_id))
                 db.conn.commit()
@@ -658,7 +660,7 @@ def _execute_policy(policy_id, force=False):
         except Exception as e:
             log_lines.append(f"could not load the creator to scope this run: {e}")
             c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?,
-                         summary=? WHERE id=?''',
+                         summary=?, targets='[]' WHERE id=?''',
                       (datetime.now().isoformat(), '\n'.join(log_lines),
                        'creator lookup failed', run_id))
             db.conn.commit()
@@ -670,6 +672,9 @@ def _execute_policy(policy_id, force=False):
     # nor see: it does not count them, name them as skipped or keep them with the row
     targets = _in_authors_view(policy_creator, policy['cluster_id'], targets)
     log_lines.insert(0, f"resolved {len(targets)} target VMs")
+    left_out, _why = _guests_left_out(c, policy, policy_creator, run_id, targets)
+    if left_out:
+        log_lines.insert(1, f"{left_out} {_why}")
     # the guests of this run, skipped ones too, stay with its row: the log below names them,
     # and the policy may match other guests by the time someone reads it (list_runs)
     c.execute('UPDATE snapshot_runs SET targets=? WHERE id=?',
@@ -755,6 +760,8 @@ def _execute_policy(policy_id, force=False):
     finished_at = datetime.now().isoformat()
     status = 'completed' if failed == 0 else ('partial' if created > 0 else 'failed')
     summary = f"{created} created · {failed} failed · {pruned_total} pruned · {skipped_authz} authz-skipped · {len(targets)} targets"
+    if left_out:
+        summary += f" · {left_out} not reached"
 
     c.execute('''UPDATE snapshot_runs SET status=?, finished_at=?, log=?, summary=?,
                  snapshots_created=?, snapshots_failed=?, snapshots_pruned=?
@@ -1206,6 +1213,35 @@ def _in_authors_view(author, cluster_id, targets):
             or user_can_access_vm(author, cluster_id, v, 'vm.view', t)]
 
 
+def _guests_left_out(c, policy, author, run_id, targets):
+    """How many guests a confined author's policy should have and this run has not, and the
+    line that says why, or (0, '').
+
+    NS Jan 2027 - _in_authors_view drops the guests such an author lost, with their grant or
+    with an ACL store that could not be read, and a run went on saying "0 targets" with no
+    word of them. The count never comes from the guests it dropped, a tag of another
+    customer's guest would show in it: for a vm target it is the named ids the run has not,
+    gone or out of reach alike, for a tag the guests of its last run that had any."""
+    from pegaprox.api.helpers import caller_is_scoped
+    if not author or not caller_is_scoped(author, policy['cluster_id']):
+        return 0, ''
+    have = {(t, v) for _n, v, t in targets}
+    if policy['target_type'] == 'vm':
+        ids = {v for _t, v in have}
+        named = {x.strip() for x in str(policy.get('target_value') or '').split(',') if x.strip()}
+        k = sum(1 for i in named if not (i.isdigit() and int(i) in ids))
+        return k, "of the guests it names are not on the cluster or out of the author's reach"
+    c.execute("SELECT targets FROM snapshot_runs WHERE policy_id=? AND id<? AND targets IS NOT NULL "
+              "AND targets != '[]' ORDER BY id DESC LIMIT 1", (policy['id'], run_id))
+    row = c.fetchone()
+    try:
+        before = {(str(t), int(v)) for t, v in json.loads(row['targets'])} if row else set()
+    except Exception:
+        before = set()
+    return len(before - have), ("of the guests of its last run with any are not in this one: "
+                                "untagged, gone or out of the author's reach")
+
+
 def _policy_author(policy):
     """Who a stored policy acts as, read as _execute_policy reads it: the account in
     created_by, cut down to the role of the API token it came in through (#1073). None when
@@ -1315,9 +1351,10 @@ def _run_is_readable(caller, cluster_id, targets, reach):
     names the guests it had then. Once another customer's guest lost the tag, was deleted or
     the policy was retargeted, a confined caller read that guest's vmid, node, snapshot names
     and errors. A run is theirs to read when they reach every guest it had, the skipped ones
-    included. A row with no record (older than the column, or a run that ended before it
-    resolved anything) cannot be judged and stays closed. `reach` keeps the answer per guest
-    for the request, the runs of a policy mostly have the same guests."""
+    included. A row with no record, older than the column or of a run that died on its way,
+    cannot be judged and stays closed; a run that ended before it reached a guest records
+    none and is readable. `reach` keeps the answer per guest for the request, the runs of a
+    policy mostly have the same guests."""
     if targets is None:
         return False
     try:
@@ -1350,7 +1387,8 @@ def list_runs(cluster_id, pid):
             return jsonify({'error': "Permission denied: this policy's target VMs are outside your scope"}), 403
         from pegaprox.api.helpers import caller_is_scoped
         caller = build_authz_user(request.session.get('user', ''), request.session)
-        if caller_is_scoped(caller, cluster_id):
+        scoped = caller_is_scoped(caller, cluster_id)
+        if scoped:
             # the newest runs they may read, not the newest 50 thinned out afterwards
             c.execute('SELECT id, targets FROM snapshot_runs WHERE policy_id=? ORDER BY started_at DESC',
                       (pid,))
@@ -1371,7 +1409,11 @@ def list_runs(cluster_id, pid):
             rows = c.fetchall()
         runs = [dict(r) for r in rows]
         for r in runs:
-            r.pop('targets', None)   # kept to judge a run by, the answer has the keys it had
+            # kept to judge a run by, the answer has the keys it had
+            if r.pop('targets', None) == '[]' and r.get('status') == 'failed' and scoped:
+                # ended before any guest: the error of the cluster read or the creator lookup
+                # says more of the installation than of the run, its summary is a fixed line
+                r['log'] = r.get('summary') or ''
         return jsonify({'runs': runs})
     except Exception:
         logging.exception('list snapshot runs failed')

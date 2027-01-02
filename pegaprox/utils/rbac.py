@@ -2354,10 +2354,13 @@ def pool_move_gains(user: dict, cluster_id: str, vmid: int, pool_id: str, vm_typ
     pool.view is left out, it says no more than that they see the guest, which the caller
     settled. The uncapped decision is asked: an API token is held to its role on the guest
     before the move and after it, and capped here pool.admin, in no role, would count as
-    gained on every move of such a token."""
+    gained on every move of such a token. A permission the account is denied is not held
+    after the move either, so it is no gain; pool.admin is kept in, a denial of that name
+    takes none of what it stands for."""
     target = (_pool_perms_for(cluster_id, user.get('username', ''),
                               user.get('groups', [])) or {}).get(pool_id) or []
     return [p for p in target if p != 'pool.view'
+            and (p == 'pool.admin' or not denied_outright(user, p))
             and not _user_can_access_vm_uncapped(user, cluster_id, vmid, p, vm_type)]
 
 

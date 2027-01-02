@@ -1116,7 +1116,8 @@ def get_storage_cluster_status(cluster_id, sc_id):
 
     # NS Jan 2027 - asked once for the answer: a caller confined to some guests keeps the moves
     # proposed for those, not the node, size and fill of each member storage, which the storage
-    # reads refuse them. A group id they were not shown was all that held those back
+    # reads refuse them, nor the group's name and settings the group list refuses them. A
+    # group id they were not shown was all that held those back
     from pegaprox.api.helpers import caller_is_scoped
     from pegaprox.utils.auth import build_authz_user
     confined = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
@@ -1152,14 +1153,18 @@ def get_storage_cluster_status(cluster_id, sc_id):
             shed_to = _shed_targets(storage_stats, over, like=to)
         shown_imbalance = round(imbalance, 1) if imbalance is not None else None
         shown_storages = storage_stats
+        threshold = sc_config.get('threshold', 20)
+        # the group as the list shows it, which a confined caller does not get
+        shown_group = {'name': sc_config['name'], 'enabled': sc_config.get('enabled', True),
+                       'threshold': threshold, 'tolerance': sc_config.get('tolerance', 5)}
         if confined:
             # other names for the answer only, the cached read stays whole; read_error can
             # name the node that was asked
             shown_storages, shown_imbalance, read_error = [], None, None
+            shown_group = dict.fromkeys(shown_group)
         
         # Generate recommendations if imbalance exceeds threshold
         recommendations = []
-        threshold = sc_config.get('threshold', 20)
         max_recommendations = _bounded_worker_int(request.args.get('max_recommendations', 10), 10, 1, 100)
         
         if (over is not None or (imbalance is not None and imbalance > threshold)) and sc_config.get('enabled', True):
@@ -1174,12 +1179,9 @@ def get_storage_cluster_status(cluster_id, sc_id):
                     # Return what we have so far without recommendations
                     return jsonify({
                         'id': sc_config['id'],
-                        'name': sc_config['name'],
-                        'enabled': sc_config.get('enabled', True),
+                        **shown_group,
                         'storages': shown_storages,
                         'imbalance': shown_imbalance,
-                        'threshold': threshold,
-                        'tolerance': sc_config.get('tolerance', 5),
                         'recommendations': [],
                         'rate_limited': True
                     })
@@ -1312,12 +1314,9 @@ def get_storage_cluster_status(cluster_id, sc_id):
         
         return jsonify({
             'id': sc_config['id'],
-            'name': sc_config['name'],
-            'enabled': sc_config.get('enabled', True),
+            **shown_group,
             'storages': shown_storages,
             'imbalance': shown_imbalance,
-            'threshold': threshold,
-            'tolerance': sc_config.get('tolerance', 5),
             # why no member could be read (node list refused, every node down), else None
             'read_error': read_error,
             'recommendations': recommendations,
