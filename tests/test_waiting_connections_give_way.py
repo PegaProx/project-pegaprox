@@ -1,0 +1,258 @@
+"""Connections that only wait for their client give their slot to a connection that wants one.
+
+The main port gives each connection a slot of its request pool from accept to close, and
+gevent accepts nobody while the pool is full. Every phase in which a connection waits for its
+client has a clock, but a clock ends one connection and nothing bounded how many wait at once:
+`workers` sockets that finished the TLS handshake and said nothing held every slot for the
+75 s of the request line, and the same number in the listen backlog took the slots as they
+came free. A client without an account shut the port with 64 sockets. And the handshake clock
+was a socket timeout, which starts again with every byte: a hello sent a byte at a time held
+its slot for days.
+
+Now a wait for the client that is in a slot is registered (_ClientWait). When one begins with
+the pool full, the oldest wait of the address with the most of them is ended as its own clock
+would end it, after a grace the waits of one address share. A route at work and an answer on
+its way are no wait. The handshake has one clock for the whole of it.
+
+The real server runs in a subprocess with a pool of four and a handshake timeout of two
+seconds. MK Jan 2027
+"""
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+import gevent
+import pytest
+
+from test_redirect_head_deadline import _free_port, _https_get, _tls_files
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HANDSHAKE = 2.0
+POOL = 4
+# loopback, another address than the one the test asks from
+OTHER = '127.0.0.9'
+BIG = 4 * 1024 * 1024
+
+_SERVER = r'''
+import gevent.monkey; gevent.monkey.patch_all()
+import sys
+from flask import Flask
+import pegaprox.app as app_mod
+
+app_mod._start_console_servers = lambda *a, **k: None
+web = Flask('waits-test')
+
+
+@web.route('/ping')
+def ping():
+    return 'pong'
+
+
+@web.route('/big')
+def big():
+    return b'x' * %d
+
+
+app_mod._start_gevent_server(web, '127.0.0.1', int(sys.argv[1]), (sys.argv[2], sys.argv[3]),
+                             None, int(sys.argv[4]))
+''' % BIG
+
+
+@pytest.fixture(scope='module')
+def server(tmp_path_factory):
+    where = tmp_path_factory.mktemp('waits')
+    cert, key = _tls_files(where)
+    port = _free_port()
+    log = open(where / 'server.log', 'w')
+    env = {**os.environ, 'PYTHONPATH': REPO, 'PEGAPROX_CONFIG_DIR': str(where / 'config'),
+           'PEGAPROX_HANDSHAKE_TIMEOUT': str(HANDSHAKE)}
+    for name in ('PEGAPROX_KEEPALIVE_TIMEOUT', 'PEGAPROX_SLOT_GRACE'):
+        env.pop(name, None)
+    proc = subprocess.Popen([sys.executable, '-c', _SERVER, str(port), cert, key, str(POOL)],
+                            cwd=str(where), env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        end = time.monotonic() + 60
+        while True:
+            try:
+                if b'pong' in _https_get(port, timeout=2):
+                    break
+            except OSError:
+                pass
+            if proc.poll() is not None or time.monotonic() > end:
+                log.flush()
+                pytest.fail('test server did not come up:\n' + (where / 'server.log').read_text())
+            gevent.sleep(0.2)
+        yield port
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+        log.close()
+
+
+def _ctx():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _silent_after_hello(port, n):
+    """n TLS connections from OTHER that finish the handshake where they are let in, then say
+    nothing. Returns the raw sockets; the handshakes run on in greenlets."""
+    raws = []
+    for _ in range(n):
+        raw = socket.socket()
+        raw.bind((OTHER, 0))
+        raw.settimeout(10)
+        raw.connect(('127.0.0.1', port))
+        raws.append(raw)
+
+    def hello(raw):
+        try:
+            raws[raws.index(raw)] = _ctx().wrap_socket(raw)
+        except OSError:
+            pass
+    for raw in list(raws):
+        gevent.spawn(hello, raw)
+    return raws
+
+
+def _closed_by_server(s, within):
+    s.settimeout(within)
+    try:
+        return s.recv(1) == b''
+    except socket.timeout:
+        return False
+    except (OSError, ssl.SSLError):
+        return True
+
+
+def _asked(port, timeout):
+    t0 = time.monotonic()
+    try:
+        answer = _https_get(port, timeout=timeout)
+    except OSError as e:
+        answer = repr(e).encode()
+    return answer, time.monotonic() - t0
+
+
+def test_silent_sockets_of_one_address_give_way_to_another(server):
+    held = _silent_after_hello(server, 2 * POOL)
+    try:
+        gevent.sleep(0.5)                   # the slots are theirs now, the rest in the backlog
+        answer, took = _asked(server, timeout=10)
+        assert answer.endswith(b'pong'), f'{2 * POOL} silent sockets held a pool of {POOL}: {answer[:120]!r}'
+        assert took < 4, f'answered after {took:.1f}s'
+    finally:
+        for s in held:
+            s.close()
+
+
+def test_a_handshake_sent_a_byte_at_a_time_ends_at_the_handshake_timeout(server):
+    s = socket.create_connection(('127.0.0.1', server), timeout=10)
+    try:
+        # a TLS record header that announces 16384 bytes, then one byte every 0.3 s
+        s.sendall(b'\x16\x03\x01\x40\x00')
+        start, closed = time.monotonic(), False
+        while time.monotonic() - start < HANDSHAKE + 3:
+            try:
+                s.sendall(b'\x00')
+            except OSError:
+                closed = True
+                break
+            if _closed_by_server(s, 0.3):
+                closed = True
+                break
+        took = time.monotonic() - start
+        assert closed, f'the dripped handshake was still open after {took:.1f}s'
+        assert took < HANDSHAKE + 1.5, f'closed after {took:.1f}s'
+    finally:
+        s.close()
+
+
+def test_a_download_on_its_way_is_not_cut_when_the_pool_is_full(server):
+    """Writing an answer is no wait for the client: a slow reader of a large answer gets all
+    of it while waits of another address give way around it."""
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 * 1024)
+    raw.settimeout(20)
+    raw.connect(('127.0.0.1', server))
+    dl = _ctx().wrap_socket(raw)
+    dl.sendall(b'GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+    got = []
+
+    def read_slowly():
+        total = 0
+        while True:
+            chunk = dl.recv(16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            gevent.sleep(0.004)
+        got.append(total)
+    reader = gevent.spawn(read_slowly)
+    held = _silent_after_hello(server, POOL)
+    try:
+        gevent.sleep(0.5)
+        answer, _took = _asked(server, timeout=10)
+        assert answer.endswith(b'pong'), answer[:120]
+        reader.join(timeout=30)
+        assert got and got[0] > BIG, f'the download was cut after {got} bytes'
+    finally:
+        dl.close()
+        for s in held:
+            s.close()
+
+
+def test_an_ordinary_client_is_served_as_before(server):
+    for _ in range(3):
+        answer, took = _asked(server, timeout=5)
+        assert answer.endswith(b'pong') and took < 2, (answer[:120], took)
+
+
+# --- which wait gives way ----------------------------------------------------------------------
+
+def test_the_busiest_address_gives_way_first_and_its_oldest_wait(monkeypatch):
+    import gevent.pool
+    import pegaprox.app as app_mod
+    W = app_mod._ClientWait
+    pool = gevent.pool.Pool(4)
+    monkeypatch.setattr(W, 'slots', pool)
+    monkeypatch.setattr(W, '_waiting', {})
+    monkeypatch.setattr(W, '_of', {})
+    monkeypatch.setattr(app_mod, '_SLOT_GRACE', 0.2)
+    ended, again = [], []
+
+    class _Cut(Exception):
+        pass
+
+    def wait(address, name, hold=3.0):
+        cut = _Cut(name)
+        try:
+            with W((address, 1), cut):
+                gevent.sleep(hold)
+        except _Cut:
+            ended.append(name)
+            # a connection that gave way does not get to wait again
+            try:
+                with W((address, 1), cut):
+                    again.append(name)
+            except _Cut:
+                pass
+    pool.spawn(wait, '10.0.0.1', 'user')
+    gevent.sleep(0.3)                       # past the grace of an address with one wait
+    pool.spawn(wait, '10.0.0.9', 'flood-1')
+    gevent.sleep(0.05)
+    pool.spawn(wait, '10.0.0.9', 'flood-2')
+    gevent.sleep(0.05)
+    pool.spawn(wait, '10.0.0.9', 'flood-3')   # the pool is full with this one
+    gevent.sleep(0.2)
+    assert ended == ['flood-1'] and again == [], (ended, again)
+    pool.kill(block=True, timeout=2)

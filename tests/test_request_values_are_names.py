@@ -79,6 +79,13 @@ def admin(api, seed):
     return api.as_user(seed.user('root_adm', role='admin'))
 
 
+@pytest.fixture
+def sid(api, seed):
+    """A session that holds: the hook reads a body only for a caller it knows
+    (test_the_name_check_parses_no_body_of_a_caller_nobody_signed_in.py)."""
+    return api.as_user(seed.user('hook_adm', role='admin')).session_id
+
+
 def _refused(r, what):
     assert r.status_code == 400 and r.get_json() == {'error': what}, (r.status_code, r.get_data(as_text=True))
 
@@ -170,37 +177,37 @@ def test_a_list_of_names_is_looked_at_item_by_item(admin, pve):
     # what is no string is left to the route
     {'node': None, 'storage': 7, 'target': {'node': 'a/b'}, 'vmid': [100, 101]},
 ])
-def test_names_as_proxmox_ve_gives_them_pass_the_hook(api, monkeypatch, body):
+def test_names_as_proxmox_ve_gives_them_pass_the_hook(api, sid, monkeypatch, body):
     monkeypatch.setattr('pegaprox.app._check_api_rate_limit', lambda ip: True)
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1'))
     url = '/api/clusters/cluster_1/vms/pve-01/qemu/100/migrate'
-    assert _hooks_answer(api.app, url, 'POST', json_body=body) is None
+    assert _hooks_answer(api.app, url, 'POST', json_body=body, sid=sid) is None
     assert _hooks_answer(api.app, url, 'POST', query={k: v for k, v in body.items()
                                                       if isinstance(v, (str, int))}) is None
 
 
-def test_an_xcpng_pool_and_an_esxi_host_keep_their_host_names(api, monkeypatch):
+def test_an_xcpng_pool_and_an_esxi_host_keep_their_host_names(api, sid, monkeypatch):
     """A cross-pool move names an XCP-ng host freely ('xen host #1'), and the XCP-ng pool
     puts no name into a URL path. The same body on a Proxmox VE cluster is refused."""
     monkeypatch.setattr('pegaprox.app._check_api_rate_limit', lambda ip: True)
     url = '/api/clusters/cluster_1/vms/xen1/qemu/100/migrate'
     body = {'target_node': 'xen host #1', 'target_storage': 'SR/local #2'}
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1', cluster_type='proxmox'))
-    assert _hooks_answer(api.app, url, 'POST', json_body=body) == 400
+    assert _hooks_answer(api.app, url, 'POST', json_body=body, sid=sid) == 400
     for kind in ('xcpng', 'esxi'):
         api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1', cluster_type=kind))
-        assert _hooks_answer(api.app, url, 'POST', json_body=body) is None, kind
+        assert _hooks_answer(api.app, url, 'POST', json_body=body, sid=sid) is None, kind
         assert _hooks_answer(api.app, url, 'POST', query={'node': 'xen host #1'}) is None, kind
 
 
-def test_an_urlencoded_form_is_checked_and_keeps_its_body(api, monkeypatch):
+def test_an_urlencoded_form_is_checked_and_keeps_its_body(api, sid, monkeypatch):
     """A standby hands the body on as it came, so it is read from the cached bytes."""
     monkeypatch.setattr('pegaprox.app._check_api_rate_limit', lambda ip: True)
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1'))
     url = '/api/clusters/cluster_1/vms/pve-01/qemu/100/migrate'
     form = 'application/x-www-form-urlencoded'
-    assert _hooks_answer(api.app, url, 'POST', data='target=n2%2Fqemu', content_type=form) == 400
-    with _context(api.app, url, 'POST', data='target=pve-02&online=1', content_type=form) as request:
+    assert _hooks_answer(api.app, url, 'POST', data='target=n2%2Fqemu', content_type=form, sid=sid) == 400
+    with _context(api.app, url, 'POST', data='target=pve-02&online=1', content_type=form, sid=sid) as request:
         assert api.app.preprocess_request() is None
         assert request.get_data() == b'target=pve-02&online=1'
 
@@ -259,14 +266,14 @@ def test_a_large_body_on_the_upload_route_is_not_read_before_the_sign_in(api, mo
     assert status[0].startswith('401'), status
 
 
-def test_a_body_nested_too_deep_is_left_to_the_route(api, monkeypatch):
+def test_a_body_nested_too_deep_is_left_to_the_route(api, sid, monkeypatch):
     """The hook read it as no object; the caller who sent it is not signed in and gets the
     401 of require_auth, not a 500 of the JSON parser."""
     monkeypatch.setattr('pegaprox.app._check_api_rate_limit', lambda ip: True)
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1'))
     url = '/api/clusters/cluster_1/vms/pve-01/qemu/100/migrate'
     deep = '[' * 50000 + ']' * 50000
-    assert _hooks_answer(api.app, url, 'POST', data=deep, content_type='application/json') is None
+    assert _hooks_answer(api.app, url, 'POST', data=deep, content_type='application/json', sid=sid) is None
     r = api.app.test_client().post(url, data=deep, content_type='application/json',
                                    headers={'X-Requested-With': 'XMLHttpRequest'})
     assert r.status_code == 401, r.get_data(as_text=True)[:200]
@@ -281,8 +288,10 @@ def test_routes_outside_the_cluster_routes_are_not_asked(api, monkeypatch):
 
 # --- every cluster route ---------------------------------------------------------------------
 
-def _context(app, url, method, json_body=None, query=None, **kw):
+def _context(app, url, method, json_body=None, query=None, sid=None, **kw):
     headers = {'X-Requested-With': 'XMLHttpRequest', 'Origin': 'http://localhost'}
+    if sid:
+        headers['X-Session-ID'] = sid
     if json_body is not None:
         kw['json'] = json_body
     return _ReqCtx(app.test_request_context(url, method=method, base_url='http://localhost',
@@ -309,7 +318,7 @@ def _hooks_answer(app, url, method, **kw):
         return None if rv is None else app.make_response(rv).status_code
 
 
-def test_every_cluster_route_checks_the_names_of_its_query_and_body(api, monkeypatch):
+def test_every_cluster_route_checks_the_names_of_its_query_and_body(api, sid, monkeypatch):
     monkeypatch.setattr('pegaprox.app._check_api_rate_limit', lambda ip: True)
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1'))
     keys = sorted(NAMES)
@@ -327,9 +336,9 @@ def test_every_cluster_route_checks_the_names_of_its_query_and_body(api, monkeyp
             missed.append(('query', method, rule.rule, key))
         if method in ('POST', 'PUT', 'PATCH', 'DELETE'):
             key = keys[(i + 3) % len(keys)]
-            assert _hooks_answer(api.app, url, method, json_body={key: 'local-lvm'}) is None, rule.rule
+            assert _hooks_answer(api.app, url, method, json_body={key: 'local-lvm'}, sid=sid) is None, rule.rule
             checked += 1
-            if _hooks_answer(api.app, url, method, json_body={key: 'x#'}) != 400:
+            if _hooks_answer(api.app, url, method, json_body={key: 'x#'}, sid=sid) != 400:
                 missed.append(('json', method, rule.rule, key))
     assert checked > 600
     assert missed == [], missed
