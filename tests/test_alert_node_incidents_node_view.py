@@ -65,3 +65,35 @@ def test_the_admin_still_sees_everything(routes, monkeypatch, db):
     incidents, mutes = _seen(routes.admin)
     assert incidents == sorted(NODE_OBJECTS + GUEST_OBJECTS + ('ceph',))
     assert mutes == sorted(NODE_OBJECTS + GUEST_OBJECTS + ('rule:r1',))
+
+
+# --- a rule muted as a whole --------------------------------------------------------------
+
+RULES = [{'id': 'rn', 'name': 'cpu on pve1', 'metric': 'cpu', 'target_type': 'node', 'target_id': 'pve1'},
+         {'id': 'rc', 'name': 'ceph', 'metric': 'ceph_health', 'target_type': 'cluster'}]
+
+
+def _rule_mutes(c):
+    return sorted(m['rule_id'] for m in c.get('/api/clusters/c1/alert-mutes').get_json()['mutes'])
+
+
+@pytest.mark.parametrize('denied', [(), ('node.view',)])
+def test_a_nodes_rule_muted_as_a_whole_is_for_callers_with_node_view(routes, monkeypatch, db, denied):
+    """A mute names a rule and no object. For a node's rule its label and reason name the
+    node, so it goes where the rule list drops the rule; the checks above look at the
+    object only."""
+    _store(monkeypatch, RULES)
+    _mute(db, rule_id='rn')
+    _mute(db, rule_id='rc')
+    c = routes.api.as_user(routes.seed.user('op', role='user', tenant_id='t_own', denied=list(denied)))
+    assert _rule_mutes(c) == (['rc'] if denied else ['rc', 'rn'])
+    assert _rule_mutes(routes.admin) == ['rc', 'rn']
+
+
+def test_a_caller_held_to_a_guest_sees_no_nodes_rule_muted_as_a_whole(routes, monkeypatch, db):
+    _store(monkeypatch, RULES)
+    _mute(db, rule_id='rn')
+    _mute(db, rule_id='rc')
+    routes.seed.vm_acl('c1', 101, ['erin'])
+    c = routes.api.as_user(routes.seed.user('erin', role='viewer', tenant_id='t_own'))
+    assert _rule_mutes(c) == ['rc']

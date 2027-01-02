@@ -711,6 +711,15 @@ def list_alert_mutes(cluster_id):
                         if isinstance(a, dict) and _rule_target(a)[0] == 'vm'}
             mutes = [m for m in mutes if m.get('rule_id') not in vm_rules
                      and alert_events.object_vmid(str(m.get('object_key') or '')) is None]
+    # MK Jan 2027 - the mute of a rule the caller may not read (_visible_rules) names the rule,
+    # and its label and reason its node or guest: it goes as the rule does. A node's rule
+    # muted as a whole got past the checks above, which look at the object only
+    from pegaprox.utils.auth import build_authz_user
+    scope = alert_scope(build_authz_user(request.session.get('user', ''), request.session), cluster_id)
+    if scope is not None:
+        unseen = {a.get('id') for a in load_cluster_alerts().get(cluster_id, [])
+                  if isinstance(a, dict) and not scope(*_rule_target(a))}
+        mutes = [m for m in mutes if not (m.get('rule_id') and m['rule_id'] in unseen)]
     mutes.sort(key=lambda m: m.get('until') or '')
     return jsonify({'mutes': [_mute_out(m) for m in mutes]})
 

@@ -64,9 +64,11 @@ def test_a_cluster_wide_caller_sees_a_guests_alerts_only_with_vm_view(routes, mo
     listed = c.get('/api/clusters/c1/resources').get_json()
     assert [g['vmid'] for g in listed] == ([] if 'vm.view' in denied else [101]), listed
     assert incidents == sorted(nodes + guests + ('ceph',))
-    # the mute of a whole rule names no node and stays; a guest's rule is gone from the rule
-    # list, and its mute with it
-    assert mutes == sorted(nodes + guests + ('rule:r1', 'rule:rnode')
+    # the mute of a whole rule goes with the rule: a guest's rule is gone from the rule list
+    # without vm.view and a node's without node.view, and its mute with it (its label and
+    # reason are free text, which names what it is about)
+    assert mutes == sorted(nodes + guests + ('rule:r1',)
+                           + (() if 'node.view' in denied else ('rule:rnode',))
                            + (() if 'vm.view' in denied else ('rule:rvm',)))
     assert rules == sorted(['r1'] + ([] if 'node.view' in denied else ['rnode'])
                            + ([] if 'vm.view' in denied else ['rvm']))
