@@ -27,13 +27,14 @@ from tests.test_a_tenant_limited_admin_changes_no_server_settings import tadmin 
 
 @pytest.fixture
 def deployments(api, seed, db):
+    # 'completed' is what a deploy that made its guest ends with (templates_lib._update_dep)
     db.conn.execute("""INSERT INTO cloud_init_deployments (id, cluster_id, node, template_id, template_name,
                        vmid, storage, status, progress, log, started_by, started_at)
-                       VALUES (?, 'cluster_1', 'pve1', 'ubuntu', 'Ubuntu', ?, 'local', 'done', 100, ?,
+                       VALUES (?, 'cluster_1', 'pve1', 'ubuntu', 'Ubuntu', ?, 'local', 'completed', 100, ?,
                        'root', '2026-12-01T10:00:00')""", ('dep-mine', 100, 'log of 100'))
     db.conn.execute("""INSERT INTO cloud_init_deployments (id, cluster_id, node, template_id, template_name,
                        vmid, storage, status, progress, log, started_by, started_at)
-                       VALUES (?, 'cluster_1', 'pve1', 'ubuntu', 'Ubuntu', ?, 'local', 'done', 100, ?,
+                       VALUES (?, 'cluster_1', 'pve1', 'ubuntu', 'Ubuntu', ?, 'local', 'completed', 100, ?,
                        'root', '2026-12-01T11:00:00')""", ('dep-theirs', 200, 'cloud-init password of 200'))
     db.conn.commit()
     api.set_manager('cluster_1', api.make_fake_manager(cluster_id='cluster_1'))
