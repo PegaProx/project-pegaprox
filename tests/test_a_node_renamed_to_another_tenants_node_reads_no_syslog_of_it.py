@@ -9,8 +9,8 @@ tenant's auditor read that node's lines on the own cluster's timeline and in
 /api/syslog/events, until the minute was over.
 
 The shared names are worked out for every query now. The names the caller asks by stand
-as their cluster's claim, the other clusters count with the names their managers hold.
-MK Jan 2027
+as their cluster's claim, the other clusters count with the names their managers read
+within the last minute. MK Jan 2027
 """
 import time
 import types
@@ -68,6 +68,8 @@ def _estate(monkeypatch):
 
 
 def test_a_rename_is_shared_at_once(monkeypatch):
+    """The query of the renamed cluster reads it, and from that read on every query counts
+    the new name (the fake keeps no node status cache, as with PEGAPROX_NODE_STATUS_TTL=0)."""
     _estate(monkeypatch)
     _cluster('cluster_a', 'pve1', 'pve2')
     b = _cluster('cluster_b', 'pve2')
@@ -75,10 +77,10 @@ def test_a_rename_is_shared_at_once(monkeypatch):
 
     b.get_node_status.return_value = {'pve1': {'status': 'online'}}
 
-    assert 'pve1' in reports._syslog_ambiguous_hostnames()
     params = []
     reports._syslog_host_clause(reports._syslog_cluster_hostnames('cluster_b'), params)
     assert 'pve1' not in params and 'pve1.%' not in params
+    assert 'pve1' in reports._syslog_ambiguous_hostnames()
 
 
 def test_the_names_asked_by_are_their_clusters_claim(monkeypatch):
@@ -97,8 +99,8 @@ def test_the_names_asked_by_are_their_clusters_claim(monkeypatch):
 
 
 def test_the_other_clusters_count_with_the_names_their_managers_hold(monkeypatch):
-    """Every query works the shared names out: a cluster whose manager holds its node names
-    is not asked again, so one that does not answer holds up no syslog read."""
+    """Every query works the shared names out: a cluster whose manager read its node names
+    within the minute is not asked again, so one that does not answer holds up no syslog read."""
     _estate(monkeypatch)
     a = _cluster('cluster_a', 'pve1')
     a._node_status_cache = (time.monotonic(), {'pve1': {'status': 'online'}})
