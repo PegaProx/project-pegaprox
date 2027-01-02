@@ -12044,6 +12044,11 @@ def check_not_a_witness_dir(path=None):
 LEADER_PHRASE = 'LEADER'
 FORCE_PHRASE = 'FORCE LEADER'
 FORCE_REASON_MAX = 500
+# NS Jan 2027 - how far above every epoch held here the witness's word lifts the epoch of
+# Force leader. An honest witness is ahead only by the elections this member missed, and
+# the pre-vote keeps those few; a number past it is backed by nothing, and taken it spent
+# the epochs left (EPOCH_MAX) on one click. What a data member names counts in full
+FORCE_WITNESS_AHEAD = 1024
 # the leader waits this long for the member it hands the lead to (TRANSFER_CATCHUP), the
 # member for the election that follows
 TRANSFER_WAIT = ha_vote.TRANSFER_CATCHUP + LEASE_CALL_TIMEOUT + 2
@@ -12455,6 +12460,18 @@ def _quiet_for(st, rt, node):
     return now - last
 
 
+def _epochs_held(st):
+    """Every epoch the state `st` knows of its group: its own, the ones its members were
+    last seen at and those of its lease block."""
+    seen = [int(st.get('epoch') or 0)] + [int(rec.get('epoch_seen') or 0)
+                                          for rec in (st.get('members') or {}).values()]
+    lease = _lease(st)
+    if lease is not None:
+        seen += [int(lease.get('epoch') or 0), ha_vote.pair(lease['cfg']['id'])[0],
+                 int((lease.get('led') or {}).get('epoch') or 0)]
+    return seen
+
+
 def force_leader_view(st=None, probe=False):
     """Whether Force leader is offered on this instance, and for which members: {offered,
     case, why, cut_out: [{instance_id, url, kind}], quiet, last_campaign}. With `probe`
@@ -12517,6 +12534,8 @@ def force_leader_view(st=None, probe=False):
     # switch other than the one held here, and the group has somebody to follow
     maker = _lease(st)['cfg'].get('by') if case == 'pending' else None
     allowed = {me, maker} - {None}
+    data_ids = set(st.get('members') or {})
+    ceiling = max(_epochs_held(st)) + FORCE_WITNESS_AHEAD
     reached, said = set(), []
     for mid, (value, err) in answers.items():
         if value is None and not isinstance(err, PeerRefused):
@@ -12532,7 +12551,8 @@ def force_leader_view(st=None, probe=False):
                               'not know this instance): fix that first')
                 return out
             continue
-        if value[1] is not None:
+        # the witness's epoch only within FORCE_WITNESS_AHEAD of what is held here
+        if value[1] is not None and (mid in data_ids or value[1] <= ceiling):
             out['epochs'].append(value[1])
         seen = value[5] if len(value) > 5 else None
         said.append((mid, seen))
@@ -12663,11 +12683,7 @@ def force_leader(cut_out, reason, user='system'):
             me = st['instance_id']
             ms = dict(st.get('members') or {})
             lease = _lease(st)
-            seen = [int(st.get('epoch') or 0)] + [int(rec.get('epoch_seen') or 0) for rec in ms.values()]
-            seen += [e for e in view['epochs'] if type(e) is int]
-            if lease is not None:
-                seen += [int(lease.get('epoch') or 0), ha_vote.pair(lease['cfg']['id'])[0],
-                         int((lease.get('led') or {}).get('epoch') or 0)]
+            seen = _epochs_held(st) + [e for e in view['epochs'] if type(e) is int]
             new_epoch = max(seen) + 1
             if new_epoch > EPOCH_MAX:
                 raise ForceRefused('The group has reached the highest epoch there is')

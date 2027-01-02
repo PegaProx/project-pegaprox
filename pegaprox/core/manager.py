@@ -515,6 +515,12 @@ def _behind_proxy(mgr):
     return via_proxy_of(getattr(mgr, 'config', None))
 
 
+# NS Jan 2027 - the rows of /cluster/status the node address lookup goes through: one per
+# node and one for the cluster, so far past any cluster. The node writes the answer, and
+# each row was a note in the address book on the loop every request shares
+CLUSTER_STATUS_ROWS = 4096
+
+
 def guest_left(cluster_id, vm_type, vmid, logger=None):
     """What PegaProx keeps on a VMID of a cluster, dropped once its guest has left it: the
     search index entry, the balancing exclusion and the grants (VM ACL, schedules,
@@ -16124,6 +16130,7 @@ echo "AGENT_INSTALLED_OK"
                 cs_resp = self._api_get(cs_url)
                 if cs_resp.status_code == 200:
                     cs_rows = cs_resp.json().get('data', [])
+                    cs_rows = cs_rows[:CLUSTER_STATUS_ROWS] if isinstance(cs_rows, list) else []
                     # every member at the address the cluster gives it, and the one answering
                     # here at the API host: whose own password goes where (#1136)
                     for item in cs_rows:
