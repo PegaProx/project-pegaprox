@@ -1175,6 +1175,10 @@ def delete_policy(cluster_id, pid):
     if not mgr:
         return jsonify({'error': 'cluster manager not found'}), 404
     caller = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Jan 2027 - a pool's policy goes with xapi.vm.snapshot, as its create, update and run
+    _missing = xapi_permission_missing(cluster_id, caller, 'vm.snapshot')
+    if _missing:
+        return jsonify({'error': f'Permission denied: {_missing}'}), 403
     _pol = _row_to_policy(prow)
     from pegaprox.api.helpers import caller_is_scoped
     _scoped = caller_is_scoped(caller, cluster_id)

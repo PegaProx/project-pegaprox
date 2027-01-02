@@ -3702,6 +3702,12 @@ def set_vm_ha_priority_api(cluster_id, vmid):
     user = build_authz_user(request.session['user'], request.session)
     if not user_can_access_vm(user, cluster_id, int(vmid), 'vm.config'):
         return jsonify({'error': 'Access denied: you do not have permission for this VM'}), 403
+    # MK Jan 2027 - only an XCP-ng pool has this setting, and there vm.config goes with
+    # xapi.vm.config, as on the pool's other config writes (#1110)
+    from pegaprox.api.helpers import xapi_permission_missing
+    _missing = xapi_permission_missing(cluster_id, user, 'vm.config')
+    if _missing:
+        return jsonify({'error': f'Permission denied: {_missing}'}), 403
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
     mgr = cluster_managers[cluster_id]

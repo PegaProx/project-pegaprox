@@ -41,6 +41,7 @@ bp = Blueprint('metrics_exporter', __name__)
 
 _APT_UPDATE_CACHE_TTL = 15 * 60
 _apt_update_cache = {}
+_apt_update_due = {}    # cid -> nodes a scrape found without a fresh APT read
 _apt_update_cache_lock = threading.Lock()
 
 # MK Dec 2026 - the APT gauge of an Incus member is one `apt-get -s dist-upgrade` over SSH. A
@@ -749,6 +750,9 @@ def _node_apt_updates_available(cid, mgr, node):
 
     The Proxmox endpoint is read-only, but it can still be expensive across
     larger clusters. Cache per node briefly so frequent scrapes stay cheap.
+    MK Jan 2027 - read beside the scrape, one reader per cluster (_read_apt_updates), and
+    answered from the last read, 0 before the first: made in the scrape, a node that let its
+    answer out a byte at a time held every scrape, and each one took a request slot.
     """
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None
@@ -759,17 +763,32 @@ def _node_apt_updates_available(cid, mgr, node):
         cached = _apt_update_cache.get(key)
         if cached and now - cached.get('at', 0) < _APT_UPDATE_CACHE_TTL:
             return cached.get('available', 0)
-
-    try:
-        updates = mgr.get_node_apt_updates(node)
-        available = 1 if updates else 0
-    except Exception as e:
-        logging.debug(f"[metrics] {cid}/{node} apt update check failed: {e}")
-        available = 0
-
+        _apt_update_due.setdefault(cid, set()).add(node)
+    _read_in_background('apt', cid, lambda: _read_apt_updates(cid, mgr))
     with _apt_update_cache_lock:
-        _apt_update_cache[key] = {'at': now, 'available': available}
-    return available
+        cached = _apt_update_cache.get(key)
+    return cached.get('available', 0) if cached else 0
+
+
+def _read_apt_updates(cid, mgr):
+    """The APT reads of the nodes of `cid` that scrapes found due, one node after the other,
+    until none is left. A failed read counts as no update, as it did in the scrape."""
+    while True:
+        with _apt_update_cache_lock:
+            # a scrape during a read found the node due as well: read once
+            now = time.time()
+            due = sorted(n for n in _apt_update_due.pop(cid, ())
+                         if now - (_apt_update_cache.get((cid, n)) or {}).get('at', 0) >= _APT_UPDATE_CACHE_TTL)
+        if not due:
+            return
+        for node in due:
+            try:
+                available = 1 if mgr.get_node_apt_updates(node) else 0
+            except Exception as e:
+                logging.debug(f"[metrics] {cid}/{node} apt update check failed: {e}")
+                available = 0
+            with _apt_update_cache_lock:
+                _apt_update_cache[(cid, node)] = {'at': time.time(), 'available': available}
 
 
 # MK Sep 2026 (#818) - tokens we have already said the warning about, so a 15-second

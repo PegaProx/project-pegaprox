@@ -15,7 +15,8 @@ from pegaprox.globals import cluster_managers, _xhm_migrations
 from pegaprox.utils.auth import require_auth, load_users, build_authz_user
 from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.rbac import user_can_access_vm, acts_as_admin
-from pegaprox.api.helpers import check_cluster_access, caller_is_scoped, incus_side_refusal, is_incus, incus_caller
+from pegaprox.api.helpers import (check_cluster_access, caller_is_scoped, incus_side_refusal, is_incus, incus_caller,
+                                  xapi_permission_missing)
 from pegaprox.utils.sanitization import validate_hostname
 from pegaprox.core.xhm import (
     XHMigrationTask, plan_xcpng_to_pve, plan_pve_to_xcpng,
@@ -51,8 +52,26 @@ def _may_migrate_source(user, cluster_id, vmid, perm='vm.migrate'):
     from pegaprox.utils.rbac import user_can_access_vmware_vm
     mgr = cluster_managers.get(cluster_id)
     if getattr(mgr, 'cluster_type', '') == 'esxi' or cluster_id in vmware_managers:
+        # MK Jan 2027 - who reaches a host is read from the links of its server's manager, and
+        # with none user_can_access_vmware_vm takes it for a host linked to nothing, which is
+        # open. An adapter without its manager is what is left of a removed host
+        if cluster_id not in vmware_managers:
+            return False
         return user_can_access_vmware_vm(user, cluster_id, str(vmid), _ESXI_PERMS[perm])
+    # MK Jan 2027 - on an XCP-ng pool the vm.* permission goes with its xapi.vm.* twin, as
+    # the pool's own migrate and delete routes ask it (#1110)
+    if xapi_permission_missing(cluster_id, user, perm):
+        return False
     return user_can_access_vm(user, cluster_id, int(vmid), perm)
+
+
+def _xapi_target_refusal(user, cluster_id):
+    """403 when the target is an XCP-ng pool and the caller lacks xapi.vm.migrate, else None.
+    The guest is made there over XAPI, the way the pool's own migrate routes make it"""
+    missing = xapi_permission_missing(cluster_id, user, 'vm.migrate')
+    if missing:
+        return jsonify({'error': f'Permission denied: {missing}'}), 403
+    return None
 
 
 # MK Dec 2026 - phase 4a (#542): Proxmox VE and Incus both ways, and Incus to Incus, of a VM
@@ -314,6 +333,9 @@ def xhm_plan():
     # A new vmid matches no per-object grant, so confinement is the right question to ask.
     if caller_is_scoped(user, target_cluster):
         return jsonify({'error': 'Access denied to target cluster'}), 403
+    refused = _xapi_target_refusal(user, target_cluster)
+    if refused:
+        return refused
 
     # auto-detect direction from cluster types
     src_mgr = cluster_managers.get(source_cluster)
@@ -422,6 +444,9 @@ def xhm_start():
                                      'vm.delete on it'}), 403
     if caller_is_scoped(user, data['target_cluster']):
         return jsonify({'error': 'Access denied to target cluster'}), 403
+    refused = _xapi_target_refusal(user, data['target_cluster'])
+    if refused:
+        return refused
 
     src_mgr = cluster_managers.get(data['source_cluster'])
     tgt_mgr = cluster_managers.get(data['target_cluster'])

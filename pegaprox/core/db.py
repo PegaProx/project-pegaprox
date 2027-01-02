@@ -39,6 +39,10 @@ from pegaprox.models.tasks import balancer_cooldown, BALANCER_COOLDOWN_DEFAULT
 # an audit field with one of these cannot be encoded, see add_audit_entry
 _LONE_SURROGATE = re.compile('[\ud800-\udfff]')
 
+# MK Jan 2027 - the longest details an audit row keeps. A name or an error that a remote host
+# hands over comes at any length, and each row is read back by every audit list and export
+AUDIT_DETAILS_MAX = 16384
+
 # Fallback tenant ID for existing users (mirrors pegaprox.utils.rbac.DEFAULT_TENANT_ID)
 # Defined here to avoid circular import: rbac imports from db
 DEFAULT_TENANT_ID = 'default'
@@ -7598,7 +7602,10 @@ class PegaProxDB:
         # chain hash raised on it and the entry was lost. It is replaced before the hash.
         def _txt(v):
             return None if v is None else _LONE_SURROGATE.sub('\ufffd', str(v))
-        row = {'user': _txt(user), 'action': _txt(action) or '', 'details': _txt(details),
+        details = _txt(details)
+        if details is not None and len(details) > AUDIT_DETAILS_MAX:
+            details = f"{details[:AUDIT_DETAILS_MAX]} [... {len(details) - AUDIT_DETAILS_MAX} more characters cut]"
+        row = {'user': _txt(user), 'action': _txt(action) or '', 'details': details,
                'ip_address': _txt(ip), 'cluster': _txt(cluster) or '', 'severity': severity,
                'cluster_id': _txt(cluster_id) or ''}
 

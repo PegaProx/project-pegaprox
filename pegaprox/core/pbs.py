@@ -183,6 +183,10 @@ class PBSManager:
                          f"configured fingerprint")
         # MK Oct 2026 - no path from a request is folded into another endpoint (as for PVE)
         from pegaprox.utils.sanitization import refuse_climbing_paths
+        # MK Jan 2027 - and a PBS that drips its answer holds no caller past connect plus
+        # read timeout, the start that loads every PBS among them (as for PVE)
+        from pegaprox.utils.concurrent import bound_whole_answers
+        bound_whole_answers(self._session)
         refuse_climbing_paths(self._session)
         _refuse_redirects(self._session)
         # an automatic leader that lost its lease changes nothing on the PBS (#625)

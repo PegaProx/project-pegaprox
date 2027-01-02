@@ -163,6 +163,7 @@ def _password_login(mgr, usr, pwd, what):
             s.mount('https://', _NoHostnameCheckAdapter(**_pool_kw))
         # MK Nov 2026 - the same path check as the cached session, this one is a password login
         from pegaprox.utils.sanitization import refuse_climbing_paths
+        bound_whole_answers(s)
         refuse_climbing_paths(s)
         _refuse_redirects(s)
         ha_transport.guard_session(s, cluster_id=getattr(mgr, 'id', None))
@@ -574,7 +575,7 @@ from pegaprox.core.config import save_config
 from pegaprox.utils.realtime import broadcast_sse, is_cluster_watched
 from pegaprox.utils.ssh import get_ssh_connection_stats, _ssh_track_connection, ssh_password_for, node_login
 from pegaprox.utils.ssh import ssh_login_args, bare_host, is_ipv6_literal, node_ssh_port
-from pegaprox.utils.concurrent import GEVENT_PATCHED
+from pegaprox.utils.concurrent import GEVENT_PATCHED, whole_answer_deadline, bound_whole_answers
 from pegaprox.core.db import get_db
 from pegaprox.core import ha  # PegaProx's own warm standby (#625), not PVE HA
 from pegaprox.core import ha_transport, ha_vote
@@ -3049,7 +3050,10 @@ class PegaProxManager:
         # without touching every individual `.get(...)` / `.post(...)`.
         # Explicit `timeout=N` in callsites still wins — we only fill in
         # when the caller didn't say.
-        _original_request = session.request
+        # MK Jan 2027 - and that number is the time of the complete answer, twice over
+        # (connect plus read): requests counts it per read, which a node that drips its
+        # answer never runs out of (whole_answer_deadline)
+        _original_request = whole_answer_deadline(session.request)
         def _request_with_default_timeout(method, url, **kwargs):
             if 'timeout' not in kwargs or kwargs.get('timeout') is None:
                 kwargs['timeout'] = 15  # 15 s is plenty for any PVE API call
@@ -3715,6 +3719,8 @@ class PegaProxManager:
                         session.verify = False
                     if not self._ssl_verify:
                         session.mount('https://', _NoHostnameCheckAdapter())  # MK: #88
+                    # the login has one deadline for its answer too, as the cached session
+                    bound_whole_answers(session)
                     _refuse_redirects(session)
                     # the login passes in every role, the token it may mint needs the lease
                     ha_transport.guard_session(session, cluster_id=getattr(self, 'id', None))

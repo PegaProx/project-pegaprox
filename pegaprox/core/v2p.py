@@ -511,7 +511,9 @@ class V2PMigrationTask:
         self.id = mid
         self.vmware_id = vmware_id
         self.vm_id = vm_id
-        self.vm_name = vm_name
+        # MK Jan 2027 - display text the ESXi host hands over at any length; a task stays
+        # until the process exits, and its log lines and audit rows repeat the name
+        self.vm_name = str(vm_name or '')[:200]
         self.target_cluster = target_cluster
         self.target_node = target_node
         self.target_storage = target_storage
@@ -852,7 +854,9 @@ class V2PMigrationTask:
             self.downtime_end = datetime.now()
             self.total_downtime_seconds = round((self.downtime_end - self.downtime_start).total_seconds(), 1)
         if error:
-            error = self._redact(error)
+            # host and tool output, kept by the task, its log and the failed audit row: cut
+            # after the redaction, so a password across the cut is masked all the same
+            error = self._redact(error)[:4000]
             self.error = error; self.status = 'failed'
             self.log(f"FAILED: {error}")
         if phase == 'completed':
@@ -1550,6 +1554,22 @@ def _run_v2p_migration(task):
             vm_data['guest_os'] = fv.get('guest_OS', vm_data.get('guest_os', ''))
         if not disks:
             task.set_phase('failed', 'No disks found on source VM'); return
+        # MK Jan 2027 - this is a later read of the guest than the one the tenant quota counted
+        # (_v2p_pin_size of the migrate routes): a disk that grew or came since ends the run here,
+        # before anything is done on the node
+        counted = task.config.get('counted_disk_bytes')
+        if counted is not None:
+            landing = 0
+            for i, d in enumerate(disks):
+                if task.disk_target(i) is None:
+                    continue
+                try:
+                    landing += max(0, int((d or {}).get('capacity_bytes') or 0))
+                except (TypeError, ValueError, OverflowError, AttributeError):
+                    pass
+            if landing > counted:
+                task.set_phase('failed', f"The guest's disks changed on ESXi since the migration was checked: "
+                                         f"{landing} bytes to copy, {counted} were counted"); return
         
         task.log(f"VM has {len(disks)} disk(s), {vm_data.get('total_disk_gb', 0):.1f} GB total")
 
@@ -2015,7 +2035,7 @@ def _run_v2p_migration(task):
             pve_config['tpmstate0'] = f'{task.target_storage}:1,version={tpm_ver}'
         
         if pve_name != raw_name:
-            task.log(f"VM name sanitized: '{raw_name}' -> '{pve_name}' (PVE requires DNS-valid names)")
+            task.log(f"VM name sanitized: '{str(raw_name)[:200]}' -> '{pve_name}' (PVE requires DNS-valid names)")
         # Log detected VMware hardware
         task.log(f"VMware hardware: firmware={firmware}, scsi={hw.get('scsi_controller', '?')}, "
                  f"nic={hw.get('nic_type', '?')}, bus={detected_bus}")

@@ -5840,6 +5840,33 @@ def _rollback_growth(manager, node, vm_type, vmid, snapname):
     return {k: then[k] - now[k] for k in ('cores', 'memory_gb', 'disk_gb')}
 
 
+def _xcp_rollback_growth(manager, node, vm_type, vmid, snapname):
+    """MK Jan 2027 - the same for XCP-ng: VM.revert gives the guest the vCPUs, memory and
+    disks its snapshot holds in a XAPI record of its own, set here against what the quota
+    counts for the guest now. A snapshot that is there and could not be measured counts as
+    more than any quota, as an image of unknown size does. None where the guest has no
+    snapshot of that name: the rollback finds none either."""
+    from pegaprox.utils.rbac import guest_footprint, QUOTA_UNKNOWN
+    dims = ('cores', 'memory_gb', 'disk_gb')
+    snap = manager.get_snapshot_size(node, vmid, vm_type, snapname)
+    if not isinstance(snap, dict):
+        return None
+    if snap.get('success') is not True:
+        return dict.fromkeys(dims, QUOTA_UNKNOWN) if snap.get('found') is True else None
+    then = guest_footprint(snap)
+    # no size to be had for the guest as it is: the whole snapshot counts as growth
+    now = guest_size(manager, node, vm_type, vmid)
+    return {k: then[k] - now.get(k, 0) for k in dims}
+
+
+def rollback_growth(manager, node, vm_type, vmid, snapname):
+    """What a rollback to `snapname` adds to the tenant quota, on any cluster type (the route
+    and the client portal ask the same)"""
+    if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
+        return _xcp_rollback_growth(manager, node, vm_type, vmid, snapname)
+    return _rollback_growth(manager, node, vm_type, vmid, snapname)
+
+
 def _xcp_config_growth(manager, node, vm_type, vmid, updates):
     """The same for XCP-ng, whose config change takes vcpus and memory (read as
     xcpng.update_vm_config reads them), against the guest's XAPI record"""
@@ -9977,15 +10004,14 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
                             ok=lambda r: {'message': f'Rollback to {snapname} started', 'task': r.get('task')})
 
     # MK Oct 2026 - a rollback brings the snapshot's config back: cores, memory and disks
-    # taken from the guest since come back with it, past the tenant quota as on a resize
-    _qwarn = None
-    if getattr(mgr, 'cluster_type', 'proxmox') != 'xcpng':
-        _qerr, _qwarn = tenant_quota_gate(
-            user, f"rollback of {vm_type} {vmid} to '{snapname}'",
-            lambda: _rollback_growth(mgr, node, vm_type, vmid, snapname),
-            cluster=mgr.config.name, hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True})
-        if _qerr:
-            return _qerr
+    # taken from the guest since come back with it, past the tenant quota as on a resize.
+    # MK Jan 2027 - on an XCP-ng pool too, measured from the snapshot's own XAPI record
+    _qerr, _qwarn = tenant_quota_gate(
+        user, f"rollback of {vm_type} {vmid} to '{snapname}'",
+        lambda: rollback_growth(mgr, node, vm_type, vmid, snapname),
+        cluster=mgr.config.name, hold={'cluster_id': cluster_id, 'vmid': vmid, 'grow': True})
+    if _qerr:
+        return _qerr
 
     result = mgr.rollback_snapshot(node, vmid, vm_type, snapname)
 
@@ -10814,6 +10840,105 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_i
         return (False, f'Error freeing target VMID {tgt_vmid}: {e}')
 
 
+def _replica_quota_refusal(job, source_mgr, source_node, replaced=()):
+    """(why, on_replaced) of the tenant quota for the replica this run makes: why is '' when
+    it has room, else the run ends with it and makes nothing.
+
+    MK Jan 2027 - the quota was asked once, when the job was made, for the guest as it was
+    then. A run copies the guest as it is now: grown since, or with its last replica renamed
+    so the run keeps it, the replica went past a blocking quota a clone of the same guest was
+    refused by. So each run asks, for whoever it acts for (run_by, the caller of a run by
+    hand, else the job's creator as that account stands now), measured on the node the run
+    found the guest on. The job's replica this run deletes or overwrites (replaced: VM IDs on
+    the target, or a callable giving them) is credited with what the quota counts for it.
+    block refuses, warn writes tenant.quota_warning, a check that fails lets the run through,
+    as tenant_quota_gate does. What is let in is held under the job's key until a run went
+    through (_update_repl_status); on_replaced, when not None, is called once the replaced
+    replica is gone ahead of the new one, and holds the whole replica from there."""
+    from pegaprox.utils import rbac
+    job_id, vmid = job['id'], int(job['vmid'])
+    vm_type = job.get('vm_type', 'qemu') or 'qemu'
+    target_cid, key = job.get('target_cluster') or job['source_cluster'], ('xcrepl', job_id)
+
+    def verdict(tid, a, counted=None):
+        return rbac.quota_verdict(tid, add_vms=a.get('vms', 0), add_cores=a.get('cores', 0),
+                                  add_mem_gb=a.get('memory_gb', 0), add_disk_gb=a.get('disk_gb', 0),
+                                  counted=counted)
+    try:
+        user = job.get('run_by')
+        if not user:
+            from pegaprox.api.schedules import _creator
+            user = _creator(job)
+        if not user:
+            return '', None
+        tid = rbac.quota_tenant(user)
+        if not rbac.tenant_has_quota(tid):
+            return '', None
+        with rbac.quota_tenant_lock(tid):
+            whole = rbac.landing_adds(tid, target_cid, guest_size(source_mgr, source_node, vm_type, vmid))
+            if not whole:
+                return '', None
+            # what the job held so far (the promise of its create, an earlier run) is this run's
+            # question now, and not counted beside it
+            rbac.quota_release_key(key)
+            adds, seen = whole, {}
+            v = verdict(tid, whole, seen)
+            if v is not None:
+                rows = seen.get(target_cid) or {}
+                was = [rows[int(old)] for old in (replaced() if callable(replaced) else replaced)
+                       if int(old) in rows]
+                if was:
+                    adds = dict(whole, vms=whole.get('vms', 0) - len(was))
+                    for dim in ('cores', 'memory_gb', 'disk_gb'):
+                        adds[dim] = adds.get(dim, 0) - sum(float(fp.get(dim) or 0) for fp in was)
+                    v = verdict(tid, adds)
+            if v is not None:
+                msg = (f"Tenant quota exceeded ({', '.join(v['violations'])}) - usage {v['usage']} "
+                       f"vs quota {v['quota']}")
+                if v.get('enforce') == 'block':
+                    return f'Replica not made: {msg}', None
+                log_audit((user or {}).get('username') or 'system', 'tenant.quota_warning',
+                          f"replication of {vm_type} {vmid} (job {job_id}): {msg}", cluster_id=target_cid)
+            rbac.quota_hold(tid, target_cid, adds, key=key, ttl=_REPLICA_HOLD_TTL)
+    except Exception as e:
+        logging.debug(f"[quota] replication job {job_id} pre-flight skipped: {e}")
+        return '', None
+    if adds is whole:
+        return '', None
+
+    def on_replaced():
+        with rbac.quota_tenant_lock(tid):
+            rbac.quota_release_key(key)
+            rbac.quota_hold(tid, target_cid, whole, key=key, ttl=_REPLICA_HOLD_TTL)
+    return '', on_replaced
+
+
+def _earlier_local_replicas(mgr, rows, job_id, vmid, vm_type, target_node, identity, skip=None):
+    """[(vmid, node, running)] of the replicas earlier runs of a local job left, out of rows
+    (the guests of /cluster/resources).
+
+    #646 - replicas carry the source's restored name, so identify them by our job tag (like
+    the cross-cluster path), keeping the legacy repl-<vmid>-<node> name so replicas from older
+    builds still get reaped. Scale guard: only pay for the per-VM tag lookup on a VM that
+    actually shares the restored source name (the source itself shares it too - the tag check
+    excludes it, so we never delete the source)."""
+    src_name = identity.get('name') or identity.get('hostname') or ''
+    found = []
+    for v in rows or []:
+        vname = v.get('name', '')
+        vid = int(v.get('vmid', 0))
+        if vid == skip:
+            continue  # the replica we just created
+        old_node = v.get('node', target_node)
+        _legacy = (vname == f'repl-{vmid}-{target_node}')
+        if not _legacy and not (src_name and vname == src_name):
+            continue  # not a candidate - skip the config fetch
+        if not (_legacy or _is_replica_of_job(mgr, old_node, vid, vm_type, job_id)):
+            continue  # same name but not OUR replica (e.g. the source) - leave it
+        found.append((vid, old_node, v.get('status') == 'running'))
+    return found
+
+
 def _execute_local_replication(job):
     """Run snapshot-based replication within the same cluster (no ZFS needed)."""
     db = get_db()
@@ -10864,6 +10989,16 @@ def _execute_local_replication(job):
         # on the network exactly as the source did. Restored on the replica after clone+migrate
         # below (same as the cross-cluster path already does).
         _identity = _capture_vm_identity(mgr, source_node, vmid, vm_type)
+
+        # MK Jan 2027 - the tenant quota for the replica at the guest's size now, the job's
+        # earlier replicas that this run removes credited
+        why, _ = _replica_quota_refusal(
+            job, mgr, source_node,
+            lambda: [v for v, _n, _r in _earlier_local_replicas(mgr, res.json().get('data', []), job_id, vmid,
+                                                                vm_type, target_node, _identity)])
+        if why:
+            _update_repl_status(db, job_id, 'error', why)
+            return
 
         # 2. create snapshot
         snap_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{source_node}/{vm_type}/{vmid}/snapshot"
@@ -11000,26 +11135,13 @@ def _execute_local_replication(job):
                 params={'type': 'vm'}
             )
             if all_vms.status_code == 200:
-                # #646 — replicas now carry the source's restored name, so identify them by our job
-                # tag (like the cross-cluster path), keeping the legacy repl-<vmid>-<node> name so
-                # replicas from older builds still get reaped. Scale guard: only pay for the per-VM
-                # tag lookup on a VM that actually shares the restored source name (the source itself
-                # shares it too — the tag check excludes it, so we never delete the source).
-                _src_name = _identity.get('name') or _identity.get('hostname') or ''
-                for v in all_vms.json().get('data', []):
-                    vname = v.get('name', '')
-                    vid = int(v.get('vmid', 0))
-                    if vid == clone_vmid:
-                        continue  # the replica we just created
-                    old_node = v.get('node', target_node)
-                    _legacy = (vname == f'repl-{vmid}-{target_node}')
-                    if not _legacy and not (_src_name and vname == _src_name):
-                        continue  # not a candidate — skip the config fetch
-                    if not (_legacy or _is_replica_of_job(mgr, old_node, vid, vm_type, job_id)):
-                        continue  # same name but not OUR replica (e.g. the source) — leave it
+                # the ones the quota check above credited, by the same rule
+                for vid, old_node, _running in _earlier_local_replicas(
+                        mgr, all_vms.json().get('data', []), job_id, vmid, vm_type, target_node,
+                        _identity, skip=clone_vmid):
                     try:
                         # stop if running
-                        if v.get('status') == 'running':
+                        if _running:
                             mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{old_node}/{vm_type}/{vid}/status/stop", data={})
                             time.sleep(5)
                         mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{old_node}/{vm_type}/{vid}")
@@ -11923,6 +12045,13 @@ def _execute_replication_incremental(job):
             return True
         identity = _capture_vm_identity(source_mgr, source_node, vmid, vm_type)
         new_snap = f"xcincr-{job_id}-{int(time.time())}"
+        # MK Jan 2027 - the tenant quota for the replica at the guest's size now: a delta grows
+        # the job's replica to it, a seed puts a new one in its place, so that one is credited
+        why, _replica_gone = _replica_quota_refusal(
+            job, source_mgr, source_node,
+            lambda: [tgt_vmid] if _xcincr_replica_node(target_mgr, tgt_vmid, vm_type, job_id)[0] else [])
+        if why:
+            _update_repl_status(db, job_id, 'error', why); return True
 
         # 1. guest snapshot on the source (-> rbd @new_snap on every disk)
         sr = source_mgr._api_post(
@@ -11961,6 +12090,8 @@ def _execute_replication_incremental(job):
                 if not ok_rm:
                     _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
                     _update_repl_status(db, job_id, 'error', rm_err); return True
+                if _replica_gone:
+                    _replica_gone()
             elif not rebuild:
                 # NS Oct 2026 - a delta goes onto the disks of whatever guest holds the VMID now,
                 # and a target image without the base falls back to a seed, which removes it
@@ -12261,6 +12392,16 @@ def _execute_replication(job, paced=False):
             _update_repl_status(db, job_id, 'error', why)
             logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
             return
+        # MK Jan 2027 - the tenant quota for the replica at the guest's size now; the job's
+        # replica on the target goes ahead of the new one below, so it is credited
+        why, _replica_gone = _replica_quota_refusal(
+            job, source_mgr, source_node,
+            lambda: [tgt_vmid] if replacing and _is_replica_of_job(
+                target_mgr, replacing, tgt_vmid, vm_type, job_id) else [])
+        if why:
+            _update_repl_status(db, job_id, 'error', why)
+            logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
+            return
 
         logging.info(f"[XCREPL] Job {job_id}: replicating {vm_type}/{vmid} from {source_node} -> {target_node} ({target_cid})")
 
@@ -12518,6 +12659,8 @@ def _execute_replication(job, paced=False):
                                 if not del_ok:
                                     raise RuntimeError(f"delete task failed: {del_detail}")
                             logging.info(f"[XCREPL] Job {job_id}: old replica {tgt_vmid} removed from target")
+                            if _replica_gone:
+                                _replica_gone()
                         else:
                             raise RuntimeError(f"delete request failed: {del_resp.status_code} {del_resp.text[:200]}")
                     except Exception as e:
@@ -13090,8 +13233,8 @@ def create_cross_cluster_replication():
     if target_cluster not in cluster_managers:
         return jsonify({'error': 'Target cluster not found'}), 404
     # MK Nov 2026 - the job keeps the guest type, the target node and storage, and every run
-    # puts them into API paths and the replica's disk lines; the source node goes into the
-    # config read of the quota check below. Names only, on the cluster each one belongs to
+    # puts them into API paths and the replica's disk lines; a source node sent along is held
+    # to the same. Names only, on the cluster each one belongs to
     if data.get('vm_type', 'qemu') not in ('qemu', 'lxc'):
         return jsonify({'error': 'vm_type is qemu or lxc'}), 400
     from pegaprox.utils.sanitization import validate_hostname, validate_storage_name
@@ -13217,8 +13360,10 @@ def create_cross_cluster_replication():
     from pegaprox.utils.rbac import landing_adds, quota_tenant
     _qerr, _qwarn = tenant_quota_gate(
         _xu, f'replication of {vmid} to {target_cluster}',
+        # MK Jan 2027 - measured where the cluster lists the guest, the node a run finds it on:
+        # a source_node of the request the guest is not on counted its boot disk alone
         lambda: landing_adds(quota_tenant(_xu), target_cluster,
-                             guest_size(cluster_managers[source_cluster], data.get('source_node') or '',
+                             guest_size(cluster_managers[source_cluster], '',
                                         data.get('vm_type', 'qemu'), int(vmid))),
         cluster=cluster_managers[target_cluster].config.name,
         hold={'cluster_id': target_cluster, 'key': ('xcrepl', job_id), 'ttl': _REPLICA_HOLD_TTL})
@@ -13578,6 +13723,8 @@ def run_cross_cluster_replication(job_id):
     # kick off in background so the API responds right away
     # NS: detect same-cluster -> use local replication
     job_dict = dict(job)
+    # whoever starts a run by hand answers for it, to the tenant quota as well
+    job_dict['run_by'] = _xu
     is_local = job_dict.get('source_cluster') == job_dict.get('target_cluster')
     handler = _execute_local_replication if is_local else _execute_replication
     try:

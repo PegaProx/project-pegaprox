@@ -156,6 +156,26 @@ def _stored_server_access(vmware_id):
     return False, (jsonify({'error': 'Access denied to this ESXi server'}), 403)
 
 
+def _sync_xhm_source(vmware_id):
+    """MK Jan 2027 - the cluster entry of a standalone ESXi host follows its server. A start
+    wraps each loaded ESXi host in an ESXiClusterManager in cluster_managers, and /api/xhm/*
+    takes its source from there; update and delete wrote vmware_managers alone, so a deleted
+    host stayed a migration source until the next restart, with the session and the password
+    of its old manager, and an edited one kept its old address, password and links.
+    No server, no ESXi host or a disabled one: no entry (core/ha.py _drop does the same on a
+    standby). An enabled ESXi host: a new adapter around the manager registered now. An entry
+    that is no ESXi adapter (a cluster under the same id) is left alone."""
+    entry = cluster_managers.get(vmware_id)
+    if entry is not None and getattr(entry, 'cluster_type', '') != 'esxi':
+        return
+    mgr = vmware_managers.get(vmware_id)
+    if mgr is None or getattr(mgr, 'server_type', '') != 'esxi' or not getattr(mgr, 'enabled', True):
+        cluster_managers.pop(vmware_id, None)
+    elif getattr(entry, '_vmware', None) is not mgr:
+        from pegaprox.core.esxi_cluster import ESXiClusterManager
+        cluster_managers[vmware_id] = ESXiClusterManager(vmware_id, mgr)
+
+
 def _link_refusal(links, new=False):
     """Why the caller may not link a server to `links` (its linked_clusters), as a response to
     `return`, or None.
@@ -467,6 +487,7 @@ def update_vmware_server(vmware_id):
     # registry: an update or a delete meanwhile sees the server this save wrote
     if config.get('enabled', True) or vmware_id in vmware_managers:
         vmware_managers[vmware_id] = mgr
+    _sync_xhm_source(vmware_id)
     if config.get('enabled', True):
         if host_changed and credentials_preserved:
             try:
@@ -498,6 +519,7 @@ def delete_vmware_server(vmware_id):
     name = vmware_managers[vmware_id].name if vmware_id in vmware_managers else vmware_id
     if vmware_id in vmware_managers:
         del vmware_managers[vmware_id]
+    _sync_xhm_source(vmware_id)
     
     db = get_db()
     db.conn.cursor().execute("DELETE FROM vmware_servers WHERE id = ?", (vmware_id,))
@@ -1446,6 +1468,11 @@ def get_vmware_migration_plan(vmware_id, vm_id):
             allowed, _ = check_cluster_access(cid)
             if not allowed:
                 continue
+            # MK Jan 2027 - a VM ACL row or a pool grant lets a caller into the cluster, not
+            # place a guest there: the migrate routes refuse that target, so its nodes and
+            # storages are no part of this caller's plan either
+            if caller_is_scoped(user, cid):
+                continue
             nodes = list(cmgr.nodes.keys()) if cmgr.nodes else []
             node_storages = {}
             for n in nodes:
@@ -1615,7 +1642,15 @@ def start_vmware_migration(vmware_id, vm_id):
     # migration would abort before it even started.
     mgr.ensure_connected()
     vm_detail = mgr.get_vm(vm_id)
-    vm_name = vm_detail.get('data', {}).get('name', vm_id) if 'data' in vm_detail else vm_id
+    # MK Jan 2027 - this read is what the quota counts and what the job is told to build:
+    # without it there is nothing to count
+    if not isinstance(vm_detail, dict) or not isinstance(vm_detail.get('data'), dict):
+        _why = vm_detail.get('error') if isinstance(vm_detail, dict) else None
+        return jsonify({'error': f"The guest could not be read on ESXi: {str(_why or 'no answer')[:300]}"}), 502
+    vm_name = vm_detail['data'].get('name', vm_id)
+    # MK Jan 2027 - the host picks the name and its length, and the task, its log and two audit
+    # rows keep it: no longer than the bulk submit cuts it
+    vm_name = str(vm_name or vm_id)[:200]
     # MK Dec 2026 (#1248) - the door of the Windows fields, for what needs the guest: a SCSI
     # controller on auto that this guest cannot boot from is refused, dry run or not
     from pegaprox.core import v2p_twostage as _v2p_ts
@@ -1632,6 +1667,8 @@ def start_vmware_migration(vmware_id, vm_id):
         if _plan_err:
             return _plan_err
     _skipped = {i for i, e in (_opts['disk_map'] or {}).items() if e['skip']}
+    # from here on the body holds the size the quota is asked about, and the job builds that
+    _v2p_pin_size(vm_detail, data, _skipped)
 
     # MK Nov 2026 - the VMID it lands under: a chosen one asked of the target now (the
     # task asks once more before it creates the guest), else the tenant range the task keeps to
@@ -2142,21 +2179,48 @@ def _v2p_agent_privileges(cluster_id, *plans):
     return report, v2p_winprep.agent_privileges_warning(report, name)
 
 
-def _v2p_footprint(vm_detail, data, skipped):
-    """{cores, memory_gb, disk_gb} of the guest a migration lands on the target, sized as
-    core/v2p.py builds it: the request's sockets, cores and memory over what ESXi reports,
-    without the disks left behind."""
+def _v2p_landing(vm_detail, data, skipped):
+    """(sockets, cores per socket, memory in MiB, bytes of its disks) of the guest a migration
+    lands on the target, as whole numbers and with the fill-ins of the create call in
+    core/v2p.py: a number the request gives goes over what ESXi reports, a missing one is a
+    single socket holding every vCPU, and ESXi's memory or 2048 MiB. A disk left behind is
+    not in the sum. What is no number in ESXi's answer counts as missing and never raises:
+    the quota gate lets a request through whose count failed. MK Jan 2027"""
+    def _n(v):
+        try:
+            return max(0, int(v or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
     vd = (vm_detail.get('data') or {}) if isinstance(vm_detail, dict) else {}
-    cpu = vd.get('cpu') or {}
-    sockets = int(data.get('sockets') or cpu.get('sockets') or 0)
-    per = int(data.get('cores_per_socket') or cpu.get('cores_per_socket') or 0)
-    cores = sockets * per if sockets and per else int(cpu.get('count') or 1)
-    mem_mb = float(data.get('memory') or (vd.get('memory') or {}).get('size_MiB') or 0)
+    vd = vd if isinstance(vd, dict) else {}
+    cpu, mem = vd.get('cpu'), vd.get('memory')
+    sockets = _n(data.get('sockets')) or 1
+    per = (_n(data.get('cores_per_socket'))
+           or _n(cpu.get('count') if isinstance(cpu, dict) else vd.get('cpu_count')) or 1)
+    mem_mb = (_n(data.get('memory'))
+              or _n(mem.get('size_MiB') if isinstance(mem, dict) else vd.get('memory_size_MiB')) or 2048)
     disks = vd.get('disks') or {}
     # a disk left behind does not land on the target
-    disk_b = sum(float((d or {}).get('capacity') or 0) for i, d in
+    disk_b = sum(_n(d.get('capacity')) if isinstance(d, dict) else 0 for i, d in
                  enumerate(disks.values() if isinstance(disks, dict) else disks) if i not in skipped)
-    return {'cores': cores, 'memory_gb': mem_mb / 1024.0, 'disk_gb': disk_b / 1024.0 ** 3}
+    return sockets, per, mem_mb, disk_b
+
+
+def _v2p_footprint(vm_detail, data, skipped):
+    """{cores, memory_gb, disk_gb} the tenant quota counts for the guest a migration lands on
+    the target, sized as core/v2p.py builds it (_v2p_landing)."""
+    sockets, per, mem_mb, disk_b = _v2p_landing(vm_detail, data, skipped)
+    return {'cores': sockets * per, 'memory_gb': mem_mb / 1024.0, 'disk_gb': disk_b / 1024.0 ** 3}
+
+
+def _v2p_pin_size(vm_detail, data, skipped):
+    """MK Jan 2027 - the size the quota counts, written into the migration's body over what
+    it held. The job reads the guest on ESXi once more, and that answer is up to whoever runs
+    the host or resizes the guest meanwhile: 2 vCPUs were counted and the 64 of the later
+    answer built. The job takes sockets, cores and memory from the body before ESXi's, so it
+    builds what was counted, and copies no more disk than counted_disk_bytes."""
+    (data['sockets'], data['cores_per_socket'], data['memory'],
+     data['counted_disk_bytes']) = _v2p_landing(vm_detail, data, skipped)
 
 
 def _v2p_plan(mgr, vm_id, data, opts, vm_detail, inv=None, exp=None):
@@ -2940,13 +3004,16 @@ def _bulk_start_item(app, run, item):
         vm_detail = mgr.get_vm(vm_id)
         if not isinstance(vm_detail, dict) or not isinstance(vm_detail.get('data'), dict):
             return {'state': 'failed', 'note': 'The guest could not be read on ESXi'}
-        vm_name = str(vm_detail['data'].get('name') or vm_id)
+        # read again when the guest's turn comes: cut as the submit cut the first read
+        vm_name = str(vm_detail['data'].get('name') or vm_id)[:200]
         plan, perr = _v2p_plan(mgr, vm_id, body, opts, vm_detail)
         if perr:
             return {'state': 'failed', 'note': _answer_error(perr)}
         if not plan['ok']:
             return {'state': 'failed', 'note': 'The plan no longer fits the target node: ' + '; '.join(plan['errors'])}
         skipped = {i for i, e in (opts['disk_map'] or {}).items() if e['skip']}
+        # the size the quota counts for this guest is the size its job builds
+        _v2p_pin_size(vm_detail, body, skipped)
         # MK Nov 2026 - its chosen VMID asked again (the run holds it since the submit),
         # or the caller's tenant range as it stands now for the automatic one
         pick, verr = _vmid_pick(user, s['target_cluster'], body.get('target_vmid'), mine=(run.holder,))

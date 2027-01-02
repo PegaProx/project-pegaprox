@@ -1809,12 +1809,51 @@ class XcpngManager:
             for sref in snap_refs:
                 if api.VM.get_name_label(sref) == snapname:
                     api.VM.revert(sref)
+                    # MK Jan 2027 - the snapshot's vCPUs, memory and disks are the guest's again,
+                    # and the quota counts the inventory: read it anew
+                    self._cached_vms = None
                     self.logger.info(f"Reverted VM {vmid} to snapshot '{snapname}'")
                     return {'success': True}
             return {'error': f'Snapshot {snapname} not found'}
         except Exception as e:
             self.logger.error(f"rollback_snapshot {vmid}: {e}")
             return {'error': str(e)}
+
+    def get_snapshot_size(self, node, vmid, vm_type='qemu', snapname=''):
+        """MK Jan 2027 - the size a guest has once VM.revert took it back to its snapshot of
+        that name, as an inventory row counts it (maxcpu, maxmem, maxdisk, read as _fetch_vms
+        reads them): a XAPI snapshot is a VM record of its own, with its own vCPUs, memory and
+        disks. Several snapshots may share the name; each figure is then the highest of them,
+        so it holds whichever one rollback_snapshot reverts to. A failure says 'found' when a
+        snapshot of that name is there and could not be measured."""
+        api = self._api()
+        if not api:
+            return {'success': False, 'error': 'Not connected'}
+        found = False
+        try:
+            ref = self._resolve_vm(vmid)
+            size = {}
+            for sref in api.VM.get_snapshots(ref):
+                if api.VM.get_name_label(sref) != snapname:
+                    continue
+                found = True
+                rec = api.VM.get_record(sref)
+                disk_total = 0
+                for vbd_ref in rec.get('VBDs', []):
+                    vbd_rec = api.VBD.get_record(vbd_ref)
+                    vdi_ref = vbd_rec.get('VDI', 'OpaqueRef:NULL')
+                    if vbd_rec.get('type') == 'Disk' and vdi_ref != 'OpaqueRef:NULL':
+                        disk_total += int(api.VDI.get_virtual_size(vdi_ref))
+                row = {'maxcpu': int(rec.get('VCPUs_max', 0)) or int(rec.get('VCPUs_at_startup', 0)),
+                       'maxmem': int(rec.get('memory_dynamic_max', 0)) or int(rec.get('memory_static_max', 0)),
+                       'maxdisk': disk_total}
+                size = {k: max(v, size.get(k, 0)) for k, v in row.items()}
+            if not found:
+                return {'success': False, 'error': f'Snapshot {snapname} not found'}
+            return {'success': True, **size}
+        except Exception as e:
+            self.logger.error(f"get_snapshot_size {vmid}: {e}")
+            return {'success': False, 'found': found, 'error': str(e)}
 
     # ──────────────────────────────────────────
     # Storage content

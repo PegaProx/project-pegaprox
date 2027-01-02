@@ -90,6 +90,56 @@ def clock_now():
             pass
 
 
+# MK Jan 2027 - bodies sent as they are read (a file, MultipartEncoder, a generator): an upload
+# takes as long as its size does, so it keeps the per-read timeout alone
+_SENT_WHOLE = (str, bytes, bytearray, dict, list, tuple)
+
+
+def whole_answer_deadline(request):
+    """`request` (a Session.request) with one deadline for the complete answer of a call: its
+    connect plus its read timeout. requests counts the timeout anew for each read from the
+    socket, so a peer that let one byte out every few seconds never ran out of it and held
+    its caller, a background loop of every tenant or a request slot, for as long as it liked.
+    Past the deadline the call ends as a ReadTimeout, as one to a peer that says nothing.
+    Left as it was: a stream (its reader sets the pace), an upload read from a file or an
+    iterator, a call without a numeric timeout, and a process without gevent, where no timer
+    stops a blocked read. A timer of the caller's own passes through."""
+    def bounded(method, url, *args, **kwargs):
+        limit = kwargs.get('timeout')
+        parts = limit if isinstance(limit, tuple) else (limit, limit)
+        body = kwargs.get('data')
+        if (not GEVENT_PATCHED or args or kwargs.get('stream') or len(parts) != 2
+                or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in parts)
+                or (body is not None and not isinstance(body, _SENT_WHOLE))):
+            return request(method, url, *args, **kwargs)
+        import gevent
+        import requests
+        total = float(sum(parts))
+        clock_now()
+        whole = gevent.Timeout(total)
+        whole.start()
+        try:
+            return request(method, url, **kwargs)
+        except gevent.Timeout as fired:
+            if fired is not whole:
+                raise
+            from urllib.parse import urlsplit
+            raise requests.exceptions.ReadTimeout(
+                f'{urlsplit(str(url)).hostname} sent no complete answer within {total:g} s') from None
+        finally:
+            whole.close()
+    return bounded
+
+
+def bound_whole_answers(session):
+    """whole_answer_deadline on every call of `session`. A stand-in without request() is
+    left as it is, as _refuse_redirects leaves it."""
+    request = getattr(session, 'request', None)
+    if request is not None:
+        session.request = whole_answer_deadline(request)
+    return session
+
+
 class HubTurns:
     """yield_to_hub() from a loop at most every `every` seconds: a step costs a clock read,
     a turn a millisecond, so a loop of a thousand quick steps does not pay a second for it

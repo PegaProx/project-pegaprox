@@ -28,7 +28,8 @@ def load_audit_log():
     """
     try:
         db = get_db()
-        n = len(db.get_audit_log(limit=10000))  # recent entries
+        # MK Jan 2027 - counted in SQLite: the rows themselves, details and all, are not needed
+        n = db.conn.execute('SELECT COUNT(*) FROM (SELECT 1 FROM audit_log LIMIT 10000)').fetchone()[0]
         logging.info(f"Loaded {n} audit log entries from SQLite")
         return n
     except Exception as e:

@@ -1119,11 +1119,30 @@ def _vm_snapshot_rollback():
 
         if not _valid_snapshot_name(snapname):
             return {'error': 'Invalid snapshot name'}
-        result = mgr.rollback_snapshot(node, int(vmid), vm_type, snapname)
+        # MK Jan 2027 - the snapshot's cores, memory and disks come back with it: counted against
+        # the tenant quota as the rollback route counts them
+        from pegaprox.api.helpers import tenant_quota_gate
+        from pegaprox.api.vms import rollback_growth
+        from pegaprox.utils import rbac
+        # the portal answers a failure with 200, which keeps a hold: this one goes by its key
+        hold_key = f'portal-rollback:{uuid.uuid4().hex}'
+        qerr, qwarn = tenant_quota_gate(
+            user, f"portal rollback of {vm_type} {vmid} to '{snapname}'",
+            lambda: rollback_growth(mgr, node, vm_type, int(vmid), snapname),
+            cluster=mgr.config.name,
+            hold={'cluster_id': cluster_id, 'vmid': int(vmid), 'grow': True, 'key': hold_key})
+        if qerr:
+            return qerr
+        try:
+            result = mgr.rollback_snapshot(node, int(vmid), vm_type, snapname)
+        except Exception:
+            rbac.quota_release_key(hold_key)
+            raise
         if result.get('success'):
             from pegaprox.utils.audit import log_audit
             log_audit(username, 'portal.snapshot_rollback', f'Rollback to "{snapname}" on VM {vmid}', cluster=mgr.config.name, cluster_id=cluster_id)
-            return {'success': True, 'snapname': snapname}
+            return {'success': True, 'snapname': snapname, **({'quota_warning': qwarn} if qwarn else {})}
+        rbac.quota_release_key(hold_key)
         return {'error': result.get('error', 'Rollback failed')}
     except Exception as e:
         return {'error': str(e)}
