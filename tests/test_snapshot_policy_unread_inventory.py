@@ -58,7 +58,7 @@ URL = '/api/clusters/cluster_1/snapshot-policies'
 def silent_cluster(api, monkeypatch):
     """A cluster whose guest list read timed out, and a run-now that only records."""
     runs = []
-    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False: runs.append(pid))
+    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False, started_by='': runs.append(pid))
     m = _policy_cluster(api, [])
     m.get_vm_resources.return_value = UnreadList('timed out')
     return runs

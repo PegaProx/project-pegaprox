@@ -198,3 +198,54 @@ def test_a_policy_whose_creator_is_present_still_runs(api, db, seed, monkeypatch
     snaps._execute_policy('polLive', force=True)
 
     assert len(spy.snapshotted) == 2, _run_status(db, 'polLive')
+
+
+# --- and its creator disabled, or a mirror while the federation is off -------------------------
+# NS Jan 2027 - the row was the only question, so a policy went on in the name of an account
+# an admin had disabled, whose own requests all got 401. require_auth refuses both.
+
+def _last_run_status(db, pid):
+    return db.conn.execute('SELECT last_run_status FROM snapshot_policies WHERE id=?', (pid,)).fetchone()[0]
+
+
+def test_a_policy_whose_creator_is_disabled_takes_no_snapshot(api, db, seed):
+    seed.user('owner', role='admin', enabled=False)
+    spy = _SnapshotSpy()
+    api.set_manager('cluster_1', spy)
+    _seed_policy(db, 'polOff', created_by='owner')
+
+    snaps._execute_policy('polOff', force=True)
+
+    assert spy.snapshotted == [], 'the policy of a disabled account took snapshots'
+    assert _run_status(db, 'polOff') == ('failed', 'policy creator no longer exists or is disabled')
+    assert _last_run_status(db, 'polOff') == 'failed'
+
+
+def test_the_policy_runs_again_once_its_creator_is_enabled_again(api, db, seed):
+    seed.user('owner', role='admin', enabled=False)
+    spy = _SnapshotSpy()
+    api.set_manager('cluster_1', spy)
+    _seed_policy(db, 'polBack', created_by='owner')
+    snaps._execute_policy('polBack', force=True)
+    assert spy.snapshotted == []
+
+    seed.user('owner', role='admin', enabled=True)
+    snaps._execute_policy('polBack', force=True)
+
+    assert len(spy.snapshotted) == 2, _run_status(db, 'polBack')
+
+
+def test_a_policy_of_a_mirror_while_the_federation_is_off_takes_no_snapshot(api, db, seed):
+    from pegaprox.core import federation
+    assert not federation.enabled()
+    seed.user('visitor', role='admin')
+    db.conn.execute("UPDATE users SET fed_home = 'site-b' WHERE username = 'visitor'")
+    db.conn.commit()
+    spy = _SnapshotSpy()
+    api.set_manager('cluster_1', spy)
+    _seed_policy(db, 'polMirror', created_by='visitor')
+
+    snaps._execute_policy('polMirror', force=True)
+
+    assert spy.snapshotted == []
+    assert _run_status(db, 'polMirror')[0] == 'failed'

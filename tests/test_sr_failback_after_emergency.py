@@ -147,7 +147,7 @@ def test_the_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, monkeypa
     import pegaprox.api.site_recovery as srapi
     import pegaprox.utils.rbac as rbac
     user = seed.user('dr_op', role='admin', tenant_id='tenant_a')
-    monkeypatch.setattr(srapi, '_authz_plan_vms', lambda plan, starts_vms=False: (True, None))
+    monkeypatch.setattr(srapi, '_authz_plan_vms', lambda plan, starts_vms=False, moves_vms=False: (True, None))
     may = {'delete': False}
     monkeypatch.setattr(rbac, 'user_can_access_vm',
                         lambda u, cid, vmid, perm, vm_type=None: perm != 'vm.delete' or may['delete'])

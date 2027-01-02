@@ -23,7 +23,7 @@ URL = '/api/clusters/cluster_1/snapshot-policies'
 def started(monkeypatch):
     """Run now starts a thread; record the policy instead of running it."""
     runs = []
-    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False: runs.append(pid))
+    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False, started_by='': runs.append(pid))
     return runs
 
 

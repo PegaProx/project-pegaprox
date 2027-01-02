@@ -32,7 +32,7 @@ SHOWN = sorted([
     'Started download: debian.iso from http://93.184.216.34/isos/[REDACTED]... [lab]',
     'Started download: debian.iso from http://93.184.216.34/isos/[REDACTED]... [lab]',
     'Started download: debian.iso from http://[REDACTED]... [lab]',
-    'Started download: debian.iso from https://93.184.216.34/[REDACTED]?token=[REDACTED]... [lab]',
+    'Started download: debian.iso from https://93.184.216.34/[REDACTED]... [lab]',
     'Started download: debian.iso from http://93.184.216.34/isos/[REDACTED] [lab]',
 ])
 SECRETS = ('mirroruser', 'ssw0rd', 'Sec r3t', 'r3t', 'ZqZq', 'tok3n')

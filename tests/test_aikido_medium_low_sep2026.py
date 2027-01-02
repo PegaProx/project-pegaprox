@@ -210,9 +210,11 @@ def test_the_four_vm_starting_failover_routes_ask_for_start():
     routes deliberately stay on vm.view."""
     src = open('pegaprox/api/site_recovery.py').read()
 
-    # the four that start a run, and test cleanup and cancel, which take one down
-    assert src.count('_authz_plan_vms(plan, starts_vms=True)') == 6
-    assert 'def _authz_plan_vms(plan, starts_vms=False)' in src
+    # emergency, test, test cleanup and cancel; the planned failover and the failback move
+    # the guests as well and say so with moves_vms
+    assert src.count('_authz_plan_vms(plan, starts_vms=True)') == 4
+    assert src.count('_authz_plan_vms(plan, starts_vms=True, moves_vms=True)') == 2
+    assert 'def _authz_plan_vms(plan, starts_vms=False, moves_vms=False)' in src
 
 
 def test_an_unconfined_dr_operator_is_not_asked_for_vm_start():
@@ -223,7 +225,7 @@ def test_an_unconfined_dr_operator_is_not_asked_for_vm_start():
     fn = src[src.index('def _authz_plan_vms('):src.index('# ---- CRUD: Plans ----')]
 
     assert 'caller_is_scoped' in fn
-    assert "perm = 'vm.start'" in fn
+    assert "perms = ('vm.start',)" in fn
 
 
 # ── 469089235: which role the template path reads ────────────────────────────

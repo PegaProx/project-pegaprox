@@ -74,7 +74,7 @@ def test_a_run_of_a_policy_whose_author_is_gone(api, db, people):
     pid = _policy(db, created_by='ghost')
     snaps._execute_policy(pid, True)
     hers = _runs(mal, pid)
-    assert [(r['status'], r['log']) for r in hers] == [('failed', 'policy creator no longer exists')]
+    assert [(r['status'], r['log']) for r in hers] == [('failed', 'policy creator no longer exists or is disabled')]
     assert 'ghost' in _runs(boss, pid)[0]['log']
 
 

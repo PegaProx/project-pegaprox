@@ -231,7 +231,7 @@ def _snap_stored(db, pid):
 def test_the_token_of_a_narrower_role_has_no_empty_snapshot_policy_of_its_owner(api, seed, db, monkeypatch):
     import pegaprox.api.snapshots as snaps
     runs = []
-    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False: runs.append(pid))
+    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False, started_by='': runs.append(pid))
     seed.user('boss', role='admin')
     seed.vm_acl('cluster_1', 100, ['boss'])   # the 'user' token of this admin reaches guest 100 only
     _policy_cluster(api, [_vm(100)])
