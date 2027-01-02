@@ -29,6 +29,33 @@ def test_reboot_event_reaches_the_alert_notification_pipeline(monkeypatch):
     assert persisted[0][-1] == 'pve-01'
 
 
+def test_a_reboot_rule_with_email_sends_the_mail(monkeypatch):
+    """The rule dialog ticks Email for a new rule. The notice went to the handlers and the
+    webhooks, and the mail never left: it goes through dispatch_alert now, as other alerts do."""
+    from pegaprox.background import alerts
+
+    mails, rule = [], {
+        'id': 'rolling-1', 'name': 'Rolling Updates', 'cluster_id': 'cluster_1',
+        'metric': 'rolling_update', 'target_type': 'cluster', 'enabled': True,
+        'channels': ['email'],
+    }
+    monkeypatch.setattr(alerts, '_notification_handlers', [])
+    monkeypatch.setattr(alerts, '_upsert_active_alert', lambda *args: None)
+    monkeypatch.setattr(alerts, 'load_server_settings', lambda: {'alert_email_recipients': ['ops@example.com']})
+    monkeypatch.setattr(alerts, 'send_email',
+                        lambda to, subject, body, html=None: mails.append((to, subject, body)) or (True, None))
+    monkeypatch.setattr(alerts, 'load_alerts_config', lambda: {'alerts': [rule]})
+
+    assert alerts.emit_rolling_update_reboot_event('cluster_1', 'pve-01') is True
+    assert [(to, subject) for to, subject, _ in mails] == [
+        (['ops@example.com'], '[PegaProx Alert] Node pve-01 rebooting for rolling update')]
+    assert 'pve-01' in mails[0][2] and 'cluster_1' in mails[0][2]
+
+    rule['channels'] = []
+    assert alerts.emit_rolling_update_reboot_event('cluster_1', 'pve-01') is True
+    assert len(mails) == 1, 'a rule without Email sent a mail'
+
+
 def test_reboot_event_is_silent_without_an_enabled_rolling_update_alarm(monkeypatch):
     from pegaprox.background import alerts
 

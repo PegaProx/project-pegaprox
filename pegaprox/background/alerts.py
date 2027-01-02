@@ -1141,21 +1141,33 @@ def emit_rolling_update_reboot_event(cluster_id, node):
         except Exception as e:
             logging.debug(f"[RollingUpdate] active alert persist failed: {e}")
 
-        for handler in list(_notification_handlers):
-            try:
-                handler(alert_data)
-            except Exception as e:
-                logging.debug(f"[RollingUpdate] notification handler failed: {e}")
-
+        # MK Jan 2027 - through dispatch_alert like every other alert (#815): the handlers and
+        # the webhooks went out from here, the mail never, though the rule dialog offers it
+        # and ticks it for a new rule. The channels the rule names and no more, as before
         selected = rule.get('channels') if isinstance(rule.get('channels'), list) else []
-        # the ids the rule names and no more: ALL_WEBHOOKS in a stored list is no channel
-        webhook_ids = [str(c) for c in selected if str(c) not in ('email', 'log', ALL_WEBHOOKS)]
-        if webhook_ids:
-            try:
-                from pegaprox.utils.webhooks import send_to_channels
-                send_to_channels(alert_data, channel_ids=webhook_ids)
-            except Exception as e:
-                logging.debug(f"[RollingUpdate] webhook dispatch failed: {e}")
+        stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        rows = [('Rule', rule.get('name') or 'rolling_update'), ('Cluster', cluster_id),
+                ('Node', node), ('Time', stamp)]
+        body = (f"{alert_data['message']}\n\n" + '\n'.join(f"{k}: {v}" for k, v in rows)
+                + "\n\nThis is an automated alert from PegaProx.\n")
+        _e = html_lib.escape
+        html_body = (
+            f"<h2 style=\"color: #2563eb;\">{_e(alert_data['alert_name'])}</h2>"
+            f"<p>{_e(alert_data['message'])}</p>"
+            "<table style=\"border-collapse: collapse; width: 100%; max-width: 500px;\">"
+            + ''.join(f"<tr><td style=\"padding: 6px; border: 1px solid #ddd;\"><strong>{_e(str(k))}</strong></td>"
+                      f"<td style=\"padding: 6px; border: 1px solid #ddd;\">{_e(str(v))}</td></tr>" for k, v in rows)
+            + "</table><p style=\"color: #666; font-size: 12px; margin-top: 20px;\">"
+              "This is an automated alert from PegaProx.</p>")
+        try:
+            recipients = (load_server_settings() or {}).get('alert_email_recipients') or []
+        except Exception:
+            recipients = []
+        try:
+            dispatch_alert(dict(rule, channels=selected), alert_data,
+                           f"[PegaProx Alert] {alert_data['alert_name']}", body, html_body, recipients)
+        except Exception as e:
+            logging.debug(f"[RollingUpdate] notification failed: {e}")
     return True
 
 
