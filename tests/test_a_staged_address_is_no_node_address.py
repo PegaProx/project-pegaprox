@@ -66,7 +66,7 @@ def _cluster(pve2_net=STAGED, corosync_apart=False):
         return _Answer(404, {'data': []})
     m = types.SimpleNamespace(
         id='lab', is_connected=True, host='10.0.0.11', raw_host='10.0.0.11', api_port=8006,
-        logger=logging.getLogger('test'), ha_config={},
+        logger=logging.getLogger('test'), ha_config={}, withhold_node_passwords=frozenset(),
         config=types.SimpleNamespace(host='10.0.0.11', ssh_port=22, ssh_disabled=False),
         nodes={'pve1': {'node': 'pve1'}, 'pve2': {'node': 'pve2'}},
         _api_get=api_get, _create_session=lambda: types.SimpleNamespace(get=lambda url, **kw: api_get(url)))
