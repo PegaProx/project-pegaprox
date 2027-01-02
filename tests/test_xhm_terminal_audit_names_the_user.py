@@ -72,4 +72,4 @@ def test_a_task_made_without_a_user_still_says_system(monkeypatch):
     monkeypatch.setattr(xhm_core, 'log_audit', lambda user, action, *a, **k: rows.append((user, action, k)))
     t = xhm_core.XHMigrationTask('7e570000', 'pve_to_xcpng', PVE, 'pve1', '105', XCP, '', 'sr1')
     t.set_phase('failed', 'no')
-    assert rows == [('system', 'xhm.migration.failed', {'ip_address': None, 'cluster': XCP})]
+    assert rows == [('system', 'xhm.migration.failed', {'ip_address': None, 'cluster': XCP, 'cluster_id': XCP})]
