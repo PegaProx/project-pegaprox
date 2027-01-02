@@ -107,16 +107,18 @@ def test_a_test_under_another_fingerprint_gets_no_stored_secret(store, delegate,
     assert logins == []
 
 
-@pytest.mark.parametrize('body', [{'ssl_verify': False}, {'ssl_verify': '/tmp/ca.pem'},
-                                  {'fingerprint': OTHER}])
-def test_a_test_cannot_take_the_verification_off_a_stored_secret(store, delegate, logins, body):
+@pytest.mark.parametrize('body, said', [({'ssl_verify': False}, 'Re-enter'),
+                                        # a CA bundle path is no setting at all (the switch is a flag)
+                                        ({'ssl_verify': '/tmp/ca.pem'}, 'ssl_verify is true or false'),
+                                        ({'fingerprint': OTHER}, 'Re-enter')])
+def test_a_test_cannot_take_the_verification_off_a_stored_secret(store, delegate, logins, body, said):
     """That includes pinning a verified server: with a pin, urllib3 matches no host name."""
     store(fingerprint='', ssl_verify=True)
 
     r = delegate.post(f'{URL}/test', json={**_without(_EDIT, 'fingerprint', 'ssl_verify'), **body})
 
     assert r.status_code == 400, r.get_data(as_text=True)
-    assert 'Re-enter' in r.get_json()['error']
+    assert said in r.get_json()['error']
     assert logins == []
 
 
