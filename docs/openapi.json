@@ -26359,7 +26359,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "pbs.view"
+          "admin.settings"
         ]
       }
     },
