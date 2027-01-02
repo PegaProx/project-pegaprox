@@ -2665,8 +2665,18 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
                           + (f", {muted} muted" if muted else ''))
 
 
+# the stored event rules the last tick left out for whoever stands behind them, as
+# (id, cluster_id, metric). check_event_alerts keeps what they have open for one tick.
+_left_out = set()
+
+
+def _rule_key(r):
+    return (r.get('id'), r.get('cluster_id'), r.get('metric'))
+
+
 def check_event_alerts(now=None):
     """One tick of every event rule. alerts.alert_check_loop calls it on the active only."""
+    global _left_out
     from pegaprox.background import alerts as A
     from pegaprox.api.helpers import load_server_settings
     now = now or time.time()
@@ -2676,8 +2686,17 @@ def check_event_alerts(now=None):
     except Exception as e:
         logging.warning(f"[AlertEvents] rules unreadable: {e}")
         return
+    stored = rules
     rules = A.rules_in_force(qnetd_rules_allowed(rules, A._record_eval), A._record_eval)
-    _close_orphans(rules)
+    # MK Jan 2027 - a rule left out for its author or its QNetd administrator has what it had
+    # open closed once it was left out two ticks running. A read of the account, its grants
+    # or its tenant that fails leaves it out for that tick alone, and its incidents closed
+    # then and were raised again on the next tick, with a new notice.
+    kept = {_rule_key(r) for r in rules}
+    out = {_rule_key(r) for r in stored} - kept
+    spared = [r for r in stored if _rule_key(r) in out and _rule_key(r) not in _left_out]
+    _left_out = out
+    _close_orphans(rules + spared)
     prune_mutes(now)
     by_cluster = {}
     for r in rules:

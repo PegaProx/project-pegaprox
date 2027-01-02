@@ -168,13 +168,42 @@ def test_who_picks_another_target_or_other_channels_becomes_the_author(api, mall
 
 
 def test_an_event_rule_is_silent_and_what_it_had_open_closes(mallory, seed, monkeypatch):
+    """Closed on the second tick the rule is left out, see the test below for the first."""
     rule = _create(mallory, metric='task_failed', target_type='cluster', target_id=None)
+    monkeypatch.setattr(alert_events, '_left_out', set(), raising=False)
     kept = []
     monkeypatch.setattr(alert_events, '_close_orphans', lambda rules: kept.append([r['id'] for r in rules]))
     alert_events.check_event_alerts()
     _to_globex(seed)
     alert_events.check_event_alerts()
-    assert kept == [[rule['id']], []]
+    alert_events.check_event_alerts()
+    assert kept == [[rule['id']], [rule['id']], []]
+
+
+def test_an_author_read_that_fails_on_one_tick_closes_nothing_of_the_event_rule(mallory, monkeypatch):
+    """The rule is left out for that tick, as on any answer short of yes. What it had open
+    stays so: closed then, it was raised again on the next tick with a new notice."""
+    import pegaprox.utils.auth as auth
+    rule = _create(mallory, metric='task_failed', target_type='cluster', target_id=None)
+    monkeypatch.setattr(alert_events, '_left_out', set(), raising=False)
+    kept = []
+    monkeypatch.setattr(alert_events, '_close_orphans', lambda rules: kept.append([r['id'] for r in rules]))
+    real, fails = auth.resolve_authz_user, []
+
+    def read(session):
+        if fails and session.get('user') == 'mallory':
+            fails.pop()
+            raise OSError('database is locked')
+        return real(session)
+    monkeypatch.setattr(auth, 'resolve_authz_user', read)
+
+    alert_events.check_event_alerts()
+    fails.append(1)
+    alert_events.check_event_alerts()
+    assert fails == [], 'the author was not read on the second tick'
+    alert_events.check_event_alerts()
+
+    assert kept == [[rule['id']]] * 3
 
 
 def test_a_rolling_update_reboot_is_not_told_to_the_lost_cluster(mallory, seed, sent):
