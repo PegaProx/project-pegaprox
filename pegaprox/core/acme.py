@@ -62,9 +62,10 @@ def _acme_request(method, url, **kwargs):
     with requests.Session() as session:
         session.mount('https://', _AcmeTrustAdapter())
         # NS Jan 2027 - a directory, an order or a chain is a few KB: nothing past 64 KB is
-        # read, and a chain that long is more than OpenSSL takes from a server anyway
+        # read, and a chain that long is more than OpenSSL takes from a server anyway. The
+        # URLs come from the CA's directory, so no path of theirs gets the bound of a listing
         from pegaprox.utils.sanitization import bound_answers
-        bound_answers(session, 64 * 1024, small_paths=())
+        bound_answers(session, 64 * 1024, small_paths=(), listing_paths=None)
         return session.request(method, url, **kwargs)
 
 

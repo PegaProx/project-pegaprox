@@ -489,12 +489,18 @@ def answers(mgr, timeout=PROBE_TIMEOUT):
     port = getattr(mgr, 'api_port', None) or 8006
     bracket = getattr(mgr, '_bracket_ipv6', None) or (lambda h: h)
 
+    def unread(response, **_kwargs):
+        # NS Jan 2027 - that it answered is all this asks: what it answered stays on the
+        # wire. requests read it whole and unpacked, a megabyte of gzip a gigabyte here
+        response._content = b''
+        response.close()
+
     def one(h):
         # a connection made is an answer: a TLS handshake that fails or a proxy that hangs
         # after it is a host that is up; no connection at all is one that is away
         try:
             requests.get(f"https://{bracket(h)}:{port}/api2/json/version", timeout=timeout,
-                         allow_redirects=False)
+                         allow_redirects=False, hooks={'response': [unread]})
             return True
         except requests.exceptions.SSLError:
             return True

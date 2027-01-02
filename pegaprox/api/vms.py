@@ -2651,8 +2651,15 @@ def restore_backup_file(cluster_id, node, vm_type, vmid):
         with session.get(f'{base}/download', params={'volume': volid, 'filepath': filepath},
                          stream=True, timeout=60) as dl_resp:
             if dl_resp.status_code != 200:
-                return upstream_failure(dl_resp.status_code,
-                                        f'Could not download file from backup: {parse_pve_error(dl_resp.text)}')
+                # NS Jan 2027 - a streamed call has no bound of the session on it, and .text
+                # unpacked the whole error body: of the line or two PVE says, 64 KB at the most
+                why = b''
+                for chunk in dl_resp.iter_content(chunk_size=16384):
+                    why += chunk
+                    if len(why) >= 65536:
+                        break
+                return upstream_failure(dl_resp.status_code, 'Could not download file from backup: '
+                                        f"{parse_pve_error(why[:65536].decode('utf-8', 'replace'))}")
             buf = bytearray()
             for chunk in dl_resp.iter_content(chunk_size=65536):
                 buf += chunk

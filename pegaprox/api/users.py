@@ -1036,6 +1036,7 @@ def reset_all_password_expiry():
     users_db = load_users()
     reset_count = 0
     skipped_admins = 0
+    not_stored = []
 
     # NS Oct 2026 - a tenant delegate holding security.lockout.manage expired every tenant's
     # passwords, global admins' with include_admins. Their own tenant's accounts now, and of
@@ -1063,15 +1064,23 @@ def reset_all_password_expiry():
         if user.get('fed_home'):
             continue  # a mirror of a federation member: its home's policy holds
         user['password_changed_at'] = old_date
-        # MK Jan 2027 - the rows this changed, not every account as the read left it
-        save_single_user(username, user)
-        reset_count += 1
-    
+        # NS Jan 2027 - the rows this changed, not every account as the read left it. An
+        # account counts once its row is stored: on a full volume all of them were answered
+        # and audited as expired, and every old password went on working
+        if save_single_user(username, user):
+            reset_count += 1
+        else:
+            not_stored.append(username)
+
     admin_user = request.session.get('user', 'unknown')
-    log_audit(admin_user, 'security.password_reset_all', 
-              f"Reset password expiry for {reset_count} users (include_admins={include_admins}, skipped={skipped_admins})")
+    log_audit(admin_user, 'security.password_reset_all',
+              f"Reset password expiry for {reset_count} users (include_admins={include_admins}, skipped={skipped_admins})"
+              + (f", not stored for {len(not_stored)}" if not_stored else ''))
     logging.info(f"Admin {admin_user} reset password expiry for {reset_count} users")
-    
+    if not_stored:
+        return jsonify({'error': f'The password expiry of {len(not_stored)} accounts was not stored',
+                        'reset_count': reset_count, 'not_stored': not_stored}), 500
+
     return jsonify({
         'success': True,
         'reset_count': reset_count,

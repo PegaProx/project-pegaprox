@@ -260,10 +260,13 @@ class GuestSession:
 
     def put(self, path, data):
         from pegaprox.core import ha_transport
+        from pegaprox.utils.sanitization import drop_answer
         url = self.upload_ticket(path, len(data))
         try:
+            # NS Jan 2027 - the status is all an upload answers: the body is dropped unread,
+            # requests unpacked it whole however long the host made it
             r = ha_transport.http('PUT', url, data=data, verify=self.mgr.ssl_verify, timeout=120,
-                                  allow_redirects=False)
+                                  allow_redirects=False, hooks={'response': [drop_answer]})
         except Exception as e:
             raise GuestOpsError('other', f'the upload into the guest failed ({type(e).__name__})')
         if r.status_code not in (200, 201, 204):

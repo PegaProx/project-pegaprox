@@ -202,28 +202,36 @@ SMALL_ANSWER_BYTES = 4 * 1024 * 1024
 PBS_ANSWER_BYTES = max(MAX_API_ANSWER_BYTES, 128 * 1024 * 1024)
 SMALL_ANSWER_PATHS = frozenset(('/api2/json/nodes', '/api2/json/version', '/api2/json/cluster/status',
                                 '/api2/json/access/ticket'))
+# Proxmox VE lists those snapshots again, one entry each, as the content of the storage the
+# datastore is added as (the restore views, the quota read and the recovery plans ask for it):
+# the content of a storage takes the bound of a PBS answer, one volume below content/ does not
+STORAGE_CONTENT_PATH = re.compile(r'/api2/json/nodes/[^/]+/storage/[^/]+/content/?')
 
 
 class AnswerTooLarge(requests.exceptions.RequestException):
     """An answer longer than PegaProx reads into memory (answer_bound)."""
 
 
-def answer_bound(limit, small_paths=()):
+def answer_bound(limit, small_paths=(), listing_paths=None):
     """A requests response hook that reads the body itself, at most `limit` bytes after
-    decompression (SMALL_ANSWER_BYTES for a URL path of small_paths), and raises
-    AnswerTooLarge past it. NS Jan 2027 - the length of an answer is the far end's choice,
-    and requests reads all of it before a caller sees the status: a megabyte of gzip is a
-    gigabyte in memory, two kilobytes of brotli as well, on the loop every user shares. A
-    streamed call is left alone, its caller reads the body in pieces."""
+    decompression (SMALL_ANSWER_BYTES for a URL path of small_paths, PBS_ANSWER_BYTES for one
+    the pattern listing_paths matches whole), and raises AnswerTooLarge past it. NS Jan 2027 -
+    the length of an answer is the far end's choice, and requests reads all of it before a
+    caller sees the status: a megabyte of gzip is a gigabyte in memory, two kilobytes of
+    brotli as well, on the loop every user shares. A streamed call is left alone, its caller
+    reads the body in pieces."""
     def read_bounded(response, stream=False, **_kwargs):
         # called with the headers in and the body unread; nothing to do for a streamed
         # call, a response without a socket, or a body read already
         if stream or response.raw is None or getattr(response, '_content', None) is not False:
             return
         from urllib.parse import urlsplit
+        path = urlsplit(response.url or '').path
         most = limit
-        if small_paths and urlsplit(response.url or '').path in small_paths:
+        if small_paths and path in small_paths:
             most = min(limit, SMALL_ANSWER_BYTES)
+        elif listing_paths is not None and listing_paths.fullmatch(path):
+            most = max(limit, PBS_ANSWER_BYTES)
         chunks, size = [], 0
         for chunk in response.iter_content(chunk_size=65536):
             size += len(chunk)
@@ -237,14 +245,17 @@ def answer_bound(limit, small_paths=()):
     return read_bounded
 
 
-def bound_answers(session, limit=None, small_paths=SMALL_ANSWER_PATHS):
+def bound_answers(session, limit=None, small_paths=SMALL_ANSWER_PATHS,
+                  listing_paths=STORAGE_CONTENT_PATH):
     """No answer `session` reads into memory is longer than `limit` (MAX_API_ANSWER_BYTES),
-    counted decompressed (answer_bound). Returns the session."""
+    counted decompressed (answer_bound), the paths of small_paths and listing_paths aside.
+    Returns the session."""
     hooks = getattr(session, 'hooks', None)
     # like refuse_climbing_paths: a stand-in without hooks gets no answer through them
     if not isinstance(hooks, dict) or getattr(session, '_answers_bounded', False):
         return session
-    hooks.setdefault('response', []).append(answer_bound(limit or MAX_API_ANSWER_BYTES, small_paths))
+    hooks.setdefault('response', []).append(answer_bound(limit or MAX_API_ANSWER_BYTES, small_paths,
+                                                          listing_paths))
     session._answers_bounded = True
     return session
 
