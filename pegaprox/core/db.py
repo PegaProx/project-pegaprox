@@ -3014,6 +3014,9 @@ class PegaProxDB:
                 ('prune_only', "INTEGER DEFAULT 0"),
                 # the role of the API token that wrote the policy, '' for a session (#1073)
                 ('created_role', "TEXT DEFAULT ''"),
+                # NS Jan 2027 - and its id, NULL for a session, a relayed token and a row from
+                # before: a run asks whether the token still stands, as a schedule does
+                ('created_token', "INTEGER"),
             ):
                 if _cn not in _spcols:
                     cursor.execute(f"ALTER TABLE snapshot_policies ADD COLUMN {_cn} {_cd}")

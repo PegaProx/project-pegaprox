@@ -358,17 +358,24 @@ def _may(run, row):
     """Whoever started the batch may still restore this one: backup.restore, the source
     backup, and the guest it overwrites or the VMID range it creates in (also over a guest
     that is gone). Asked again at most once a minute."""
-    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.auth import build_authz_user, api_token_alive
     from pegaprox.utils.rbac import (user_can_access_vm, acts_as_admin, check_tenant_vmid, quota_tenant,
                                      has_permission)
     now = time.time()
     if run._authz is None or now - run._authz_at > AUTHZ_SECONDS:
         u = build_authz_user(run.user, run._session)
+        # NS Jan 2027 - a batch started with an API token restores nothing more once that
+        # token is revoked, deleted or expired, or its state cannot be read. A token relayed
+        # from another site has no id here and is held to its role only
+        _tid = run._session.get('token_id')
+        if _tid is not None and api_token_alive(_tid) is not True:
+            u = {}
         run._authz = u if u.get('role') and u.get('enabled', True) is not False else {}
         run._authz_at = now
     u = run._authz
     if not u:
-        return 'Permission denied: the account that started it is gone or disabled'
+        return ('Permission denied: the account that started it is gone or disabled, or its '
+                'API token revoked or expired')
     if not has_permission(u, 'backup.restore'):
         return 'Permission denied: backup.restore'
     if not acts_as_admin(u) and not user_can_access_vm(u, run.cluster_id, row['vmid'], 'vm.backup', row['type']):

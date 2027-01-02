@@ -221,7 +221,12 @@ def _where_guest_is(plan, vm):
     return plan['source_cluster'], int(vm['vmid'])
 
 
-def _authz_plan_vms(plan, starts_vms=False):
+# what a planned failover and a failback do to each guest on top of starting it: the worker
+# moves it with a remote migration that sets delete=1 (_migrate_vm_cross_cluster)
+_MOVES_VMS = ('vm.migrate', 'vm.delete')
+
+
+def _authz_plan_vms(plan, starts_vms=False, moves_vms=False):
     """Every VM in the plan has to be one the caller may touch.
 
     NS Sep 2026 (Aikido 469089217) — starts_vms=True on the routes that actually power VMs on at
@@ -229,7 +234,13 @@ def _authz_plan_vms(plan, starts_vms=False):
     a read-only pool grant let them fire a failover that starts every VM in it. Ask for vm.start
     instead, but only for a confined caller — site_recovery.failover is admin-only by default, so
     demanding vm.start from an unconfined DR operator would just break a legitimate custom role
-    without closing anything."""
+    without closing anything.
+
+    NS Jan 2027 - moves_vms=True on the planned failover and the failback. Their run migrates
+    each guest to the other cluster and removes it where it was, so a confined caller is asked
+    for vm.migrate and vm.delete as well, what POST /api/cross-cluster-migrate asks for the same
+    move. vm.start alone let a row that stops at starting a guest have it moved away and deleted,
+    while the migration and the delete routes turned the same caller down."""
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.utils.rbac import user_can_access_vm
     from pegaprox.api.helpers import caller_is_scoped
@@ -237,9 +248,9 @@ def _authz_plan_vms(plan, starts_vms=False):
     _src = plan.get('source_cluster') or ''
     _tgt = plan.get('target_cluster') or ''
     _confined = caller_is_scoped(user, _src) or (_tgt and caller_is_scoped(user, _tgt))
-    perm = 'vm.view'
+    perms = ('vm.view',)
     if starts_vms and _confined:
-        perm = 'vm.start'
+        perms = ('vm.start',) + (_MOVES_VMS if moves_vms else ())
 
     _vms = _get_plan_vms(plan['id'])
     # one read, checked below and handed to the worker by _approved_vmids
@@ -265,8 +276,10 @@ def _authz_plan_vms(plan, starts_vms=False):
         except (ValueError, TypeError, KeyError):
             # can't derive the vmid → deny for scoped users
             return False, (jsonify({'error': 'Access denied: unresolved VM in plan'}), 403)
-        if not user_can_access_vm(user, where, vmid, perm, vm.get('vm_type', 'qemu')):
-            return False, (jsonify({'error': 'Access denied: you do not have permission for every VM in this plan'}), 403)
+        for perm in perms:
+            if not user_can_access_vm(user, where, vmid, perm, vm.get('vm_type', 'qemu')):
+                return False, (jsonify({'error': 'Access denied: you do not have permission for every VM in this plan'
+                                                 + (f' ({perm})' if perm in _MOVES_VMS else '')}), 403)
 
     # MK Sep 2026 - and the TARGET. The checks above ask about a guest at home, but a
     # failover starts these guests on the target: it consumes that cluster's CPU, memory and
@@ -276,6 +289,35 @@ def _authz_plan_vms(plan, starts_vms=False):
         return False, (jsonify({'error': 'Access denied: you are not authorized to place '
                                          'workloads on the target cluster'}), 403)
     return True, None
+
+
+def _sees_node_text(plan):
+    """True when the caller is shown the texts of a run as they were written. They can name
+    nodes of either cluster and the version installed on one (a tunnel refusal, a test
+    failover that found no replica), and since #1218 an account confined on a cluster is
+    shown only the nodes its guests run on. The routes that call this asked for reach of
+    both clusters already. NS Jan 2027"""
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import caller_is_scoped
+    user = build_authz_user(request.session['user'], request.session)
+    return not any(caller_is_scoped(user, c) for c in (plan.get('source_cluster') or '',
+                                                        plan.get('target_cluster') or '') if c)
+
+
+# the nodes a test failover looked through, in what a run before Jan 2027 stored
+_NOT_FOUND_ON_NODES = re.compile(r"(VM not found on target \(looked for vmid \d+) on nodes \[[^\]]*\]\)")
+
+
+def _unnamed_details(value):
+    """An event's details with its texts worded without node names (_sees_node_text)."""
+    if isinstance(value, dict):
+        return {k: _unnamed_details(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_unnamed_details(v) for v in value]
+    if isinstance(value, str):
+        from pegaprox.core.migration_tunnel import unnamed
+        return unnamed(_NOT_FOUND_ON_NODES.sub(r'\1)', value))
+    return value
 
 
 def _may_view_guests(plan, guests):
@@ -676,15 +718,23 @@ def list_plans():
     # webhooks). Filter to clusters the caller can reach; admins / untenanted users get
     # allowed=None = all, unchanged (same pattern as the replication-jobs fix).
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_clusters
     from pegaprox.api.helpers import caller_is_scoped
     _user = build_authz_user(request.session.get('user', ''), request.session)
-    _allowed = get_user_clusters(_user)
+    # NS Jan 2027 - both clusters, the pair get_plan_detail asks for. Either one was enough
+    # here, so the tenant that owns the source read the target cluster's id and the storage
+    # and bridge names of its mappings off a plan whose own routes all said 403. Asked once
+    # per cluster in a request; check_cluster_access counts VM-ACL and pool reach (#248).
+    _reached = {}
+
+    def _reaches(cid):
+        if cid not in _reached:
+            _reached[cid] = check_cluster_access(cid)[0]
+        return _reached[cid]
     rows = db.query('SELECT * FROM site_recovery_plans ORDER BY created_at DESC')
     plans = []
     for row in (rows or []):
         p = dict(row)
-        if _allowed is not None and p.get('source_cluster') not in _allowed and p.get('target_cluster') not in _allowed:
+        if not (_reaches(p.get('source_cluster') or '') and _reaches(p.get('target_cluster') or '')):
             continue
         # sec (audit): the cluster filter alone left two holes. get_user_clusters returns None
         # (= all) for a default-tenant VM-ACL user, so they saw every plan in the install; and a
@@ -1377,7 +1427,7 @@ def execute_planned_failover(plan_id):
 
     # per-VM scope (BOLA sec-report): cluster reach isn't enough — the caller must
     # be scoped to every VM in the plan before we drive an authorized failover.
-    ok, err = _authz_plan_vms(plan, starts_vms=True)
+    ok, err = _authz_plan_vms(plan, starts_vms=True, moves_vms=True)
     if not ok:
         return err
     refused = _incus_plan_refusal(plan)
@@ -1727,19 +1777,22 @@ def execute_failback(plan_id):
     if not ok:
         return err
 
-    # per-VM scope (BOLA sec-report): scoped caller must be scoped to every plan VM
-    ok, err = _authz_plan_vms(plan, starts_vms=True)
-    if not ok:
-        return err
-    # MK Jan 2027 - and the SOURCE, where a failback lands the guests and whatever their
-    # mappings point at. The loop above asks about a failed-over guest on the target, so
-    # nothing asked a caller confined on the source. Such a caller may not place a workload
-    # there, the rule the failover and the cross-cluster migration apply to where they land.
+    # NS Jan 2027 - the SOURCE, where a failback lands the guests and whatever their
+    # mappings point at. The per-guest check below asks about a failed-over guest on the
+    # target, so nothing asked a caller confined on the source. Such a caller may not place
+    # a workload there, the rule the failover and the cross-cluster migration apply to where
+    # they land.
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.api.helpers import caller_is_scoped
     if caller_is_scoped(build_authz_user(request.session['user'], request.session), plan['source_cluster']):
         return jsonify({'error': 'Access denied: you are not authorized to place '
                                  'workloads on the source cluster'}), 403
+    # per-VM scope (BOLA sec-report): scoped caller must be scoped to every plan VM.
+    # NS Jan 2027 - the run migrates each guest back with delete=1, so what the planned
+    # failover asks, of the whole plan even when the body picks single guests
+    ok, err = _authz_plan_vms(plan, starts_vms=True, moves_vms=True)
+    if not ok:
+        return err
     refused = _incus_plan_refusal(plan)
     if refused:
         return refused
@@ -2354,6 +2407,7 @@ def get_plan_events(plan_id):
     db = get_db()
     rows = db.query('SELECT * FROM site_recovery_events WHERE plan_id = ? ORDER BY started_at DESC LIMIT 50',
                     (plan_id,))
+    named = _sees_node_text(plan)
     events = []
     for r in (rows or []):
         ev = dict(r)
@@ -2368,6 +2422,8 @@ def get_plan_events(plan_id):
         # MK Jan 2027 - the plan may have lost a guest since: asked about the ones it names
         if not _may_view_guests(plan, _event_guests(ev['details'])):
             continue
+        if not named:
+            ev['details'] = _unnamed_details(ev['details'])
         events.append(ev)
     return jsonify(events)
 

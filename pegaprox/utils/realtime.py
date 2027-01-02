@@ -1166,6 +1166,18 @@ def _sse_may_see_object_frame(username, update_type, data, effective_role=None):
         if not plan:
             return False
         plan = dict(plan)
+        # NS Jan 2027 - and first what the plan's routes ask: reach of BOTH clusters. A run's
+        # messages name what the pre-flight met on the target (storages, bridges, the transfer
+        # network), and the guests below are the source tenant's own, so they reached it
+        from pegaprox.api.helpers import user_reaches_cluster, caller_is_scoped
+        if not all(user_reaches_cluster(user, c or '') for c in (plan.get('source_cluster'),
+                                                                 plan.get('target_cluster'))):
+            return False
+        # a note that names a node (the transfer network's) is held back from an account
+        # shown only the nodes of its own guests (#1218), as the events route words it
+        if data.get('names_nodes') and any(caller_is_scoped(user, c) for c in (plan.get('source_cluster'),
+                                                                               plan.get('target_cluster')) if c):
+            return False
         vms = db.query('SELECT vmid, vm_type, failed_over, failed_over_vmid FROM site_recovery_vms '
                        'WHERE plan_id = ?', (data.get('plan_id'),)) or []
         if not plan.get('source_cluster') or not vms:

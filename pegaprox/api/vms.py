@@ -1946,9 +1946,11 @@ def download_iso_from_url(cluster_id, storage_name):
             user = request.session.get('user', 'unknown')
             # a mirror login in the URL (user:pass@host) or a token in its query goes to the
             # node only; the trail, read with cluster.view, gets the host. The login may hold
-            # an '@' or a blank, so it comes off by structure first
+            # an '@' or a blank, so it comes off by structure first.
+            # NS Jan 2027 - and so does the query: a mirror takes its password under any
+            # name (?pass=, ?k=), and redact_url() knows one by its name only
             log_audit(user, 'storage.download',
-                      f"Started download: {filename} from {redact_url(url_without_login(url))}",
+                      f"Started download: {filename} from {redact_url(url_without_login(url, query=False))}",
                       cluster=manager.config.name)
             
             return jsonify({
@@ -12902,7 +12904,7 @@ def get_cross_cluster_replications():
     out = [d for d in out
            if not caller_is_scoped(user, d.get('source_cluster') or '')
            or _xcrepl_row_visible(user, d)]
-    return jsonify(out)
+    return jsonify(_xcrepl_errors_as_seen(user, out))
 
 
 def _xcrepl_row_visible(user, row):
@@ -12911,6 +12913,30 @@ def _xcrepl_row_visible(user, row):
         return user_can_access_vm(user, row.get('source_cluster') or '', int(row.get('vmid')), 'vm.view')
     except (TypeError, ValueError):
         return False
+
+
+def _xcrepl_errors_as_seen(user, rows):
+    """The rows with a tunnel refusal in last_error worded without nodes, unless the caller
+    reaches both clusters of the job and is confined on neither.
+
+    NS Jan 2027 - the refusal names the node the copy lands on and the version installed
+    there. A row is listed to who reaches one of its clusters, and since #1218 an account
+    confined on a cluster is shown only the nodes its guests run on. Asked once per cluster."""
+    from pegaprox.api.helpers import user_reaches_cluster
+    sees = {}
+
+    def _sees(cid):
+        if cid not in sees:
+            sees[cid] = user_reaches_cluster(user, cid) and not caller_is_scoped(user, cid)
+        return sees[cid]
+    out = []
+    for row in rows:
+        if row.get('last_error') and not all(_sees(c) for c in (row.get('source_cluster'),
+                                                                row.get('target_cluster')) if c):
+            row = dict(row)
+            row['last_error'] = migration_tunnel.unnamed(row['last_error'])
+        out.append(row)
+    return out
 
 
 # MK Oct 2026 - a remote migration creates the replica on the target with an API token, and
@@ -13583,7 +13609,8 @@ def get_snapshot_replications_for_cluster(cluster_id):
         (cluster_id, cluster_id)
     )
     # sec (audit): cross-cluster replication rows carry a vmid — scope them per-VM
-    return jsonify(scope_vm_rows(cluster_id, [dict(r) for r in rows]))
+    rows = scope_vm_rows(cluster_id, [dict(r) for r in rows])
+    return jsonify(_xcrepl_errors_as_seen(_request_caller() or {}, rows))
 
 
 @bp.route('/api/hardware-options', methods=['GET'])

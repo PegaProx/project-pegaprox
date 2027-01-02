@@ -241,11 +241,16 @@ class _Guests:
 def _may(run, row):
     """Whoever started the run may still move this guest: a run of hours outlives a role
     change. Asked again at most once a minute."""
-    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.auth import build_authz_user, api_token_alive
     from pegaprox.utils.rbac import user_can_access_vm
     now = time.time()
     if run._authz is None or now - run._authz_at > AUTHZ_SECONDS:
         u = build_authz_user(run.user, run._session)
+        # NS Jan 2027 - nor does a run started with an API token once that token is revoked,
+        # deleted or expired, or its state cannot be read (a relayed token has no id here)
+        _tid = run._session.get('token_id')
+        if _tid is not None and api_token_alive(_tid) is not True:
+            u = {}
         # an account that is gone or switched off moves nothing any more
         run._authz = u if u.get('role') and u.get('enabled', True) is not False else {}
         run._authz_at = now

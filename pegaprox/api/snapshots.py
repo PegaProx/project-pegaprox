@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
-from pegaprox.utils.auth import require_auth, load_users, build_authz_user
+from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.api.helpers import check_cluster_access, xapi_permission_missing
 from pegaprox.core.db import get_db
 from pegaprox.core import ha
@@ -71,6 +71,36 @@ def _current_token_role():
         return str(s.get('role') or '') if s.get('api_token') else ''
     except Exception:
         return ''
+
+
+def _current_token_id():
+    """The id of the API token behind this request, None for a signed-in session and for a
+    token relayed from another site. NS Jan 2027 - kept beside the token's role, so a later
+    run can tell whether the token still stands (created_token, as schedules keep it)"""
+    try:
+        s = request.session
+        return s.get('token_id') if s.get('api_token') else None
+    except Exception:
+        return None
+
+
+def _audit_policy(action, policy, what='', user=None):
+    """One audit entry about a policy, under the account of the request; a run has no request
+    and hands its account in as user. Never raises into the route.
+
+    NS Jan 2027 - creating, editing, deleting and 'run now' left no entry and a run signed
+    itself 'system', so whoever held vm.snapshot on the guests could cut a policy's retention,
+    run it and put the value back, and the log named nobody for the snapshots it pruned. The
+    id is in the text: the snapshots are named after it, the name can change."""
+    try:
+        mgr = cluster_managers.get(policy['cluster_id'])
+        log_audit(user or _current_user() or 'system', action,
+                  f"policy '{policy['name']}' ({policy['id']}, {policy['target_type']} "
+                  f"{policy['target_value']})" + (f": {what}" if what else ''),
+                  cluster=mgr.config.name if hasattr(mgr, 'config') else policy['cluster_id'],
+                  cluster_id=policy['cluster_id'])
+    except Exception:
+        logging.exception('audit entry of a snapshot policy failed')
 
 
 def _row_to_policy(r):
@@ -563,9 +593,10 @@ def _prune(mgr, node, vmid, vm_type, policy, errors=None):
     return pruned
 
 
-def _execute_policy(policy_id, force=False):
+def _execute_policy(policy_id, force=False, started_by=''):
     """Run one policy. Persists a row in snapshot_runs. force=True runs even a
-    disabled policy (used by the manual 'run now' button — #586)."""
+    disabled policy (used by the manual 'run now' button, #586). started_by is the
+    account that pressed 'run now', '' for the scheduler: the run is audited under it."""
     db = get_db()
     c = db.conn.cursor()
     c.execute('SELECT * FROM snapshot_policies WHERE id = ?', (policy_id,))
@@ -634,35 +665,47 @@ def _execute_policy(policy_id, force=False):
     policy_creator = None
     creator_name = policy.get('created_by', '')
     if creator_name:
+        from pegaprox.utils.auth import resolve_authz_user, api_token_alive, apply_token_role
+        refused = None
         try:
-            policy_creator = load_users().get(creator_name)
-            if policy_creator:
-                policy_creator['username'] = creator_name
-                _token_role = row['created_role'] if 'created_role' in row.keys() else ''
-                if _token_role:
-                    # NS Oct 2026 - written through an API token: the run is that token (#1073)
-                    from pegaprox.utils.auth import apply_token_role
-                    policy_creator = apply_token_role(policy_creator, _token_role)
+            _token_id = row['created_token'] if 'created_token' in row.keys() else None
+            if _token_id is not None and api_token_alive(_token_id) is not True:
+                # NS Jan 2027 - written through an API token, the policy is that token's and
+                # ends with it: revoked, expired, gone, or a token table that cannot be read.
+                # Only the role was kept, and a policy left behind by a token went on after it
+                refused = ('policy token revoked or expired',
+                           f"the API token of '{creator_name}' that wrote this policy is revoked or "
+                           f"expired - refusing to run it in that token's name")
             else:
-                # MK Sep 2026 - this said "per-VM authz not applied" and then ran the
-                # policy over every resolved target. An off-boarded account's policy
-                # therefore kept snapshotting VMs its creator was never allowed to
-                # touch. require_auth() already fails closed on a deleted account; a
-                # policy acting in that account's name has to do the same.
-                log_lines.append(f"creator '{creator_name}' no longer exists - refusing to run "
-                                 f"this policy unscoped")
-                c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?,
-                             summary=?, targets='[]' WHERE id=?''',
-                          (datetime.now().isoformat(), '\n'.join(log_lines),
-                           'policy creator no longer exists', run_id))
-                db.conn.commit()
-                return
+                # NS Jan 2027 - as require_auth asks: an account an admin disabled, or a
+                # federation mirror while the federation is off (resolve_authz_user), acts for
+                # nobody. The row alone was asked for, and a disabled account's policy ran on
+                policy_creator = resolve_authz_user({'user': creator_name})
+                if not policy_creator or not policy_creator.get('enabled', True):
+                    policy_creator = None
+                    # MK Sep 2026 - this said "per-VM authz not applied" and then ran the
+                    # policy over every resolved target. An off-boarded account's policy
+                    # therefore kept snapshotting VMs its creator was never allowed to
+                    # touch. require_auth() already fails closed on a deleted account; a
+                    # policy acting in that account's name has to do the same.
+                    refused = ('policy creator no longer exists or is disabled',
+                               f"creator '{creator_name}' no longer exists or is disabled - refusing "
+                               f"to run this policy unscoped")
+                else:
+                    _token_role = row['created_role'] if 'created_role' in row.keys() else ''
+                    if _token_role:
+                        # NS Oct 2026 - written through an API token: the run is that token (#1073)
+                        policy_creator = apply_token_role(policy_creator, _token_role)
         except Exception as e:
-            log_lines.append(f"could not load the creator to scope this run: {e}")
+            policy_creator = None
+            refused = ('creator lookup failed', f"could not load the creator to scope this run: {e}")
+        if refused:
+            log_lines.append(refused[1])
             c.execute('''UPDATE snapshot_runs SET status='failed', finished_at=?, log=?,
                          summary=?, targets='[]' WHERE id=?''',
-                      (datetime.now().isoformat(), '\n'.join(log_lines),
-                       'creator lookup failed', run_id))
+                      (datetime.now().isoformat(), '\n'.join(log_lines), refused[0], run_id))
+            # and the policy says so, not the status of its last run that went through
+            c.execute("UPDATE snapshot_policies SET last_run_status='failed' WHERE id=?", (policy_id,))
             db.conn.commit()
             return
     else:
@@ -774,13 +817,8 @@ def _execute_policy(policy_id, force=False):
                status, policy['id']))
     db.conn.commit()
 
-    try:
-        log_audit('system', 'snapshot.policy_run',
-                  f"policy '{policy['name']}': {summary}",
-                  cluster=mgr.config.name if hasattr(mgr, 'config') else policy['cluster_id'],
-                  cluster_id=policy['cluster_id'])
-    except Exception:
-        pass
+    # a run started by hand under who started it, one of the scheduler as 'system'
+    _audit_policy('snapshot.policy_run', policy, summary, user=started_by or 'system')
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -960,15 +998,21 @@ def create_policy(cluster_id):
             (id, cluster_id, name, target_type, target_value, schedule, schedule_at,
              schedule_cron, schedule_day, run_once_at, prune_only,
              retention_count, retention_days, include_ram, enabled, notes,
-             created_by, created_role, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+             created_by, created_role, created_token, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
             (pid, cluster_id, name, target_type, target_value, schedule, schedule_at,
              schedule_cron, schedule_day, run_once_at, 1 if prune_only else 0,
              retention_count, retention_days, 1 if include_ram else 0, 1 if enabled else 0,
-             notes, _current_user(), _current_token_role(), datetime.now().isoformat()))
+             notes, _current_user(), _current_token_role(), _current_token_id(),
+             datetime.now().isoformat()))
         get_db().conn.commit()
         c.execute('SELECT * FROM snapshot_policies WHERE id=?', (pid,))
-        return jsonify({'policy': _row_to_policy(c.fetchone())})
+        created = _row_to_policy(c.fetchone())
+        _audit_policy('snapshot.policy_created', created,
+                      f"schedule={created['schedule']}, retention_count={created['retention_count']}, "
+                      f"retention_days={created['retention_days']}, prune_only={int(created['prune_only'])}, "
+                      f"enabled={int(created['enabled'])}")
+        return jsonify({'policy': created})
     except Exception:
         logging.exception('create snapshot policy failed')
         return jsonify({'error': 'internal error'}), 500
@@ -1081,9 +1125,17 @@ def update_policy(cluster_id, pid):
         fields.append('enabled=?'); params.append(1 if body['enabled'] else 0)
     if not fields:
         return jsonify({'error': 'nothing to update'}), 400
-    if retarget or rearm:
-        fields += ['created_by=?', 'created_role=?']
-        params += [_current_user(), _current_token_role()]
+    # NS Jan 2027 - a policy whose API token has ended runs no more (_execute_policy), so an
+    # edit that passed the checks above takes it over, as a retarget or a re-arm does: rotating
+    # a token would otherwise leave every policy it wrote standing still
+    takes_over = retarget or rearm
+    _token = row0['created_token'] if 'created_token' in row0.keys() else None
+    if not takes_over and _token is not None:
+        from pegaprox.utils.auth import api_token_alive
+        takes_over = api_token_alive(_token) is not True
+    if takes_over:
+        fields += ['created_by=?', 'created_role=?', 'created_token=?']
+        params += [_current_user(), _current_token_role(), _current_token_id()]
     params.extend([pid, cluster_id])
     try:
         c = get_db().conn.cursor()
@@ -1092,7 +1144,13 @@ def update_policy(cluster_id, pid):
         if c.rowcount == 0:
             return jsonify({'error': 'not found'}), 404
         c.execute('SELECT * FROM snapshot_policies WHERE id=?', (pid,))
-        return jsonify({'policy': _row_to_policy(c.fetchone())})
+        updated = _row_to_policy(c.fetchone())
+        # the stored row before against the one after, so a value put back later shows too;
+        # the notes are free text and only named, last_run* is the run's doing
+        changed = ', '.join('notes' if k == 'notes' else f'{k} {cur[k]!r} -> {updated[k]!r}'
+                            for k in updated if updated[k] != cur[k] and not k.startswith('last_run'))
+        _audit_policy('snapshot.policy_updated', updated, changed or 'no change')
+        return jsonify({'policy': updated})
     except Exception:
         logging.exception('update snapshot policy failed')
         return jsonify({'error': 'internal error'}), 500
@@ -1140,6 +1198,7 @@ def delete_policy(cluster_id, pid):
         get_db().conn.commit()
         if c.rowcount == 0:
             return jsonify({'error': 'not found'}), 404
+        _audit_policy('snapshot.policy_deleted', _pol)
         return jsonify({'ok': True})
     except Exception:
         logging.exception('delete snapshot policy failed')
@@ -1189,7 +1248,10 @@ def run_policy_now(cluster_id, pid):
 
     # fire in a thread so the request returns fast. force=True so 'run now' works
     # even on a disabled policy (#586 — run without having to enable the schedule).
-    t = threading.Thread(target=_execute_policy, args=(pid, True), daemon=True,
+    # The start is audited here, where the account and its address are known: a run that
+    # gives up early writes no entry of its own, one that goes through writes it under them
+    _audit_policy('snapshot.policy_triggered', _pol, 'run now')
+    t = threading.Thread(target=_execute_policy, args=(pid, True, _current_user()), daemon=True,
                          name=f'snap-run-{pid}')
     t.start()
     return jsonify({'ok': True, 'message': 'policy run started'})

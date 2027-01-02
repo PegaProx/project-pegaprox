@@ -249,7 +249,36 @@ def _old_download_url(lead, scheme, cut, dots):
     netloc = re.split(r'[/?#]', cut, maxsplit=1)[0]
     if netloc == cut:
         return f'{lead}{scheme}[REDACTED]{dots}'
-    return lead + redact_url(scheme + netloc.rpartition('@')[2] + cut[len(netloc):]) + dots
+    # without the query, as a new row has it
+    path = re.split(r'[?#]', cut[len(netloc):], maxsplit=1)[0]
+    return lead + redact_url(scheme + netloc.rpartition('@')[2] + path) + dots
+
+
+def _download_without_query(details, cluster=''):
+    """A download row of the form from 1.5.0 on, its URL without the query and fragment.
+
+    NS Jan 2027 - those rows carry the query, and a password under a name redact_url does
+    not know (?pass=), one after a blank in the path or a URL of an upper-case scheme that
+    it did not match stands in them in clear. The URL runs from ' from http' to what
+    log_audit adds at the end: the standby or site it came through, the cluster tag. Plain
+    string search, as above"""
+    low = details.lower()
+    at = low.find(' from http', details.find(_DOWNLOAD_LEAD))
+    url = at + len(' from ')
+    if at < 0 or not (low.startswith('http://', url) or low.startswith('https://', url)):
+        return details
+    end = len(details)
+    if cluster and details.endswith(f' [{cluster}]'):
+        end -= len(cluster) + 3
+    for via in (' (via standby ', ' (via site '):
+        i = details.rfind(via, url, end)
+        if i >= 0 and details[end - 1] == ')':
+            end = i
+            break
+    cut = [i for i in (details.find('?', url, end), details.find('#', url, end)) if i >= 0]
+    if not cut:
+        return details
+    return details[:min(cut)] + details[end:]
 
 
 def _mask_old_download(details):
@@ -274,11 +303,13 @@ def _mask_old_download(details):
 
 def masked_details(details, cluster=''):
     """The details of an audit row with a cloud-init password or a container's environment
-    in clear replaced by ***, and the URL of an older download row without its login."""
+    in clear replaced by ***, and the URL of an older download row without its login and
+    its query."""
     if not isinstance(details, str):
         return details
     if _DOWNLOAD_LEAD in details:
-        details = _mask_old_download(details)
+        shown = _mask_old_download(details)
+        details = shown if shown != details else _download_without_query(details, cluster)
     env = _CONFIG_LINE in details and 'env=' in details
     if 'cipassword=' not in details and not env:
         return details

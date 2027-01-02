@@ -184,6 +184,27 @@ def too_old(vm_type, src, src_what, tgt, tgt_what, tgt_have=None):
             f"first ({pkg} {_v(first)} or newer, Proxmox VE 9.3), then migrate.")
 
 
+# the node and cluster names and the installed version in the two sentences below, for a
+# reader shown only the nodes of its own guests (#1218)
+_TOO_OLD_NAMED = re.compile(r"Proxmox VE refuses this move: .+? runs migration tunnel version (\d+), .+? only (\d+) "
+                            r"\('Remote tunnel endpoint too old")
+_UNREAD_NAMED = re.compile(r"The (qemu-server|pve-container) version of .+? could not be read: whether Proxmox VE "
+                           r"takes the move is not known")
+
+
+def unnamed(text):
+    """text with the refusal sentences of too_old() and refusal(strict=True) worded without a
+    node, a cluster or the version installed there. The minimum version to upgrade to stays.
+    Any other text comes back as it is. NS Jan 2027 - the sentence is stored with a run and
+    read by accounts that the node routes tell nothing about the nodes named in it."""
+    if not isinstance(text, str) or ' version ' not in text:
+        return text
+    text = _TOO_OLD_NAMED.sub(r"Proxmox VE refuses this move: the source node runs migration tunnel version \1, "
+                              r"the target cluster only \2 ('Remote tunnel endpoint too old", text)
+    return _UNREAD_NAMED.sub(r"The \1 version of the source node or of the target cluster could not be read: "
+                             r"whether Proxmox VE takes the move is not known", text)
+
+
 def refusal(src_mgr, src_node, vm_type, tgt_mgr, tgt_node=None, strict=False, host=None):
     """Why Proxmox VE would refuse the remote migration of a vm_type guest from src_node into
     tgt_mgr's cluster for the tunnel version, or None. tgt_node is the node the caller names,

@@ -1752,8 +1752,14 @@ def run_auto_storage_balance():
                         # per cycle, like the two skip-sets above.
                         restricted_vmids = set()
                         try:
-                            from pegaprox.utils.rbac import get_vm_acls, get_pool_membership_cache
-                            for _v in (get_vm_acls().get(cluster_id, {}) or {}):
+                            from pegaprox.utils.rbac import (get_vm_acls, get_pool_membership_cache,
+                                                             acls_unavailable)
+                            _acls = get_vm_acls()
+                            # NS Jan 2027 - an ACL store that was not read answers with an empty
+                            # snapshot: no row is not the same as no fence
+                            if acls_unavailable(_acls):
+                                raise RuntimeError('the VM ACLs could not be read')
+                            for _v in (_acls.get(cluster_id, {}) or {}):
                                 try:
                                     restricted_vmids.add(int(_v))
                                 except (TypeError, ValueError):
@@ -1761,14 +1767,22 @@ def run_auto_storage_balance():
                             _granted_pools = {r.get('pool_id') for r
                                               in (get_db().get_pool_permissions(cluster_id) or [])}
                             if _granted_pools:
+                                # NS Jan 2027 - the map is {'vmid:type': pool}, one entry per guest
+                                # (rbac.get_pool_membership_cache). Walked as {pool: [vmids]}, no
+                                # key ever was a granted pool and no pool guest was fenced, so
+                                # whoever armed a group had the disks of other tenants' pools moved
                                 _members = get_pool_membership_cache(cluster_id) or {}
-                                for _pool, _vmids in _members.items():
+                                if not _members:
+                                    # pools handed out and not one guest known in any pool: a read
+                                    # that failed (the pool cache counts it suspect), not a fence-free
+                                    # cluster
+                                    raise RuntimeError('the pool members could not be read')
+                                for _guest, _pool in _members.items():
                                     if _pool in _granted_pools:
-                                        for _v in (_vmids or []):
-                                            try:
-                                                restricted_vmids.add(int(_v))
-                                            except (TypeError, ValueError):
-                                                pass
+                                        try:
+                                            restricted_vmids.add(int(str(_guest).split(':', 1)[0]))
+                                        except (TypeError, ValueError):
+                                            pass
                         except Exception as e:
                             # a skip-set we could not build is not a reason to move MORE, so
                             # sit this cycle out rather than run unrestricted

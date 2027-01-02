@@ -486,8 +486,12 @@ def bounded_list(value, max_items=256, max_length=253, dedupe=True, name='list')
 
 # Query parameters that carry a credential in practice. Matched case-insensitively
 # against the parameter NAME, so `?api_key=` and `?X-Amz-Signature=` both go.
+# NS Jan 2027 - a hint has to be a part of the name, so the short spellings are listed as
+# well: ?pass= holds neither 'password' nor 'passwd'. No list knows every name a server
+# picks, so a line that other accounts read leaves the query out (url_without_login)
 _SECRET_PARAM_HINTS = ('token', 'key', 'secret', 'password', 'passwd', 'pwd',
-                       'sig', 'signature', 'credential', 'auth')
+                       'sig', 'signature', 'credential', 'auth',
+                       'pass', 'pw', 'jwt', 'ticket', 'session', 'hmac', 'cookie', 'bearer')
 
 
 # Extra hints that only make sense for a MAPPING key, not for a URL query parameter.
@@ -596,20 +600,29 @@ def redact_url(value):
         _one, text)
 
 
-def url_without_login(url):
+def url_without_login(url, query=True):
     """A single URL (not a log text) with its user:password@ taken off.
 
     redact_url() reads free text, so a login there ends at a blank. A typed URL is split
     the way the fetcher splits it: the netloc runs to the first '/', '?' or '#', the host
     is what follows its last '@'. Pass the result on to redact_url() for the path and the
-    query."""
+    query.
+
+    NS Jan 2027 - query=False takes the query and the fragment off as well, for a line that
+    accounts other than the writer read: redact_url() knows a credential there only by its
+    name, and a mirror names its password as it likes (?pass=, ?k=). A blank, a quote or an
+    angle bracket in the path is percent-encoded then, where redact_url() ended the URL and
+    wrote the rest as typed; the scheme comes back in lower case, which it alone matches."""
     if not url:
         return url
-    from urllib.parse import urlsplit, urlunsplit
+    from urllib.parse import urlsplit, urlunsplit, quote
     try:
         p = urlsplit(str(url))
     except ValueError:
         return '[REDACTED]'
+    if not query:
+        path = re.sub(r"""[\s'"<>]""", lambda m: quote(m.group(0), safe=''), p.path)
+        return urlunsplit(p._replace(netloc=p.netloc.rpartition('@')[2], path=path, query='', fragment=''))
     if '@' not in p.netloc:
         return str(url)
     return urlunsplit(p._replace(netloc=p.netloc.rpartition('@')[2]))

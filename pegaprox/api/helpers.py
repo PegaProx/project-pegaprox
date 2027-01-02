@@ -683,13 +683,22 @@ def check_cluster_access(cluster_id):
     """Check if current user can access a cluster based on tenant or VM ACLs.
     Returns (True, None) if allowed, (False, error_response) if not.
     """
-    from flask import request, jsonify, g
+    from flask import request, jsonify
+    if not user_reaches_cluster(acting_user(), cluster_id, request.session.get('user', '')):
+        return False, (jsonify({'error': 'Access denied to this cluster'}), 403)
+    return True, None
+
+
+def user_reaches_cluster(user, cluster_id, username=None):
+    """What check_cluster_access decides, as a bool and for the `user` handed in, so a reader
+    without a request (the live stream) can ask it for a subscriber. `username` defaults to
+    the record's own. NS Jan 2027"""
     from pegaprox.utils.rbac import get_user_clusters
-    user = acting_user()
     allowed = get_user_clusters(user)
     if allowed is not None and cluster_id not in allowed:
         # #248: check VM ACLs as fallback — users with VM-level access can reach the cluster
-        username = request.session.get('user', '')
+        if username is None:
+            username = user.get('username', '') if isinstance(user, dict) else ''
         from pegaprox.utils.rbac import load_vm_acls, acl_grants_user, acl_group_keys_for
         cluster_acls = load_vm_acls().get(cluster_id, {})
         # MK Dec 2026 - a row naming one of their directory groups as well. Groups that
@@ -702,7 +711,7 @@ def check_cluster_access(cluster_id):
             gkeys = frozenset()
         for vmid, acl in cluster_acls.items():
             if acl_grants_user(acl, username, gkeys):
-                return True, None
+                return True
         # #555: pool fallback — any pool grant in THIS cluster lets the user reach it
         # (per-VM gating still runs downstream via user_can_access_vm)
         try:
@@ -711,11 +720,11 @@ def check_cluster_access(cluster_id):
             # the rest of the pool model (user_has_any_pool_access) and require a real perm.
             _pp = get_db().get_user_pool_permissions(cluster_id, username, groups)
             if any(p for p in _pp.values()):
-                return True, None
+                return True
         except Exception:
             pass
-        return False, (jsonify({'error': 'Access denied to this cluster'}), 403)
-    return True, None
+        return False
+    return True
 
 
 _BACKUP_VOLID_RES = (

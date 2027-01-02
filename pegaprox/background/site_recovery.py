@@ -282,12 +282,16 @@ def validate_mappings(tgt_mgr, storage_map, net_map):
     return issues
 
 
-def _broadcast_progress(plan_id, message, progress=None):
-    """Push realtime update to frontend"""
+def _broadcast_progress(plan_id, message, progress=None, names_nodes=False):
+    """Push realtime update to frontend. names_nodes marks a message that names a node, which
+    the stream holds back from an account confined on either cluster (utils/realtime.py)."""
     # MK May 2026 (#413) — broadcast_sse signature is (update_type, data, cluster_id=None);
     # the single-dict call was crashing the SR background task with "missing 1 required
     # positional argument: 'data'" the moment a Test/Planned failover hit progress emit.
-    broadcast_sse('site_recovery', {'plan_id': plan_id, 'message': message, 'progress': progress})
+    data = {'plan_id': plan_id, 'message': message, 'progress': progress}
+    if names_nodes:
+        data['names_nodes'] = True
+    broadcast_sse('site_recovery', data)
 
 
 def _get_plan(plan_id):
@@ -2166,7 +2170,7 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
         try:
             _xfer = transfer_net.migration_route(tgt_mgr)
             if _xfer and not _xfer['host']:
-                _broadcast_progress(plan_id, _xfer['note'], 0)
+                _broadcast_progress(plan_id, _xfer['note'], 0, names_nodes=True)
         except Exception as e:
             logger.debug(f"[SR] transfer network of {tgt_id} not read: {e}")
 
@@ -2813,8 +2817,10 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
                 if found:
                     break
             if not found:
+                # NS Jan 2027 - the nodes it looked through are in the log line above, not in
+                # the event: that is read by accounts shown only the nodes of their own guests
                 results[str(vmid)] = {'success': False,
-                                      'error': f"VM not found on target (looked for vmid {target_vmid} on nodes {list(node_status.keys())})"}
+                                      'error': f"VM not found on target (looked for vmid {target_vmid})"}
                 logger.warning(f"[SR] Test failover: VM {target_vmid} not found on target {plan['target_cluster']}")
         except Exception as e:
             results[str(vmid)] = {'success': False, 'error': str(e)}
