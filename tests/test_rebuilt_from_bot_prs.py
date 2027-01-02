@@ -160,7 +160,8 @@ def test_the_balance_worker_builds_a_restricted_set():
 
     body = inspect.getsource(st.run_auto_storage_balance)
     assert 'restricted_vmids' in body
-    assert 'get_vm_acls()' in body and 'get_pool_membership_cache' in body
+    # the pools are read pool by pool for it (_granted_pool_vmids), not from the pool cache
+    assert 'get_vm_acls()' in body and '_granted_pool_vmids(manager, _granted_pools)' in body
 
 
 def test_it_skips_those_guests():
