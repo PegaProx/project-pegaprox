@@ -244,6 +244,10 @@ class BatchRun:
         self.created = time.time()
         self.finished = None
         self._authz, self._authz_at = None, 0.0
+        # the tenant quota's holds on the new guests (api/pbs.py), and the VMIDs of those whose
+        # restore a node took: a hold names only these (_begin)
+        self.quota_holds = ()
+        self._held_vmids = set()
 
     @property
     def width(self):
@@ -383,6 +387,24 @@ def _may(run, row):
     return ''
 
 
+def _name_in_holds(run, vmid):
+    """The node took the restore onto `vmid`: from here the VMID is this guest's, and the
+    batch's quota hold names it beside those before it.
+
+    NS Jan 2027 - the hold named every target VMID when the batch was asked for, and a hold
+    goes for good once the cluster lists each VMID it names, by whatever guest. One put on
+    a target the batch had not reached yet, and gone again, left that row to restore past
+    the quota. The rows not started yet count in full (rbac.quota_hold_update, of)."""
+    if not run.quota_holds:
+        return
+    from pegaprox.utils.rbac import quota_hold_update
+    with _lock:
+        run._held_vmids.add(int(vmid))
+        named = set(run._held_vmids)
+    for tok in run.quota_holds:
+        quota_hold_update(tok, vmids=named, of=len(run.rows))
+
+
 def _begin(run, mgr, row):
     """Start one restore. True when it is in flight and to be followed."""
     from pegaprox.api.helpers import register_task_user
@@ -403,6 +425,7 @@ def _begin(run, mgr, row):
     if 'upid' not in got:
         _row_set(row, 'failed', got.get('error') or 'The restore could not be started', **said)
         return False
+    _name_in_holds(run, row['target_vmid'])
     with _lock:
         row.update(said)
     upid = got['upid'] if isinstance(got['upid'], str) and got['upid'].startswith('UPID:') else None

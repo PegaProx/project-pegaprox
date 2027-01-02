@@ -434,6 +434,9 @@ SYNC_TABLES = (
     'vmid_vacated',
     # the guest list the active read last: after a takeover the first read compares with it
     'vmid_seen',
+    # the node names the active read last of each cluster: a standby that takes over scopes
+    # the syslog of a cluster it cannot read by them (api/reports.py)
+    'node_names_seen',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',

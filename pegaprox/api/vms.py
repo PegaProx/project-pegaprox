@@ -13180,7 +13180,9 @@ def create_cross_cluster_replication():
                             'code': 'REPLICA_TARGET_DELETE', 'field': 'target_vmid'}), 403
     # the replica is a guest of its own on the target, for the tenant quota as well (MK Oct 2026).
     # The job makes it at its first run, maybe days from now: the hold stays until that run
-    # went through or the job is deleted (_update_repl_status, delete_cross_cluster_replication)
+    # went through or the job is deleted (_update_repl_status, delete_cross_cluster_replication).
+    # NS Jan 2027 - and names no VMID: a guest on the replica's number now, or one taking it
+    # before that run and going again, dropped a hold that named it, and the replica came uncounted
     from pegaprox.utils.rbac import landing_adds, quota_tenant
     _qerr, _qwarn = tenant_quota_gate(
         _xu, f'replication of {vmid} to {target_cluster}',
@@ -13188,8 +13190,7 @@ def create_cross_cluster_replication():
                              guest_size(cluster_managers[source_cluster], data.get('source_node') or '',
                                         data.get('vm_type', 'qemu'), int(vmid))),
         cluster=cluster_managers[target_cluster].config.name,
-        hold={'cluster_id': target_cluster, 'vmid': target_vmid or (None if source_cluster == target_cluster else vmid),
-              'key': ('xcrepl', job_id), 'ttl': _REPLICA_HOLD_TTL})
+        hold={'cluster_id': target_cluster, 'key': ('xcrepl', job_id), 'ttl': _REPLICA_HOLD_TTL})
     if _qerr:
         return _qerr
     delete_target = 1 if data.get('delete_target') else 0

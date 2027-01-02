@@ -205,6 +205,33 @@ def _syslog_cached_node_names(manager):
     return list(nodes) if isinstance(nodes, dict) and nodes else None
 
 
+def _syslog_names_kept(cluster_id):
+    """The node names the database keeps from the last read of the cluster
+    (db.node_names_seen), None where it keeps none or is not open (a CLI run, a test
+    without one)."""
+    from pegaprox.core import db as dbmod
+    if dbmod._db is None:
+        return None
+    try:
+        return dbmod.get_db().node_names_seen(cluster_id)
+    except Exception as exc:
+        logging.debug(f"[Syslog] kept node names of cluster {cluster_id} not read: {exc}")
+        return None
+
+
+def _syslog_keep_names(cluster_id, names):
+    """Write down what a read found. Only an instance that may act writes, a standby has
+    the active's rows."""
+    from pegaprox.core import db as dbmod, ha
+    if dbmod._db is None:
+        return
+    try:
+        if ha.is_active():
+            dbmod.get_db().note_node_names_seen(cluster_id, names)
+    except Exception as exc:
+        logging.debug(f"[Syslog] node names of cluster {cluster_id} not kept: {exc}")
+
+
 def _syslog_node_names(cluster_id, manager, recent=False):
     """A cluster's node names, None when nothing says what they are.
 
@@ -213,10 +240,18 @@ def _syslog_node_names(cluster_id, manager, recent=False):
     clusters claim, and another tenant with a node of the same name read its syslog while it
     was down. An empty answer is no answer now. What the manager still holds comes next, then
     the names its last read found, kept on the manager (a reconnect empties its node status
-    cache).
+    cache) and in the database: a cluster paused, or not answering, since the start was
+    read before it, and its names stay known across a restart.
+
+    An ESXi host has no node names to read: the one its manager lists is the host typed
+    for it (esxi_cluster.get_node_status), which counts once a login went through there
+    (_syslog_login_names).
 
     recent: the names another cluster counts with for the names two clusters share
     (_syslog_recent_node_names), else a read of its nodes."""
+    if getattr(manager, 'cluster_type', None) == 'esxi':
+        manager._syslog_node_names_seen = []
+        return []
     if recent:
         names = _syslog_recent_node_names(manager)
     else:
@@ -233,19 +268,34 @@ def _syslog_node_names(cluster_id, manager, recent=False):
         else:
             names = _syslog_cached_node_names(manager)
     names = [n for n in (names or ()) if isinstance(n, str) and n]
+    seen = getattr(manager, '_syslog_node_names_seen', None)
+    seen = list(seen) if isinstance(seen, list) else None
     if names:
+        if seen is None or sorted(seen) != sorted(names):
+            _syslog_keep_names(cluster_id, names)
         manager._syslog_node_names_seen = list(names)
         return names
-    seen = getattr(manager, '_syslog_node_names_seen', None)
-    return list(seen) if isinstance(seen, list) and seen else None
+    if seen:
+        return seen
+    kept = _syslog_names_kept(cluster_id)
+    if kept:
+        manager._syslog_node_names_seen = list(kept)
+    return kept
 
 
 def _syslog_login_names(manager):
     """The address the manager's stored credential logged in at, as the name it was given
     and as the address it resolved to: set only once that login went through, and forgotten
-    by the edit that moves the cluster (clusters._forget_login)."""
+    by the edit that moves the cluster (clusters._forget_login).
+
+    NS Jan 2027 - an ESXi host keeps no such address: its host, while the ESXi login
+    there holds. Registered by address, it matched nothing of its own otherwise."""
     names = set()
     for value in (getattr(manager, 'current_host', None), getattr(manager, '_original_host', None)):
+        if isinstance(value, str):
+            names.add(_syslog_host_name(value))
+    if getattr(manager, 'cluster_type', None) == 'esxi' and getattr(manager, 'is_connected', False) is True:
+        value = getattr(manager, 'host', None)
         if isinstance(value, str):
             names.add(_syslog_host_name(value))
     names.discard('')
@@ -346,9 +396,9 @@ def _syslog_ambiguous_hostnames(held=None):
 
 
 def _syslog_claims(held=None):
-    """(the tokens _syslog_ambiguous_hostnames answers, whether the node names of some
-    cluster not in `held` are not known). A cluster asked by is the caller's: a node of it
-    nobody knows the name of hands them no other tenant's line."""
+    """(the tokens _syslog_ambiguous_hostnames answers, the clusters not in `held` whose
+    node names are not known). A cluster asked by is the caller's: a node of it nobody
+    knows the name of hands them no other tenant's line."""
     asked = set(held or ())
     read = dict(held or {})
     for _cid in list(cluster_managers.keys()):
@@ -369,8 +419,25 @@ def _syslog_claims(held=None):
             unread.append(_cid)
     if unread:
         logging.debug(f"[Syslog] no node names known for {len(unread)} cluster(s) - a tenant-confined "
-                      f"syslog read matches nothing until they are read: {sorted(map(str, unread))[:5]}")
-    return _syslog_shared(claims, names, logins), bool(unread)
+                      f"syslog read of anyone who does not see them whole matches nothing until they "
+                      f"are read: {sorted(map(str, unread))[:5]}")
+    return _syslog_shared(claims, names, logins), frozenset(unread)
+
+
+_SYSLOG_WITHHELD = ("The node names of a cluster were never read, so no host name can be shown to be "
+                    "your clusters' alone: no line is listed until that cluster has been read once")
+
+
+def _syslog_withheld(reach=True, held=None, unread=None):
+    """Whether a confined syslog read matches nothing because the node names of a cluster
+    out of `reach` are not known (_syslog_host_clause). reach: the clusters the caller sees
+    whole, whose lines are theirs to read whatever a node is called; True for none. held:
+    as _syslog_claims. unread: what _syslog_claims answered, worked out here when left out."""
+    if unread is None:
+        unread = _syslog_claims(held=held)[1]
+    if reach is True:
+        return bool(unread)
+    return bool(unread - set(reach or ()))
 
 
 def _syslog_like_literal(value):
@@ -390,10 +457,12 @@ def _syslog_host_clause(values, params, held=None, confined=True):
 
     NS Jan 2027 - an address, or a part of one, is matched as a whole (_syslog_is_address).
     confined: the clause is what holds the caller to these clusters, not a narrowing of rows
-    they may read anyway. While some cluster's node names are not known, none of the names
-    can be shown to be these clusters' alone, and a confined clause matches no row."""
+    they may read anyway (False). While some cluster's node names are not known, none of the
+    names can be shown to be these clusters' alone, and a confined clause matches no row.
+    confined may name the clusters the caller sees whole: one of those not read yet is no
+    reason, its lines are the caller's anyway (_syslog_withheld)."""
     _ambiguous, _unread = _syslog_claims(held=held)
-    if confined and _unread:
+    if confined is not False and _syslog_withheld(confined, unread=_unread):
         return "1 = 0"
     parts = []
     for value in sorted(set(values) - _ambiguous):
@@ -672,10 +741,13 @@ def get_integrated_syslog_events():
     # the timeline's syslog asks. An auditor of the default tenant has no cluster list, so an
     # ACL row on one guest left them reading every node of every cluster here
     _acc = clusters_seen_whole(build_authz_user(request.session.get('user', ''), request.session))
+    withheld = False
     if _acc is not None:  # None = nothing confines them anywhere; a list = confine to it
         _held = {_cid: _syslog_cluster_names(_cid) for _cid in _acc}
         _allowed_hosts = _syslog_name_tokens(set().union(*_held.values()))
-        where.append(_syslog_host_clause(_allowed_hosts, params, held=_held))
+        where.append(_syslog_host_clause(_allowed_hosts, params, held=_held, confined=_acc))
+        # NS Jan 2027 - an empty page says why when no host name can be shown to be theirs
+        withheld = _syslog_withheld(_acc, held=_held)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ''
     joins_sql = f"{' '.join(joins)}" if joins else ''
@@ -732,7 +804,8 @@ def get_integrated_syslog_events():
         'filters': {
             'protocols': [row['protocol'] for row in protocol_rows],
             'severities': [{'value': level, 'label': text} for level, text in sorted(SEVERITY_MAP.items())]
-        }
+        },
+        **({'withheld': _SYSLOG_WITHHELD} if withheld else {}),
     })
 
 

@@ -725,6 +725,16 @@ class PegaProxDB:
                 read_at REAL NOT NULL
             )
         ''')
+        # NS Jan 2027 - the node names the last read of each cluster found, a JSON list
+        # (api/reports.py _syslog_node_names): the syslog scope goes by them for a cluster
+        # that was not read since the start, a paused one or one that does not answer
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS node_names_seen (
+                cluster_id TEXT PRIMARY KEY,
+                names TEXT NOT NULL,
+                read_at REAL NOT NULL
+            )
+        ''')
 
         # Affinity rules table
         # MK: added enforce column Feb 2026 - was losing this value on every restart lol
@@ -7071,6 +7081,22 @@ class PegaProxDB:
         if not row:
             return None
         return {int(v): t for v, t in json.loads(row[0] or '{}').items()}, float(row[1])
+
+    def note_node_names_seen(self, cluster_id: str, names):
+        """Keep `names` as the node names the last read of `cluster_id` found."""
+        self.conn.execute('INSERT OR REPLACE INTO node_names_seen (cluster_id, names, read_at) VALUES (?, ?, ?)',
+                          (cluster_id, json.dumps(sorted(names), separators=(',', ':')), time.time()))
+        self.conn.commit()
+
+    def node_names_seen(self, cluster_id: str):
+        """The node names note_node_names_seen kept for `cluster_id`, None when it kept none.
+        Raises on a read that fails."""
+        row = self.conn.execute('SELECT names FROM node_names_seen WHERE cluster_id = ?',
+                                (cluster_id,)).fetchone()
+        if not row:
+            return None
+        names = [n for n in json.loads(row[0] or '[]') if isinstance(n, str) and n]
+        return names or None
 
     def delete_user(self, username: str):
         """Delete user"""

@@ -1227,13 +1227,16 @@ def quota_hold(tenant_id, cluster_id, adds, vmids=(), grow=False, base=None, ttl
     return tok
 
 
-def quota_hold_update(token, vmids=None, alive=None, key=None):
+def quota_hold_update(token, vmids=None, alive=None, key=None, of=None):
+    """of: how many guests the hold stands for, where `vmids` names only those whose create
+    was taken so far (a batch restore): the rest count in full until they are named too.
+    MK Jan 2027"""
     h = _quota_holds.get(token)
     if h is None:
         return
     if vmids is not None:
         h['vmids'] = {int(v) for v in vmids}
-        h['total'] = len(h['vmids'])
+        h['total'] = max(len(h['vmids']), int(of or 0))
     if alive is not None:
         h['alive'] = alive
     if key is not None:
@@ -1283,8 +1286,9 @@ def _pending_usage(tenant_id, seen, retire=True):
                        for d in ('cores', 'memory_gb', 'disk_gb')}
                 add['vms'] = 0.0
             else:
-                left = [v for v in h['vmids'] if v not in rows]
-                share = len(left) / float(h['total'] or 1)
+                # a guest it stands for and names no VMID of yet has not shown either
+                shown = sum(1 for v in h['vmids'] if v in rows)
+                share = (h['total'] - shown) / float(h['total'] or 1)
                 add = {d: h['adds'][d] * share for d in _HOLD_DIMS}
             if not any(add.values()):
                 drop(tok, None)

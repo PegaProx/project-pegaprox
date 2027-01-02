@@ -667,8 +667,13 @@ def _syslog(ask):
     params = []
     # the clause holds the caller to this cluster's nodes unless nothing confines them anywhere
     from pegaprox.api.helpers import clusters_seen_whole
-    confined = not ask.admin and (theirs is not None or clusters_seen_whole(ask.user) is not None)
-    hosts = reports._syslog_host_clause(tokens, params, held={ask.cid: tokens}, confined=confined)
+    reach = None if ask.admin else clusters_seen_whole(ask.user)
+    confined = reach if reach is not None else False
+    held = {ask.cid: tokens}
+    # NS Jan 2027 - a cluster out of their reach whose nodes were never read: hidden, not empty
+    if confined is not False and reports._syslog_withheld(confined, held=held):
+        return [], _note(False, 'unread')
+    hosts = reports._syslog_host_clause(tokens, params, held=held, confined=confined)
     from pegaprox.core import dbcrypto
     conn = dbcrypto.connect(os.path.abspath(DB_FILE))
     conn.row_factory = dbcrypto.Row

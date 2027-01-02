@@ -5121,11 +5121,16 @@ def restore_backup_batch(cluster_id):
             for k in total:
                 total[k] += (got or {}).get(k, 0) or 0
         return total
+    # NS Jan 2027 - the hold names no target VMID yet: the rows restore one after another, maybe
+    # hours from now, and a guest put on a later row's number meanwhile (and gone again) dropped
+    # that share of a hold that named it. Each is named once a node took its restore (_begin)
     _qerr, _qwarn = tenant_quota_gate(
         user, f'batch restore of {len(rows)} backup(s)', _batch_adds, cluster=cm.config.name,
-        hold={'cluster_id': cluster_id, 'vmids': [r['target_vmid'] for r in rows] if body['mode'] == 'new' else []})
+        hold={'cluster_id': cluster_id, 'vmids': []})
     if _qerr:
         return _qerr
+    from flask import g as request_g
+    _holds = tuple(getattr(request_g, 'quota_holds', ())) if body['mode'] == 'new' else ()
 
     usr = request.session.get('user', 'system')
     from pegaprox.utils.audit import get_client_ip
@@ -5135,6 +5140,7 @@ def restore_backup_batch(cluster_id):
     run = batch.BatchRun(cluster_id, cm.config.name, usr, request.session, get_client_ip(), storage,
                          body['mode'], target_node, target_storage, how, parallel, rows,
                          allow_identity_mismatch=body.get('allow_identity_mismatch') is True and not _noid)
+    run.quota_holds = _holds
     try:
         batch.register(run)
     except batch.TooMany as e:
