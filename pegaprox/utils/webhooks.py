@@ -29,6 +29,12 @@ try:
     import requests
 except ImportError:
     requests = None
+from pegaprox.utils.concurrent import whole_answer
+
+# MK Jan 2027 - the seconds a channel has to connect and, again, to answer: the alert loop of
+# every tenant sends in line, so a whole answer gets the two of them and no more (an
+# endpoint that let a byte out every few seconds held the loop for as long as it liked)
+_SEND_TIMEOUT = 6
 
 
 def _guard_url(url):
@@ -203,7 +209,9 @@ def _post_ntfy(channel, alert):
     if not ok_url:
         return False, 'blocked: unsafe url'
     try:
-        r = requests.post(url, data=body.encode('utf-8'), headers=headers, timeout=6, allow_redirects=False)
+        with whole_answer(url, timeout=_SEND_TIMEOUT):
+            r = requests.post(url, data=body.encode('utf-8'), headers=headers, timeout=_SEND_TIMEOUT,
+                              allow_redirects=False)
         return _delivered(r)
     except Exception as e:
         return False, _redact_webhook_url(str(e))
@@ -239,7 +247,8 @@ def send_to_channel(channel, alert):
         body = {'alert': alert, 'source': 'pegaprox', 'timestamp': datetime.now().isoformat()}
 
     try:
-        r = requests.post(url, json=body, timeout=6, allow_redirects=False)
+        with whole_answer(url, timeout=_SEND_TIMEOUT):
+            r = requests.post(url, json=body, timeout=_SEND_TIMEOUT, allow_redirects=False)
         return _delivered(r)
     except Exception as e:
         return False, _redact_webhook_url(str(e))

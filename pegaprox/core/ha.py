@@ -6238,11 +6238,15 @@ def _say_change_gap(gap):
 
 def _new_session(fingerprint):
     import requests
+    from pegaprox.utils.concurrent import bound_whole_answers
     sess = requests.Session()
     if fingerprint:
         from pegaprox.core.pbs import _PinnedFingerprintAdapter
         sess.mount('https://', _PinnedFingerprintAdapter(fingerprint))
-    return sess
+    # MK Jan 2027 - a member or the witness has connect plus read timeout for its whole
+    # answer, as the link of a kept session gives it: requests counts the timeout per read,
+    # and a witness that let a byte out every few seconds held the watch loop of each member
+    return bound_whole_answers(sess)
 
 
 # F9: one pinned session per member address for the calls that come every few seconds,

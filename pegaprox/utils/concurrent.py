@@ -6,6 +6,7 @@ PegaProx Concurrency Helpers - Layer 2
 import os
 import time
 import logging
+import contextlib
 from typing import Dict
 
 GEVENT_AVAILABLE = False
@@ -95,6 +96,46 @@ def clock_now():
 _SENT_WHOLE = (str, bytes, bytearray, dict, list, tuple)
 
 
+def _whole_answer_seconds(call):
+    """connect plus read timeout of a requests call with the keyword arguments `call`, None
+    where the call keeps its per-read timeout alone (see whole_answer_deadline)"""
+    limit = call.get('timeout')
+    parts = limit if isinstance(limit, tuple) else (limit, limit)
+    body = call.get('data')
+    if (not GEVENT_PATCHED or call.get('stream') or len(parts) != 2
+            or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in parts)
+            or (body is not None and not isinstance(body, _SENT_WHOLE))):
+        return None
+    return float(sum(parts))
+
+
+@contextlib.contextmanager
+def whole_answer(url, **call):
+    """The one requests call in the block, to `url` with the keyword arguments `call` (its
+    timeout= at least), under the deadline whole_answer_deadline gives a session's calls:
+    for a call of the module (requests.post) or of a session made for it alone, which has
+    no request() to wrap. Left as they were: the same calls as there."""
+    total = _whole_answer_seconds(call)
+    if total is None:
+        yield
+        return
+    import gevent
+    import requests
+    clock_now()
+    whole = gevent.Timeout(total)
+    whole.start()
+    try:
+        yield
+    except gevent.Timeout as fired:
+        if fired is not whole:
+            raise
+        from urllib.parse import urlsplit
+        raise requests.exceptions.ReadTimeout(
+            f'{urlsplit(str(url)).hostname} sent no complete answer within {total:g} s') from None
+    finally:
+        whole.close()
+
+
 def whole_answer_deadline(request):
     """`request` (a Session.request) with one deadline for the complete answer of a call: its
     connect plus its read timeout. requests counts the timeout anew for each read from the
@@ -105,29 +146,10 @@ def whole_answer_deadline(request):
     iterator, a call without a numeric timeout, and a process without gevent, where no timer
     stops a blocked read. A timer of the caller's own passes through."""
     def bounded(method, url, *args, **kwargs):
-        limit = kwargs.get('timeout')
-        parts = limit if isinstance(limit, tuple) else (limit, limit)
-        body = kwargs.get('data')
-        if (not GEVENT_PATCHED or args or kwargs.get('stream') or len(parts) != 2
-                or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in parts)
-                or (body is not None and not isinstance(body, _SENT_WHOLE))):
+        if args:
             return request(method, url, *args, **kwargs)
-        import gevent
-        import requests
-        total = float(sum(parts))
-        clock_now()
-        whole = gevent.Timeout(total)
-        whole.start()
-        try:
+        with whole_answer(url, **kwargs):
             return request(method, url, **kwargs)
-        except gevent.Timeout as fired:
-            if fired is not whole:
-                raise
-            from urllib.parse import urlsplit
-            raise requests.exceptions.ReadTimeout(
-                f'{urlsplit(str(url)).hostname} sent no complete answer within {total:g} s') from None
-        finally:
-            whole.close()
     return bounded
 
 

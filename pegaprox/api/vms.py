@@ -10852,9 +10852,10 @@ def _replica_quota_refusal(job, source_mgr, source_node, replaced=()):
     found the guest on. The job's replica this run deletes or overwrites (replaced: VM IDs on
     the target, or a callable giving them) is credited with what the quota counts for it.
     block refuses, warn writes tenant.quota_warning, a check that fails lets the run through,
-    as tenant_quota_gate does. What is let in is held under the job's key until a run went
-    through (_update_repl_status); on_replaced, when not None, is called once the replaced
-    replica is gone ahead of the new one, and holds the whole replica from there."""
+    as tenant_quota_gate does. What is let in is held under the job's key until the run ends
+    (_update_repl_status). on_replaced is not None where the replica gets past a blocking
+    quota only with the credit: it may then be made only once the replaced replica is gone,
+    and on_replaced, called then, holds the whole replica from there."""
     from pegaprox.utils import rbac
     job_id, vmid = job['id'], int(job['vmid'])
     vm_type = job.get('vm_type', 'qemu') or 'qemu'
@@ -10883,6 +10884,7 @@ def _replica_quota_refusal(job, source_mgr, source_node, replaced=()):
             rbac.quota_release_key(key)
             adds, seen = whole, {}
             v = verdict(tid, whole, seen)
+            blocks = v is not None and v.get('enforce') == 'block'
             if v is not None:
                 rows = seen.get(target_cid) or {}
                 was = [rows[int(old)] for old in (replaced() if callable(replaced) else replaced)
@@ -10903,7 +10905,7 @@ def _replica_quota_refusal(job, source_mgr, source_node, replaced=()):
     except Exception as e:
         logging.debug(f"[quota] replication job {job_id} pre-flight skipped: {e}")
         return '', None
-    if adds is whole:
+    if adds is whole or not blocks:
         return '', None
 
     def on_replaced():
@@ -10937,6 +10939,32 @@ def _earlier_local_replicas(mgr, rows, job_id, vmid, vm_type, target_node, ident
             continue  # same name but not OUR replica (e.g. the source) - leave it
         found.append((vid, old_node, v.get('status') == 'running'))
     return found
+
+
+def _remove_replicas_ahead(mgr, replicas, vm_type, keep=0):
+    """'' once each of `replicas` ((vmid, node, running) of _earlier_local_replicas) but the
+    one on `keep` is gone, else why the run makes nothing. The replica on a pinned VMID is
+    left to _free_local_target_vmid, which removes it ahead of the clone as it always did.
+    One that runs is a guest in use and stays, as there; a delete PVE refuses (a protected
+    guest) or whose task fails ends the run as well. MK Jan 2027"""
+    left = [(v, n, r) for v, n, r in replicas if v != keep]
+    for vid, node, running in left:
+        if running:
+            return _running_replica_error(vid, node)
+    for vid, node, _running in left:
+        resp = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vid}",
+                               params={'purge': 1, 'destroy-unreferenced-disks': 1})
+        if resp.status_code != 200:
+            return (f'Replica not made: the tenant quota has room for it only in the place of the '
+                    f'earlier replica VM {vid}, which could not be removed: {str(resp.text)[:200]}')
+        task = resp.json().get('data')
+        if task:
+            ok, detail = _wait_for_task(mgr, task, timeout=600)
+            if not ok:
+                return (f'Replica not made: the tenant quota has room for it only in the place of the '
+                        f'earlier replica VM {vid}, whose removal failed: {detail}')
+        logging.info(f"[REPL] Removed earlier replica VM {vid} ahead of the new one")
+    return ''
 
 
 def _execute_local_replication(job):
@@ -10992,10 +11020,21 @@ def _execute_local_replication(job):
 
         # MK Jan 2027 - the tenant quota for the replica at the guest's size now, the job's
         # earlier replicas that this run removes credited
-        why, _ = _replica_quota_refusal(
-            job, mgr, source_node,
-            lambda: [v for v, _n, _r in _earlier_local_replicas(mgr, res.json().get('data', []), job_id, vmid,
-                                                                vm_type, target_node, _identity)])
+        earlier = []
+
+        def _credited():
+            earlier[:] = _earlier_local_replicas(mgr, res.json().get('data', []), job_id, vmid, vm_type,
+                                                 target_node, _identity)
+            return [v for v, _n, _r in earlier]
+        why, _in_their_place = _replica_quota_refusal(job, mgr, source_node, _credited)
+        if not why and _in_their_place:
+            # a replica that fits only in the place of the earlier ones comes after them, as on
+            # a run across clusters: one that stays ends the run before anything is made.
+            # Removed after the new one, a delete PVE refused (a protected guest) was not seen,
+            # and the next run credited the old replicas and the new one, a guest more each run
+            why = _remove_replicas_ahead(mgr, earlier, vm_type, keep=int(job.get('target_vmid') or 0))
+            if not why:
+                _in_their_place()
         if why:
             _update_repl_status(db, job_id, 'error', why)
             return
@@ -11085,6 +11124,11 @@ def _execute_local_replication(job):
         clone_task = clone_resp.json().get('data')
         clone_ok, clone_detail = _wait_for_task(mgr, clone_task, timeout=1800)
         if not clone_ok:
+            if str(clone_detail).startswith('timed out'):
+                # MK Jan 2027 - the clone may still come: the quota holds it until it shows,
+                # as it holds any clone, and the end of the run does not give it back
+                from pegaprox.utils.rbac import quota_hold_as_guests
+                quota_hold_as_guests(('xcrepl', job_id), [clone_vmid], new_key=('xcrepl-clone', job_id))
             _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
             _update_repl_status(db, job_id, 'error', f'Clone failed: {clone_detail}')
             return
@@ -11144,7 +11188,19 @@ def _execute_local_replication(job):
                         if _running:
                             mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{old_node}/{vm_type}/{vid}/status/stop", data={})
                             time.sleep(5)
-                        mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{old_node}/{vm_type}/{vid}")
+                        del_resp = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{old_node}/{vm_type}/{vid}")
+                        # MK Jan 2027 - the manager answers a refused delete, it does not raise
+                        if getattr(del_resp, 'status_code', None) != 200:
+                            logging.warning(f"[REPL] Could not delete old replica {vid}: "
+                                            f"HTTP {getattr(del_resp, 'status_code', '?')} "
+                                            f"{str(getattr(del_resp, 'text', ''))[:200]}")
+                            continue
+                        del_task = del_resp.json().get('data')
+                        if del_task:
+                            del_ok, del_detail = _wait_for_task(mgr, del_task, timeout=600)
+                            if not del_ok:
+                                logging.warning(f"[REPL] Could not delete old replica {vid}: {del_detail}")
+                                continue
                         logging.info(f"[REPL] Deleted old replica VM {vid}")
                     except Exception as del_e:
                         logging.warning(f"[REPL] Could not delete old replica {vid}: {del_e}")
@@ -12782,8 +12838,11 @@ def _update_repl_status(db, job_id, status, error=''):
         )
     except Exception as e:
         logging.warning(f"[XCREPL] Could not update status for {job_id}: {e}")
-    if status == 'ok':
-        # the replica is there now and counted as it is (MK Oct 2026)
+    if status in ('ok', 'error'):
+        # the replica is there now and counted as it is (MK Oct 2026). MK Jan 2027 - and a run
+        # that failed made none, or one that is counted as well: its hold went only with the
+        # next run of the job or after days, and the tenant's other requests met it meanwhile.
+        # A clone the run stopped waiting for is held on its own until it shows
         from pegaprox.utils.rbac import quota_release_key
         quota_release_key(('xcrepl', job_id))
     # MK May 2026 (audit completeness) — emit terminal audit event so the bundle's

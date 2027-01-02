@@ -1258,6 +1258,19 @@ def quota_release_key(key):
             _quota_holds.pop(tok, None)
 
 
+def quota_hold_as_guests(key, vmids, new_key=None):
+    """MK Jan 2027 - the holds under `key` become the holds of work that makes the guests
+    `vmids`, as if they had been taken for them: they go once those show on their cluster,
+    or after the time any hold has. For work its caller stopped waiting for that may still
+    make them (a clone task that outlived the wait), under new_key, which a release of key
+    leaves alone."""
+    ids = {int(v) for v in vmids}
+    until = time.time() + _QUOTA_HOLD_TTL
+    for h in list(_quota_holds.values()):
+        if h.get('key') == key:
+            h.update(vmids=set(ids), total=len(ids), grow=False, key=new_key, until=min(h['until'], until))
+
+
 def _pending_usage(tenant_id, seen, retire=True):
     """What the tenant's holds add to what check_tenant_quota read. seen: {cluster: {vmid:
     footprint}} of the clusters it read; a cluster it could not read keeps its holds.

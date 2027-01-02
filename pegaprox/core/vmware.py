@@ -21,6 +21,10 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from pegaprox.core.db import get_db
 from pegaprox.globals import vmware_managers
+# MK Jan 2027 - each REST call below waits for its complete answer connect plus read timeout
+# long and no more: requests counts its timeout per read, and a host that let a byte out
+# every few seconds held the live VM lists of every ESXi server behind it, and the login
+from pegaprox.utils.concurrent import whole_answer
 
 
 # MK Dec 2026 - the socket layer refuses a timeout past about 9.2e9 s (it counts in
@@ -146,14 +150,15 @@ class VMwareManager:
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             
             # Try modern /api/session first (vSphere 7.0+)
-            resp = requests.post(
-                f"{self._base_url}/api/session",
-                auth=(self.username, self.password),
-                headers={'Content-Type': 'application/json'},
-                verify=self.ssl_verify,
-                timeout=15,
-                allow_redirects=False
-            )
+            with whole_answer(self._base_url, timeout=15):
+                resp = requests.post(
+                    f"{self._base_url}/api/session",
+                    auth=(self.username, self.password),
+                    headers={'Content-Type': 'application/json'},
+                    verify=self.ssl_verify,
+                    timeout=15,
+                    allow_redirects=False
+                )
             
             if resp.status_code == 201:
                 self.session_id = resp.json()
@@ -172,22 +177,24 @@ class VMwareManager:
                             # Some ESXi need this header for /api/session
                             headers['vmware-use-header-authn'] = 'true'
                             headers['Authorization'] = 'Basic ' + __import__('base64').b64encode(f"{self.username}:{self.password}".encode()).decode()
-                            resp = requests.post(
-                                f"{self._base_url}{legacy_path}",
-                                headers=headers,
-                                verify=self.ssl_verify,
-                                timeout=15,
-                                allow_redirects=False
-                            )
+                            with whole_answer(self._base_url, timeout=15):
+                                resp = requests.post(
+                                    f"{self._base_url}{legacy_path}",
+                                    headers=headers,
+                                    verify=self.ssl_verify,
+                                    timeout=15,
+                                    allow_redirects=False
+                                )
                         else:
-                            resp = requests.post(
-                                f"{self._base_url}{legacy_path}",
-                                auth=(self.username, self.password),
-                                headers=headers,
-                                verify=self.ssl_verify,
-                                timeout=15,
-                                allow_redirects=False
-                            )
+                            with whole_answer(self._base_url, timeout=15):
+                                resp = requests.post(
+                                    f"{self._base_url}{legacy_path}",
+                                    auth=(self.username, self.password),
+                                    headers=headers,
+                                    verify=self.ssl_verify,
+                                    timeout=15,
+                                    allow_redirects=False
+                                )
                         if resp.status_code in (200, 201):
                             try:
                                 data = resp.json()
@@ -205,8 +212,9 @@ class VMwareManager:
                     reachable = False
                     try:
                         # ESXi sends / on to /ui/, any answer below 500 is enough here
-                        check = requests.get(f"{self._base_url}/", verify=self.ssl_verify, timeout=10,
-                                             allow_redirects=False)
+                        with whole_answer(self._base_url, timeout=10):
+                            check = requests.get(f"{self._base_url}/", verify=self.ssl_verify, timeout=10,
+                                                 allow_redirects=False)
                         reachable = check.status_code < 500 or check.status_code == 503
                     except:
                         pass
@@ -247,10 +255,11 @@ class VMwareManager:
                 validation_ok = False
                 for test_path in ['/api/vcenter/vm', '/api/vcenter/host', '/rest/vcenter/vm']:
                     try:
-                        test_resp = requests.get(
-                            f"{self._base_url}{test_path}",
-                            headers=self._headers(),
-                            verify=self.ssl_verify, timeout=10, allow_redirects=False)
+                        with whole_answer(self._base_url, timeout=10):
+                            test_resp = requests.get(
+                                f"{self._base_url}{test_path}",
+                                headers=self._headers(),
+                                verify=self.ssl_verify, timeout=10, allow_redirects=False)
                         if test_resp.status_code == 200:
                             validation_ok = True
                             break
@@ -491,19 +500,21 @@ class VMwareManager:
                 url = self._build_validated_url(path)
             except ValueError as ve:
                 return {'error': f'invalid path: {ve}'}
-            resp = requests.get(
-                url,
-                headers=self._headers(),
-                params=params,
-                verify=self.ssl_verify,
-                timeout=30,
-                allow_redirects=False
-            )
+            with whole_answer(url, timeout=30):
+                resp = requests.get(
+                    url,
+                    headers=self._headers(),
+                    params=params,
+                    verify=self.ssl_verify,
+                    timeout=30,
+                    allow_redirects=False
+                )
             if resp.status_code == 401:
                 # Session expired, try reconnect
                 if self.connect():
-                    resp = requests.get(url, headers=self._headers(), params=params,
-                                        verify=self.ssl_verify, timeout=30, allow_redirects=False)
+                    with whole_answer(url, timeout=30):
+                        resp = requests.get(url, headers=self._headers(), params=params,
+                                            verify=self.ssl_verify, timeout=30, allow_redirects=False)
             if resp.status_code == 200:
                 try:
                     self._consecutive_400s = 0  # Reset on success
@@ -526,21 +537,23 @@ class VMwareManager:
                 return {'error': f'invalid path: {ve}'}
             # asked at the exit and once its connection is up in an automatic group (#625)
             from pegaprox.core import ha_transport
-            resp = ha_transport.http(
-                'POST', url,
-                headers={**self._headers(), 'Content-Type': 'application/json'},
-                json=data,
-                verify=self.ssl_verify,
-                timeout=60,
-                allow_redirects=False
-            )
+            with whole_answer(url, timeout=60):
+                resp = ha_transport.http(
+                    'POST', url,
+                    headers={**self._headers(), 'Content-Type': 'application/json'},
+                    json=data,
+                    verify=self.ssl_verify,
+                    timeout=60,
+                    allow_redirects=False
+                )
             if resp.status_code == 401:
                 if self.connect():
                     # the same call once more: checked again, the lease may be gone by now
-                    resp = ha_transport.http('POST', url, again=True,
-                                             headers={**self._headers(), 'Content-Type': 'application/json'},
-                                             json=data, verify=self.ssl_verify, timeout=60,
-                                             allow_redirects=False)
+                    with whole_answer(url, timeout=60):
+                        resp = ha_transport.http('POST', url, again=True,
+                                                 headers={**self._headers(), 'Content-Type': 'application/json'},
+                                                 json=data, verify=self.ssl_verify, timeout=60,
+                                                 allow_redirects=False)
             if resp.status_code in (200, 201, 204):
                 try:
                     return {'data': resp.json()}
@@ -559,13 +572,14 @@ class VMwareManager:
             except ValueError as ve:
                 return {'error': f'invalid path: {ve}'}
             from pegaprox.core import ha_transport
-            resp = ha_transport.http(
-                'DELETE', url,
-                headers=self._headers(),
-                verify=self.ssl_verify,
-                timeout=30,
-                allow_redirects=False
-            )
+            with whole_answer(url, timeout=30):
+                resp = ha_transport.http(
+                    'DELETE', url,
+                    headers=self._headers(),
+                    verify=self.ssl_verify,
+                    timeout=30,
+                    allow_redirects=False
+                )
             if resp.status_code in (200, 204):
                 return {'data': 'ok'}
             return {'error': self._redirect_error(resp) or f'HTTP {resp.status_code}: {resp.text[:200]}'}
@@ -1866,13 +1880,14 @@ class VMwareManager:
                 import requests
                 # GET /api/session returns the session token info; very cheap
                 path = '/api/session' if self._api_style == 'modern' else '/rest/com/vmware/cis/session'
-                resp = requests.get(
-                    f"{self._base_url}{path}",
-                    headers=self._headers(),
-                    verify=self.ssl_verify,
-                    timeout=8,
-                    allow_redirects=False,
-                )
+                with whole_answer(self._base_url, timeout=8):
+                    resp = requests.get(
+                        f"{self._base_url}{path}",
+                        headers=self._headers(),
+                        verify=self.ssl_verify,
+                        timeout=8,
+                        allow_redirects=False,
+                    )
                 self._last_ping = now
                 if resp.status_code in (200, 201):
                     self._last_ping_ok = now
