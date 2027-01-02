@@ -14,7 +14,7 @@ from flask import Blueprint, jsonify, request
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
-from pegaprox.core.db import get_db, UPDATE_SCHEDULE_RUN_COLUMNS
+from pegaprox.core.db import get_db, UPDATE_SCHEDULE_RUN_COLUMNS, SCHEDULE_CREATOR_COLUMNS
 from pegaprox.core import ha, rolling_runs
 from pegaprox.background.scheduler import _first_minute, _minute
 
@@ -97,6 +97,38 @@ def _creator(row):
     if not user or not user.get('enabled', True):
         return None
     return user
+
+
+def _request_creator():
+    """created_by, created_token and created_role of a row the current request writes, the
+    way _creator reads them: the account, and for an API token its id and its role (None
+    and '' for a session). A token relayed from another site has its role and no id."""
+    session = getattr(request, 'session', None) or {}
+    if not session.get('api_token'):
+        return {'created_by': session.get('user', 'unknown'), 'created_token': None, 'created_role': ''}
+    return {'created_by': session.get('user', 'unknown'), 'created_token': session.get('token_id'),
+            'created_role': str(session.get('role') or '')}
+
+
+def _stored_creator(row):
+    """The three of them out of a table row; a table without the token columns yet reads as
+    written in a session."""
+    keys = row.keys()
+    return {'created_by': row['created_by'],
+            'created_token': row['created_token'] if 'created_token' in keys else None,
+            'created_role': (row['created_role'] if 'created_role' in keys else '') or ''}
+
+
+def _creator_said(row):
+    """How the log and the audit name the creator of a row."""
+    if row.get('created_token') is not None or row.get('created_role'):
+        return f"{row.get('created_by')!r} (API token, role {row.get('created_role') or ''!r})"
+    return repr(row.get('created_by'))
+
+
+def _shown(action):
+    """A scheduled action as the routes hand it out, without the token it was written with."""
+    return {k: v for k, v in action.items() if k not in ('created_token', 'created_role')}
 
 
 def _creator_may_update(cluster_id, schedule):
@@ -186,7 +218,7 @@ def load_schedules():
                 'enabled': bool(row['enabled']),
                 'last_run': row['last_run'],
                 'name': (row['name'] if has_name and row['name'] else ''),
-                'created_by': row['created_by'],
+                **_stored_creator(row),
             })
             _disable_bad_target(actions[-1])
         
@@ -256,8 +288,9 @@ def save_schedules(schedules):
             cursor.execute('''
                 INSERT INTO scheduled_actions
                 (id, cluster_id, vmid, vm_type, action, schedule_type, schedule_time,
-                 schedule_days, schedule_date, enabled, last_run, name, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 schedule_days, schedule_date, enabled, last_run, name, created_by, created_token,
+                 created_role, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 action.get('id'),
                 action.get('cluster_id'),
@@ -272,6 +305,8 @@ def save_schedules(schedules):
                 action.get('last_run'),
                 action.get('name') or None,
                 action.get('created_by'),
+                action.get('created_token'),
+                action.get('created_role') or '',
                 now
             ))
         
@@ -429,6 +464,19 @@ def _due_minute(action, at):
             or (kind == 'weekends' and day in ('saturday', 'sunday')))
 
 
+def _run_days(action):
+    """The days `action` has a run on, as _due_minute decides them and leaving the time out:
+    its kind, with the date of a one-time row and the days of a weekly one (in no order, the
+    two dialogs send them in their own)."""
+    kind = action.get('schedule_type', 'daily')
+    if kind == 'once':
+        return kind, action.get('date')
+    if kind == 'weekly':
+        days = action.get('days') or []
+        return kind, sorted({str(d) for d in days}) if isinstance(days, list) else days
+    return kind, None
+
+
 # a week of minutes at most is looked through for the report of a gap
 _REPORT_SPAN = 7 * 24 * 60
 
@@ -565,10 +613,10 @@ def execute_scheduled_action(action):
         if not creator or not user_can_access_vm(creator, cluster_id, vmid,
                                                  _perm_for_action(action_type), vm_type):
             logging.warning(f"[SCHEDULER] Not running scheduled action {action.get('id')}: "
-                            f"{action.get('created_by')!r} may no longer {action_type} {vm_type}/{vmid}")
+                            f"{_creator_said(action)} may no longer {action_type} {vm_type}/{vmid}")
             log_audit('scheduler', 'scheduled.refused',
                       f"Scheduled {action_type} of VM {vmid} in {cluster_id} not run: its creator "
-                      f"{action.get('created_by')!r} may no longer do it", **where)
+                      f"{_creator_said(action)} may no longer do it", **where)
             return
 
         # MK Dec 2026 (#806) - a scheduled start never brings back the copy a failover left at
@@ -875,7 +923,7 @@ def get_schedules():
     _ud['username'] = user
     allowed = get_user_clusters(_ud)
     if is_admin:
-        return jsonify(schedules.get('actions', []))
+        return jsonify([_shown(a) for a in schedules.get('actions', [])])
 
     # sec (private disclosure Sep 2026 — audit M6): the cluster filter alone let a pool-/ACL-scoped
     # caller read per-VM schedule rows (incl. other users' created_by) for every VM on a reachable
@@ -902,7 +950,7 @@ def get_schedules():
                 out.append(a)
         except (TypeError, ValueError):
             continue   # malformed / non-VM action → drop from a scoped listing (fail closed)
-    return jsonify(out)
+    return jsonify([_shown(a) for a in out])
 
 
 @bp.route('/api/schedules', methods=['POST'])
@@ -1005,7 +1053,9 @@ def create_schedule():
         'days': data.get('days', []),
         'name': data.get('name', f"{data['action']} VM {data['vmid']}"),
         'enabled': True,
-        'created_by': request.session.get('user', 'unknown'),
+        # MK Jan 2027 - with the API token that signed the request, if one did: a run
+        # answers to the token, not to the whole account of its owner (_creator)
+        **_request_creator(),
         'created_at': datetime.now().isoformat(),
         'run_count': 0
     }
@@ -1023,7 +1073,7 @@ def create_schedule():
     log_audit(request.session.get('user', 'system'), 'schedule.created', 
              f"Created schedule '{new_schedule['name']}' for VM {data['vmid']}")
     
-    return jsonify({'success': True, 'schedule': new_schedule})
+    return jsonify({'success': True, 'schedule': _shown(new_schedule)})
 
 
 @bp.route('/api/schedules/<int:schedule_id>', methods=['PUT'])
@@ -1045,6 +1095,26 @@ def update_schedule(schedule_id):
     # NS: Feb 2026 - verify tenant has access to this schedule's cluster
     ok, err = check_cluster_access(schedule.get('cluster_id', ''))
     if not ok: return err
+
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import user_can_access_vm
+    _authz = build_authz_user(request.session.get('user', ''), request.session)
+    _cid = schedule.get('cluster_id', '')
+    # sec (audit): only the NEW target was authorized, so a caller who owns ANY VM on the cluster
+    # could point someone else's schedule at their own VM - silently destroying the stored action
+    # while the row kept the victim's created_by. Authorize the STORED target first.
+    # MK Jan 2027 - and before anything else about the row: the role check below names the
+    # stored action in its refusal, and asked first it told a caller held to their own guests
+    # what the schedule of every other guest does, one id after the other
+    try:
+        _stored_vmid = int(schedule.get('vmid'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Schedule has no valid target'}), 403
+    if not user_can_access_vm(_authz, _cid, _stored_vmid,
+                              _perm_for_action(schedule.get('action', 'start')),
+                              schedule.get('vm_type', 'qemu')):
+        return jsonify({'error': 'Permission denied for this VM'}), 403
+
     there = kept_at_its_site(schedule.get('cluster_id', ''))
     if there:
         return there
@@ -1070,21 +1140,6 @@ def update_schedule(schedule_id):
                                    'vm_type': _ut, 'vmid': _uv})
     if _bad:
         return jsonify({'error': _bad}), 400
-    from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
-    _authz = build_authz_user(request.session.get('user', ''), request.session)
-    _cid = schedule.get('cluster_id', '')
-    # sec (audit): only the NEW target was authorized, so a caller who owns ANY VM on the cluster
-    # could point someone else's schedule at their own VM — silently destroying the stored action
-    # while the row kept the victim's created_by. Authorize the STORED target first.
-    try:
-        _stored_vmid = int(schedule.get('vmid'))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Schedule has no valid target'}), 403
-    if not user_can_access_vm(_authz, _cid, _stored_vmid,
-                              _perm_for_action(schedule.get('action', 'start')),
-                              schedule.get('vm_type', 'qemu')):
-        return jsonify({'error': 'Permission denied for this VM'}), 403
     if not user_can_access_vm(_authz, _cid, _uv,
                               _perm_for_action(data.get('action', schedule.get('action', 'start'))),
                               _ut):
@@ -1114,6 +1169,7 @@ def update_schedule(schedule_id):
 
     # Update fields (vmid/vm_type added Mar 2026 - #133)
     _before = (schedule.get('vmid'), schedule.get('vm_type', 'qemu'), schedule.get('action'))
+    _was_on, _ran_on = bool(schedule.get('enabled', True)), _run_days(schedule)
     updatable = ['name', 'vmid', 'vm_type', 'action', 'schedule_type', 'time', 'date', 'days', 'enabled']
     for field in updatable:
         if field in data:
@@ -1121,8 +1177,12 @@ def update_schedule(schedule_id):
     schedule['vmid'] = _uv
     # NS Oct 2026 - a run asks its creator again (#1093); who picked the guest and the action
     # is the one to ask, so a retarget makes the editor the creator
-    if (schedule.get('vmid'), schedule.get('vm_type', 'qemu'), schedule.get('action')) != _before:
-        schedule['created_by'] = request.session.get('user', 'unknown')
+    # MK Jan 2027 - and so does an edit that gives the row runs its creator never asked for:
+    # switching it on again (a one-time row stays listed, off, once it ran) or other days
+    # to run on. A new time or name alone, or switching it off, keeps the creator
+    if ((schedule.get('vmid'), schedule.get('vm_type', 'qemu'), schedule.get('action')) != _before
+            or (schedule.get('enabled', True) and not _was_on) or _run_days(schedule) != _ran_on):
+        schedule.update(_request_creator())
 
     if not save_schedules(schedules):
         return jsonify({'error': 'Could not save the schedule - check the server logs',
@@ -1131,7 +1191,7 @@ def update_schedule(schedule_id):
     log_audit(request.session.get('user', 'system'), 'schedule.updated', 
              f"Updated schedule ID {schedule_id}")
     
-    return jsonify({'success': True, 'schedule': schedule})
+    return jsonify({'success': True, 'schedule': _shown(schedule)})
 
 
 @bp.route('/api/schedules/<int:schedule_id>', methods=['DELETE'])
@@ -1155,12 +1215,9 @@ def delete_schedule(schedule_id):
         # into an enumerable oracle.
         return jsonify({'error': 'Schedule not found'}), 404
 
-    perm_err = _require_action_perm(schedule.get('action', 'start'))
-    if perm_err:
-        return perm_err
-
     # sec (private disclosure Sep 2026 — audit): create/update gate the target VM per-object; delete
     # did not, so a co-tenant could delete another tenant's scheduled action by its enumerable id.
+    # MK Jan 2027 - ahead of the role check, whose refusal names the action (update_schedule)
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.utils.rbac import user_can_access_vm
     try:
@@ -1170,6 +1227,10 @@ def delete_schedule(schedule_id):
             return jsonify({'error': 'Access denied to this VM'}), 403
     except (TypeError, ValueError):
         return jsonify({'error': 'Invalid schedule target'}), 400
+
+    perm_err = _require_action_perm(schedule.get('action', 'start'))
+    if perm_err:
+        return perm_err
 
     schedules['actions'] = [s for s in schedules.get('actions', []) if s.get('id') != schedule_id]
 
@@ -1247,7 +1308,7 @@ def load_update_schedule(cluster_id: str, strict: bool = False) -> dict:
             for _col in ('migrate_templates', 'relax_anti_affinity'):   # #763, #954
                 if _col not in _cols:
                     cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} INTEGER DEFAULT 0")
-            for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS:
+            for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS + SCHEDULE_CREATOR_COLUMNS:
                 if _col not in _cols:
                     cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} {_decl}")
         except Exception as _mig_e:
@@ -1298,8 +1359,10 @@ def _update_schedule_row(row):
     }
 
 
-def save_update_schedule(cluster_id: str, schedule: dict, user: str = 'system'):
-    """Save update schedule for a cluster to SQLite"""
+def save_update_schedule(cluster_id: str, schedule: dict, user: str = 'system', creator: dict = None):
+    """Save update schedule for a cluster to SQLite. creator: _request_creator() of the route
+    that arms it; left out, the row is `user`'s and no token's."""
+    creator = creator or {'created_by': user}
     try:
         db = get_db()
         cursor = db.conn.cursor()
@@ -1311,8 +1374,8 @@ def save_update_schedule(cluster_id: str, schedule: dict, user: str = 'system'):
             (cluster_id, enabled, schedule_type, day, time, include_reboot, skip_evacuation,
              skip_up_to_date, evacuation_timeout, reboot_timeout, migrate_templates, relax_anti_affinity,
              wait_for_reboot, pause_on_evacuation_error, ceph_health_gate, notify_channels,
-             last_run, next_run, created_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             last_run, next_run, created_by, created_token, created_role, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             cluster_id,
             1 if schedule.get('enabled') else 0,
@@ -1332,7 +1395,9 @@ def save_update_schedule(cluster_id: str, schedule: dict, user: str = 'system'):
             json.dumps(_channel_ids(schedule.get('notify_channels') or []) or []),
             schedule.get('last_run'),
             schedule.get('next_run'),
-            user,
+            creator.get('created_by'),
+            creator.get('created_token'),
+            creator.get('created_role') or '',
             now,
             now
         ))
@@ -1389,7 +1454,7 @@ def load_all_update_schedules() -> dict:
         for row in cursor.fetchall():
             # the scheduler asks the creator again before a run (#1093); the GET route
             # reads load_update_schedule and keeps not naming them
-            schedules[row['cluster_id']] = dict(_update_schedule_row(row), created_by=row['created_by'])
+            schedules[row['cluster_id']] = dict(_update_schedule_row(row), **_stored_creator(row))
     except Exception as e:
         logging.error(f"Error loading all update schedules: {e}")
     return schedules
@@ -1506,7 +1571,7 @@ def set_update_schedule(cluster_id):
     if schedule['enabled']:
         schedule['next_run'] = calculate_next_update_run(schedule['day'], schedule['time'])
 
-    save_update_schedule(cluster_id, schedule, usr)
+    save_update_schedule(cluster_id, schedule, usr, _request_creator())
 
     # Log audit
     log_audit(usr, 'update.schedule', f"Update schedule {'enabled' if schedule['enabled'] else 'disabled'} for {mgr.config.name}"
@@ -1656,10 +1721,10 @@ def check_scheduled_updates(minutes=None):
 
                 if not _creator_may_update(cluster_id, schedule):
                     logging.warning(f"[SCHEDULER] Not starting the scheduled update of {cluster_id}: "
-                                    f"{schedule.get('created_by')!r} may no longer schedule it")
+                                    f"{_creator_said(schedule)} may no longer schedule it")
                     log_audit('scheduler', 'update.schedule_refused',
                               f"Scheduled rolling update not started: its creator "
-                              f"{schedule.get('created_by')!r} may no longer schedule it",
+                              f"{_creator_said(schedule)} may no longer schedule it",
                               cluster=getattr(mgr.config, 'name', cluster_id), cluster_id=cluster_id)
                     continue
 

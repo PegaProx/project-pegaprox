@@ -324,6 +324,14 @@ def _is_due(policy, now=None):
     return False
 
 
+def _run_kind(policy):
+    """What says whether `policy` has runs, as _is_due takes it: its kind, and the expression
+    of a cron policy. The hour, the day of the month and the moment of a one-time policy
+    only move a run."""
+    kind = str(policy.get('schedule') or 'daily').lower()
+    return kind, str(policy.get('schedule_cron') or '') if kind == 'cron' else ''
+
+
 def _snap_name(policy_id):
     """Deterministic prefix so retention can find policy-owned snapshots."""
     ts = datetime.now().strftime('%Y%m%d-%H%M%S')
@@ -981,6 +989,12 @@ def update_policy(cluster_id, pid):
     # NS Oct 2026 - a retarget answers for the guests the policy had as well as for the new
     # ones, and the policy then runs as whoever retargeted it, not as its old creator (#1011)
     retarget = (str(tt), str(tv)[:300]) != (cur['target_type'], cur['target_value'])
+    # MK Jan 2027 - so does an edit that gives the policy runs its creator never asked for:
+    # switching it on, another kind or cron expression (a one-time policy stays listed, spent,
+    # once it ran), or snapshots where it only pruned. A new hour or day keeps the creator
+    _after = dict(cur, **{k: str(body[k])[:300] for k in ('schedule', 'schedule_cron') if k in body})
+    rearm = ((bool(body.get('enabled')) and not cur['enabled']) or _run_kind(_after) != _run_kind(cur)
+             or ('prune_only' in body and cur.get('prune_only') and not body['prune_only']))
     denied = []
     from pegaprox.api.helpers import caller_is_scoped
     _scoped = caller_is_scoped(creator, cluster_id)
@@ -1050,7 +1064,7 @@ def update_policy(cluster_id, pid):
         fields.append('enabled=?'); params.append(1 if body['enabled'] else 0)
     if not fields:
         return jsonify({'error': 'nothing to update'}), 400
-    if retarget:
+    if retarget or rearm:
         fields += ['created_by=?', 'created_role=?']
         params += [_current_user(), _current_token_role()]
     params.extend([pid, cluster_id])

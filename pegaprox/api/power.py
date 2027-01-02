@@ -434,8 +434,9 @@ def _power_rows(by_vm, hosts, dts, live_node, name_by_vmid, rates):
 
 # ── Endpoints ────────────────────────────────────────────────────────────
 
+# MK Jan 2027 - the rates read with cluster.view, as the summary and the per-VM figures
 @bp.route('/api/power/rates', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def list_rates():
     try:
         c = get_db().conn.cursor()
@@ -459,7 +460,7 @@ def list_rates():
 
 
 @bp.route('/api/power/rates/<cluster_id>', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def get_one(cluster_id):
     # NS Jul 2026 (CodeAnt IDOR) — tenant gate (skip the __default__ pseudo-cluster, no owner)
     if cluster_id != '__default__':

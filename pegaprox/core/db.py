@@ -66,6 +66,14 @@ UPDATE_SCHEDULE_RUN_COLUMNS = (
     ('notify_channels', "TEXT DEFAULT '[]'"),
 )
 
+# MK Jan 2027 - the API token a scheduled action or a rolling update schedule was written
+# with and the role it carried (NULL and '' for a session): created_by is only the token's
+# owner, and a run answers to the token (schedules._creator)
+SCHEDULE_CREATOR_COLUMNS = (
+    ('created_token', 'INTEGER'),
+    ('created_role', "TEXT DEFAULT ''"),
+)
+
 # Encryption imports
 ENCRYPTION_AVAILABLE = False
 LEGACY_ENCRYPTION = False
@@ -1147,6 +1155,9 @@ class PegaProxDB:
                 cursor.execute("ALTER TABLE scheduled_actions ADD COLUMN name TEXT")
             if 'vm_type' not in cols:
                 cursor.execute("ALTER TABLE scheduled_actions ADD COLUMN vm_type TEXT DEFAULT 'qemu'")
+            for _col, _decl in SCHEDULE_CREATOR_COLUMNS:
+                if _col not in cols:
+                    cursor.execute(f"ALTER TABLE scheduled_actions ADD COLUMN {_col} {_decl}")
         except Exception as _migr_e:
             logging.warning(f"scheduled_actions migration skipped: {_migr_e}")
         
@@ -1183,7 +1194,7 @@ class PegaProxDB:
             for _col in ('migrate_templates', 'relax_anti_affinity'):
                 if _col not in _us_cols:
                     cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} INTEGER DEFAULT 0")
-            for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS:
+            for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS + SCHEDULE_CREATOR_COLUMNS:
                 if _col not in _us_cols:
                     cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} {_decl}")
         except Exception as _e:
@@ -1994,7 +2005,7 @@ class PegaProxDB:
                 for _col in ('migrate_templates', 'relax_anti_affinity'):   # #763, #954
                     if _col not in _us_cols2:
                         cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} INTEGER DEFAULT 0")
-                for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS:
+                for _col, _decl in UPDATE_SCHEDULE_RUN_COLUMNS + SCHEDULE_CREATOR_COLUMNS:
                     if _col not in _us_cols2:
                         cursor.execute(f"ALTER TABLE update_schedules ADD COLUMN {_col} {_decl}")
             except Exception as _e2:

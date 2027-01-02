@@ -663,7 +663,7 @@ def _syslog(ask):
     if not tokens:
         return [], _note()
     params = []
-    hosts = reports._syslog_host_clause(tokens, params, cached_only=True)
+    hosts = reports._syslog_host_clause(tokens, params, held={ask.cid: tokens})
     from pegaprox.core import dbcrypto
     conn = dbcrypto.connect(os.path.abspath(DB_FILE))
     conn.row_factory = dbcrypto.Row

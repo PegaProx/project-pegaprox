@@ -1182,10 +1182,15 @@ def _filtered_tasks_frame(tasks, cluster_id, username, timestamp, effective_role
     client). None => unknown user, fail closed."""
     if not isinstance(tasks, list):
         return None
-    from pegaprox.utils.rbac import user_vm_access
+    from pegaprox.utils.rbac import user_vm_access, has_permission
     user = _sse_stored_user(username, effective_role)
     if not user:
         return None
+    # MK Jan 2027 - the log GET /clusters/<id>/tasks serves behind cluster.view, as the
+    # 'metrics' frame asks it (_node_scope_of). An empty frame, not none: rows already on
+    # the screen go as well
+    if not has_permission(user, 'cluster.view'):
+        return _serialize_sse_message('tasks', [], cluster_id, timestamp)
 
     # audit regression fix — only CONFINE a pool-/ACL-scoped client; a plain cluster-wide operator
     # (non-admin, tenant owns the cluster, no pool/ACL scope) keeps the FULL task log, matching the

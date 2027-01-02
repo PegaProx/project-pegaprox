@@ -2982,6 +2982,12 @@ def start_backup_verification(cluster_id):
     _qwarn = None
     if data.get('auto_cleanup') is False:
         _u = build_authz_user(request.session.get('user', ''), request.session)
+        # MK Jan 2027 - and so it asks backup.restore, as POST /backup-restore does. One that
+        # removes its test guest again puts nothing back: vm.backup is enough for that
+        from pegaprox.utils.rbac import has_permission
+        if not has_permission(_u, 'backup.restore'):
+            return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                            'required': 'backup.restore'}), 403
         _refused = _restore_refusal(cluster_id, _u, _volid, data['node'], _vmid, 'test')
         if _refused:
             return _refused
@@ -4727,8 +4733,10 @@ def run_backup_job_now(cluster_id, job_id):
         return jsonify({'error': safe_error(e)}), 500
 
 
+# MK Jan 2027 - putting a backup back is backup.restore of the role, as on the guest's own
+# restore route; vm.backup on the guests then says which. The batch below asks the same
 @bp.route('/api/clusters/<cluster_id>/backup-restore', methods=['POST'])
-@require_auth(perms=['vm.backup'])
+@require_auth(perms=['vm.backup', 'backup.restore'])
 def restore_backup(cluster_id):
     """Restore a backup. Three modes:
       - mode='new':    qmrestore into a new VMID (target_vmid)
@@ -5009,7 +5017,7 @@ def _batch_items(cluster_id, cm, body):
 
 
 @bp.route('/api/clusters/<cluster_id>/backup-restore/batch', methods=['POST'])
-@require_auth(perms=['vm.backup'])
+@require_auth(perms=['vm.backup', 'backup.restore'])
 def restore_backup_batch(cluster_id):
     """Restore several backups in one go
 

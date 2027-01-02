@@ -575,8 +575,10 @@ def toggle_group_collapse(group_id):
 
 # NS: Feb 2026 - cross-cluster LB status endpoint
 # MK: aggregates across all clusters in the group
+# MK Jan 2027 - the member clusters and the load of their nodes: cluster.view, as the
+# lb-history below and /metrics ask
 @bp.route('/api/cluster-groups/<group_id>/status', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def get_cluster_group_status(group_id):
     """Get aggregated metrics for a cluster group, including xclb status"""
     try:

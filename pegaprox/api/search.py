@@ -217,6 +217,9 @@ def global_search():
     # not a non-existent user['clusters'] field. The old read was always [] so
     # the filter below never fired and non-admins saw every cluster. MK
     accessible_clusters = get_user_clusters(user_data)  # None = admin / all
+    # MK Jan 2027 - node hits are what /nodes lists, so they need its node.view. The reach
+    # of the tenant is not that, and caller_guest_nodes only narrows the nodes, it grants none
+    may_see_nodes = has_permission(user_data, 'node.view')
 
     # MK: collect tags for the autocomplete dropdown in the frontend
     all_tags = set()
@@ -254,7 +257,7 @@ def global_search():
                 logging.debug(f"Error searching cluster {cluster_id}: {e}")
         
         # Search Nodes
-        if search_type in ['all', 'node']:
+        if may_see_nodes and search_type in ['all', 'node']:
             try:
                 # MK Nov 2026 (#1218) - a caller confined to some guests finds the nodes those
                 # run on, as /metrics lists them; guests that cannot be read raise into the
@@ -428,6 +431,8 @@ def global_summary():
         # #285: tenant/group-based access via the RBAC helper (was reading a
         # missing user['clusters'] → empty → no filtering). MK
         accessible_clusters = get_user_clusters(user_data)  # None = admin / all
+        # MK Jan 2027 - the nodes and their load are what /metrics gives, behind cluster.view
+        may_see_nodes = has_permission(user_data, 'cluster.view')
 
         summary = {
             'clusters': {
@@ -485,9 +490,9 @@ def global_summary():
                 nodes = getattr(mgr, 'nodes', None) or {}
                 # MK Nov 2026 (#1218) - a caller confined to some guests counts the nodes those
                 # run on and their resources, what /metrics gives them; none while their guests
-                # cannot be read
+                # cannot be read, and none for a caller without cluster.view
                 try:
-                    mine = caller_guest_nodes(cluster_id, user=user_data)
+                    mine = caller_guest_nodes(cluster_id, user=user_data) if may_see_nodes else set()
                 except Exception as e:
                     logging.warning(f"[summary] guests on {cluster_id} unread, its nodes not counted: {e}")
                     mine = set()
@@ -737,12 +742,31 @@ def get_cluster_tags(cluster_id):
     tags_db = load_vm_tags()
     cluster_tags = tags_db.get(cluster_id, {})
 
+    # NS Aug 2026 (Aikido #469089237) - only count tags of VMs the caller may access, so a
+    # pool-scoped user (who reaches the cluster via the pool fallback) can't enumerate tag
+    # names/usage of VMs outside their scope. Admins pass user_can_access_vm unchanged.
+    # MK Dec 2026 - the account read once for every guest of the cluster (user_vm_access); per
+    # guest the full gate was seconds of blocked hub at 10k guests
+    from pegaprox.utils.auth import build_authz_user
+    _tag_user = build_authz_user(request.session.get('user', ''), request.session)
+    _tag_may_view = user_vm_access(_tag_user, cluster_id, 'vm.view')
+
+    def _tag_vm_visible(vmid_str):
+        try:
+            return _tag_may_view(int(str(vmid_str).split(':')[0]))
+        except (ValueError, TypeError):
+            return False
+
     # MK Jun 2026 (#585 cybrwerk): this only ever knew tags assigned through our own UI
     # (the load_vm_tags store). PVE-native tags set in the VM config never showed up here.
     # Build a per-VM union of stored + live PVE tags so each VM counts once per tag.
     per_vm = {}      # vmid -> set(tag names)
     colors = {}      # tag name -> explicit colour (stored tags may carry one)
     for vm_key, vm_tags in cluster_tags.items():
+        # MK Jan 2027 - a colour only from a guest in view: one stored on a hidden guest
+        # came back next to the same name put on an own guest, and told that it was there
+        if not _tag_vm_visible(vm_key):
+            continue
         bucket = per_vm.setdefault(str(vm_key), set())
         for tag in (vm_tags or []):
             name = ((tag.get('name') if isinstance(tag, dict) else tag) or '').strip()
@@ -769,21 +793,7 @@ def get_cluster_tags(cluster_id):
     except Exception as e:
         logging.debug(f"[tags] could not merge live PVE tags for {cluster_id}: {e}")
 
-    # NS Aug 2026 (Aikido #469089237) — only count tags of VMs the caller may access, so a
-    # pool-scoped user (who reaches the cluster via the pool fallback) can't enumerate tag
-    # names/usage of VMs outside their scope. Admins pass user_can_access_vm unchanged.
-    # MK Dec 2026 - the account read once for every guest of the cluster (user_vm_access); per
-    # guest the full gate was seconds of blocked hub at 10k guests
-    from pegaprox.utils.auth import build_authz_user
-    _tag_user = build_authz_user(request.session.get('user', ''), request.session)
-    _tag_may_view = user_vm_access(_tag_user, cluster_id, 'vm.view')
-
-    def _tag_vm_visible(vmid_str):
-        try:
-            return _tag_may_view(int(str(vmid_str).split(':')[0]))
-        except (ValueError, TypeError):
-            return False
-
+    # the live merge above adds a bucket for every guest, so the counting asks again
     tag_counts = {}
     for _vmid_str, bucket in per_vm.items():
         if not _tag_vm_visible(_vmid_str):

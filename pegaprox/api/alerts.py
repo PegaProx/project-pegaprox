@@ -902,8 +902,10 @@ def save_cluster_affinity_rules(rules):
     except Exception as e:
         logging.error(f"Error saving affinity rules to DB: {e}")
 
+# MK Jan 2027 - this one answers the path, not the one in history.py registered after it, and
+# it asks what that one asks
 @bp.route('/api/clusters/<cluster_id>/affinity-rules', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def get_cluster_affinity_rules(cluster_id):
     """Get affinity rules for a specific cluster"""
     ok, err = check_cluster_access(cluster_id)

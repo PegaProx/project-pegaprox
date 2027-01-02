@@ -351,11 +351,12 @@ def cancel(run, by):
 # --- the worker ----------------------------------------------------------------------------
 
 def _may(run, row):
-    """Whoever started the batch may still restore this one: the source backup, and the guest
-    it overwrites or the VMID range it creates in (also over a guest that is gone). Asked
-    again at most once a minute."""
+    """Whoever started the batch may still restore this one: backup.restore, the source
+    backup, and the guest it overwrites or the VMID range it creates in (also over a guest
+    that is gone). Asked again at most once a minute."""
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm, acts_as_admin, check_tenant_vmid, quota_tenant
+    from pegaprox.utils.rbac import (user_can_access_vm, acts_as_admin, check_tenant_vmid, quota_tenant,
+                                     has_permission)
     now = time.time()
     if run._authz is None or now - run._authz_at > AUTHZ_SECONDS:
         u = build_authz_user(run.user, run._session)
@@ -364,6 +365,8 @@ def _may(run, row):
     u = run._authz
     if not u:
         return 'Permission denied: the account that started it is gone or disabled'
+    if not has_permission(u, 'backup.restore'):
+        return 'Permission denied: backup.restore'
     if not acts_as_admin(u) and not user_can_access_vm(u, run.cluster_id, row['vmid'], 'vm.backup', row['type']):
         return 'Permission denied for source backup'
     # MK Jan 2027 - of the guest on that VMID today, not of one that held it before

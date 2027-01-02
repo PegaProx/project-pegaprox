@@ -303,8 +303,9 @@ def _incus_guests(cluster_id):
 # Endpoints
 # ──────────────────────────────────────────────────────────────────────────
 
+# MK Jan 2027 - the rates read with cluster.view, as the summary and the per-VM costs
 @bp.route('/api/cost/rates', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def list_rates():
     """All cost rate configs (global default + per-cluster overrides)."""
     try:
@@ -329,7 +330,7 @@ def list_rates():
 
 
 @bp.route('/api/cost/rates/<cluster_id>', methods=['GET'])
-@require_auth()
+@require_auth(perms=['cluster.view'])
 def get_one_rate(cluster_id):
     # NS Aug 2026 (Aikido IDOR) — tenant gate; the __default__ pseudo-cluster is shared (no owner).
     if cluster_id != '__default__':

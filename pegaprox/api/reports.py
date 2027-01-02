@@ -176,12 +176,7 @@ def _syslog_cluster_hostnames(cluster_id, cached_only=False):
     return hostnames
 
 
-_AMBIGUOUS_HOSTS = {'at': 0.0, 'tokens': frozenset()}
-_AMBIGUOUS_HOSTS_TTL = 60.0
-_AMBIGUOUS_HOSTS_LOCK = threading.Lock()
-
-
-def _syslog_ambiguous_hostnames(cached_only=False):
+def _syslog_ambiguous_hostnames(held=None):
     """Host tokens that more than one cluster claims.
 
     MK Sep 2026 - _syslog_hostname_tokens derives a short form from every node name, so
@@ -192,31 +187,26 @@ def _syslog_ambiguous_hostnames(cached_only=False):
     either of them, so it is dropped rather than guessed - the same answer every other
     ambiguous authorization question in this tree gets.
 
-    Memoised for a minute: node names change on the timescale of a reinstall, and
-    working them out walks every cluster's node list.
+    MK Jan 2027 - worked out for every query, it used to be kept for a minute. A node is
+    called whatever the cluster's own API says, and root on a tenant's hypervisor says
+    it: a node renamed to another tenant's node inside that minute was asked by its new
+    name against the answer for the old one, and the other node's lines came back. Each
+    cluster counts with the node names its manager holds (a read only for one that holds
+    none), so a cluster that does not answer does not hold up every query.
 
-    MK Oct 2026 - cached_only (the timeline, which promises no read of its own): each
-    cluster's node names as its manager last read them, a read only for one that holds none.
+    held: {cluster_id: tokens}, the names the caller read and asks by. They stand as that
+    cluster's claim and it is not read again: a second read may say another name, and
+    the name asked by would then be claimed by the other cluster alone.
     """
-    now = time.time()
-    cached = _AMBIGUOUS_HOSTS
-    if cached['tokens'] is not None and (now - cached['at']) < _AMBIGUOUS_HOSTS_TTL:
-        return cached['tokens']
-    with _AMBIGUOUS_HOSTS_LOCK:
-        if (time.time() - _AMBIGUOUS_HOSTS['at']) < _AMBIGUOUS_HOSTS_TTL:
-            return _AMBIGUOUS_HOSTS['tokens']
-        claims = {}
-        for _cid in list(cluster_managers.keys()):
-            _toks = _syslog_cluster_hostnames(_cid, cached_only=True) if cached_only else _syslog_cluster_hostnames(_cid)
-            for _tok in _toks:
-                claims.setdefault(_tok, set()).add(_cid)
-        tokens = frozenset(t for t, cids in claims.items() if len(cids) > 1)
-        if tokens:
-            logging.info(f"[Syslog] {len(tokens)} host name(s) claimed by more than one "
-                         f"cluster - excluded from syslog scoping: {sorted(tokens)[:5]}")
-        _AMBIGUOUS_HOSTS['tokens'] = tokens
-        _AMBIGUOUS_HOSTS['at'] = time.time()
-        return tokens
+    read = dict(held or {})
+    for _cid in list(cluster_managers.keys()):
+        if _cid not in read:
+            read[_cid] = _syslog_cluster_hostnames(_cid, cached_only=True)
+    claims = {}
+    for _cid, _toks in read.items():
+        for _tok in _toks:
+            claims.setdefault(_tok, set()).add(_cid)
+    return frozenset(t for t, cids in claims.items() if len(cids) > 1)
 
 
 def _syslog_like_literal(value):
@@ -224,14 +214,16 @@ def _syslog_like_literal(value):
     return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
-def _syslog_host_clause(values, params, cached_only=False):
+def _syslog_host_clause(values, params, held=None):
     """`(host = x OR host LIKE 'x.%' OR ...)` over the tokens that identify one cluster.
 
     NS Oct 2026 - the tokens come from the cluster name and host, which a cluster.config
     holder sets on their own cluster. A name of '%' made the LIKE half match every host
     with a dot in it, so the caller read every tenant's syslog (#1119). Only the '.%' we
-    add is a wildcard now."""
-    _ambiguous = _syslog_ambiguous_hostnames(cached_only=cached_only)
+    add is a wildcard now.
+
+    held: {cluster_id: tokens} the caller read `values` from (_syslog_ambiguous_hostnames)."""
+    _ambiguous = _syslog_ambiguous_hostnames(held=held)
     parts = []
     for value in sorted(set(values) - _ambiguous):
         parts.append("LOWER(logs.hostname) = ?")
@@ -486,7 +478,8 @@ def get_integrated_syslog_events():
         ok, err = check_cluster_access(cluster_id)
         if not ok:
             return err
-        where.append(_syslog_host_clause(_syslog_cluster_hostnames(cluster_id), params))
+        _held = {cluster_id: _syslog_cluster_hostnames(cluster_id)}
+        where.append(_syslog_host_clause(_held[cluster_id], params, held=_held))
 
     # NS Aug 2026 (AI-pentest) — always confine a non-all-cluster caller to the hostnames of the
     # clusters they can actually reach, independent of the syslog_filter_by_selected_cluster flag and
@@ -501,10 +494,9 @@ def get_integrated_syslog_events():
     # ACL row on one guest left them reading every node of every cluster here
     _acc = clusters_seen_whole(build_authz_user(request.session.get('user', ''), request.session))
     if _acc is not None:  # None = nothing confines them anywhere; a list = confine to it
-        _allowed_hosts = set()
-        for _cid in _acc:
-            _allowed_hosts.update(_syslog_cluster_hostnames(_cid))
-        where.append(_syslog_host_clause(_allowed_hosts, params))
+        _held = {_cid: _syslog_cluster_hostnames(_cid) for _cid in _acc}
+        _allowed_hosts = set().union(*_held.values())
+        where.append(_syslog_host_clause(_allowed_hosts, params, held=_held))
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ''
     joins_sql = f"{' '.join(joins)}" if joins else ''
