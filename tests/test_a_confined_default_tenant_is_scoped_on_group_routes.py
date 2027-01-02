@@ -7,9 +7,13 @@ nothing held them back: with admin.groups such an account saw, changed and remov
 groups of all tenants, and it could move its own cluster into a global (admin-only) group
 and arm that group's cross-cluster balancer, which then migrates another tenant's guests
 onto its cluster. #986 closed that for every tenant but this one.
+
+Scoped, it would make its new groups for the default tenant, which owns none: such a group
+keeps the tenant on its clusters after the list is emptied. The delegate is refused that.
 """
 import pytest
 
+import pegaprox.utils.rbac as rbac
 from tests.conftest import make_fake_manager
 
 PERMS = ['admin.groups', 'cluster.view', 'cluster.config']
@@ -86,14 +90,39 @@ def test_it_lists_what_any_other_tenant_would(api, estate, confined):
     assert names == ['Default', 'Global']
 
 
-def test_it_keeps_its_own_groups_and_makes_new_ones_for_itself(api, estate, confined):
+def test_it_keeps_its_own_groups(api, estate, confined):
     c = api.as_user(confined)
     assert c.put('/api/clusters/cluster_1/group', json={'group_id': 'g_def'}).status_code == 200
     assert _group_of(estate) == 'g_def'
     assert c.put('/api/cluster-groups/g_def', json={'name': 'Office'}).status_code == 200
     assert _row(estate, 'g_def')['name'] == 'Office'
-    made = c.post('/api/cluster-groups', json={'name': 'New'}).get_json()['id']
-    assert _row(estate, made)['tenant_id'] == 'default', 'the new group of a confined delegate is global'
+
+
+def _group_count(db):
+    return db.query_one('SELECT COUNT(*) AS n FROM cluster_groups')['n']
+
+
+def test_it_makes_no_group_for_the_default_tenant(api, estate, confined):
+    """The default tenant owns no group (groups._group_tenant refuses it an administrator too),
+    and a global one would be out of the delegate's reach once made."""
+    before = _group_count(estate)
+    r = api.as_user(confined).post('/api/cluster-groups', json={'name': 'New'})
+    assert r.status_code == 403, r.get_data(as_text=True)
+    assert _group_count(estate) == before
+    assert estate.query_one("SELECT COUNT(*) AS n FROM cluster_groups WHERE tenant_id = 'default'")['n'] == 1
+
+
+def test_an_emptied_cluster_list_frees_the_tenant_whatever_its_delegate_did(api, seed, estate, confined):
+    """A group of the default tenant with a cluster in it would keep every account of it on
+    that cluster after the list that held them there is gone."""
+    c = api.as_user(confined)
+    made = c.post('/api/cluster-groups', json={'name': 'New'}).get_json() or {}
+    if made.get('id'):
+        c.put('/api/clusters/cluster_1/group', json={'group_id': made['id']})
+    seed.tenant('default', clusters=[])
+    rbac.invalidate_tenants_cache()      # seeding writes the table, the tenant routes drop this too
+    r = c.get('/api/clusters/cluster_2/resources')
+    assert r.status_code != 403, 'the default tenant is still held to the clusters of a group its delegate made'
 
 
 def test_a_group_of_its_own_confines_it_like_a_cluster_list(api, seed, estate):
