@@ -2531,8 +2531,71 @@ def execute_discard(plan_id, vmids, mode='keep', user='system', back_to='ready')
     _broadcast_progress(plan_id, f'Discard {status}', 100)
 
 
+def _keep_off_vmids(plan, replicas):
+    """MK Jan 2027 - the VMIDs a test clone in a tenant's range must not take: every guest of
+    the plan and its replica, and what the source lists. The lowest free one in the range is
+    often the VMID of a plan guest not replicated yet, and its replica would come to sit on
+    the clone (or a later run take the clone for it)."""
+    off = set()
+    for vm in _get_plan_vms(plan['id']):
+        for key in ('vmid', 'target_vmid'):
+            try:
+                off.add(int(vm.get(key)))
+            except (TypeError, ValueError):
+                pass
+    for there, _why in (replicas or {}).values():
+        if there:
+            off.add(int(there))
+    src = cluster_managers.get(plan['source_cluster'])
+    try:
+        for g in (src.get_vm_resources() if src is not None else None) or []:
+            try:
+                off.add(int(g.get('vmid')))
+            except (TypeError, ValueError, AttributeError):
+                continue
+    except Exception as e:
+        logger.debug(f"[SR] test failover: guests of the source unread for the clone VMIDs: {e}")
+    return off
+
+
+def _test_clone_vmid(tgt_mgr, cluster_id, target_vmid, node_vmids, vmid_range, made, keep_off):
+    """(VMID of the test clone of replica target_vmid, None) or (None, why). Without a
+    vmid_range the replica's VMID + 90000, the next free one up. With one, the tenant's
+    (start, end), the lowest VMID of it that no guest of the target has, no other job here
+    holds, this run did not clone to already (made) and keep_off does not name, once
+    Proxmox VE takes it, as the clone route picks one. MK Jan 2027"""
+    if not vmid_range:
+        test_vmid = target_vmid + 90000
+        while test_vmid in node_vmids:
+            test_vmid += 1
+        return test_vmid, None
+    from pegaprox.core import target_vmid as tv
+    start, end = vmid_range
+    lo, hi = start, end
+    bounds = tv.next_id_bounds(tgt_mgr)
+    if bounds:
+        lo, hi = max(start, bounds[0]), min(end, bounds[1] - 1)
+    try:
+        rows = tgt_mgr.get_vm_resources(max_age=tv.RESOURCES_MAX_AGE)
+    except Exception:
+        rows = None
+    if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
+        return None, (f"not cloned: the guests of the target could not be read for a VMID in the "
+                      f"tenant's range ({start}-{end})")
+    skip = set(tv.claimed(cluster_id)) | {c['vmid'] for c in made} | set(node_vmids) | set(keep_off)
+    tries = 0
+    for v in tv.free_ids(rows, lo, hi, skip=skip):
+        state, _why = tv.ask(tgt_mgr, v)
+        if state in ('free', 'unknown'):
+            return v, None
+        tries += 1
+        if tries >= tv.PICK_TRIES:
+            break
+    return None, f"not cloned: no free VMID left in the tenant's range ({start}-{end})"
+
+
 @_on_the_plan('test')
-def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, back_to='ready'):
+def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, back_to='ready', vmid_range=None):
     """Clone replicated VMs on target, start in test mode.
     VMs stay running until user triggers cleanup.
 
@@ -2540,7 +2603,9 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
     started gets a boot screenshot for the evidence if its guest is among them
     (sr_boot_shots.py); None takes none.
     authorized_vmids: the guests the route authorized, as for execute_failover.
-    back_to: the status the plan had before the test, for a test with nothing to clone."""
+    back_to: the status the plan had before the test, for a test with nothing to clone.
+    vmid_range: (start, end) of the caller's tenant, the clones get VMIDs in it (the route
+    reads it, the worker has no caller); None keeps the replica's VMID + 90000."""
     plan = _get_plan(plan_id)
     if not plan:
         return
@@ -2574,6 +2639,7 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
                                         'error': f"Target cluster '{plan['target_cluster']}' not connected / not configured in PegaProx"}
         logger.error(f"[SR] Test failover: target cluster '{plan['target_cluster']}' unreachable; aborting plan '{_sl(plan['name'])}'")
     replicas = replica_vmids(plan, vms) if tgt_mgr is not None and not plan_is_external(plan) else {}
+    keep_off = _keep_off_vmids(plan, replicas) if vmid_range and replicas else set()
 
     for i, vm in enumerate(vms):
         if tgt_mgr is None:
@@ -2649,9 +2715,13 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
                     for v in tgt_vms:
                         if v.get('vmid') == target_vmid:
                             # find free VMID for test clone — base off the target vmid we found
-                            test_vmid = target_vmid + 90000
-                            while test_vmid in all_vmids:
-                                test_vmid += 1
+                            # MK Jan 2027 - in the tenant's range where the caller has one
+                            test_vmid, no_id = _test_clone_vmid(tgt_mgr, plan['target_cluster'], target_vmid,
+                                                                all_vmids, vmid_range, test_vmids, keep_off)
+                            if no_id:
+                                results[str(vmid)] = {'success': False, 'error': no_id}
+                                found = True
+                                break
                             vtype = vm.get('vm_type', 'qemu')
                             # #709 — a full clone of a (possibly running) LXC is only allowed FROM a
                             # snapshot. Take a throwaway snapshot on the replica, clone from it, wait

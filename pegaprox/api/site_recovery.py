@@ -1535,6 +1535,45 @@ def execute_emergency_failover(plan_id):
     return jsonify({'message': 'Emergency failover started', 'status': 'running', 'vmids': picked})
 
 
+def _test_vmid_range(user):
+    """((start, end) the test clones are numbered in, or None; a refusal or None). A caller
+    no admin whose tenant has a VMID range gets the clones inside it, as a clone does; an
+    admin and a tenant without a range keep the replica's VMID + 90000. MK Jan 2027"""
+    from pegaprox.core import target_vmid
+    from pegaprox.utils.rbac import TenantRangeUnknown
+    try:
+        start, end, strict = target_vmid.caller_range(user)
+    except TenantRangeUnknown:
+        return None, (jsonify({'error': 'Cannot verify the tenant VMID range right now - '
+                                        'check the server logs'}), 403)
+    return ((start, end) if strict else None), None
+
+
+def _test_clone_adds(plan, tgt_mgr):
+    """What a test adds to the tenant on the target: one guest the size of its replica for
+    each guest of the plan the worker clones (approved, not failed over, not another plan's,
+    its replica found). None where it clones nothing. MK Jan 2027"""
+    from pegaprox.api.helpers import guest_size
+    from pegaprox.background.site_recovery import replica_vmids, taken_by_another_plan
+    from pegaprox.core.replication_providers import plan_is_external
+    if plan_is_external(plan):
+        return None
+    approved = {str(v) for v in _approved_vmids(plan)}
+    vms = [v for v in _get_plan_vms(plan['id']) if str(v.get('vmid')) in approved
+           and not v.get('failed_over') and not taken_by_another_plan(plan, v)]
+    replicas = replica_vmids(plan, vms)
+    adds = {'vms': 0, 'cores': 0, 'memory_gb': 0.0, 'disk_gb': 0.0}
+    for vm in vms:
+        there, why = replicas[int(vm['vmid'])]
+        if why:
+            continue
+        size = guest_size(tgt_mgr, '', vm.get('vm_type') or 'qemu', there)
+        adds['vms'] += 1
+        for dim in ('cores', 'memory_gb', 'disk_gb'):
+            adds[dim] += size.get(dim) or 0
+    return adds if adds['vms'] else None
+
+
 @bp.route('/api/site-recovery/plans/<plan_id>/test', methods=['POST'])
 @require_auth(perms=['site_recovery.failover'])
 def execute_test_failover(plan_id):
@@ -1578,6 +1617,23 @@ def execute_test_failover(plan_id):
     if not tgt_mgr or not tgt_mgr.is_connected:
         return jsonify({'error': 'Target cluster not reachable'}), 503
 
+    # MK Jan 2027 - a test clone is a new guest on the target until the cleanup. As one made
+    # by the clone route it counts against the tenant quota and takes a VMID of the tenant's
+    # range: + 90000 left the range, and the quota was never asked
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.helpers import tenant_quota_gate, quota_hold_alive
+    user = build_authz_user(request.session['user'], request.session)
+    vmid_range, refused = _test_vmid_range(user)
+    if refused:
+        return refused
+    refused, quota_warning = tenant_quota_gate(
+        user, f"test failover of plan {plan['name']}", lambda: _test_clone_adds(plan, tgt_mgr),
+        cluster=getattr(getattr(tgt_mgr, 'config', None), 'name', plan['target_cluster']),
+        # no VMIDs: the worker picks them
+        hold={'cluster_id': plan['target_cluster']})
+    if refused:
+        return refused
+
     db = get_db()
     now = datetime.utcnow().isoformat()
     # one claim, as the failover routes make theirs: two requests at once start one test
@@ -1588,15 +1644,18 @@ def execute_test_failover(plan_id):
     if cur.rowcount != 1:
         return jsonify({'error': 'Action already in progress'}), 409
 
-    from pegaprox.background.site_recovery import execute_test_failover
+    from pegaprox.background.site_recovery import execute_test_failover, run_alive
     if _safe_spawn_failover(execute_test_failover, plan_id, _console_vmids(plan), _approved_vmids(plan),
-                            plan['status']) is False:
+                            plan['status'], vmid_range) is False:
         return _held_elsewhere(plan_id, 'testing', plan['status'])
+    # held while the worker clones; after that the clones are guests the cluster lists
+    quota_hold_alive(alive=lambda: run_alive(plan_id) == 'test')
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     log_audit(usr, 'site_recovery.test', f"Test failover started: {plan['name']}")
 
-    return jsonify({'message': 'Test failover started', 'status': 'testing'})
+    return jsonify({'message': 'Test failover started', 'status': 'testing',
+                    **({'quota_warning': quota_warning} if quota_warning else {})})
 
 
 @bp.route('/api/site-recovery/plans/<plan_id>/test/cleanup', methods=['POST'])
@@ -1613,7 +1672,9 @@ def cleanup_test_failover(plan_id):
     ok, err = check_cluster_access(plan['target_cluster'])
     if not ok:
         return err
-    ok, err = _authz_plan_vms(plan)   # sec (audit): per-VM gate, matching the read/failover routes
+    # MK Jan 2027 - taking a test down stops and deletes its clones on the target: it asks
+    # what starting one asks (vm.start for a confined caller, not confined on the target)
+    ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
     # MK Oct 2026 - not beside a run of the plan: a failover's state would be set back to
@@ -1785,7 +1846,9 @@ def cancel_action(plan_id):
     ok, err = check_cluster_access(plan['target_cluster'])
     if not ok:
         return err
-    ok, err = _authz_plan_vms(plan)   # sec (audit): per-VM gate, matching the read/failover routes
+    # MK Jan 2027 - stopping a run, a failover another operator started as well, asks what
+    # starting one asks, not the vm.view of the read routes
+    ok, err = _authz_plan_vms(plan, starts_vms=True)
     if not ok:
         return err
 

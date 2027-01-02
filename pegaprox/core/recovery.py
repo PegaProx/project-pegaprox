@@ -385,6 +385,15 @@ def load_marks(cluster_id):
             d['ok_checks'] = json.loads(d['ok_checks']) if d.get('ok_checks') else []
         except (TypeError, ValueError):
             d['ok_checks'] = []
+        # MK Jan 2027 - a mark an older version took from a request body may hold text or a
+        # number no date has; guest_row failed on it, and with it the report of the cluster
+        ts = d.get('ok_backup_ts')
+        try:
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                raise TypeError
+            datetime.fromtimestamp(ts)
+        except (TypeError, ValueError, OverflowError, OSError):
+            d['ok_backup_ts'] = None
         out[int(d['vmid'])] = d
     return out
 

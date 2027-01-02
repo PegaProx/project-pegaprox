@@ -25,6 +25,26 @@ bp = Blueprint('pbs', __name__)
 # the three secrets a PBS server holds, by the column they are encrypted into
 _PBS_SECRETS = {'password': 'pass_encrypted', 'api_token_secret': 'api_token_secret_encrypted',
                 'ssh_key': 'ssh_key_encrypted'}
+# those of them that go to the PBS API, under the certificate check stored with the server
+_PBS_API_SECRETS = ('password', 'api_token_secret')
+
+
+def _cert_check_changed(data, fingerprint, ssl_verify):
+    """MK Jan 2027 - whether `data` asks for another certificate check than the stored
+    `fingerprint` and `ssl_verify`. At the stored host and port only the pin or the
+    verification tells the server from a machine standing in for it, so a looser check is
+    another endpoint, as a new host is. A field the body leaves out keeps its stored value,
+    and a server stored with neither has no check to lose. A pin added to a server stored
+    with verification counts too: with a pin urllib3 matches no host name any more."""
+    def _pin(value):
+        # as urllib3 compares them: no colons, any case
+        return str(value or '').strip().replace(':', '').lower()
+    if not (_pin(fingerprint) or ssl_verify):
+        return False
+    if 'fingerprint' in data and _pin(data['fingerprint']) != _pin(fingerprint):
+        return True
+    # only a JSON true keeps it on, requests reads a string as the path of a CA bundle
+    return bool(ssl_verify) and 'ssl_verify' in data and data['ssl_verify'] is not True
 
 
 # MK Sep 2026 (#802) — PBSManager.api_get does not raise; on a refusal it returns
@@ -237,7 +257,8 @@ def update_pbs_server(pbs_id):
         stored = {k: v for k, v in pbs_config_from_row(db, row).items() if v is not None}
     elif old_mgr is not None:
         # a registry entry without a row: what the manager holds is all there is
-        stored = {k: getattr(old_mgr, k, '') for k in ('host', 'port', 'linked_clusters', *_PBS_SECRETS)}
+        stored = {k: getattr(old_mgr, k, '') for k in ('host', 'port', 'fingerprint', 'ssl_verify',
+                                                       'linked_clusters', *_PBS_SECRETS)}
     else:
         return jsonify({'error': 'PBS server not found'}), 404
     old_host, old_port = stored.get('host'), stored.get('port')
@@ -280,13 +301,19 @@ def update_pbs_server(pbs_id):
     # for any falsy value, so false, 0, [] or {} passed as fresh and kept it
     def _fresh(key):
         return isinstance(data.get(key), str) and data[key] not in ('', '********')
-    if host_changed:
+    # MK Jan 2027 - a body that loosens the certificate check moves the endpoint as a new host
+    # does: the connect after the save sent the stored password or token secret to whatever
+    # certificate the new check took. The SSH key does not go over that connection
+    check_changed = _cert_check_changed(data, stored.get('fingerprint'), stored.get('ssl_verify'))
+    if host_changed or check_changed:
         # a secret is held when its encrypted column is set, decryptable or not
         _stored = {k: bool(stored.get(k)) or bool(row.get(col)) for k, col in _PBS_SECRETS.items()}
-        _stale = [k for k, present in _stored.items() if present and not _fresh(k)]
+        _asked, _what = (_PBS_SECRETS, 'host or port') if host_changed else \
+            (_PBS_API_SECRETS, 'fingerprint or certificate verification')
+        _stale = [k for k in _asked if _stored[k] and not _fresh(k)]
         if _stale:
-            logging.warning(f"[PBS:{pbs_id}] Rejected host/port change without re-entering {_stale} (cred-exfil guard)")
-            return jsonify({'error': 'Re-enter the PBS credentials when changing the host or port.'}), 400
+            logging.warning(f"[PBS:{pbs_id}] Rejected {_what} change without re-entering {_stale} (cred-exfil guard)")
+            return jsonify({'error': f'Re-enter the PBS credentials when changing the {_what}.'}), 400
 
     # NS Aug 2026 — normalise the port so an empty/invalid value can't hit int('') in save_pbs_server
     # (500). We already parsed/validated it above; drop an empty one so the stored default is used.
@@ -389,7 +416,7 @@ def test_pbs_connection(pbs_id):
         # button sent that mask to PBS as the password or token secret, so testing a saved
         # server always failed with HTTP 401. Fill the mask from the stored server like the PUT
         # does, but only for the same host and port: a new endpoint gets nothing not retyped.
-        masked = [k for k in ('password', 'api_token_secret') if data.get(k) == '********']
+        masked = [k for k in _PBS_API_SECRETS if data.get(k) == '********']
         if masked:
             ok, err = check_pbs_access(pbs_id)
             if not ok:
@@ -402,9 +429,17 @@ def test_pbs_connection(pbs_id):
             if not same_port or data.get('host') != stored.host:
                 return jsonify({'success': False, 'error': 'Re-enter the PBS credentials when '
                                                            'changing the host or port.'}), 400
+            # MK Jan 2027 - the same endpoint is the same certificate check as well. Taken from
+            # the body, one that left the fingerprint out sent the stored secret unchecked to
+            # whatever answered at the address
+            if _cert_check_changed(data, stored.fingerprint, stored.ssl_verify):
+                return jsonify({'success': False, 'error': 'Re-enter the PBS credentials when changing '
+                                                           'the fingerprint or certificate verification.'}), 400
             data = dict(data)
             for k in masked:
                 data[k] = getattr(stored, k, '') or ''
+            data.setdefault('fingerprint', stored.fingerprint or '')
+            data.setdefault('ssl_verify', stored.ssl_verify)
         # Test with provided credentials (before save)
         try:
             test_mgr = PBSManager('test', data)
@@ -506,8 +541,10 @@ def get_pbs_apt_updates(pbs_id):
 
 
 @bp.route('/api/pbs/<pbs_id>/apt/refresh', methods=['POST'])
-@require_auth(perms=['pbs.view'])
+@require_auth(perms=['admin.settings'])
 def refresh_pbs_apt(pbs_id):
+    # MK Jan 2027 - the PBS runs an apt task under the login we keep for it: a write, so it
+    # asks what the upgrade it prepares asks (on a PVE node: node.update), not the list's pbs.view
     # NS Jul 2026 (CodeAnt IDOR) — enforce the per-PBS linked-clusters tenant gate
     ok, err = check_pbs_access(pbs_id)
     if not ok:
@@ -523,6 +560,8 @@ def refresh_pbs_apt(pbs_id):
     result = mgr.refresh_apt()
     if 'error' in result:
         return jsonify({'error': result['error']}), 500
+    log_audit(request.session.get('user', 'admin'), 'pbs.apt_refresh',
+              f"Started apt refresh on PBS {mgr.name}")
     return jsonify({'success': True, 'data': result.get('data')})
 
 
@@ -2895,6 +2934,18 @@ def get_pbs_reports_protected_vms(pbs_id):
 # ============================================================================
 
 
+def _hold_while_the_test_runs(task_id):
+    """MK Jan 2027 - ties the quota hold of a restore test that keeps its copy to the test.
+    The VMID of the request is the guest tested, which the cluster lists already; the copy
+    gets its own later, from nextid in the test's thread. Held under the tested guest's
+    VMID it ended at the next quota check, and a second kept test was weighed as though no
+    copy were coming. With no VMID it counts in full while the test runs, and after that
+    the copy is listed as itself, or gone."""
+    from pegaprox.api.helpers import quota_hold_alive
+    from pegaprox.core.backup_verify import get_verification
+    quota_hold_alive(alive=lambda: (get_verification(task_id) or {}).get('status') == 'running')
+
+
 @bp.route('/api/clusters/<cluster_id>/backup-verify', methods=['POST'])
 @require_auth(perms=['vm.backup'])
 def start_backup_verification(cluster_id):
@@ -2977,6 +3028,14 @@ def start_backup_verification(cluster_id):
     if not pve_mgr.is_connected:
         return jsonify({'error': 'Cluster not connected'}), 503
 
+    # MK Jan 2027 - the record of the run is the server's to write. A vm_name from the body
+    # became the title of the run's timeline event and went into the signed evidence, a
+    # backup_ts the backup the recovery report calls proven. The cluster names the guest,
+    # the volid dates the backup, and _run takes backup_ts from the volid
+    data['vm_name'] = _verify_guest_name(pve_mgr, _vmid)
+    data['backup_time'] = _verify_backup_time(_volid)
+    data.pop('backup_ts', None)
+
     # MK Oct 2026 - a test guest kept for inspection is a restore in test mode: the same
     # checks, and the tenant quota counts it (backup-restore mode 'test')
     _qwarn = None
@@ -2997,7 +3056,8 @@ def start_backup_verification(cluster_id):
             _u, f'restore test of {_volid}',
             lambda: restore_adds(pve_mgr, data['node'], _volid, int(_src.group(1)) if _src else 0, _vmid, False),
             cluster=getattr(getattr(pve_mgr, 'config', None), 'name', cluster_id),
-            hold={'cluster_id': cluster_id, 'vmid': _vmid, 'grow': False})
+            # no VMID: _vmid is the guest tested, the copy's comes later (_hold_while_the_test_runs)
+            hold={'cluster_id': cluster_id})
         if _qerr:
             return _qerr
 
@@ -3005,6 +3065,8 @@ def start_backup_verification(cluster_id):
         task_id = start_verification(pve_mgr, data)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 409
+    if data.get('auto_cleanup') is False:
+        _hold_while_the_test_runs(task_id)
 
     user = request.session.get('user', 'system')
     log_audit(user, 'backup.verify_started',
@@ -3014,6 +3076,30 @@ def start_backup_verification(cluster_id):
 
 
 _VERIFY_NODE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}')
+
+
+def _verify_guest_name(pve_mgr, vmid):
+    """What the cluster calls guest `vmid`, '' where it lists none or the list cannot be
+    read: the run then goes under its VMID and starts all the same."""
+    try:
+        for g in pve_mgr.get_vm_resources(max_age=5) or []:
+            if isinstance(g, dict) and str(g.get('vmid')) == str(vmid):
+                return str(g.get('name') or '')[:128]
+    except Exception:
+        pass
+    return ''
+
+
+def _verify_backup_time(volid):
+    """The time the volid names for its backup, in local ISO seconds as the weekly run
+    writes it. '' where the volid names none."""
+    import datetime as _dt
+    from pegaprox.core.recovery import backup_time
+    ts = backup_time(volid)
+    try:
+        return _dt.datetime.fromtimestamp(ts).isoformat(timespec='seconds') if ts else ''
+    except (ValueError, OverflowError, OSError):
+        return ''
 
 
 def _verify_body_refusal(data):
@@ -3032,7 +3118,8 @@ def _verify_body_refusal(data):
     for k in ('check_agent', 'auto_cleanup'):
         if k in data and not isinstance(data[k], bool):
             return f'{k} is true or false'
-    for k in ('vm_name', 'backup_time', 'vm_type', 'pbs_id'):
+    # vm_name and backup_time the UI still sends; the route puts its own in their place
+    for k in ('vm_type', 'pbs_id'):
         if data.get(k) is not None and not isinstance(data[k], str):
             return f'{k} is text'
     return None
@@ -4797,7 +4884,9 @@ def restore_backup(cluster_id):
         lambda: restore_adds(cm, target_node, volid, int(_src.group(1)) if _src else 0, target_vmid,
                              mode == 'overwrite'),
         cluster=cm.config.name,
-        hold={'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': mode == 'overwrite'})
+        # a test restores into a copy with a VMID of its own, target_vmid is the guest tested
+        hold={'cluster_id': cluster_id} if mode == 'test' else
+             {'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': mode == 'overwrite'})
     if _qerr:
         return _qerr
 
@@ -4812,6 +4901,7 @@ def restore_backup(cluster_id):
                 # NS - pass auto_cleanup=False so the test VM survives for inspection
                 'auto_cleanup': False,
             })
+            _hold_while_the_test_runs(task_id)
             return jsonify({'success': True, 'task_id': task_id, 'mode': 'test',
                             **({'quota_warning': _qwarn} if _qwarn else {})})
         except Exception as e:

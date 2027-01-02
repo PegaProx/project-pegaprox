@@ -5931,6 +5931,32 @@ def _overview_host(res, kind):
             'subscription': res.get('subscription')}
 
 
+def _check_for_caller(payload):
+    """MK Jan 2027 - what of an update check the caller of this request gets. node.update
+    runs the check, and what it stores is kept once per cluster for everybody, backup
+    servers and their pending packages included. A server stays in the answer only where
+    GET /api/pbs/<id>/apt/updates lists its packages to this caller (pbs.view,
+    check_pbs_access, require_pbs_unconfined), asked as the answer leaves, so a cached check
+    names no server that was removed or linked elsewhere since. The totals go by what is left."""
+    from pegaprox.api.helpers import check_pbs_access
+    from pegaprox.api.pbs import require_pbs_unconfined
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import has_permission
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    pbs = {}
+    if payload.get('pbs') and has_permission(user, 'pbs.view'):
+        for name, res in payload['pbs'].items():
+            pid = res.get('pbs_id') if isinstance(res, dict) else None
+            if pid in pbs_managers and check_pbs_access(pid)[0] and not require_pbs_unconfined(pid):
+                pbs[name] = res
+    summary = dict(payload.get('summary') or {})
+    summary['total_updates'] = sum(max(r.get('count', 0), 0)
+                                   for r in [*(payload.get('nodes') or {}).values(), *pbs.values()])
+    summary['pbs_with_updates'] = sum(1 for r in pbs.values() if r.get('count', 0) > 0)
+    summary['total_pbs'] = len(pbs)
+    return dict(payload, pbs=pbs, summary=summary)
+
+
 @bp.route('/api/clusters/<cluster_id>/updates/check', methods=['POST'])
 @require_auth(perms=['node.update'])
 def check_cluster_updates(cluster_id):
@@ -5956,7 +5982,7 @@ def check_cluster_updates(cluster_id):
         payload = dict(cached.get('payload') or {})
         payload['cached'] = True
         payload['cached_age_sec'] = int(time.time() - cached['at'])
-        return jsonify(payload)
+        return jsonify(_check_for_caller(payload))
 
     mgr = cluster_managers[cluster_id]
     results = {}
@@ -6180,7 +6206,7 @@ def check_cluster_updates(cluster_id):
     }
     # stash for subsequent callers within the TTL window
     _update_check_cache[cluster_id] = {'at': time.time(), 'payload': payload}
-    return jsonify(payload)
+    return jsonify(_check_for_caller(payload))
 
 
 @bp.route('/api/clusters/<cluster_id>/updates/status', methods=['GET'])

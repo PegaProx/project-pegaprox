@@ -104,7 +104,7 @@ def event(kind, ref, at, *, cluster, severity='info', title='', node=None, nodes
     ev = {
         'id': f'{kind}:{ref}', 'time': iso(at), 'kind': kind,
         'severity': severity if severity in SEVERITIES else 'info',
-        'cluster': cluster, 'node': node or None, 'guest': guest, 'guest_name': guest_name or '',
+        'cluster': cluster, 'node': node or None, 'guest': guest, 'guest_name': str(guest_name or '')[:300],
         'title': str(title or '')[:300], 'details': str(details or '')[:500],
         'what': what or kind, 'params': params or {},
         'source': {'route': route, 'id': str(ref)},

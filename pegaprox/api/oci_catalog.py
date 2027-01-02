@@ -21,6 +21,7 @@ jobs are kept here in memory; the tasks themselves stay in the PVE task log.
 """
 import hashlib
 import ipaddress
+import json
 import logging
 import re
 import threading
@@ -43,7 +44,9 @@ MIN_PVE = (9, 1)
 
 # Kept small on purpose: images that start without any configuration, by a tag that
 # keeps getting fixes. A pulled archive is used again for the next container of the
-# same reference - delete it from the storage's content to pull a newer build.
+# same reference - delete it from the storage's content to pull a newer build. Only the
+# file a pull made counts: one of that name that got there another way is left alone and
+# the image is pulled next to it (_run).
 CATALOG = [
     {
         'id': 'nginx', 'name': 'nginx',
@@ -164,6 +167,10 @@ def archive_name(ref):
     first one pulled (#1063). A digest of the exact reference keeps every name its own."""
     digest = hashlib.sha256(ref.encode('utf-8')).hexdigest()[:16]
     return f"{re.sub(r'[^a-zA-Z0-9_.-]', '_', ref)}_{digest}"
+
+
+# what the name grows by where some other file holds it already: '_' and 8 hex digits
+_OWN_SUFFIX_LEN = 9
 
 
 # --- which nodes can do it ----------------------------------------------------------------
@@ -322,8 +329,8 @@ def parse_deploy(body):
     # 0, "0" and "false" mean no as well, not only a JSON false
     spec['start'] = str(body.get('start', True)).strip().lower() not in ('false', '0', 'no', 'off')
     spec['ostemplate'] = f"{spec['storage']}:vztmpl/{archive_name(ref)}.tar"
-    if len(spec['ostemplate']) > 255:
-        # ostemplate has a maxLength of 255
+    if len(spec['ostemplate']) + _OWN_SUFFIX_LEN > 255:
+        # ostemplate has a maxLength of 255, and the pull may have to take the longer name
         return None, 'The image reference is too long for a template name on this storage'
     return spec, None
 
@@ -489,13 +496,69 @@ def _wait(mgr, node, upid, timeout):
         time.sleep(_POLL_S)
 
 
-def _on_storage(mgr, node, storage, volid):
+def _templates_on(mgr, node, storage):
+    """The container templates the storage lists, {volid: row}."""
     resp = mgr._api_get(f"{_base(mgr)}/nodes/{node}/storage/{storage}/content",
                         params={'content': 'vztmpl'})
     if resp.status_code != 200:
         raise _Failed(_pve_error(resp, f'The content of {storage} could not be read'))
-    return any(isinstance(v, dict) and v.get('volid') == volid
-               for v in ((resp.json() or {}).get('data') or []))
+    return {v['volid']: v for v in ((resp.json() or {}).get('data') or [])
+            if isinstance(v, dict) and isinstance(v.get('volid'), str)}
+
+
+# MK Jan 2027 - the archives our pulls made. The name of one follows from the reference
+# alone, and download-url (storage.download) lands a file under whatever name it is given,
+# so a file put there ahead of the first pull was taken for the image and became the
+# container, with the deployer's env. A pull now notes volid, size and ctime of the file
+# it made, as the content listing shows them, and only a file the storage still lists that
+# way is used again. One row of the synced table pegaprox_kv per cluster, node (empty for
+# a shared storage) and archive, so neither a restart nor a standby pulls twice. An
+# archive a version before this one pulled has no note and is pulled once more.
+PULLED_KV = 'oci_archive:'
+
+
+def _archive_mark(row):
+    """volid, size and ctime of a content row, or None where PVE lists no size or no
+    ctime: such a file never counts as the one a pull made."""
+    if not isinstance(row, dict):
+        return None
+    mark = {k: row.get(k) for k in ('volid', 'size', 'ctime')}
+    if not isinstance(mark['volid'], str):
+        return None
+    for k in ('size', 'ctime'):
+        if not isinstance(mark[k], int) or isinstance(mark[k], bool):
+            return None
+    return mark
+
+
+def _pulled(where):
+    """What the last pull for `where` noted of its file, {} where there is no note."""
+    from pegaprox.core.db import get_db
+    try:
+        row = get_db().conn.execute('SELECT v FROM pegaprox_kv WHERE k = ?',
+                                    (PULLED_KV + ':'.join(where),)).fetchone()
+        rec = json.loads(row[0]) if row and row[0] else {}
+    except Exception:
+        # no pegaprox_kv yet, or a value that is no JSON
+        return {}
+    return rec if _archive_mark(rec) == rec else {}
+
+
+def _keep_pulled(mgr, node, storage, where, volid):
+    """Notes what the storage lists for `volid`, the file a pull just made. Raises
+    nothing: this deploy has its archive either way, the next one pulls again."""
+    from pegaprox.core.db import get_db
+    try:
+        mark = _archive_mark(_templates_on(mgr, node, storage).get(volid))
+        if not mark:
+            return
+        conn = get_db().conn
+        conn.execute('CREATE TABLE IF NOT EXISTS pegaprox_kv (k TEXT PRIMARY KEY, v TEXT)')
+        conn.execute('INSERT OR REPLACE INTO pegaprox_kv (k, v) VALUES (?, ?)',
+                     (PULLED_KV + ':'.join(where), json.dumps(mark)))
+        conn.commit()
+    except Exception as e:
+        logging.warning(f"[oci] no note kept of the pulled archive {volid}: {e}")
 
 
 def _create(mgr, job, spec):
@@ -535,20 +598,33 @@ def _run(job_id):
     try:
         if mgr is None:
             raise _Failed('The cluster is no longer connected to PegaProx')
-        with _stripe(_pull_locks, (job['cluster_id'], node, spec['ostemplate'])):
-            if _on_storage(mgr, node, storage, spec['ostemplate']):
+        # every node reads the one archive of a shared storage, any other is each node's own
+        where = (job['cluster_id'], '' if job.get('_shared') else node, spec['ostemplate'])
+        with _stripe(_pull_locks, where):
+            kept = _pulled(where)
+            listed = _templates_on(mgr, node, storage)
+            if kept and _archive_mark(listed.get(kept['volid'])) == kept:
+                spec['ostemplate'] = kept['volid']
                 _set(job, reused=True)
             else:
+                name = archive_name(spec['reference'])
+                if spec['ostemplate'] in listed:
+                    # no pull of ours made the file under that name, or not this one.
+                    # PVE writes over nothing, so the image gets a name next to it
+                    logging.warning(f"[oci] {spec['ostemplate']} on {node} is no archive a deploy "
+                                    f"pulled, pulling the image next to it")
+                    name += '_' + uuid.uuid4().hex[:_OWN_SUFFIX_LEN - 1]
+                    spec['ostemplate'] = f"{storage}:vztmpl/{name}.tar"
                 _set(job, status='pulling')
                 upid = _start_task(mgr, job, f'/nodes/{node}/storage/{storage}/oci-registry-pull',
-                                   {'reference': spec['reference'],
-                                    'filename': archive_name(spec['reference'])},
+                                   {'reference': spec['reference'], 'filename': name},
                                    'The pull was refused')
                 _set(job, pull_upid=upid)
                 ok, status = _wait(mgr, node, upid, _PULL_TIMEOUT_S)
                 if not ok:
                     tail = _task_tail(mgr, node, upid)
                     raise _Failed(f'The pull failed: {status}' + (f' ({tail})' if tail else ''))
+                _keep_pulled(mgr, node, storage, where, spec['ostemplate'])
 
         if job['_auto_vmid']:
             with _stripe(_create_locks, job['cluster_id']):
@@ -714,6 +790,7 @@ def deploy(cluster_id):
         '_spec': spec, '_auto_vmid': auto_vmid, '_tenant': tenant, '_ip': get_client_ip(),
         '_cluster_name': getattr(mgr.config, 'name', cluster_id), '_hold': held,
         '_sender': job_sender(request.session, caller),
+        '_shared': bool(storages[spec['storage']].get('shared')),
     }
     _remember(job)
     # held until the container shows, or the job fails. A picked id is only a guess until

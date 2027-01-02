@@ -530,10 +530,13 @@ def _backup_verify(ask):
         if ask.scoped and not ask.sees(r['vmid'], 'vm.backup'):
             continue
         failed = r['status'] in ('failed', 'error')
+        # MK Jan 2027 - the name as the cluster gives it, like the sources above: a row an
+        # older version wrote carries whatever name the request that started the run sent
+        name = ask.guest_name(r['vmid'])
         kept.add(tl.event(
             'backup_verify', r['id'], at, cluster=ask.cid, severity='critical' if failed else 'info',
-            title=f"{r['vm_name'] or r['vmid']}: {r['status']}", details=r['error'] or '',
-            node=None if ask.scoped else (r['node'] or None), guest=r['vmid'], guest_name=r['vm_name'] or '',
+            title=f"{name or r['vmid']}: {r['status']}", details=r['error'] or '',
+            node=None if ask.scoped else (r['node'] or None), guest=r['vmid'], guest_name=name,
             what='backup_verify', params={'status': r['status'], 'phase': r['phase'] or ''},
             route=f'/api/clusters/{ask.cid}/backup-verify/{r["id"]}', anchor=failed))
     return kept.result()
