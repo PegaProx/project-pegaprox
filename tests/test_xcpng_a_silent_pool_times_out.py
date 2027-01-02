@@ -155,7 +155,10 @@ class _Tasks:
 
 @pytest.fixture
 def no_wait(monkeypatch):
-    monkeypatch.setattr(xcpng_mod.time, 'sleep', lambda s: None)
+    # time is one module for the whole process: a stub that never yields leaves a loop
+    # started by an earlier test spinning on it (test_sleep_stubs_yield_to_the_hub)
+    import gevent
+    monkeypatch.setattr(xcpng_mod.time, 'sleep', lambda s: gevent.sleep(0))
 
 
 def test_a_task_is_read_till_it_ended_and_answers_the_reference(no_wait):
