@@ -16162,8 +16162,9 @@
                                     {names.map(node => {
                                         const row = rowOf(node);
                                         const was = stored[node];
-                                        // the stored password stays only while the type does
-                                        const keeps = !!was?.password_set && row.type === was.type;
+                                        // LW Jan 2027 - the stored password stays only while the type and the BMC do
+                                        const keeps = !!was?.password_set && row.type === was.type
+                                            && row.host.trim().toLowerCase() === String(was.host || '').toLowerCase();
                                         const off = !row.type || locked || busy;
                                         const bad = rowError && rowError.node === node;
                                         return (
