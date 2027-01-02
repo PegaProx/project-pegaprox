@@ -2875,7 +2875,7 @@ def test_a_snapshot_that_fails_late_lands_nothing(identity_sides, audits, sessio
                                           if x[0] == 'federation.identity_escalated']) == 1
 
 
-def test_granted_permissions_and_lifted_denials_are_flagged(identity_sides, audits):
+def test_lifted_denials_are_flagged_and_granted_permissions_stay_at_home(identity_sides, audits):
     a, b = identity_sides
     _add_local_user(a, 'pia', role='user', denied_permissions=json.dumps(['vm.delete']))
     _paired_and_mapped(a, b)
@@ -2883,8 +2883,9 @@ def test_granted_permissions_and_lifted_denials_are_flagged(identity_sides, audi
     _set(a, 'pia', permissions=json.dumps(['node.reboot']), denied_permissions='[]')
     _pull(b, a)
     assert [x[0] for x in audits] == ['federation.identity_escalated']
-    assert 'permissions added: node.reboot' in audits[0][1]
     assert 'denials lifted: vm.delete' in audits[0][1]
+    # MK Jan 2027 - an extra permission of the home is none here, so nothing to flag
+    assert 'node.reboot' not in audits[0][1] and _row(b, 'pia')['permissions'] == '[]'
 
 
 def test_a_revoked_token_coming_back_is_flagged(identity_sides, audits):

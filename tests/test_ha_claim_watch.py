@@ -4,8 +4,8 @@ S7).
 
 On every look at the group the active of a manual group, and the leader of an automatic
 one, looks at the claim of each cluster with node HA and the claim switched on: ours
-goes on where it is lower or missing, and a claim of a member (or of a newer copy of
-this instance) at a higher epoch means this instance is the stale one, and it steps
+goes on where it is lower or missing, and a claim a member (or a newer copy of this
+instance) signed at a higher epoch means this instance is the stale one, and it steps
 down. A promoted active writes its claim at its new epoch when its monitor starts
 (S6). With the claim off nothing is read or written.
 
@@ -38,10 +38,19 @@ def _watch(auto, n, force=True):
         return ha.claim_watch(force=force)
 
 
+def _signed(auto, n, epoch, cluster='c1', at=None):
+    """The line member `n` writes into the claim file at `epoch`, its signature over the
+    cluster, the epoch (`at` when given) and its id behind it."""
+    with auto.at(n) as ha:
+        proof = ha.claim_proof(cluster, epoch if at is None else at, IDS[n])
+    assert proof
+    return f"{epoch} {IDS[n]} - 0 0 {proof}\n"
+
+
 def test_the_active_steps_down_for_a_member_that_claims_the_cluster_at_a_higher_epoch(auto, seed, pve):  # noqa: F811
     auto.pair(seed)
     _cluster(auto, pve)
-    _plant(pve, f"5 {IDS['b']} - 0 0\n")
+    _plant(pve, _signed(auto, 'b', 5))
 
     assert _watch(auto, 'a') == 'stepped down'
 
@@ -69,7 +78,7 @@ def test_a_lower_claim_or_none_becomes_ours(auto, seed, pve):  # noqa: F811
 def test_a_newer_copy_of_this_instance_sends_it_aside(auto, seed, pve):  # noqa: F811
     auto.pair(seed)
     _cluster(auto, pve)
-    _plant(pve, f"7 {IDS['a']} - 0 0\n")
+    _plant(pve, _signed(auto, 'a', 7))
 
     assert _watch(auto, 'a') == 'stepped aside'
 
@@ -112,7 +121,7 @@ def test_the_leader_of_an_automatic_group_steps_down_for_a_newer_claim(auto, see
     auto.past_the_hold()
     _cluster(auto, pve)
     assert _watch(auto, 'a') == 'ok' and auto.leader() == 'a'
-    _plant(pve, f"9 {IDS['c']} - 0 0\n")
+    _plant(pve, _signed(auto, 'c', 9))
 
     assert _watch(auto, 'a') == 'stepped down'
 
