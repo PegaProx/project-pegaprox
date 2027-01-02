@@ -733,8 +733,11 @@ def test_a_token_revoked_while_the_vm_was_built_grants_nothing(api, seed, db, la
             'access': {'users': ['ann'], 'permissions': ['vm.view']}}
     r = api.anon().post(f'/api/blueprints/{lab.bid}/deploy', json=body, headers=hdr)
     assert r.status_code == 202, r.get_json()
-    extra = no_thread[0][13]
+    extra = dict(no_thread[0][13])
     assert extra['grant']['session']['api_token'] is True and extra['grant']['session']['token_id'] == res['token_id']
+    # the job's check of its sender stops it before the clone already
+    # (test_a_deploy_job_asks_its_sender_again); without that the grant still asks
+    extra.pop('sender')
     assert revoke_api_token(res['token_id'], 'root')
     m, row = _job(api, db, start=False, extra=extra)
     assert row['status'] == 'failed' and row['step'] == 'access' and 'revoked or expired' in row['error'], row

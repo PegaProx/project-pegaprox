@@ -465,6 +465,12 @@ def _reset_verify_password_window():
             ppglobals.login_attempts_by_ip.pop(key, None)
     except Exception:
         pass
+    # the other password prompts count per account, and nearly every test's admin is root
+    try:
+        from pegaprox.utils.auth import reauth_attempts
+        reauth_attempts.reset()
+    except Exception:
+        pass
 
 
 def _reset_guest_index():
