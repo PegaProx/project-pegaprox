@@ -83,7 +83,12 @@ def ws_live_updates(ws):
 
     # Authenticate via first message
     try:
-        auth_msg = ws.receive(timeout=3)
+        # MK Jan 2027 - until it comes nobody is signed in on this socket, and it holds a slot
+        # of the request pool: a wait for the client like a silent handshake. It gives its
+        # slot back when one is wanted, and then ends as if no message had come
+        from pegaprox.app import waiting_for_the_client
+        peer = request.environ.get('REMOTE_ADDR') if has_request_context() else None
+        auth_msg = waiting_for_the_client(peer, lambda: ws.receive(timeout=3))
         auth_data = json.loads(auth_msg)
         session_id = auth_data.get('session_id')
 

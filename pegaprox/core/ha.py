@@ -6259,6 +6259,133 @@ def _new_session(fingerprint):
     return bound_whole_answers(sess)
 
 
+# MK Jan 2027 - a read takes what another instance keeps coming without waiting for it: a
+# status answer of the witness whose chunk trailer never ends, a lease answer in one-byte
+# chunks. Nothing else of this instance ran meanwhile, the lease loop, the requests and the
+# timers included, and an endless trailer never ended the call either. Past this long
+# without a round of the loop the next read gives it its turn (utils/concurrent.py
+# hub_held), as the reads of the web server do (app.py _HUB_HELD)
+_HUB_HELD = 0.02
+# and an answer read through requests ends once twice the read timeout of its call went by
+# since it was awaited, or past this many bytes off the wire. Not the snapshot nor the answer
+# to a forwarded write: the configuration and the route make those as large as they are
+_ANSWER_WITHIN = 2
+_ANSWER_MOST = 8 * 1024 * 1024
+_ANSWERS_UNBOUNDED = ('/api/ha/peer/snapshot', FORWARD_PATH)
+
+
+def _turn_if_held():
+    from pegaprox.utils.concurrent import hub_held, yield_to_hub
+    if hub_held() >= _HUB_HELD:
+        yield_to_hub()
+
+
+class _AnswerCut(ConnectionAbortedError):
+    """An answer past its time or its size (_AnswerReads). Not a timeout on purpose: requests
+    reports it as a connection that broke once the call was out, which is a PeerNoAnswer."""
+
+
+class _AnswerReads:
+    """The file an answer to _peer_call is read from: the head, the chunks and the trailer.
+    Each read gives the loop its turn when it is held, and a bounded answer ends past its
+    time or its size."""
+
+    def __init__(self, raw, timeout, bounded):
+        self._raw = raw
+        self._until = self._left = None
+        if bounded:
+            self._left = _ANSWER_MOST
+            if isinstance(timeout, (int, float)) and timeout > 0:
+                self._until = time.monotonic() + _ANSWER_WITHIN * timeout
+
+    def _before(self):
+        _turn_if_held()
+        if self._until is not None and time.monotonic() > self._until:
+            raise _AnswerCut('no complete answer in time')
+
+    def _took(self, n):
+        if self._left is not None and n:
+            self._left -= n
+            if self._left < 0:
+                raise _AnswerCut('the answer is too large')
+
+    def read(self, *args):
+        self._before()
+        data = self._raw.read(*args)
+        self._took(len(data))
+        return data
+
+    def read1(self, *args):
+        self._before()
+        data = self._raw.read1(*args)
+        self._took(len(data))
+        return data
+
+    def readline(self, *args):
+        self._before()
+        data = self._raw.readline(*args)
+        self._took(len(data))
+        return data
+
+    def readinto(self, b):
+        self._before()
+        n = self._raw.readinto(b)
+        self._took(n or 0)
+        return n
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+_answer_pools = {}
+
+
+def _pools_reading_answers(bounded):
+    """urllib3's pool classes by scheme, with an https pool whose answers are read through
+    _AnswerReads."""
+    import http.client
+    import urllib3.connection
+    import urllib3.connectionpool
+    import urllib3.poolmanager
+
+    class Answer(http.client.HTTPResponse):
+        def __init__(self, sock, *args, **kwargs):
+            super().__init__(sock, *args, **kwargs)
+            # urllib3 set the read timeout of the call on the socket just before
+            gettimeout = getattr(sock, 'gettimeout', None)
+            self.fp = _AnswerReads(self.fp, gettimeout() if gettimeout else None, bounded)
+
+    connection = type('PeerHTTPSConnection', (urllib3.connection.HTTPSConnection,),
+                      {'response_class': Answer})
+    pool = type('PeerHTTPSConnectionPool', (urllib3.connectionpool.HTTPSConnectionPool,),
+                {'ConnectionCls': connection})
+    return dict(urllib3.poolmanager.pool_classes_by_scheme, https=pool)
+
+
+def _answers_in_turns(sess, bounded=True):
+    """`sess` reads the answers of its https calls through _AnswerReads, over a proxy from the
+    environment too. A stand-in without adapters, and a manager with pool classes of its own
+    (SOCKS), are left as they are."""
+    import urllib3.poolmanager
+    default = urllib3.poolmanager.pool_classes_by_scheme
+    pools = _answer_pools.get(bounded)
+    if pools is None:
+        pools = _answer_pools[bounded] = _pools_reading_answers(bounded)
+
+    def reading(manager):
+        if getattr(manager, 'pool_classes_by_scheme', None) is default:
+            manager.pool_classes_by_scheme = pools
+        return manager
+    adapters = getattr(sess, 'adapters', None)
+    for adapter in (adapters.values() if isinstance(adapters, dict) else ()):
+        if getattr(adapter, 'poolmanager', None) is None:
+            continue
+        reading(adapter.poolmanager)
+        made = adapter.proxy_manager_for
+        adapter.proxy_manager_for = lambda proxy, _made=made, **kw: reading(_made(proxy, **kw))
+    return sess
+
+
 # F9: one pinned session per member address for the calls that come every few seconds,
 # so they ride on a kept-alive connection instead of a TLS handshake each. {base url:
 # (fingerprint, session)}; a new pin or address gets a new session.
@@ -6277,7 +6404,7 @@ def _kept_session(base_url, fingerprint):
             return held[1]
         if held:
             gone.append(held[1])
-        sess = _new_session(fingerprint)
+        sess = _answers_in_turns(_new_session(fingerprint))
         _lean_session(sess, key, fingerprint)
         _kept_sessions[key] = (fingerprint, sess)
         # a member that moved leaves its old address behind
@@ -6453,6 +6580,8 @@ class _LeaseLink:
 
     @staticmethod
     def _recv(sock, deadline, eof_ok=False):
+        # a member that keeps bytes coming is read without a wait (_HUB_HELD)
+        _turn_if_held()
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError('no answer in time')
@@ -6518,6 +6647,9 @@ class _LeaseLink:
     def _chunks(self, sock, rest, deadline):
         out = bytearray()
         while True:
+            # one recv holds thousands of one-byte chunks or trailer lines, and each is
+            # a copy of the rest to parse
+            _turn_if_held()
             while b'\r\n' not in rest:
                 if len(rest) > _KEPT_HEAD_MAX:
                     raise ValueError('chunk head too long')
@@ -6529,6 +6661,7 @@ class _LeaseLink:
             size = int(size_text, 16)
             if size == 0:
                 while True:
+                    _turn_if_held()
                     while b'\r\n' not in rest:
                         if len(rest) > _KEPT_HEAD_MAX:
                             raise ValueError('trailer too long')
@@ -6647,7 +6780,8 @@ def _peer_call(method, base_url, fingerprint, path, json_body=None, auth=None,
         h.update(auth(method, path, body))
     if headers:
         h.update(headers)
-    sess = _kept_session(base_url, fingerprint) if keep_alive else _new_session(fingerprint)
+    sess = _kept_session(base_url, fingerprint) if keep_alive else _answers_in_turns(
+        _new_session(fingerprint), bounded=path not in _ANSWERS_UNBOUNDED)
     verify = not fingerprint
     # answered: the session gave an answer back. unreached: the call never got out, and
     # nothing of it is left in the session (the link closed the socket that failed, the

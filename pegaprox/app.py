@@ -2773,7 +2773,9 @@ _SEND_SLICE = 64 * 1024
 # read, or the next request of a connection, gives the loop its turn first
 _HUB_HELD = 0.02
 # MK Jan 2027 - and once the pool has no slot left, how long a connection may have waited for
-# its client before its slot is taken back (_ClientWait). The waits of one address split it
+# its client before its slot is taken back (_ClientWait). Each wait has all of it, however
+# many its address has: an office behind one NAT address that reconnects after a restart
+# opens dozens at once, and each handshake still needs a round trip
 _SLOT_GRACE = float(os.environ.get('PEGAPROX_SLOT_GRACE', '1'))
 
 
@@ -2787,13 +2789,18 @@ class _ClientWait:
     port. A shorter clock only brings the client back sooner.
 
     So each wait for the client is registered while it lasts: the first byte, the TLS
-    handshake, a plain-HTTP head, the request line, the headers, a body still on its clock and
-    the close of a websocket. When one begins while no slot is left, or a kept-alive connection
-    wants its slot back, a registered wait is ended with the exception its own clock raises, so
-    the connection leaves the way it has for that, and it does not get to wait again. The
-    address with the most waits goes first and of its waits the oldest; none younger than
-    _SLOT_GRACE divided by the number of waits of its address. A route working on a request and
-    the writing of an answer are no wait and never cut short.
+    handshake, a plain-HTTP head, the request line, the headers, a body still on its clock, the
+    first message of a websocket nobody signed in for (waiting_for_the_client) and the close of
+    a websocket. When one begins while no slot is left, or a kept-alive connection wants its
+    slot back, a registered wait is ended with the exception its own clock raises, so the
+    connection leaves the way it has for that, and it does not get to wait again. No wait
+    younger than _SLOT_GRACE gives way. Of the older ones, the address with the most of them
+    goes first and of its waits the oldest; between addresses with as many, the oldest wait.
+    The grace was split between the waits of an address once, and 32 handshakes from one NAT
+    address had 31 ms each, less than a round trip: they were cut although nobody else
+    waited, and a few waits of an office went before the sockets of a client spread over
+    many addresses. A route working on a request and the writing of an answer are no wait
+    and never cut short.
     """
     slots = None                     # the main port's pool, set when the server starts
     _waiting = {}                    # address -> {wait: None}, in the order they began
@@ -2860,14 +2867,21 @@ class _ClientWait:
         # one slot is enough. The pool lets one go a little after its greenlet ended, so a
         # dead greenlet in it is a slot on its way
         while slots is not None and slots.full() and not any(g.dead for g in slots.greenlets):
-            now, due, soonest = time.monotonic(), None, None
-            for its in sorted(cls._waiting.values(), key=len, reverse=True):
+            now, due, most, soonest = time.monotonic(), None, 0, None
+            for its in cls._waiting.values():
+                # in the order they began: those past the grace come first
+                over = 0
+                for wait in its:
+                    left = _SLOT_GRACE - (now - wait.since)
+                    if left > 0:
+                        soonest = left if soonest is None else min(soonest, left)
+                        break
+                    over += 1
+                if not over:
+                    continue
                 oldest = next(iter(its))
-                left = _SLOT_GRACE / len(its) - (now - oldest.since)
-                if left <= 0:
-                    due = oldest
-                    break
-                soonest = left if soonest is None else min(soonest, left)
+                if over > most or (over == most and oldest.since < due.since):
+                    due, most = oldest, over
             if due is None:
                 if soonest is not None:
                     cls._later = gevent.get_hub().loop.timer(soonest, ref=False)
@@ -3063,6 +3077,18 @@ def _note_websocket_servers():
     server._handle_events = _handle_events
     server._pegaprox_noted = True
     return True
+
+
+def waiting_for_the_client(address, wait):
+    """wait() as a wait for the client inside a route, while the connection still holds its
+    slot of the request pool (_ClientWait): what it returns, or None once the slot is wanted,
+    as from a client that sent nothing in time. MK Jan 2027 - the first message of
+    /api/ws/updates, which carries the session: until it comes nobody is signed in on the
+    socket, and 64 silent ones held the pool as silent handshakes did."""
+    import gevent
+    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut):
+        return wait()
+    return None
 
 
 def _settle_websocket(ws, timeout=_WS_SETTLE_TIMEOUT, address=None):
