@@ -210,7 +210,8 @@ def test_the_four_vm_starting_failover_routes_ask_for_start():
     routes deliberately stay on vm.view."""
     src = open('pegaprox/api/site_recovery.py').read()
 
-    assert src.count('_authz_plan_vms(plan, starts_vms=True)') == 4
+    # the four that start a run, and test cleanup and cancel, which take one down
+    assert src.count('_authz_plan_vms(plan, starts_vms=True)') == 6
     assert 'def _authz_plan_vms(plan, starts_vms=False)' in src
 
 

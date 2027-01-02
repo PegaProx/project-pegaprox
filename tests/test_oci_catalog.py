@@ -55,7 +55,8 @@ PVE_ENV = r'(?:\w+=[^\x00-\x08\x0a-\x1F\x7F]*)(?:\0\w+=[^\x00-\x08\x0a-\x1F\x7F]
 # GET /nodes/{node}/tasks/{upid}/status - status enum running|stopped, exitstatus optional
 # GET /nodes/{node}/tasks/{upid}/log - "Read task log." items {n: line number, t: line text}
 # GET /nodes/{node}/storage/{storage}/content - content "Only list content of this type.",
-#     items carry volid "Volume identifier."
+#     items carry volid "Volume identifier.", size "Volume size in bytes." and ctime
+#     "Creation time (seconds since the UNIX Epoch)."
 
 
 def _pve_archive(storage, filename):
@@ -105,7 +106,11 @@ class FakePve:
             {'storage': 'local-lvm', 'type': 'lvmthin', 'content': 'images,rootdir', 'enabled': 1, 'active': 1},
             {'storage': 'isos', 'type': 'nfs', 'content': 'iso', 'enabled': 1, 'active': 1},
         ]
-        self.content = {'local': [{'volid': v, 'content': 'vztmpl', 'format': 'tar'} for v in on_storage]}
+        self.clock = 1796800000
+        self.content = {'local': []}
+        # files no pull made: somebody had the node download them, or put them there
+        for volid in on_storage:
+            self.put(volid)
         self.pull_exit, self.pull_log, self.create_exit = pull_exit, pull_log or [], create_exit
         self.pull_refusal = pull_refusal
         self.nextid = list(nextid)
@@ -113,6 +118,13 @@ class FakePve:
         self.gets = []
         self.tasks = {}
         self._n = 0
+
+    def put(self, volid, size=7340032):
+        """A file lands on the storage and is listed the way pve-storage lists one
+        (get_subdir_files: size and ctime from its stat), a second after the last."""
+        self.clock += 1
+        self.content.setdefault(volid.split(':', 1)[0], []).append(
+            {'volid': volid, 'content': 'vztmpl', 'format': 'tar', 'size': size, 'ctime': self.clock})
 
     def manager(self, api, cluster_id='cluster_1'):
         m = api.make_fake_manager(cluster_id)
@@ -157,7 +169,7 @@ class FakePve:
                 return _refused(f"refusing to override existing file '{volid}'\n", status=500)
 
             def done():
-                self.content.setdefault(storage, []).append({'volid': volid, 'content': 'vztmpl', 'format': 'tar'})
+                self.put(volid)
             return _ok(self._task(node, 'ociregistrypull', self.pull_exit, done if self.pull_exit == 'OK' else None))
         m = re.fullmatch(r'/nodes/([^/]+)/lxc', path)
         if m:
@@ -313,13 +325,16 @@ def test_a_deploy_pulls_the_image_then_creates_the_container_from_it(api, admin)
     assert not any(k.startswith('_') for k in listed[0])
 
 
-def test_an_image_already_on_the_storage_is_not_pulled_again(api, admin):
-    pve = FakePve(on_storage=[f'local:vztmpl/{NGINX_ARCHIVE}.tar'])
+def test_an_image_already_pulled_to_the_storage_is_not_pulled_again(api, admin):
+    pve = FakePve()
     pve.manager(api)
-    job = _job(_deploy(admin))
+    assert _job(_deploy(admin))['reused'] is False
+    del pve.posts[:]
+    job = _job(_deploy(admin, hostname='second'))
     assert job['status'] == 'completed', job['error']
     assert job['reused'] is True
     assert [p for p, _ in pve.posts] == ['/nodes/pve1/lxc']
+    assert pve.posts[0][1]['ostemplate'] == f'local:vztmpl/{NGINX_ARCHIVE}.tar'
     assert ('/nodes/pve1/storage/local/content', {'content': 'vztmpl'}) in pve.gets
 
 
@@ -406,9 +421,11 @@ def test_two_jobs_at_once_do_not_get_the_same_free_id(api, admin, monkeypatch):
     """/cluster/nextid answers the lowest id nobody holds yet, and PVE holds it only once
     the create ran. Two jobs that ask in between would both get it; the second create
     would then fail on an id the first one took."""
-    monkeypatch.setattr(oci, '_spawn', _REAL_SPAWN)
-    pve = FakePve(on_storage=[f'local:vztmpl/{NGINX_ARCHIVE}.tar'])
+    pve = FakePve()
     m = pve.manager(api)
+    # pulled once up front, so both jobs take the archive and meet at the create
+    assert _job(_deploy(admin, vmid=104))['status'] == 'completed'
+    monkeypatch.setattr(oci, '_spawn', _REAL_SPAWN)
     taken = set()
 
     def nextid():

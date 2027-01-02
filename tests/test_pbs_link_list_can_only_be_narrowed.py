@@ -48,6 +48,8 @@ def linked_pbs(api, seed):
     m.linked_clusters = ['cluster_1', 'cluster_2']
     m.host, m.port = 'pbs.example.com', 8007
     m.password, m.api_token_secret, m.ssh_key = '', '', ''
+    # a mock's own attributes would read as a stored pin and verification
+    m.fingerprint, m.ssl_verify = '', False
     ppglobals.pbs_managers['pbs_shared'] = m
     try:
         yield m
