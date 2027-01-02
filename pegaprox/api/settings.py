@@ -4765,11 +4765,14 @@ def get_cluster_audit_log_api(cluster_id):
     gets the entries of the guests they may view."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
+    # NS Jan 2027 - after the check above, so a tenant with a cluster list keeps its 403. An
+    # id of no cluster had no name to match rows on, and none of its guests confined anybody:
+    # every row without a cluster id went out, a deleted cluster's included
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
     
     # Get cluster name for filtering
-    cluster_name = None
-    if cluster_id in cluster_managers:
-        cluster_name = cluster_managers[cluster_id].config.name
+    cluster_name = cluster_managers[cluster_id].config.name
     
     # Check if we're in multi-cluster mode
     multi_cluster = len(cluster_managers) > 1
@@ -4786,9 +4789,16 @@ def get_cluster_audit_log_api(cluster_id):
     # this read another tenant's trail (#1121). A row that carries a cluster id belongs to that
     # cluster only. Rows without one (older ones, ones that name no cluster) are matched by
     # name as before for a caller who sees every cluster, and left out for anyone else.
-    from pegaprox.utils.rbac import get_user_clusters
+    from pegaprox.utils.rbac import get_user_clusters, has_permission
     from pegaprox.api.helpers import acting_user
     sees_every_cluster = get_user_clusters(acting_user()) is None
+    # NS Jan 2027 - a row with no cluster in it at all (a sign-in, an account, tenant or token
+    # made, a setting changed) is the installation's, and /api/audit asks admin.audit for it.
+    # With one cluster it passed for that cluster's row and went to any cluster.view holder
+    reads_installation_rows = has_permission(acting_user(), 'admin.audit')
+    # which guests a row's text names, read as the timeline reads the same rows: an id ends
+    # at its last digit, and qemu/1001 says nothing of guest 100
+    from pegaprox.api.timeline import _guests_in
 
     # sec (private disclosure Sep 2026 - audit): the cluster audit trail (co-tenants' usernames,
     # source IPs, actions) was returned to any cluster-reaching caller. Confine a pool-/ACL-scoped
@@ -4829,15 +4839,10 @@ def get_cluster_audit_log_api(cluster_id):
             _head, _, _rest = _d[3:].partition(' ') if _d.startswith('VM ') else ('', '', '')
             if _head.isdigit() and _rest.startswith(('ACL updated', 'ACL removed')):
                 return int(_head) in _acc
-            for _vid in _acc:
-                s = str(_vid)
-                for p in (f"VM {s} ", f"VM {s}-", f"VM {s})", f"CT {s} ", f"CT {s}-", f"CT {s})",
-                          f"QEMU {s} ", f"LXC {s} ", f"/{s} ", f"/{s})", f"qemu/{s}", f"lxc/{s}"):
-                    if p in _d:
-                        return True
-                if _d.endswith((f"VM {s}", f"CT {s}", f"QEMU {s}", f"LXC {s}")):
-                    return True
-            return False
+            # NS Jan 2027 - the ids were looked for as text, qemu/<id> and lxc/<id> with
+            # nothing after the digits, so whoever held guest 100 read the backup, console
+            # and restore rows of 1001, 10042 and so on
+            return any(_g in _acc for _g in _guests_in(_d))
         _in_scope = _mentions_accessible
 
     # Filter by cluster and vmid
@@ -4852,7 +4857,8 @@ def get_cluster_audit_log_api(cluster_id):
                 continue
         elif not sees_every_cluster:
             continue
-        elif cluster_name:
+        else:
+            # a cluster.config holder may leave the name empty, which skipped all of this
             detected_cluster = None
             
             # First check the cluster field
@@ -4876,8 +4882,9 @@ def get_cluster_audit_log_api(cluster_id):
                 if detected_cluster != cluster_name:
                     continue
             else:
-                # No cluster info at all - skip in multi-cluster mode
-                if multi_cluster:
+                # No cluster info at all - skip in multi-cluster mode, and for a caller
+                # who may not read the installation's rows
+                if multi_cluster or not reads_installation_rows:
                     continue
         
         # Check vmid filter
@@ -4892,7 +4899,6 @@ def get_cluster_audit_log_api(cluster_id):
                 f"QEMU {vmid_str} ", f"QEMU {vmid_str}-", f"QEMU {vmid_str})",
                 f"LXC {vmid_str} ", f"LXC {vmid_str}-",
                 f"/{vmid_str} ", f"/{vmid_str})",
-                f"qemu/{vmid_str}", f"lxc/{vmid_str}",
             ]
             
             for pattern in patterns:
@@ -4906,6 +4912,9 @@ def get_cluster_audit_log_api(cluster_id):
                     if details.endswith(ending):
                         vmid_found = True
                         break
+            # qemu/<id> and lxc/<id> are read whole, else guest 100's history had 1001 in it
+            if not vmid_found:
+                vmid_found = any(str(_g) == vmid_str for _g in _guests_in(details))
             
             if not vmid_found:
                 continue

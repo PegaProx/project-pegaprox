@@ -1315,10 +1315,11 @@ def get_datastore_content(cluster_id, storage_name):
             content = [r for r in content if not (isinstance(r, dict) and r.get('vmid') is not None)
                        or r.get('vmid') in _ok_vmids]
             # MK Jan 2027 - and of the backups left, those of the guest on the number today
-            from pegaprox.api.helpers import backups_of_guests_now
+            from pegaprox.api.helpers import backups_of_guests_now, without_foreign_guests
             content = backups_of_guests_now(cluster_id, build_authz_user(
                 request.session.get('user', ''), request.session), content)
-            return jsonify(content)
+            # an ESXi storage lists the VMs of its host, rows with no vmid to scope them by
+            return jsonify(without_foreign_guests(cluster_id, content))
         # MK Nov 2026 - a read PVE refused answered 200 [] and the storage showed as empty
         return pve_read_failed(response.status_code, response.text,
                                f'the content of storage {storage_name} on node {node}',
@@ -5093,6 +5094,12 @@ def node_action_api(cluster_id, node_name, action):
     
     if action not in ['reboot', 'shutdown']:
         return jsonify({'error': f'Invalid action: {action}. Valid: reboot, shutdown'}), 400
+    # NS Jan 2027 - the route is node.reboot's, and switching a node off is node.power's: a role
+    # allowed to reboot, with node.power denied, shut nodes down that stay off until someone
+    # is at the BMC
+    if action == 'shutdown' and not has_permission(_request_caller(), 'node.power'):
+        return jsonify({'error': 'Shutting the node down needs the node.power permission',
+                        'code': 'MISSING_PERMISSION', 'required': 'node.power'}), 403
     
     paramiko = get_paramiko()
     if not paramiko:

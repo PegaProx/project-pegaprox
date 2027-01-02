@@ -2342,6 +2342,25 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
     return True
 
 
+def pool_move_gains(user: dict, cluster_id: str, vmid: int, pool_id: str, vm_type: str = None) -> list:
+    """What `user` would hold on a guest after moving it into `pool_id` and does not hold on
+    it now: the permissions of their grant on that pool the guest's current place denies.
+    Empty when the move hands them nothing.
+
+    NS Jan 2027 - a guest's rights are read from the pool it is in at that moment, so a
+    caller with vm.config where the guest sits and a wider grant on a second pool moved it
+    there and had console, power and the rest on it. pool.admin is asked under its own name:
+    the pool arm lets it stand for any permission, vm.restart too, which no grant can list.
+    pool.view is left out, it says no more than that they see the guest, which the caller
+    settled. The uncapped decision is asked: an API token is held to its role on the guest
+    before the move and after it, and capped here pool.admin, in no role, would count as
+    gained on every move of such a token."""
+    target = (_pool_perms_for(cluster_id, user.get('username', ''),
+                              user.get('groups', [])) or {}).get(pool_id) or []
+    return [p for p in target if p != 'pool.view'
+            and not _user_can_access_vm_uncapped(user, cluster_id, vmid, p, vm_type)]
+
+
 def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm_type: str = None) -> bool:
     """Whether an ACL row or a pool grant of the account carries `permission` on this guest,
     leaving its role aside. For a route whose role permission is another name than the one a
@@ -2714,7 +2733,9 @@ ROLE_TEMPLATES = {
             # cluster - no add/delete/join (thats global admin stuff)
             'cluster.view', 'cluster.config',
             # nodes - LW: added shell/reboot jan 2026
+            # NS Jan 2027 - certificates and shutdown ask their own permissions now
             'node.view', 'node.shell', 'node.maintenance', 'node.reboot', 'node.network', 'node.config',
+            'node.certificate', 'node.power',
             # storage
             'storage.view', 'storage.upload', 'storage.download', 'storage.delete', 'storage.config',
             # backup - MK: tenant admins need full backup control

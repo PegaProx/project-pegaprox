@@ -1113,6 +1113,14 @@ def get_storage_cluster_status(cluster_id, sc_id):
     
     if not sc_config:
         return jsonify({'error': 'Storage cluster not found'}), 404
+
+    # NS Jan 2027 - asked once for the answer: a caller confined to some guests keeps the moves
+    # proposed for those, not the node, size and fill of each member storage, which the storage
+    # reads refuse them. A group id they were not shown was all that held those back
+    from pegaprox.api.helpers import caller_is_scoped
+    from pegaprox.utils.auth import build_authz_user
+    confined = caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
+                                cluster_id)
     
     try:
         host, port = manager.host, manager.api_port
@@ -1142,6 +1150,12 @@ def get_storage_cluster_status(cluster_id, sc_id):
         if over is not None:
             source_storage, target_storage = over, to
             shed_to = _shed_targets(storage_stats, over, like=to)
+        shown_imbalance = round(imbalance, 1) if imbalance is not None else None
+        shown_storages = storage_stats
+        if confined:
+            # other names for the answer only, the cached read stays whole; read_error can
+            # name the node that was asked
+            shown_storages, shown_imbalance, read_error = [], None, None
         
         # Generate recommendations if imbalance exceeds threshold
         recommendations = []
@@ -1162,8 +1176,8 @@ def get_storage_cluster_status(cluster_id, sc_id):
                         'id': sc_config['id'],
                         'name': sc_config['name'],
                         'enabled': sc_config.get('enabled', True),
-                        'storages': storage_stats,
-                        'imbalance': round(imbalance, 1) if imbalance is not None else None,
+                        'storages': shown_storages,
+                        'imbalance': shown_imbalance,
                         'threshold': threshold,
                         'tolerance': sc_config.get('tolerance', 5),
                         'recommendations': [],
@@ -1184,10 +1198,7 @@ def get_storage_cluster_status(cluster_id, sc_id):
             # NS Oct 2026 - the inventory is the whole cluster's; a caller confined to some of
             # its guests gets recommendations, names and disks for those only, as on the
             # other per-VM lists
-            from pegaprox.api.helpers import caller_is_scoped
-            from pegaprox.utils.auth import build_authz_user
-            if caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
-                                cluster_id):
+            if confined:
                 all_vms = scope_vm_rows(cluster_id, all_vms)
 
             # NS: Process VMs in batches to avoid blocking too long
@@ -1283,6 +1294,11 @@ def get_storage_cluster_status(cluster_id, sc_id):
                                        f"({source_storage['usage_percent']}%) → {dest['storage']}" if over
                                        else f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {dest['storage']} ({dest['usage_percent']}%)")
                         }
+                        if confined:
+                            # where their disk would go, not how full the two ends are
+                            rec['reason'] = (f"Over its OCFS2 fill limit: {source_storage['storage']} → "
+                                             f"{dest['storage']}" if over
+                                             else f"Balance: {source_storage['storage']} → {dest['storage']}")
                         if vm_type == 'lxc' and vm_status == 'running':
                             rec.update(movable=False, blocked='ct_running', blocked_reason=CT_RUNNING_REASON)
                         recommendations.append(rec)
@@ -1298,8 +1314,8 @@ def get_storage_cluster_status(cluster_id, sc_id):
             'id': sc_config['id'],
             'name': sc_config['name'],
             'enabled': sc_config.get('enabled', True),
-            'storages': storage_stats,
-            'imbalance': round(imbalance, 1) if imbalance is not None else None,
+            'storages': shown_storages,
+            'imbalance': shown_imbalance,
             'threshold': threshold,
             'tolerance': sc_config.get('tolerance', 5),
             # why no member could be read (node list refused, every node down), else None
@@ -1460,6 +1476,11 @@ def get_storage_balancing_stats(cluster_id):
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
+    # NS Jan 2027 - every storage group of the cluster is in here, id and name, as in
+    # get_storage_clusters, and a confined caller is turned away as there
+    _cerr = require_unconfined(cluster_id)
+    if _cerr:
+        return _cerr
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -3176,11 +3197,12 @@ def get_node_storage_content(cluster_id, node, storage):
             data = [r for r in data if not (isinstance(r, dict) and r.get('vmid') is not None)
                     or r.get('vmid') in _ok_vmids]
             # MK Jan 2027 - and of the backups left, those of the guest on the number today
-            from pegaprox.api.helpers import backups_of_guests_now
+            from pegaprox.api.helpers import backups_of_guests_now, without_foreign_guests
             from pegaprox.utils.auth import build_authz_user
             data = backups_of_guests_now(cluster_id, build_authz_user(
                 request.session.get('user', ''), request.session), data)
-            return jsonify(data)
+            # an ESXi storage lists the VMs of its host, rows with no vmid to scope them by
+            return jsonify(without_foreign_guests(cluster_id, data))
         else:
             return jsonify([])
     except Exception as e:
@@ -3572,7 +3594,10 @@ def update_backup_job(cluster_id, job_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/datacenter/backup/<job_id>', methods=['DELETE'])
-@require_auth(perms=['backup.delete'])
+# NS Jan 2027 - a job is a schedule, and creating or changing one asks backup.schedule. This
+# asked backup.delete, the archives' permission, which the plain user role holds: refused the
+# PUT that switches the nightly job off, such an account deleted the job
+@require_auth(perms=['backup.schedule'])
 def delete_backup_job(cluster_id, job_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err

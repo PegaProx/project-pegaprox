@@ -1346,6 +1346,23 @@ def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
     return out
 
 
+def without_foreign_guests(cluster_id, rows):
+    """Storage content rows without the guests of another hypervisor, for a confined caller.
+
+    NS Jan 2027 - Proxmox VE lists an ESXi import storage as one row per VM of that host:
+    content 'import', format 'vmx', the VM's name and datastore in the volid, and no vmid, the
+    VM is not of this cluster. With no vmid the row passed the content routes as shared
+    content, an ISO would, to everybody, while get_esxi_vms refuses a confined caller that
+    very inventory. What was uploaded to an import directory (ova, vmdk, qcow2) stays shared.
+    Asked only when such a row is there."""
+    def foreign(r):
+        return isinstance(r, dict) and r.get('content') == 'import' and r.get('format') == 'vmx'
+    rows = list(rows or [])
+    if any(foreign(r) for r in rows) and require_unconfined(cluster_id):
+        return [r for r in rows if not foreign(r)]
+    return rows
+
+
 def scope_job_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type', status_key='status'):
     """scope_vm_rows for the rows of deploy jobs (OCI runs, blueprint and template-library
     deployments). MK Jan 2027 - such a row names the guest the job is to make: the number

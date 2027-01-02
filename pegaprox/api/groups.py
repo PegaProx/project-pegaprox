@@ -812,7 +812,9 @@ def get_node_options_api(cluster_id, node):
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/options', methods=['PUT'])
-@require_auth(perms=['node.maintenance'])
+# NS Jan 2027 - node options are node.config ("Change node options"); node.maintenance is the
+# maintenance mode, and its holders rewrote the node's config with it
+@require_auth(perms=['node.config'])
 def update_node_options_api(cluster_id, node):
     """Update node options"""
     ok, err = check_cluster_access(cluster_id)

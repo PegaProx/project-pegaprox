@@ -624,7 +624,6 @@ def _execute_policy(policy_id, force=False):
         c.execute("UPDATE snapshot_policies SET last_run_status='failed' WHERE id=?", (policy_id,))
         db.conn.commit()
         return
-    log_lines.append(f"resolved {len(targets)} target VMs")
 
     # MK Jun 2026 (sec-review): a tag/all-VMs policy must only snapshot VMs its creator
     # can actually touch — otherwise a vm.snapshot holder could tag-target VMs they can't
@@ -666,6 +665,16 @@ def _execute_policy(policy_id, force=False):
             return
     else:
         log_lines.append('policy has no recorded creator — per-VM authz not applied (legacy policy)')
+
+    # NS Jan 2027 - a confined author's run has none of the guests they can neither snapshot
+    # nor see: it does not count them, name them as skipped or keep them with the row
+    targets = _in_authors_view(policy_creator, policy['cluster_id'], targets)
+    log_lines.insert(0, f"resolved {len(targets)} target VMs")
+    # the guests of this run, skipped ones too, stay with its row: the log below names them,
+    # and the policy may match other guests by the time someone reads it (list_runs)
+    c.execute('UPDATE snapshot_runs SET targets=? WHERE id=?',
+              (json.dumps([[t, v] for _n, v, t in targets]), run_id))
+    db.conn.commit()
 
     prune_only = bool(policy.get('prune_only'))
     if prune_only:
@@ -927,10 +936,8 @@ def create_policy(cluster_id):
         return jsonify({'error': f'Permission denied: {_missing}'}), 403
     from pegaprox.api.helpers import caller_is_scoped
     try:
-        denied = [f"{t}/{v}@{n}" for n, v, t in _resolve_targets(mgr, {
-                      'target_type': target_type, 'target_value': target_value, 'cluster_id': cluster_id},
-                      strict=caller_is_scoped(creator, cluster_id))
-                  if not user_can_access_vm(creator, cluster_id, v, 'vm.snapshot', t)]
+        denied = _new_target_denied(mgr, creator, cluster_id, target_type, target_value,
+                                    caller_is_scoped(creator, cluster_id))
     except Exception as e:
         return jsonify({'error': f'failed to resolve targets: {e}'}), 400
     if denied:
@@ -1003,11 +1010,14 @@ def update_policy(cluster_id, pid):
     if _scoped and not _policy_is_callers(creator, cluster_id, cur):
         denied.append("<not the caller's policy>")
     _walk = [(tt, tv)] + ([(cur['target_type'], cur['target_value'])] if retarget else [])
-    for _tt, _tvv in _walk:
+    for _i, (_tt, _tvv) in enumerate(_walk):
         if mgr:
             try:
-                _targets = _resolve_targets(mgr, {
-                    'target_type': _tt, 'target_value': _tvv, 'cluster_id': cluster_id}, strict=_scoped)
+                if retarget and _i == 0:
+                    # the new target, as the UPDATE below stores it, goes by the rule of a create
+                    denied += _new_target_denied(mgr, creator, cluster_id, str(_tt), str(_tvv)[:300], _scoped)
+                    continue
+                _targets = _policy_targets(mgr, cur, strict=_scoped)
                 denied += [f"{t}/{v}@{n}" for n, v, t in _targets
                            if not user_can_access_vm(creator, cluster_id, v, 'vm.snapshot', t)]
             except Exception as e:
@@ -1104,7 +1114,7 @@ def delete_policy(cluster_id, pid):
     from pegaprox.api.helpers import caller_is_scoped
     _scoped = caller_is_scoped(caller, cluster_id)
     try:
-        _targets = _resolve_targets(mgr, _pol, strict=_scoped)
+        _targets = _policy_targets(mgr, _pol, strict=_scoped)
         denied = [f"{t}/{v}@{n}" for n, v, t in _targets
                   if not user_can_access_vm(caller, cluster_id, v, 'vm.snapshot', t)]
     except Exception as e:
@@ -1156,7 +1166,7 @@ def run_policy_now(cluster_id, pid):
     from pegaprox.api.helpers import caller_is_scoped
     _scoped = caller_is_scoped(caller, cluster_id)
     try:
-        _targets = _resolve_targets(mgr, _pol, strict=_scoped)
+        _targets = _policy_targets(mgr, _pol, strict=_scoped)
         denied = [f"{t}/{v}@{n}" for n, v, t in _targets
                   if not user_can_access_vm(caller, cluster_id, v, 'vm.snapshot', t)]
     except Exception as e:
@@ -1176,6 +1186,64 @@ def run_policy_now(cluster_id, pid):
                          name=f'snap-run-{pid}')
     t.start()
     return jsonify({'ok': True, 'message': 'policy run started'})
+
+
+def _in_authors_view(author, cluster_id, targets):
+    """The part of `targets` a policy written by `author` has.
+
+    NS Jan 2027 - a target was matched against every guest of the cluster, whoever wrote it,
+    and each match was walked. A confined account read the rest of the cluster off that: a
+    vmid or tag of another customer's guest got 403 and one that no guest has got 200, its
+    own tag policy left its list once such a guest had the tag, and a run named that guest
+    as skipped. For a confined author the guests they may neither snapshot nor see are no
+    targets: not asked on create, not walked by the policy's routes, not touched, counted or
+    named by a run. An author who is not confined, or none on record, keeps the whole match."""
+    from pegaprox.api.helpers import caller_is_scoped
+    if not author or not targets or not caller_is_scoped(author, cluster_id):
+        return targets
+    return [(n, v, t) for n, v, t in targets
+            if user_can_access_vm(author, cluster_id, v, 'vm.snapshot', t)
+            or user_can_access_vm(author, cluster_id, v, 'vm.view', t)]
+
+
+def _policy_author(policy):
+    """Who a stored policy acts as, read as _execute_policy reads it: the account in
+    created_by, cut down to the role of the API token it came in through (#1073). None when
+    none is recorded or the account is gone."""
+    name = policy.get('created_by') or ''
+    author = get_db().get_user(name) if name else None
+    if not author:
+        return None
+    author['username'] = name
+    if policy.get('created_role'):
+        from pegaprox.utils.auth import apply_token_role
+        author = apply_token_role(author, policy['created_role'])
+    return author
+
+
+def _policy_targets(mgr, policy, strict=True):
+    """What a stored policy resolves to, in its author's view (_in_authors_view)."""
+    return _in_authors_view(_policy_author(policy), policy['cluster_id'],
+                            _resolve_targets(mgr, policy, strict))
+
+
+def _new_target_denied(mgr, caller, cluster_id, target_type, target_value, scoped):
+    """Why `caller` may not give a policy this target, empty when they may. Asked on create
+    and of the new target of a retarget, after which the caller is the policy's author.
+
+    The guests it matches are taken in the caller's view first. That alone would let a
+    confined caller name any vmid, a guest out of reach no longer being walked, so each vmid
+    of a vm target is asked for by itself, a guest behind it or not: foreign and unused ids
+    get the same 403. A tag no guest of theirs has matches nothing, whoever else has it."""
+    targets = _in_authors_view(caller, cluster_id, _resolve_targets(mgr, {
+        'target_type': target_type, 'target_value': target_value, 'cluster_id': cluster_id}, strict=scoped))
+    denied = [f"{t}/{v}@{n}" for n, v, t in targets
+              if not user_can_access_vm(caller, cluster_id, v, 'vm.snapshot', t)]
+    if scoped and target_type == 'vm':
+        ids = [x.strip() for x in str(target_value or '').split(',') if x.strip()]
+        denied += [i for i in ids
+                   if not (i.isdigit() and user_can_access_vm(caller, cluster_id, int(i), 'vm.snapshot'))]
+    return denied
 
 
 def _policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
@@ -1210,8 +1278,9 @@ def _policy_is_callers(caller, cluster_id, policy, perm='vm.snapshot'):
 def _policy_targets_authorized(cluster_id, policy, perm='vm.snapshot', owned=False):
     """sec (private disclosure Sep 2026 — audit): may the caller see/act on this policy's target
     VMs? Admins and plain cluster-wide operators always may; a scoped caller must be able to reach
-    every target. snapshot_runs rows carry no vmid (the VM identities are in the free-text log and
-    summary), so the run history has to be gated on the POLICY, the way update/delete already are.
+    every target. That is the policy as it matches now, in its author's view (_policy_targets);
+    one of its runs goes by the guests that run had (_run_is_readable), which list_runs asks on
+    top of this.
     Offline cluster: a direct-VM target is authorized by its vmid, anything we cannot expand fails
     closed for a scoped caller. owned: the policy has to be the caller's as well
     (_policy_is_callers), what the run log asks, as it names the guests of past runs too."""
@@ -1224,7 +1293,7 @@ def _policy_targets_authorized(cluster_id, policy, perm='vm.snapshot', owned=Fal
     mgr = cluster_managers.get(cluster_id)
     if mgr:
         try:
-            _targets = _resolve_targets(mgr, policy)
+            _targets = _policy_targets(mgr, policy)
             if not _targets:
                 return _policy_is_callers(creator, cluster_id, policy, perm)
             for _n, _v, _t in _targets:
@@ -1237,6 +1306,33 @@ def _policy_targets_authorized(cluster_id, policy, perm='vm.snapshot', owned=Fal
     if str(policy.get('target_type') or '').lower() in ('vm', 'vmid') and _tv.lstrip('-').isdigit():
         return user_can_access_vm(creator, cluster_id, int(_tv), perm)
     return False
+
+
+def _run_is_readable(caller, cluster_id, targets, reach):
+    """May this confined caller read a run that covered `targets` (the stored JSON)?
+
+    NS Jan 2027 - the run log was judged by the guests the policy matches today, and each run
+    names the guests it had then. Once another customer's guest lost the tag, was deleted or
+    the policy was retargeted, a confined caller read that guest's vmid, node, snapshot names
+    and errors. A run is theirs to read when they reach every guest it had, the skipped ones
+    included. A row with no record (older than the column, or a run that ended before it
+    resolved anything) cannot be judged and stays closed. `reach` keeps the answer per guest
+    for the request, the runs of a policy mostly have the same guests."""
+    if targets is None:
+        return False
+    try:
+        guests = [(str(t), int(v)) for t, v in json.loads(targets)]
+    except Exception:
+        return False
+    for guest in guests:
+        if guest not in reach:
+            reach[guest] = user_can_access_vm(caller, cluster_id, guest[1], 'vm.snapshot', guest[0])
+        if not reach[guest]:
+            return False
+    return True
+
+
+RUNS_LISTED = 50
 
 
 @bp.route('/api/clusters/<cluster_id>/snapshot-policies/<pid>/runs', methods=['GET'])
@@ -1252,9 +1348,31 @@ def list_runs(cluster_id, pid):
             return jsonify({'error': 'not found'}), 404
         if not _policy_targets_authorized(cluster_id, _row_to_policy(_prow), owned=True):
             return jsonify({'error': "Permission denied: this policy's target VMs are outside your scope"}), 403
-        c.execute('''SELECT * FROM snapshot_runs WHERE policy_id=?
-                     ORDER BY started_at DESC LIMIT 50''', (pid,))
-        return jsonify({'runs': [dict(r) for r in c.fetchall()]})
+        from pegaprox.api.helpers import caller_is_scoped
+        caller = build_authz_user(request.session.get('user', ''), request.session)
+        if caller_is_scoped(caller, cluster_id):
+            # the newest runs they may read, not the newest 50 thinned out afterwards
+            c.execute('SELECT id, targets FROM snapshot_runs WHERE policy_id=? ORDER BY started_at DESC',
+                      (pid,))
+            reach, ids = {}, []
+            for r in c.fetchall():
+                if _run_is_readable(caller, cluster_id, r['targets'], reach):
+                    ids.append(r['id'])
+                    if len(ids) >= RUNS_LISTED:
+                        break
+            rows = []
+            if ids:
+                c.execute(f"SELECT * FROM snapshot_runs WHERE id IN ({','.join('?' * len(ids))}) "
+                          "ORDER BY started_at DESC", ids)
+                rows = c.fetchall()
+        else:
+            c.execute('''SELECT * FROM snapshot_runs WHERE policy_id=?
+                         ORDER BY started_at DESC LIMIT ?''', (pid, RUNS_LISTED))
+            rows = c.fetchall()
+        runs = [dict(r) for r in rows]
+        for r in runs:
+            r.pop('targets', None)   # kept to judge a run by, the answer has the keys it had
+        return jsonify({'runs': runs})
     except Exception:
         logging.exception('list snapshot runs failed')
         return jsonify({'error': 'internal error'}), 500

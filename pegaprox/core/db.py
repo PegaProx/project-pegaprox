@@ -3018,9 +3018,15 @@ class PegaProxDB:
                     log TEXT DEFAULT '',
                     snapshots_created INTEGER DEFAULT 0,
                     snapshots_failed INTEGER DEFAULT 0,
-                    snapshots_pruned INTEGER DEFAULT 0
+                    snapshots_pruned INTEGER DEFAULT 0,
+                    targets TEXT
                 )
             ''')
+            # NS Jan 2027 - the guests a run covered, JSON [[type, vmid], ...]. Rows of an older
+            # version stay NULL, and a confined reader is not given those runs
+            cursor.execute("PRAGMA table_info(snapshot_runs)")
+            if 'targets' not in {row[1] for row in cursor.fetchall()}:
+                cursor.execute("ALTER TABLE snapshot_runs ADD COLUMN targets TEXT")
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_snap_runs_policy ON snapshot_runs(policy_id, started_at DESC)')
             logging.info("Ensured snapshot_policies + snapshot_runs tables exist")
         except Exception as e:

@@ -1422,7 +1422,9 @@ def get_node_certificates_api(cluster_id, node):
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/certificates/renew', methods=['POST'])
-@require_auth(perms=['node.network'])
+# NS Jan 2027 - the node's TLS certificate is node.certificate's, not node.network's: a network
+# role put in a key pair it kept, and a holder of node.certificate was turned away
+@require_auth(perms=['node.certificate'])
 def renew_node_certificate_api(cluster_id, node):
     """Renew node certificate"""
     ok, err = check_cluster_access(cluster_id)
@@ -1444,7 +1446,7 @@ def renew_node_certificate_api(cluster_id, node):
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/certificates/custom', methods=['POST'])
-@require_auth(perms=['node.network'])
+@require_auth(perms=['node.certificate'])
 def upload_node_certificate_api(cluster_id, node):
     """Upload custom certificate to node"""
     ok, err = check_cluster_access(cluster_id)
@@ -1475,7 +1477,7 @@ def upload_node_certificate_api(cluster_id, node):
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/certificates/custom', methods=['DELETE'])
-@require_auth(perms=['node.network'])
+@require_auth(perms=['node.certificate'])
 def delete_node_certificate_api(cluster_id, node):
     """Delete custom certificate from node"""
     ok, err = check_cluster_access(cluster_id)

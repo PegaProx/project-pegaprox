@@ -121,7 +121,7 @@ def _authorize_pool_assignment(cluster_id, pool_id, vmid, vm_type=None, removing
     manages the target pool — admins and plain cluster-wide operators manage all pools on an owned
     cluster; a pool-scoped caller only pools they hold a grant on. Returns (ok, error_response)."""
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm, _pool_perms_for, get_user_clusters
+    from pegaprox.utils.rbac import user_can_access_vm, _pool_perms_for, get_user_clusters, pool_move_gains
     try:
         _vid = int(vmid)
     except (TypeError, ValueError):
@@ -172,6 +172,15 @@ def _authorize_pool_assignment(cluster_id, pool_id, vmid, vm_type=None, removing
         what = 'removed from its pool' if removing else 'moved between pools'
         return False, (jsonify({
             'error': f'You can see this VM but not manage it, so it cannot be {what}'
+        }), 403)
+    # NS Jan 2027 - and the destination side: of the grant there only its being empty was
+    # asked, so vm.config where the guest sits and a wider grant on the target pool moved
+    # the guest under that grant. A move now passes when the target grant holds nothing the
+    # caller lacks on the guest today; an equal or a narrower one moves as before
+    if not removing and _current != pool_id and pool_move_gains(user, cluster_id, _vid, pool_id, vm_type):
+        return False, (jsonify({
+            'error': 'Your permissions in the target pool exceed those you hold on this VM, '
+                     'so it cannot be moved there'
         }), 403)
     return True, None
 
