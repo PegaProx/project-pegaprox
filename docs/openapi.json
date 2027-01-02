@@ -30556,7 +30556,8 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "vm.backup"
+          "vm.backup",
+          "backup.restore"
         ]
       }
     },
@@ -30612,7 +30613,8 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "vm.backup"
+          "vm.backup",
+          "backup.restore"
         ]
       }
     },
@@ -42929,6 +42931,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "summary": "Get affinity rules for a specific cluster",
@@ -42950,6 +42955,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ],
         "x-pegaprox-shadowed-by": [
           "history.get_affinity_rules"
@@ -45516,6 +45524,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "summary": "Get aggregated metrics for a cluster group, including xclb status",
@@ -45537,6 +45548,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ]
       }
     },
@@ -52187,6 +52201,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "summary": "All cost rate configs (global default + per-cluster overrides).",
@@ -52198,6 +52215,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ]
       }
     },
@@ -52216,6 +52236,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -52236,6 +52259,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ]
       },
       "put": {
@@ -53610,6 +53636,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "x-pegaprox-auth": "decorator",
@@ -53620,6 +53649,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ]
       }
     },
@@ -53638,6 +53670,9 @@
           },
           "401": {
             "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -53658,6 +53693,9 @@
           {
             "sessionId": []
           }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.view"
         ]
       },
       "put": {
