@@ -23,7 +23,7 @@ from pegaprox.globals import *
 from pegaprox.models.permissions import *
 
 from pegaprox.utils.auth import require_auth, load_users
-from pegaprox.utils.rbac import get_user_clusters
+from pegaprox.utils.rbac import get_user_clusters, has_permission
 from pegaprox.api.helpers import bounded_limit, check_cluster_access, load_server_settings, scope_vm_rows, require_unconfined
 from pegaprox.api.helpers import incus_failed, incus_member_refusal, is_incus, unread_failure
 from pegaprox.core.incus_hardening import INCUS_PROFILE
@@ -133,19 +133,59 @@ def _syslog_hostname_tokens(value):
     return tokens
 
 
-def _syslog_cached_node_names(manager):
-    """The node names a manager last read (its short node status cache, else what the HA
-    monitor keeps), None when it holds none."""
+# how old the node names of another cluster may be and still count for the names two
+# clusters share; older, the cluster is read again, and at most once in this time
+_SYSLOG_NAMES_MAX_AGE = 60.0
+
+
+def _syslog_recent_node_names(manager):
+    """The node names another cluster counts with for the names two clusters share: the
+    newer of its manager's node status cache and the last read made here
+    (_syslog_node_names) while that is younger than _SYSLOG_NAMES_MAX_AGE, else a read of
+    its nodes.
+
+    MK Jan 2027 - the cache counted at any age. Nothing reads a cluster's nodes while no
+    page is open and the balancer and the node alerts are off, so a node the cluster added
+    or renamed since was claimed by the one cluster whose node had been renamed to it, and
+    that tenant read the new node's lines. A read that finds nothing leaves the names held
+    before for that time, so a cluster that does not answer holds up one query a minute
+    and not every query."""
+    now = time.monotonic()
+    kept = []
     cached = getattr(manager, '_node_status_cache', None)
-    if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict) and cached[1]:
-        return list(cached[1])
+    if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], (int, float)) \
+            and isinstance(cached[1], dict) and cached[1]:
+        kept.append((cached[0], list(cached[1])))
+    counted = getattr(manager, '_syslog_node_names', None)
+    if isinstance(counted, tuple) and len(counted) == 2 and isinstance(counted[1], list):
+        kept.append(counted)
+    if kept:
+        at, names = max(kept, key=lambda k: k[0])
+        if now - at < _SYSLOG_NAMES_MAX_AGE:
+            return list(names)
+    held = set()
+    for _at, names in kept:
+        held.update(names)
     nodes = getattr(manager, 'ha_node_status', None)
-    return list(nodes) if isinstance(nodes, dict) and nodes else None
+    if isinstance(nodes, dict):
+        held.update(nodes)
+    # taken before the read: a query that comes in meanwhile counts what is held
+    manager._syslog_node_names = (now, list(held))
+    try:
+        read = list(manager.get_node_status() or {})
+    except Exception as exc:
+        logging.debug(f"[Syslog] Could not load the nodes of {getattr(manager, 'id', '?')} "
+                      f"for the shared host names: {exc}")
+        read = []
+    if not read:
+        return list(held)
+    manager._syslog_node_names = (time.monotonic(), read)
+    return read
 
 
-def _syslog_cluster_hostnames(cluster_id, cached_only=False):
-    """cached_only: the node names the manager already holds where it holds any, a read of
-    its nodes only where it holds none."""
+def _syslog_cluster_hostnames(cluster_id, recent=False):
+    """recent: the node names another cluster counts with for the names two clusters
+    share (_syslog_recent_node_names), else a read of its nodes."""
     manager = cluster_managers.get(cluster_id)
     if not manager:
         return set()
@@ -159,15 +199,18 @@ def _syslog_cluster_hostnames(cluster_id, cached_only=False):
     ):
         hostnames.update(_syslog_hostname_tokens(value))
 
-    names = _syslog_cached_node_names(manager) if cached_only else None
-    if names is not None:
-        for node_name in names:
+    if recent:
+        for node_name in _syslog_recent_node_names(manager):
             hostnames.update(_syslog_hostname_tokens(node_name))
         return hostnames
     try:
         node_status = manager.get_node_status() or {}
         for node_name in node_status.keys():
             hostnames.update(_syslog_hostname_tokens(node_name))
+        if node_status:
+            # what the other queries count this cluster with from now on, also where the
+            # manager keeps no node status cache (PEGAPROX_NODE_STATUS_TTL=0)
+            manager._syslog_node_names = (time.monotonic(), list(node_status))
     except Exception as exc:
         logging.debug(f"[Syslog] Could not load nodes for cluster filter {cluster_id}: {exc}")
         for node_name in getattr(manager, 'ha_node_status', {}).keys():
@@ -191,8 +234,9 @@ def _syslog_ambiguous_hostnames(held=None):
     called whatever the cluster's own API says, and root on a tenant's hypervisor says
     it: a node renamed to another tenant's node inside that minute was asked by its new
     name against the answer for the old one, and the other node's lines came back. Each
-    cluster counts with the node names its manager holds (a read only for one that holds
-    none), so a cluster that does not answer does not hold up every query.
+    cluster counts with the node names its manager read within the last minute and is
+    read again once they are older (_syslog_recent_node_names), so a cluster that does
+    not answer does not hold up every query.
 
     held: {cluster_id: tokens}, the names the caller read and asks by. They stand as that
     cluster's claim and it is not read again: a second read may say another name, and
@@ -201,7 +245,7 @@ def _syslog_ambiguous_hostnames(held=None):
     read = dict(held or {})
     for _cid in list(cluster_managers.keys()):
         if _cid not in read:
-            read[_cid] = _syslog_cluster_hostnames(_cid, cached_only=True)
+            read[_cid] = _syslog_cluster_hostnames(_cid, recent=True)
     claims = {}
     for _cid, _toks in read.items():
         for _tok in _toks:
@@ -255,7 +299,8 @@ def get_reports_summary():
     Query params:
     - period: 'hour', 'day', 'week' (default: day)
 
-    A cluster's vms_running is null when no snapshot of the window has a guest count.
+    A cluster's vms_running is null when no snapshot of the window has a guest count, its
+    cpu and memory are null for a caller without cluster.view.
     """
     period = request.args.get('period', 'day')
 
@@ -267,6 +312,8 @@ def get_reports_summary():
     usr = getattr(request, 'session', {}).get('user', 'system')
     user_data = build_authz_user(usr, getattr(request, 'session', {}) or {})
     accessible_clusters = get_user_clusters(user_data)  # None = admin (all clusters)
+    # MK Jan 2027 - a cluster's CPU and memory are what /metrics gives, behind cluster.view
+    may_see_load = has_permission(user_data, 'cluster.view')
 
     window_days, cutoff = _period_cutoff(period)
     history = load_metrics_history(days=window_days, totals_only=True)
@@ -312,11 +359,11 @@ def get_reports_summary():
             if scoped[cluster_id]:
                 continue
             totals = cluster_data.get('totals', {})
-            if totals.get('cpu_total', 0) > 0:
+            if may_see_load and totals.get('cpu_total', 0) > 0:
                 cpu_percent = totals['cpu_used'] / totals['cpu_total'] * 100
                 report['clusters'][cluster_id]['cpu_samples'].append(cpu_percent)
             
-            if totals.get('mem_total', 0) > 0:
+            if may_see_load and totals.get('mem_total', 0) > 0:
                 mem_percent = totals['mem_used'] / totals['mem_total'] * 100
                 report['clusters'][cluster_id]['mem_samples'].append(mem_percent)
             
@@ -330,8 +377,9 @@ def get_reports_summary():
         cpu = data.pop('cpu_samples', [])
         mem = data.pop('mem_samples', [])
         vms = data.pop('vm_samples', [])
-        # no CPU or memory figure for a confined caller: null, not an idle 0
-        blank = 0
+        # no CPU or memory figure for a confined caller nor one without cluster.view: null,
+        # not an idle 0
+        blank = 0 if may_see_load else None
         if scoped.get(cluster_id):
             # MK Oct 2026 - as the cluster summary does: the running guests it may see, now
             vms = [_running_in_scope(cluster_id)]
@@ -568,7 +616,8 @@ def get_reports_timeline():
     - metric: 'cpu', 'memory', 'vms' (default: all)
 
     A series holds null at a snapshot without that figure (no totals for CPU or memory,
-    a guest list that was not read for vms).
+    a guest list that was not read for vms). The cpu and memory series hold only null for
+    a caller without cluster.view.
     """
     period = request.args.get('period', 'day')
     filter_cluster = request.args.get('cluster_id')
@@ -582,6 +631,8 @@ def get_reports_timeline():
     usr = getattr(request, 'session', {}).get('user', 'system')
     user_data = build_authz_user(usr, getattr(request, 'session', {}) or {})
     accessible_clusters = get_user_clusters(user_data)  # None = admin (all clusters)
+    # the CPU and memory of a cluster need cluster.view, as in the summaries
+    may_see_load = has_permission(user_data, 'cluster.view')
 
     window_days, cutoff = _period_cutoff(period)
     history = load_metrics_history(days=window_days, totals_only=True)
@@ -633,14 +684,14 @@ def get_reports_timeline():
             # CPU and memory: null where the snapshot has no totals, a 0 drew a dip to idle
             if metric in ['all', 'cpu']:
                 cpu = None
-                if totals.get('cpu_total', 0) > 0:
+                if may_see_load and totals.get('cpu_total', 0) > 0:
                     cpu = round(totals['cpu_used'] / totals['cpu_total'] * 100, 1)
                 timeline['data'][cluster_id]['cpu'].append(cpu)
             
             # Memory
             if metric in ['all', 'memory']:
                 mem = None
-                if totals.get('mem_total', 0) > 0:
+                if may_see_load and totals.get('mem_total', 0) > 0:
                     mem = round(totals['mem_used'] / totals['mem_total'] * 100, 1)
                 timeline['data'][cluster_id]['memory'].append(mem)
             
@@ -2101,7 +2152,9 @@ def get_cluster_report_summary(cluster_id):
 
     live.unread names what the live read did not get ('nodes' for CPU and memory,
     'guests' for the running counts) and is absent after a complete read. Without stored
-    samples, cpu, memory and vms_running then carry null rather than 0.
+    samples, cpu, memory and vms_running then carry null rather than 0. A caller without
+    cluster.view is given no node figures: 'nodes' stays in live.unread, and cpu and
+    memory have no samples.
 
     filled counts the snapshots of the window PegaProx filled from the RRD of Proxmox VE
     after it could not poll the cluster (5-minute averages); absent when there are none.
@@ -2118,6 +2171,9 @@ def get_cluster_report_summary(cluster_id):
     from pegaprox.api.helpers import caller_is_scoped, caller_guest_nodes
     _u = build_authz_user(request.session.get('user', ''), request.session)
     scoped = caller_is_scoped(_u, cluster_id)
+    # MK Jan 2027 - the nodes, their CPU and memory, live or kept, are what /metrics gives,
+    # behind cluster.view: none of them without it, the running guests as before
+    may_see_nodes = has_permission(_u, 'cluster.view')
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2143,8 +2199,8 @@ def get_cluster_report_summary(cluster_id):
     unread = ['nodes', 'guests']
 
     if mgr.is_connected:
-        mine = None
-        if scoped:
+        mine = None if may_see_nodes else set()
+        if scoped and may_see_nodes:
             try:
                 mine = caller_guest_nodes(cluster_id, user=_u)
             except Exception as e:
@@ -2273,12 +2329,12 @@ def get_cluster_report_summary(cluster_id):
         totals = cluster_data.get('totals', {})
 
         # CPU
-        if totals.get('cpu_total', 0) > 0:
+        if may_see_nodes and totals.get('cpu_total', 0) > 0:
             cpu = round(totals['cpu_used'] / totals['cpu_total'] * 100, 1)
             report['cpu']['samples'].append(cpu)
 
         # Memory
-        if totals.get('mem_total', 0) > 0:
+        if may_see_nodes and totals.get('mem_total', 0) > 0:
             mem = round(totals['mem_used'] / totals['mem_total'] * 100, 1)
             report['memory']['samples'].append(mem)
 
