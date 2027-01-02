@@ -194,9 +194,6 @@ def mint_target(cluster_id, data, user, username, sender=''):
     if vm_type not in ('qemu', 'lxc'):
         raise MigrationRefused(400, 'vm_type is qemu or lxc')
     vmid = _vmid(data.get('target_vmid') or data.get('vmid'))
-    # the guest arrives under this VMID: the token's rights on it must not be rights on a
-    # guest that is there already
-    _vmid_free(mgr, vmid)
     storages = _names(data.get('storages'), 'storages')
     bridges = _names(data.get('bridges'), 'bridges')
     cpu = data.get('cpu_model') or None
@@ -214,6 +211,13 @@ def mint_target(cluster_id, data, user, username, sender=''):
         ok, msg = check_tenant_vmid(quota_tenant(user), vmid)
         if not ok:
             raise MigrationRefused(403, msg)
+    # the guest arrives under this VMID: the token's rights on it must not be rights on a
+    # guest that is there already.
+    # MK Jan 2027 - asked only for a caller past the scope and the VMID range: PVE answers
+    # for every guest of the cluster, and a 409 ahead of the 403 told someone who holds one
+    # guest there which VMIDs are in use (a move between two clusters of one site keeps
+    # this order too)
+    _vmid_free(mgr, vmid)
     # MK Dec 2026 - no guest lands on an OCFS2 datastore of this cluster at its fill limit.
     # Here and not in the relayed route only: a migration this site leads itself mints its
     # token directly, and a single name sent as a string is the list _names made of it
@@ -512,11 +516,9 @@ class _RemoteSource:
             principal=principal)
         if kind != 'answer' or status != 200:
             return None
-        try:
-            data = json.loads(body or b'{}')
-        except Exception:
-            return None
-        return data if isinstance(data, dict) else None
+        # polled for as long as the migration runs: the node's answer is not decoded past
+        # what a task status is (relay.MAX_DECODED)
+        return relay.answer_object(body) or None
 
 
 def where(cluster_id):

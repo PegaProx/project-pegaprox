@@ -10896,7 +10896,9 @@ class PegaProxManager:
     # --- the cluster claim (design 6.3), optional per cluster and off by default ---
     #
     # /etc/pve/pegaprox/claim holds one line, "<epoch> <instance id> <cfg id> <wall
-    # time> <forced 0|1>": which PegaProx instance acts on this cluster. pmxcfs takes
+    # time> <forced 0|1> [<proof>]": which PegaProx instance acts on this cluster. Every
+    # node of the cluster can write the file, so an instance of an HA group signs the
+    # cluster, the epoch and its id, and that is the proof (ha.claim_proof). pmxcfs takes
     # writes only in a quorate partition, and the lock directory under priv/lock is
     # the one PVE's own cfs_lock uses. With the claim on, every recovery SSH step
     # that changes /etc/pve or corosync is refused at the node unless the claim is
@@ -10910,6 +10912,8 @@ class PegaProxManager:
     CLAIM_RESIDUAL = ('The cluster claim is off: an SSH step that a former leader had already sent when '
                       'it froze is not refused at the node.')
     _CLAIM_INSTANCE_RE = re.compile(r'[0-9a-f]{32}')
+    # the 64 bytes of an Ed25519 signature in base64, as ha_wire.SIGNATURE_RE
+    _CLAIM_PROOF_RE = re.compile(r'[A-Za-z0-9+/]{86}==')
 
     @classmethod
     def _claim_ident(cls, epoch, instance):
@@ -10925,7 +10929,7 @@ class PegaProxManager:
         d = shlex.quote(f'{pve}/pegaprox')
         lock = shlex.quote(f'{pve}/priv/lock/pegaprox-claim')
         return f'''D={d}; F="$D/claim"; L={lock}; E={e}; I={i}
-rd() {{ ce=; ci=; [ -e "$F" ] || return 0; read -r ce ci _ < "$F" 2>/dev/null; case "$ce" in ''|*[!0-9]*) ce=bad ;; esac; }}
+rd() {{ ce=; ci=; cp=; [ -e "$F" ] || return 0; read -r ce ci _ _ _ cp _ < "$F" 2>/dev/null; case "$ce" in ''|*[!0-9]*) ce=bad ;; esac; }}
 take() {{
     mkdir "$L" 2>/dev/null && return 0
     # utime 0 asks pmxcfs to drop an expired lock, a live one stays
@@ -10937,26 +10941,37 @@ take() {{
 '''
 
     @classmethod
-    def _claim_write_cmd(cls, epoch, instance, cfg_id='-', forced=False, takeover=False, pve='/etc/pve'):
+    def _claim_write_cmd(cls, epoch, instance, cfg_id='-', forced=False, takeover=False, pve='/etc/pve',
+                         proof=''):
         """Shell: make the claim ours, compare-and-swap under the pmxcfs lock.
 
         Prints one line. CLAIM_OURS: it is ours, written now or before. CLAIM_HIGHER:
         another instance holds it under a higher epoch, this one is stale.
-        CLAIM_SAME: another instance under our epoch. CLAIM_UNREADABLE: a file that is
-        no claim, which is not read as no claim. CLAIM_BUSY, CLAIM_READONLY (not
-        quorate), CLAIM_FAILED. `takeover` writes over whatever is there: the admin's
-        release of a foreign claim."""
+        CLAIM_SAME: another instance under our epoch. Both end with the proof of the
+        line read, where it has one. CLAIM_UNREADABLE: a file that is no claim, which is
+        not read as no claim. CLAIM_BUSY, CLAIM_READONLY (not quorate), CLAIM_FAILED.
+        `takeover` writes over whatever is there: the admin's release of a foreign
+        claim. `proof` (ha.claim_proof) goes last into the line, and into a line of ours
+        that lacks it (an earlier release wrote none) once the cluster takes a write."""
         cfg = cfg_id if isinstance(cfg_id, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', cfg_id) else '-'
+        proof = proof if isinstance(proof, str) and cls._CLAIM_PROOF_RE.fullmatch(proof) else ''
         checks = '' if takeover else '''if [ "$ce" = bad ]; then echo "CLAIM_UNREADABLE"; exit 0; fi
-if [ -n "$ce" ] && [ "$ce" -gt "$E" ]; then echo "CLAIM_HIGHER $ce $ci"; exit 0; fi
-if [ -n "$ce" ] && [ "$ce" -eq "$E" ] && [ "$ci" != "$I" ]; then echo "CLAIM_SAME $ce $ci"; exit 0; fi
+if [ -n "$ce" ] && [ "$ce" -gt "$E" ]; then echo "CLAIM_HIGHER $ce $ci $cp"; exit 0; fi
+if [ -n "$ce" ] && [ "$ce" -eq "$E" ] && [ "$ci" != "$I" ]; then echo "CLAIM_SAME $ce $ci $cp"; exit 0; fi
 '''
-        return cls._claim_prelude(epoch, instance, pve) + f'''rd
-if [ "$ce" = "$E" ] && [ "$ci" = "$I" ]; then echo "CLAIM_OURS $ce $ci"; exit 0; fi
-take || exit 0
+        return cls._claim_prelude(epoch, instance, pve) + f'''P={shlex.quote(proof)}
+held() {{ [ "$ce" = "$E" ] && [ "$ci" = "$I" ]; }}
+rd
+if held; then
+    # ours already; without our proof it gets it where the cluster takes the write,
+    # and stays ours where it does not
+    if [ -z "$P" ] || [ "$cp" = "$P" ] || ! take > /dev/null; then echo "CLAIM_OURS $ce $ci"; exit 0; fi
+else
+    take || exit 0
+fi
 trap 'rmdir "$L" 2>/dev/null' EXIT
 rd
-{checks}mkdir -p "$D" && printf '%s %s %s %s %s\\n' "$E" "$I" {shlex.quote(cfg)} "$(date +%s)" {1 if forced else 0} > "$F.tmp.$$" && mv -f "$F.tmp.$$" "$F" && echo "CLAIM_OURS $E $I" || {{ rm -f "$F.tmp.$$"; echo "CLAIM_FAILED"; }}
+{checks}mkdir -p "$D" && printf '%s %s %s %s %s%s\\n' "$E" "$I" {shlex.quote(cfg)} "$(date +%s)" {1 if forced else 0} "${{P:+ $P}}" > "$F.tmp.$$" && mv -f "$F.tmp.$$" "$F" && echo "CLAIM_OURS $E $I" || {{ rm -f "$F.tmp.$$"; held && echo "CLAIM_OURS $E $I" || echo "CLAIM_FAILED"; }}
 '''
 
     @classmethod
@@ -11062,6 +11077,9 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
         result = {'state': state, 'node': node, 'checked_at': datetime.now().isoformat(),
                   'epoch': int(words[1]) if len(words) > 1 and words[1].isdigit() else None,
                   'instance': words[2] if len(words) > 2 else None}
+        # epoch and instance are what the node said; that instance's signature makes them its own
+        result['proven'] = len(words) > 3 and ha.claim_proven(self.id, result['epoch'],
+                                                             result['instance'], words[3])
         self.ha_config['claim_state'] = result
         return result
 
@@ -11079,10 +11097,17 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
             return {'state': 'standby'}
         instance, epoch = ha.lock_holder()
         # marked forced at the epoch a Force leader made this instance the active (7.3)
-        words, node = self._ha_claim_run(self._claim_write_cmd(epoch, instance, takeover=takeover,
-                                                               forced=ha.claim_forced()), limit=limit)
+        words, node = self._ha_claim_run(self._claim_write_cmd(
+            epoch, instance, takeover=takeover, forced=ha.claim_forced(),
+            proof=ha.claim_proof(self.id, epoch, instance)), limit=limit)
         result = self._ha_claim_result(words, node)
-        if result['state'] == 'higher':
+        if result['state'] == 'higher' and not result['proven']:
+            self._ha_refuse('ha.claim_foreign',
+                            f"the cluster claim names instance {result['instance']} under epoch "
+                            f"{result['epoch']}, above ours ({epoch}), without its signature - "
+                            "this instance does not act on the cluster; release it from the HA "
+                            "settings")
+        elif result['state'] == 'higher':
             self._ha_refuse('ha.claim_foreign',
                             f"instance {result['instance']} holds the cluster claim under epoch "
                             f"{result['epoch']}, above ours ({epoch}) - this instance is the stale "

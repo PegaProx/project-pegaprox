@@ -718,10 +718,7 @@ def _migrate(data, session, principal):
     except BaseException:
         target.delete_api_token(name)
         raise
-    try:
-        started = json.loads(out or b'{}')
-    except Exception:
-        started = {}
+    started = relay.answer_object(out)
     if status != 200:
         target.delete_api_token(name)
         said = str((started or {}).get('error') or '')
@@ -799,11 +796,7 @@ def _relayed_json(iid, method, path, body, principal):
                                         body=json.dumps(body).encode(), ctype='application/json',
                                         read_timeout=relay.WRITE_TIMEOUT)
     status, _h, out = relay.browser_answer(kind, status, h, out, method != 'GET')
-    try:
-        data = json.loads(out or b'{}')
-    except Exception:
-        data = {}
-    data = data if isinstance(data, dict) else {}
+    data = relay.answer_object(out)
     if status != 200:
         raise fmig.MigrationRefused(status if status >= 400 else 502,
                                     data.get('error') or f'{_site_of(iid)["site"]} refused it',
@@ -834,11 +827,7 @@ def _guest_of(src_mgr, src_remote, node, vm_type, vmid, principal):
         if kind != 'answer' or status != 200:
             raise fmig.MigrationRefused(status if kind == 'answer' and status >= 400 else 502,
                                         'The config of the guest could not be read at its site')
-        try:
-            cfg = json.loads(out or b'{}')
-        except Exception:
-            cfg = {}
-        cfg = cfg if isinstance(cfg, dict) else {}
+        cfg = relay.answer_object(out)
         conf = (cfg.get('raw') if isinstance(cfg.get('raw'), dict) else cfg) or None
         fp = config_footprint(conf or {}, vm_type) or {}
         # MK Jan 2027 - Proxmox VE puts the pending changes into the config: cores= and
@@ -1083,10 +1072,7 @@ def federation_console(ws):
                                                     body=b'{}', ctype='application/json',
                                                     principal=principal)
         relay.note_answer(iid, kind_r, started)
-        try:
-            granted = json.loads(body or b'{}') if kind_r == 'answer' else {}
-        except Exception:
-            granted = {}
+        granted = relay.answer_object(body) if kind_r == 'answer' else {}
         if kind_r != 'answer' or status != 200 or not isinstance(granted.get('token'), str):
             return _console_refusal(ws, (granted or {}).get('error')
                                     or f'{site["site"]} did not open the console')

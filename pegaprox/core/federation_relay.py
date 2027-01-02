@@ -64,6 +64,13 @@ RELAY_VERSION = 1
 MAX_ENVELOPE = 4096
 MAX_BODY = 10 * 1024 * 1024
 MAX_ANSWER = 16 * 1024 * 1024
+# MK Jan 2027 - json.loads holds up every other request of this process, and an answer of up
+# to MAX_ANSWER is the cluster node's to fill. A refusal is a few hundred bytes: nothing
+# longer is decoded for its code or its sentence, nor an answer that is none
+MAX_REFUSAL = 64 * 1024
+# and what this site reads of an answer for itself (a guest's config, a migration's grant,
+# a console's ticket): a config file of Proxmox VE is not that long
+MAX_DECODED = 1024 * 1024
 READ_TIMEOUT = 30
 WRITE_TIMEOUT = 180
 LIST_TIMEOUT = 5
@@ -1129,17 +1136,13 @@ def browser_answer(kind, status, headers, body, write):
         return _json(502, 'FED_RELAY_REDIRECT', 'The site that leads this cluster answered with '
                                                 'a redirect')
     if status == 401:
-        try:
-            inner = json.loads(body or b'{}')
-        except Exception:
-            inner = {}
-        return _json(403, 'FED_RELAY_AUTH', (inner or {}).get('error')
+        inner = answer_object(body, MAX_REFUSAL)
+        return _json(403, 'FED_RELAY_AUTH', inner.get('error')
                      or 'The site that leads this cluster did not take your sign-in')
-    try:
-        code = (json.loads(body) or {}).get('code') if body and \
-            out.get('Content-Type', '').startswith('application/json') else ''
-    except Exception:
-        code = ''
+    code = ''
+    if status >= 400 and out.get('Content-Type', '').startswith('application/json'):
+        # a switch-over is told by a refusal alone; any other answer goes on as it came
+        code = answer_object(body, MAX_REFUSAL).get('code')
     if isinstance(code, str) and code.startswith('HA_'):
         return _json(503, 'FED_SITE_SWITCHING', 'The site that leads this cluster is switching '
                                                 'over - try again in a moment')
@@ -1160,6 +1163,18 @@ def browser_answer(kind, status, headers, body, write):
 def _json(status, code, error):
     return status, {'Content-Type': 'application/json'}, json.dumps(
         {'code': code, 'error': error}).encode()
+
+
+def answer_object(body, limit=MAX_DECODED):
+    """The JSON object of an answer's body, {} for none and for a body longer than `limit`,
+    which is left undecoded (MAX_REFUSAL, MAX_DECODED)."""
+    if not body or len(body) > limit:
+        return {}
+    try:
+        data = json.loads(body)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # --- the cluster list ------------------------------------------------------------------------

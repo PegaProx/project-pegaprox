@@ -7112,6 +7112,10 @@ class PegaProxDB:
         # the next account under this name starts without them
         cursor.execute('DELETE FROM user_favorites WHERE username = ?', (username,))
         cursor.execute('DELETE FROM user_list_columns WHERE username = ?', (username,))
+        # MK Jan 2027 - and without the security keys of this one, which its sign-in still
+        # asked for and its federation snapshot still carried
+        cursor.execute("DELETE FROM webauthn_credentials WHERE username = ? AND "
+                       "COALESCE(fed_home, '') = ''", (username,))
         self.conn.commit()
         # the grants outlive the account otherwise, and the next account with this
         # name inherits them

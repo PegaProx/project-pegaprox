@@ -609,15 +609,17 @@ def _override_refused(username, target, tenant_id, override):
 
 
 def _permission_list(value):
-    """A permission list from a request body: absent is empty, a list of strings is itself,
-    anything else is None.
+    """A permission list from a request body: absent is empty, a list of strings is itself
+    with each name once, anything else is None.
 
     MK Oct 2026 - the lists went into `extra + denied` unchecked, so a string or an object
-    answered 500 instead of saying what was wrong, and a string was walked letter by letter."""
+    answered 500 instead of saying what was wrong, and a string was walked letter by letter.
+    MK Jan 2027 - a name repeated for megabytes made an account's row too heavy to travel
+    to the other sites of a federation (federation.MAX_IDENTITY_VALUE)."""
     if value is None:
         return []
     if isinstance(value, list) and all(isinstance(p, str) for p in value):
-        return value
+        return list(dict.fromkeys(value))
     return None
 
 

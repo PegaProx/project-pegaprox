@@ -3719,6 +3719,23 @@ MAP_KINDS = ('tenant', 'role')
 # unmapped value past it gets no row, and the accounts naming it stay quarantined
 MAX_MAP_ROWS = 256
 MAX_MAP_VALUE = 128
+# MK Jan 2027 - all identity rows of a site go out in one answer, and a site that pulls it
+# refuses an answer past MAX_SNAPSHOT_ANSWER whole: from then on no disable, deletion or
+# revocation of the site reached it. So what one row and one account weigh in it is bounded
+# where the rows are read, whichever route or release wrote them. Text that only describes
+# a row is cut; any other value past its bound stays at home, and the row goes out switched
+# off where its table has a switch. The list of every permission is about 2.5 KiB
+MAX_IDENTITY_TEXT = 256
+MAX_IDENTITY_VALUE = 64 * 1024
+# a passkey's id, key and handle, as base64 (api/webauthn.py stores 8 KiB at most)
+MAX_PASSKEY_VALUE = 16 * 1024
+# per account: its passkeys (api/webauthn.py registers 20), and its revoked tokens, the
+# latest ones, next to every token still in force. A row left out is gone at the mirror
+MAX_PASSKEYS_SENT = 32
+MAX_REVOKED_SENT = 20
+TEXT_COLUMNS = ('display_name', 'email', 'name')
+OFF_SWITCH = {'users': ('enabled', 0), 'api_tokens': ('revoked', 1)}
+PASSKEY_TRANSPORTS = ('usb', 'nfc', 'ble', 'smart-card', 'hybrid', 'internal')
 # routine audit entries one apply writes before it sums the rest up in one more
 AUDIT_ROUTINE_CAP = 50
 # conflict lines one report carries; past it they are counted
@@ -3746,16 +3763,76 @@ def identity_rows(table, home=None):
     except Exception as e:
         raise FederationError(f'The {table} table cannot be read for the snapshot: {e}')
     blobs = BLOB_COLUMNS.get(table) or ()
-    out = []
+    out, heavy = [], []
     for r in cur.fetchall():
         row = dict(r)
         for c in blobs:
             if isinstance(row.get(c), (bytes, bytearray, memoryview)):
                 row[c] = base64.b64encode(bytes(row[c])).decode()
-        out.append(row)
+        over = _bound_row(table, row)
+        if over:
+            heavy.append(f'"{str(row.get("username") or "")[:64]}" ({", ".join(over)})')
+        if not any(c in keys for c in over):
+            out.append(row)
+    out = _per_account(table, out)
+    if heavy:
+        # owners and columns only, never a value; one line for the table, said once while
+        # the same rows are too heavy (every pull of every member reads them)
+        _say_once(('heavy-rows', table, tuple(heavy)),
+                  f'[FED] {len(heavy)} {IDENTITY_KIND[table]} row(s) too heavy for the identity '
+                  'snapshot go out without the value, switched off, or not at all when it is '
+                  f'their key - {", ".join(heavy[:5])}')
     if home is None:
         _say_acting_tenants(table, out)
     return out
+
+
+def _bound_row(table, row):
+    """Bound in place what one row read for the snapshot weighs (MAX_IDENTITY_TEXT,
+    MAX_IDENTITY_VALUE, MAX_PASSKEY_VALUE). Returns the columns emptied for their weight;
+    with a key column among them the row names nothing and is not sent."""
+    for c in TEXT_COLUMNS:
+        if isinstance(row.get(c), str):
+            row[c] = row[c][:MAX_IDENTITY_TEXT]
+    if table == 'webauthn_credentials':
+        # the browser's hints as WebAuthn names them: anything else decides nothing
+        got = str(row.get('transports') or '').split(',')
+        row['transports'] = ','.join(t for t in PASSKEY_TRANSPORTS if t in got)
+    bound = MAX_PASSKEY_VALUE if table == 'webauthn_credentials' else MAX_IDENTITY_VALUE
+    over = [c for c, v in row.items() if isinstance(v, str) and len(v) > bound]
+    for c in over:
+        # a passkey without its key verifies nothing, yet still counts as the account's
+        # second factor at the mirror
+        row[c] = ''
+    if over and table in OFF_SWITCH:
+        column, off = OFF_SWITCH[table]
+        row[column] = off
+    return over
+
+
+def _per_account(table, rows):
+    """The passkeys of one account up to MAX_PASSKEYS_SENT, and of its revoked tokens the
+    MAX_REVOKED_SENT latest, the rest left out; everything else as it is, in its order."""
+    if table == 'webauthn_credentials':
+        out, seen = [], {}
+        for r in rows:
+            n = seen[r.get('username')] = seen.get(r.get('username'), 0) + 1
+            if n <= MAX_PASSKEYS_SENT:
+                out.append(r)
+        return out
+    if table == 'api_tokens':
+        revoked = {}
+        for r in rows:
+            if r.get('revoked'):
+                revoked.setdefault(r.get('username'), []).append(r)
+        drop = set()
+        for mine in revoked.values():
+            if len(mine) > MAX_REVOKED_SENT:
+                mine.sort(key=lambda r: (str(r.get('created_at') or ''), r.get('token_hash') or ''),
+                          reverse=True)
+                drop.update(id(r) for r in mine[MAX_REVOKED_SENT:])
+        return [r for r in rows if id(r) not in drop] if drop else rows
+    return rows
 
 
 def _home_tenant(value):
@@ -4020,7 +4097,13 @@ def _resolve_user(row, maps, scope):
     custom role value the row names, mapped or not.
 
     No override is ever dropped to make a row fit: an override can lower an admin in their
-    own tenant, and leaving it out would widen them."""
+    own tenant, and leaving it out would widen them. Nor does an override for another
+    tenant become the one of the account's own tenant, where two tenants of the home are
+    mapped onto one here: the row waits until its home states the same for both.
+
+    Extra permissions stay at the home, the account's own list and the extra of an
+    override alike: no admin here named them, and a delegate of the home may grant them.
+    A denial only takes away, so the denied lists come along as they are."""
     tenants = scope[0]
     named, why = set(), []
 
@@ -4062,6 +4145,7 @@ def _resolve_user(row, maps, scope):
             why.append('an override is unreadable')
             continue
         ov = dict(ov)
+        ov.pop('extra', None)
         o_role = ov.get('role')
         if isinstance(o_role, str) and o_role:
             lr, n = _resolve_role(o_role, k_local, maps, scope)
@@ -4078,9 +4162,16 @@ def _resolve_user(row, maps, scope):
             why.append(f'two overrides land on tenant "{k_local[:40]}" here')
             continue
         out_tp[k_local] = ov
+    if t_local and t_local in out_tp and t_home not in overrides:
+        # MK Jan 2027 - the override under the account's own tenant is its role wherever
+        # no tenant is asked for (rbac.get_user_permissions). At the home this one is keyed
+        # by another tenant and leaves that role alone: it collides with the role here as
+        # two overrides on one tenant collide
+        why.append(f'an override of another tenant lands on its own tenant '
+                   f'"{t_local[:40]}" here')
     if why:
         return None, named, ', '.join(why)
-    return ({'tenant': t_local, 'role': local_role,
+    return ({'tenant': t_local, 'role': local_role, 'permissions': '[]',
              'tenant_permissions': json.dumps(out_tp, sort_keys=True, separators=(',', ':'))},
             named, '')
 
@@ -4286,11 +4377,7 @@ def _access_raised(kind, old, new):
             return 'arrived as admin' if new.get('role') == 'admin' else ''
         if new.get('role') == 'admin' and old.get('role') != 'admin':
             why.append('role raised to admin')
-        gained = sorted(set(map(str, _json_of(new.get('permissions'), list)))
-                        - set(map(str, _json_of(old.get('permissions'), list))))
-        if gained:
-            more = f' and {len(gained) - 5} more' if len(gained) > 5 else ''
-            why.append(f'permissions added: {" ".join(gained[:5])}{more}')
+        # no extra permissions to flag: a resolved row holds none (_resolve_user)
         lifted = sorted(set(map(str, _json_of(old.get('denied_permissions'), list)))
                         - set(map(str, _json_of(new.get('denied_permissions'), list))))
         if lifted:
@@ -4583,6 +4670,11 @@ def _apply_credentials(conn, home, table, incoming, users, maps, scope, seen, re
 NODR_MARK = '~nodr'
 # the etag of a snapshot that left rows out for a conflict here: no shortcut for the next pull
 AGAIN_MARK = '~again'
+# MK Jan 2027 - the rules _resolve_user held when a pull was noted, in front of its etag. An
+# etag noted under older rules is no shortcut: the home has not changed, and its mirrors
+# here would keep what those rules gave them (extra permissions, another tenant's override
+# as the own one) until it did
+RESOLVE_MARK = 'r2:'
 
 
 def apply_identity_snapshot(body, sender, dr=None):
@@ -4641,7 +4733,7 @@ def apply_identity_snapshot(body, sender, dr=None):
         # role not mapped here) comes in once that is resolved here, while the home's
         # snapshot stays the same: the next pull fetches it whole
         etag += AGAIN_MARK
-    _note_pull(home, etag, report)
+    _note_pull(home, RESOLVE_MARK + etag if etag else etag, report)
     return report
 
 
@@ -4782,6 +4874,7 @@ def _pull_identities(sender, extra_headers=None):
     # records out, and its etag says so (NODR_MARK): with it on, that etag is no shortcut
     dr = dr_enabled()
     etag = state.get('etag') or ''
+    etag = etag[len(RESOLVE_MARK):] if etag.startswith(RESOLVE_MARK) else ''
     if etag.endswith(AGAIN_MARK):
         etag = ''
     if etag.endswith(NODR_MARK):

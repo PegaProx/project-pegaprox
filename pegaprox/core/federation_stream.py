@@ -37,6 +37,12 @@ FORWARD_TYPES = frozenset({'tasks', 'metrics', 'resources', 'vm_config', 'action
                            'ha_event', 'alert'})
 MAX_CLUSTERS = 64
 MAX_LINE = 8 * 1024 * 1024
+# MK Jan 2027 - a frame is decoded on its way to the browser, only to be checked and to get
+# the remote cluster id, and json.loads holds up every other request of this process for as
+# long as it runs. That goes by the number of values, which the cluster's node fills: the
+# guest list of a cluster of 10,000 guests holds about 230,000. A frame with more than this
+# is passed over undecoded, as is one longer than a stream of this site would carry
+MAX_FRAME_VALUES = 500_000
 KEEPALIVE = 15
 READ_TIMEOUT = 45
 RECHECK = 30
@@ -195,6 +201,15 @@ def _client_queue(client_id):
     return client.get('queue') if client else None
 
 
+def _too_dear(frame):
+    """True for a frame the browser side does not decode (MAX_FRAME_VALUES): counting is a
+    scan of the text, decoding builds an object per value."""
+    from pegaprox.utils.realtime import _MAX_BROADCAST_BYTES
+    if len(frame) > _MAX_BROADCAST_BYTES:
+        return True
+    return frame.count(',') + frame.count('[') + frame.count('{') > MAX_FRAME_VALUES
+
+
 class Feed:
     """One site's frames for one browser stream."""
 
@@ -206,6 +221,7 @@ class Feed:
         self.principal = principal
         self.stopped = False
         self.dropped = 0
+        self.passed_over = 0
         # the close of the connection under way: a feed stopped gives its slot back now, not
         # when the site's next line comes (a selection switched to and fro held them all)
         self._close = None
@@ -313,12 +329,20 @@ class Feed:
                 if int(seq_text) != expect:
                     raise ValueError('out of order')
                 key.verify(base64.b64decode(sig), _frame_message(nonce, rid, expect, frame))
-                obj = json.loads(frame)
+                dear = expect > 0 and _too_dear(frame)
+                obj = None if dear else json.loads(frame)
             except (ValueError, InvalidSignature, TypeError):
                 logging.warning(f'[FED] live feed of site {self.iid[:8]}: a frame without a good '
                                 'signature or out of order - closed')
                 return good
             expect += 1
+            if dear:
+                self.passed_over += 1
+                if self.passed_over == 1 or self.passed_over % 100 == 0:
+                    logging.warning(f'[FED] live feed of site {self.iid[:8]}: a frame of '
+                                    f'{len(frame)} bytes too large to pass on - '
+                                    f'{self.passed_over} passed over')
+                continue
             if expect == 1:
                 good = isinstance(obj, dict) and obj.get('type') == 'fed_stream'
                 if not good:
@@ -390,11 +414,31 @@ def _scope(username, tok, raws):
     return ident, eff, admin, scope
 
 
+def _address_refused(call):
+    """True when this site's IP allow and block lists turn away the address of the
+    account's browser. A relayed request meets them in the app, which runs it under that
+    address (relay.run_relayed); a feed is no request of the app, so it asks them here.
+    An envelope without an address is the sending site's own call, which the lists have
+    judged already."""
+    ip = call.get('ip')
+    if not ip:
+        return False
+    from pegaprox.api.settings import ip_lists_pass
+    passes, reason = ip_lists_pass(ip, STREAM_RULE, lambda: False)
+    if not passes:
+        logging.warning(f'[FED] no live feed for {call.get("user")!r} from {ip}: {reason}')
+    return not passes
+
+
 def leading_stream(sender, call, row, nonce, rid):
     """The answer body of a member's stream request for the mirror `row`: a generator of
     signed lines. Raises StreamRefused before anything is registered."""
     from pegaprox.api.realtime import _supersede_oldest_streams
     from pegaprox.utils.realtime import sse_clients, sse_clients_lock
+    # MK Jan 2027 - the IP lists hold a feed as they hold every relayed call of the account
+    if _address_refused(call):
+        raise StreamRefused(403, 'FED_STREAM_ADDRESS',
+                            'Your IP address is not allowed to access this site')
     raws = wanted_clusters(call['query'])
     username, tok = row['username'], call.get('tok')
     ident, eff, admin, scope = _scope(username, tok, raws)
@@ -506,10 +550,11 @@ class _Answer:
 
 def _recheck(sender, call, raws, now_scope):
     """(clusters, effective role, admin): what the stream may still carry and as whom.
-    No clusters once the switch is off, the site is no member, the mirror is refused
-    (disabled, unmapped, gone) or none of its clusters is left."""
+    No clusters once the switch is off, the site is no member, the IP lists turn the
+    account's address away, the mirror is refused (disabled, unmapped, gone) or none of
+    its clusters is left."""
     try:
-        if not fed.enabled() or fed.member_record(sender) is None:
+        if not fed.enabled() or fed.member_record(sender) is None or _address_refused(call):
             return [], None, False
         row, why = relay.resolve_principal(sender, call)
         if why:

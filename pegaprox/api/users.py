@@ -1286,6 +1286,22 @@ def _role_id_clash(custom, role_id, tenant_id):
     return None
 
 
+# MK Jan 2027 - the display name and the mail address are stored as sent, shown in every
+# account list and, in a federation, sent to each other site with the account
+MAX_PROFILE_TEXT = 256
+
+
+def _profile_text_refused(data):
+    """The answer for a body whose display name or mail address is no text of at most
+    MAX_PROFILE_TEXT characters, None otherwise. Absent or null passes, as before."""
+    for field in ('display_name', 'email'):
+        value = data.get(field)
+        if value is not None and not (isinstance(value, str) and len(value) <= MAX_PROFILE_TEXT):
+            return jsonify({'error': f'{field} must be a text of at most {MAX_PROFILE_TEXT} '
+                                     'characters'}), 400
+    return None
+
+
 @bp.route('/api/users', methods=['POST'])
 @require_auth(perms=['admin.users'])
 def create_user():
@@ -1307,6 +1323,9 @@ def create_user():
     
     if len(username) < 3:
         return jsonify({'error': 'Username must be at least 3 characters'}), 400
+    refused = _profile_text_refused(data)
+    if refused:
+        return refused
     # the background jobs write their audit entries under these names, and an account
     # holding one would read them as its own
     if is_audit_pseudo_actor(username):
@@ -1359,6 +1378,9 @@ def create_user():
     for p in permissions + denied_permissions:
         if p not in PERMISSIONS:
             return jsonify({'error': f'Invalid permission: {p}'}), 400
+    # a name given twice adds nothing, and each list is stored as it stands here
+    permissions = list(dict.fromkeys(permissions))
+    denied_permissions = list(dict.fromkeys(denied_permissions))
     # NS Aug 2026 (Aikido pentest) — a non-global-admin may only grant permissions it holds itself,
     # else admin.users lets a tenant delegate mint accounts with admin.roles/tenants/settings/etc.
     if _ct is not None:
@@ -1450,6 +1472,10 @@ def update_user(username):
             return jsonify({'error': 'Access denied: cannot modify users in other tenants'}), 403
         if data.get('tenant_id', _ct) != _ct:
             return jsonify({'error': 'Access denied: cannot move users to other tenants'}), 403
+
+    refused = _profile_text_refused(data)
+    if refused:
+        return refused
 
     # Update fields
     if 'role' in data:

@@ -3045,7 +3045,12 @@ def unpair(said=(), leader_agreed=False):
 def _mark_removed(by, their_epoch):
     """A member says this instance is out of the group: let go of every member and
     stay passive, an active included, until an admin unpairs it. Returns the role it
-    had, None when nothing changed. Never raises."""
+    had, None when nothing changed. Never raises.
+
+    Only a member this instance holds right now has that say, as in forget_peer. The
+    witness gets the calls a member gets (_ask_witness, _lease_fetch, _members_said,
+    _group_says) and votes, but removes nobody; nor does a member just removed that
+    answers the notice of its removal with a 410 of its own."""
     try:
         with _lock:
             st = _load()
@@ -3053,6 +3058,9 @@ def _mark_removed(by, their_epoch):
                 return None
             if st.get('removed') and not st.get('members'):
                 # heard it already, from another member
+                return None
+            if not isinstance(by, str) or by not in (st.get('members') or {}):
+                # MK Jan 2027 - no member of ours (the witness, a member dropped meanwhile)
                 return None
             if _epoch_value(their_epoch) is None:
                 their_epoch = int(st.get('epoch') or 0)
@@ -3081,7 +3089,9 @@ def _mark_removed(by, their_epoch):
 
 def _removed_answer(rec, resp):
     """A member answered 410 HA_REMOVED: it holds a tombstone for us. Taken from any
-    member, since the answer came from its address under its pin."""
+    member, since the answer came from its address under its pin; from the witness or
+    anyone else this instance does not hold as a member it is a refusal and no more
+    (_mark_removed)."""
     try:
         data = resp.json()
     except Exception:
@@ -12918,6 +12928,46 @@ def leave_through_leader():
 
 # --- the claim watch (4.10, 6.3, Q4 b) ---
 
+# MK Jan 2027 - the claim file lies in /etc/pve of the managed cluster: root on any of its
+# nodes writes what it likes into it, and the line there hands it the instance id to use.
+# A line is the claim of the instance it names when that instance's signature, made with
+# the key its peer calls carry, comes behind it. The cluster can drop a claim or put back
+# one signed before, never make one at an epoch no member claimed it at
+
+def _claim_message(cluster_id, epoch, instance):
+    return f'pegaprox-ha-claim\n{cluster_id}\n{epoch}\n{instance}'.encode()
+
+
+def claim_proof(cluster_id, epoch, instance):
+    """The sixth word of this instance's claim of `cluster_id` at `epoch`: its signature
+    over cluster, epoch and its own id. '' without a key pair (an instance in no group,
+    whose claim no claim watch goes by). Never raises."""
+    try:
+        signer = _signer()
+        if signer.private is None or signer.instance_id != instance:
+            return ''
+        return base64.b64encode(signer.private.sign(_claim_message(cluster_id, epoch, instance))).decode()
+    except Exception:
+        return ''
+
+
+def claim_proven(cluster_id, epoch, instance, proof):
+    """Whether `proof` is the signature of `instance` over its claim of `cluster_id` at
+    `epoch` (claim_proof), checked with that instance's key alone: ours, or the one held
+    of that member. Never raises."""
+    try:
+        if _epoch_value(epoch) is None or not isinstance(instance, str):
+            return False
+        st = _load()
+        if instance == st['instance_id']:
+            key = own_public_key()
+        else:
+            key = ((st.get('members') or {}).get(instance) or {}).get('public_key')
+        return bool(key) and ha_wire.cfg_signed(key, _claim_message(cluster_id, epoch, instance), proof)
+    except Exception:
+        return False
+
+
 def _step_down_for_claim(st, who, their, reason):
     me = st['instance_id']
     if _lease_mode(st):
@@ -12995,8 +13045,9 @@ def claim_watch(force=False):
     (6.3), at most once per CLAIM_WATCH. Ours goes on where it is lower or missing (the
     write is a compare-and-swap); a claim of this instance or of a member at a higher
     epoch means this one is the stale one, and it steps down. One of an instance this
-    group does not know is refused there and said (_ha_claim_ensure), not followed.
-    Nothing where no cluster has the claim on. Returns what it did.
+    group does not know, or one the instance it names did not sign (claim_proven), is
+    refused there and said (_ha_claim_ensure), not followed. Nothing where no cluster has
+    the claim on. Returns what it did.
 
     The loop runs it through claim_watch_soon. A cluster is asked on CLAIM_WATCH_NODES
     of its nodes, never while its write from a pass before still runs, and one that
@@ -13049,7 +13100,10 @@ def claim_watch(force=False):
             watched['seen'][cid] = (None, now + CLAIM_RETRY)
             continue
         state, who, their = res.get('state'), res.get('instance'), res.get('epoch')
-        stale = state == 'higher' and type(their) is int and their > mine and (who == me or who in ms)
+        # epoch and id are what a node printed: the claim of that instance only with its
+        # signature behind them
+        stale = (state == 'higher' and res.get('proven') is True and type(their) is int
+                 and their > mine and (who == me or who in ms))
         foreign = state in ('higher', 'same', 'unreadable') and not stale
         watched['seen'][cid] = ((state, who, their), now + CLAIM_REPEAT if foreign else None)
         if stale:

@@ -47,6 +47,35 @@ except Exception as _e:
 
 bp = Blueprint('webauthn', __name__)
 
+# MK Jan 2027 - what one account registers is stored and, in a federation, goes to every
+# other site with the account in one answer that the site pulling it refuses whole past its
+# cap: so many keys, or one that large, stopped the sync of the whole site. The transports
+# are the browser's hints, kept only as WebAuthn names them; a credential of an authenticator
+# (id up to 1023 bytes, public key) is well under MAX_CREDENTIAL_BYTES
+MAX_KEYS_PER_ACCOUNT = 20
+MAX_CREDENTIAL_BYTES = 8 * 1024
+TRANSPORTS = ('usb', 'nfc', 'ble', 'smart-card', 'hybrid', 'internal')
+
+
+def _key_count(username):
+    row = get_db().query_one('SELECT COUNT(*) AS n FROM webauthn_credentials WHERE username = ?',
+                             (username,))
+    return int(row['n']) if row else 0
+
+
+def _too_many_keys(username):
+    if _key_count(username) >= MAX_KEYS_PER_ACCOUNT:
+        return jsonify({'error': f'This account has {MAX_KEYS_PER_ACCOUNT} security keys - '
+                                 'remove one before adding another'}), 400
+    return None
+
+
+def _transports(value):
+    """The transports a browser reported, as the names WebAuthn defines, each once."""
+    if not isinstance(value, list):
+        return ''
+    return ','.join(t for t in TRANSPORTS if t in value)
+
 
 # MK: challenges live in memory, keyed by (username, ceremony).
 # 5 min TTL. Sweeping on every touch keeps the map small without a cron.
@@ -219,6 +248,9 @@ def register_begin():
     refused = _refuse_mirror(username, 'register a security key')
     if refused:
         return refused
+    refused = _too_many_keys(username)
+    if refused:
+        return refused
     _sweep_challenges()
 
     # Stable user_handle per user — stored separately so a user can have multiple keys
@@ -287,6 +319,13 @@ def register_finish():
         return jsonify({'error': f'Registration verification failed: {e}'}), 400
 
     cred_data = auth_data.credential_data  # AttestedCredentialData
+    if len(bytes(cred_data)) > MAX_CREDENTIAL_BYTES:
+        return jsonify({'error': 'This security key sent a credential larger than any '
+                                 'authenticator makes'}), 400
+    # two registrations begun side by side each passed the count in /begin
+    refused = _too_many_keys(username)
+    if refused:
+        return refused
     # Persist
     try:
         db = get_db()
@@ -300,7 +339,7 @@ def register_finish():
                 bytes(cred_data.credential_id),
                 bytes(cred_data),  # full AttestedCredentialData blob — easier to rehydrate
                 int(auth_data.counter or 0),
-                ','.join(data.get('transports') or []),
+                _transports(data.get('transports')),
                 cred_data.aaguid.hex() if cred_data.aaguid else '',
                 key_name,
                 user_handle,
