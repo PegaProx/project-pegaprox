@@ -288,12 +288,15 @@ class IncusProjectsMixin:
         self.__dict__['_pj_index_held'] = (rows, index)
         return index
 
-    def get_pool_members(self, pool_id) -> dict:
+    def get_pool_members(self, pool_id, strict=False) -> dict:
         """{'poolid', 'comment', 'members': [{id, vmid, type, node, name, status, project}]} of
         the project `pool_id`, {} for one the certificate does not see; 'refused': True for a
         project whose list Incus refuses the certificate (none of its guests reaches
         PegaProx). Raises ProjectUnread while the projects or the guests were not read, and
-        for a project whose list keeps failing (stale_projects): that is no empty pool."""
+        for a project whose list keeps failing (stale_projects): that is no empty pool.
+
+        strict as PegaProxManager.get_pool_members takes it (None for a pool not read): a
+        project not read raises here either way, so it changes nothing"""
         if not isinstance(pool_id, str) or not valid_project(pool_id):
             return {}
         known = self._pj_known()
