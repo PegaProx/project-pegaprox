@@ -3622,7 +3622,13 @@
                         headers: authHeaders
                     });
                     if (res.ok) setBackupJobs(backupJobs.filter(j => j.id !== jobId));
-                } catch(e) { /* ignore */ }
+                    else {
+                        // LW Jan 2027 - a refused delete (it asks backup.schedule, as the edit does)
+                        // left the job in the list without a word; it says why now, as the edit does
+                        const err = await res.json().catch(() => ({}));
+                        addToast(err.error || `HTTP ${res.status}`, 'error');
+                    }
+                } catch (e) { addToast('Error: ' + e.message, 'error'); }
             };
 
             const createBackupJob = async () => {
