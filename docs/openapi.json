@@ -24181,7 +24181,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "node.network"
+          "node.certificate"
         ]
       }
     },
@@ -24244,7 +24244,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "node.network"
+          "node.certificate"
         ]
       },
       "delete": {
@@ -24295,7 +24295,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "node.network"
+          "node.certificate"
         ]
       }
     },
@@ -32391,7 +32391,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "backup.delete"
+          "backup.schedule"
         ]
       }
     },
@@ -45763,7 +45763,7 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "node.maintenance"
+          "node.config"
         ]
       }
     },
