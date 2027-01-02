@@ -729,7 +729,9 @@ def room_for(pve_mgr, node, volid, vm_type, plan, size):
         except Exception:
             data = None
         avail = data.get('avail') if isinstance(data, dict) else None
-        if (not isinstance(avail, (int, float)) or isinstance(avail, bool)
+        # MK Jan 2027 - a byte count: -Infinity, NaN or an int no float holds raised in int()
+        # or in the division below, or read as room enough
+        if (not isinstance(avail, (int, float)) or isinstance(avail, bool) or not 0 <= avail < 1 << 64
                 or str(data.get('active', 1)) in ('0', 'False')):
             return short('space_unknown', f'the free space of {storage} on {node} could not be read', storage)
         if avail < size:

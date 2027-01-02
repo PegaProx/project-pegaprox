@@ -93,11 +93,17 @@ RESTART_SLACK = 120
 # unused volumes. A list cut here lacks volumes the guest no longer uses only, which
 # come last
 VOLUMES_MAX = 1024
+# MK Jan 2027 - the cluster writes the config and what the index takes from it stays in
+# memory per guest. Proxmox VE knows net0 to net31 and ipconfig0 to ipconfig31, and one of
+# those lines holds a MAC, an ip= and an ip6= well inside LINE_MAX: a line is scanned that
+# far and gives at most LINE_ADDRESSES of each. The stored name is cut at LINE_MAX too
+LINE_MAX = 1024
+LINE_ADDRESSES = 4
 
-_NET_KEY = re.compile(r'net\d+')
+_NET_KEY = re.compile(r'net[0-9]{1,2}')
 # how a guest that sets no name is listed: 'VM 101', or 'CT102' for a container
 _STAND_IN = re.compile(r'(vm|ct) ?(\d+)')
-_IPCONFIG_KEY = re.compile(r'ipconfig(\d+)')
+_IPCONFIG_KEY = re.compile(r'ipconfig([0-9]{1,2})')
 # the config keys that name a volume: a VM's drives, its EFI and TPM volumes and the
 # ones it no longer uses; a container's root filesystem and its mount points. No key
 # of Proxmox counts further than six digits
@@ -159,6 +165,8 @@ def _addresses(value, keys):
         key, _, val = part.strip().partition('=')
         if key in keys and val and val.lower() not in _NOT_AN_ADDRESS:
             out.append(val.split('/')[0])
+            if len(out) >= LINE_ADDRESSES:
+                break
     return out
 
 
@@ -178,12 +186,14 @@ def parse_config(vm_type, cfg):
     macs, ips = [], []
     if not isinstance(cfg, dict):
         cfg = {}
-    for key in sorted((k for k in cfg if isinstance(k, str)), key=_in_order):
+    nics = [k for k in cfg if isinstance(k, str) and (_NET_KEY.fullmatch(k) or _IPCONFIG_KEY.fullmatch(k))]
+    for key in sorted(nics, key=_in_order):
         value = cfg.get(key)
         if not isinstance(value, str):
             continue
+        value = value[:LINE_MAX]
         if _NET_KEY.fullmatch(key):
-            for mac in _MAC.findall(value):
+            for mac in _MAC.findall(value)[:LINE_ADDRESSES]:
                 macs.append((key, mac.upper(), normalize_mac(mac)))
             if vm_type == 'lxc':
                 ips.extend((key, ip) for ip in _addresses(value, ('ip', 'ip6')))
@@ -279,14 +289,15 @@ def _volumes(vm_type, cfg):
 def _config_name(vm_type, cfg):
     # what /cluster/resources shows as the name; '' when the config sets none
     name = cfg.get('hostname' if vm_type == 'lxc' else 'name')
-    return name.strip().lower() if isinstance(name, str) else ''
+    return name[:LINE_MAX].strip().lower() if isinstance(name, str) else ''
 
 
 def same_guest(entry, name):
     """False when the entry was read from a guest of another name, which is how a VMID
     that went to a new guest shows. An entry or a row without a name says nothing."""
     known = (entry or {}).get('name')
-    name = str(name or '').strip().lower()
+    # cut where the stored name was cut (_config_name)
+    name = str(name or '')[:LINE_MAX].strip().lower()
     return not known or not name or known == name
 
 
@@ -491,6 +502,23 @@ def notes_excerpt(notes, at, length, around=40):
 
 # -- the refresher ---------------------------------------------------------------------------
 
+def _row_key(r):
+    """(vm_type, vmid) of a row of a guest list, None for a row that names no guest.
+
+    MK Jan 2027 - the cluster writes the list, and a pass goes over every cluster: a VMID
+    of a superscript digit passed str.isdigit() and raised in int(), Infinity raised
+    OverflowError and a type that is a list could not be hashed, which ended the pass for
+    the others too. A VMID counts as an int or as ASCII digits, nothing else."""
+    if not isinstance(r, dict):
+        return None
+    vm_type, vmid = r.get('type'), r.get('vmid')
+    if not isinstance(vm_type, str) or vm_type not in ('qemu', 'lxc'):
+        return None
+    if isinstance(vmid, str) and vmid.isascii() and vmid.isdigit() and len(vmid) <= 9:
+        vmid = int(vmid)
+    return (vm_type, vmid) if type(vmid) is int else None
+
+
 def _list_age(mgr, listed):
     """Seconds since `listed`, the guest list get_vm_resources just answered, came from
     Proxmox VE: it may be a copy the manager kept, up to LIST_MAX_AGE old. LIST_MAX_AGE
@@ -515,13 +543,9 @@ def _due(cluster_id, rows, entries, now, listed_at=None):
     listed_at = now - LIST_MAX_AGE if listed_at is None else listed_at
     never, other, stale = [], [], []
     for r in rows:
-        vm_type, vmid, node = r.get('type'), r.get('vmid'), r.get('node')
+        key, node = _row_key(r), r.get('node')
         # unknown: PVE says so for every guest of a node that is down
-        if vm_type not in ('qemu', 'lxc') or not node or r.get('status') == 'unknown':
-            continue
-        try:
-            key = (vm_type, int(vmid))
-        except (TypeError, ValueError):
+        if key is None or not node or r.get('status') == 'unknown':
             continue
         entry = entries.get(key)
         if entry is None:
@@ -617,13 +641,10 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH, listed_at=None):
     now = time.monotonic()
     listed_at = now if listed_at is None else listed_at
     for r in rows:
-        vm_type, vmid, node = r.get('type'), r.get('vmid'), r.get('node')
-        if vm_type not in ('qemu', 'lxc') or not node or r.get('status') == 'unknown':
+        key, node = _row_key(r), r.get('node')
+        if key is None or not node or r.get('status') == 'unknown':
             continue
-        try:
-            key = (vm_type, int(vmid))
-        except (TypeError, ValueError):
-            continue
+        vm_type, vmid = key
         entry = entries.get(key)
         if entry is None:
             due.append((key, node, None))
@@ -652,8 +673,9 @@ def states_of(rows):
     guest is in when its config is read, which is kept with its entry."""
     out = {}
     for r in rows:
-        if isinstance(r, dict) and r.get('type') in ('qemu', 'lxc') and str(r.get('vmid', '')).isdigit():
-            out[(r['type'], int(r['vmid']))] = r.get('status')
+        key = _row_key(r)
+        if key is not None:
+            out[key] = r.get('status')
     return out
 
 
@@ -692,24 +714,26 @@ def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
             # the moment the list came, which may be a copy the manager kept
             listed_at = time.monotonic() - _list_age(mgr, listed)
             rows = [r for r in listed if isinstance(r, dict)]
+            if rows:
+                # an empty answer is as likely a failed read as a cluster without guests.
+                # An entry whose guest goes by another name now was read from the guest
+                # that had the id before: it goes too, so the new one is read first
+                entries = snapshot(cid)
+                keep = set()
+                for r in rows:
+                    key = _row_key(r)
+                    if key is not None and same_guest(entries.get(key), r.get('name')):
+                        keep.add(key)
+                forget(cid, keep)
+            # what a list holds is the cluster's word: whatever goes wrong with it costs
+            # this cluster, the ones after it are still read
+            due = _due(cid, rows, snapshot(cid), now, listed_at)
+            states = states_of(rows)
         except Exception as e:
             logging.debug(f"[guest-index] guest list of {cid}: {e}")
             continue
-        if rows:
-            # an empty answer is as likely a failed read as a cluster without guests.
-            # An entry whose guest goes by another name now was read from the guest
-            # that had the id before: it goes too, so the new one is read first
-            entries = snapshot(cid)
-            keep = set()
-            for r in rows:
-                if str(r.get('vmid', '')).isdigit():
-                    key = (r.get('type'), int(r['vmid']))
-                    if same_guest(entries.get(key), r.get('name')):
-                        keep.add(key)
-            forget(cid, keep)
-        due = _due(cid, rows, snapshot(cid), now, listed_at)
         if due:
-            queues.append((cid, mgr, due, states_of(rows)))
+            queues.append((cid, mgr, due, states))
     # round robin, so one large cluster does not take every pass
     return _drain(queues, budget, deadline)
 

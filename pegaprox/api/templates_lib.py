@@ -231,13 +231,17 @@ def _shown_url(url):
 
     NS Oct 2026 - a mirror that wants a login gets it in the URL, which the node needs
     as typed. The catalog is one list for every account though, and the deploy log is
-    read by the cluster's viewers, so neither gets the login."""
+    read by the cluster's viewers, so neither gets the login.
+    MK Jan 2027 - nor a token in the query (?private_token=..., a signed storage URL): what
+    is shown is scheme, host and path, **** for a query and nothing of a fragment. The whole
+    query goes, as a token needs no name."""
     try:
         from urllib.parse import urlsplit, urlunsplit
         p = urlsplit(url or '')
-        if '@' not in p.netloc:
+        if '@' not in p.netloc and not p.query and not p.fragment:
             return url
-        return urlunsplit(p._replace(netloc='****@' + p.netloc.rpartition('@')[2]))
+        netloc = '****@' + p.netloc.rpartition('@')[2] if '@' in p.netloc else p.netloc
+        return urlunsplit(p._replace(netloc=netloc, query='****' if p.query else '', fragment=''))
     except Exception:
         return ''
 
@@ -472,13 +476,65 @@ def _image_format(head):
     raise RuntimeError('the download is neither a qcow2 nor a raw disk image - refusing')
 
 
+def _image_gb(info):
+    """The GB of the disk qm importdisk makes of an image, from what `qemu-img info
+    --output=json` printed: the virtual size of its header, not the size of the file. None
+    where the output gives no usable size."""
+    from pegaprox.utils.rbac import GIB
+    try:
+        size = float(json.loads(info).get('virtual-size'))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return size / GIB if 0 < size < float('inf') else None
+
+
+def image_quota(user, what, uncounted, cluster='', hold=None):
+    """The tenant quota question a deploy can only ask once its image is on the node: a
+    check(img_gb) that answers None when the deploy goes on and else why the quota refuses,
+    or None where the caller's tenant has no quota (nothing to measure then).
+
+    MK Jan 2027 - the route's gate knew the disk_gb written into the image's entry, while
+    qm importdisk makes a disk of the virtual size in the image's header. Whoever saves a
+    custom image picks both, and a qcow2 of 256 KiB that says 500 GiB, saved with disk_gb 1,
+    went through a blocking quota of 20 GB. uncounted(img_gb) is what the deploy makes of the
+    image beyond what the gate counted; only that is asked, and held as `hold` says. A size
+    the node cannot tell counts as an import-from of unknown size does, more than any quota
+    has room for, and is not held."""
+    from pegaprox.utils import rbac
+    try:
+        if not rbac.tenant_has_quota(rbac.quota_tenant(user)):
+            return None
+    except Exception as e:
+        logging.debug(f"[quota] {what}: no image check: {e}")
+        return None
+    from flask import current_app
+    app = current_app._get_current_object()
+
+    def check(img_gb):
+        from pegaprox.api.helpers import tenant_quota_gate
+        more = rbac.QUOTA_UNKNOWN if img_gb is None else uncounted(img_gb)
+        if more <= 0:
+            return None
+        # the worker runs outside any request, and the gate words its refusal with jsonify
+        with app.app_context():
+            qerr, _ = tenant_quota_gate(user, what, {'disk_gb': more}, cluster=cluster,
+                                        hold=hold if img_gb is not None else None)
+            if not qerr:
+                return None
+            why = (qerr[0].get_json(silent=True) or {}).get('error') or 'Tenant quota exceeded (disk)'
+        size = f"{img_gb:.2f} GB" if img_gb is not None else 'a size the node could not tell'
+        return f"the image is a disk of {size}: {why}"
+    return check
+
+
 def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None, sender=None,
-                holds=()):
+                holds=(), image_check=None):
     """Background worker: SSH into node, run the qm pipeline. tpl: the image as the route
     read it, whose cores, memory and disk the quota counted (MK Dec 2026: an image can be
     edited in place now, so the job does not read it again). sender: who asked for it
     (helpers.job_sender), asked again once the image is down. holds: the route's quota holds
-    (rbac.quota_hold), which name the VMID once qm create made the VM."""
+    (rbac.quota_hold), which name the VMID once qm create made the VM. image_check: what
+    image_quota gave, asked with the image's size before the VM is made; None asks nothing."""
     mgr = cluster_managers.get(cluster_id)
     tpl = tpl or _lookup_template(template_id)
     if not mgr or not tpl:
@@ -486,7 +542,9 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
                     finished_at=_now_iso())
         return
 
-    img_basename = tpl['image_url'].rsplit('/', 1)[-1]
+    # the last segment of the path, as a query or a fragment may be a token and the name is
+    # in the command lines the log keeps
+    img_basename = re.split(r'[?#]', tpl['image_url'], maxsplit=1)[0].rsplit('/', 1)[-1] or 'image'
     # MK Sep 2026 - this used to be /tmp/pegaprox-ci-<template>-<image>, which any local
     # account on the node can work out from the template list and pre-create as a symlink.
     # `wget -O` follows one, so a root download landed wherever the symlink pointed. A random
@@ -504,8 +562,9 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
     _update_dep(dep_id, status='running', progress=5,
                 log_append=f"deploying {tpl['name']} to {node} ({target_host}) as VMID {vmid}")
 
-    # the log keeps the command lines, which carry the URL; not its login (see _shown_url)
-    _url, _url_shown = tpl['image_url'], _shown_url(tpl['image_url'])
+    # the log keeps the command lines, which carry the URL; not its login or query (see
+    # _shown_url). The URL the redirects end at joins _logged below, a signed one is its query
+    _url, _logged = tpl['image_url'], [tpl['image_url']]
     # a redirect on the same origin keeps the login, so the URL downloaded can differ from _url
     try:
         _login = urlsplit(_url).netloc.rpartition('@')[0]
@@ -513,7 +572,11 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
         _login = ''
 
     def _scrub(text):
-        text = text.replace(_url, _url_shown) if _url and _url != _url_shown else text
+        # longest first: a redirect target may be the saved URL with more after it
+        for u in sorted(_logged, key=len, reverse=True):
+            shown = _shown_url(u)
+            if u and u != shown:
+                text = text.replace(shlex.quote(u), shlex.quote(shown)).replace(u, shown)
         return text.replace(f"{_login}@", '****@') if _login else text
 
     ssh = None
@@ -575,12 +638,16 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
             except SsrfError as _se:
                 what = 'image_url' if url == tpl['image_url'] else f"redirect to {_shown_url(url)}"
                 raise RuntimeError(f"{what} rejected by SSRF guard: {_se}")
+            if target != url and target not in _logged:
+                # plain http goes to the address, the wget line then carries that spelling
+                _logged.append(target)
             return target, ('' if target == url else urlsplit(url).netloc.rpartition('@')[2])
 
         # the download below follows no redirect, so it gets the end of the chain
         final_url = _final_image_url(tpl['image_url'],
                                      lambda c: run(c, 'redirect check', probe=True), _check_hop)
         if final_url != tpl['image_url']:
+            _logged.append(final_url)
             _update_dep(dep_id, log_append=f"image_url redirects to {_scrub(final_url)}")
 
         vmid_i = int(vmid)
@@ -624,6 +691,18 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
         else:
             run(f"qemu-img convert -f raw -O qcow2 {q_img_path} {q_import_path}", 'qemu-img convert')
         _update_dep(dep_id, progress=40, log_append=f'image checked ({img_format})')
+        # MK Jan 2027 - up to here the quota knows the disk_gb of the image's entry, and the
+        # disk importdisk makes is as large as the header says: measured and asked now, with
+        # the format named so nothing is probed, before a VM is made
+        if image_check is not None:
+            img_gb = _image_gb(run(f"timeout 60 qemu-img info -f qcow2 --output=json -- {q_import_path}",
+                                   'image size', probe=True))
+            refusal = image_check(img_gb)
+            if refusal:
+                run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
+                raise RuntimeError(refusal)
+            if img_gb is not None:
+                _update_dep(dep_id, log_append=f"the image is a disk of {img_gb:.1f} GB")
 
         # 2. MK Dec 2026 - the datastore may have locked while the image came down, and a
         # library blueprint without a template of its own comes here without the deploy route's
@@ -656,6 +735,10 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
             from pegaprox.utils.rbac import quota_hold_update
             for tok in holds:
                 quota_hold_update(tok, vmids=[vmid_i])
+        if image_check is not None:
+            # and the hold of the image check, which the deploy route keyed by its deploy
+            from pegaprox.utils.rbac import quota_hold_as_guests
+            quota_hold_as_guests(('template-image', dep_id), [vmid_i])
         _update_dep(dep_id, progress=50, log_append='VM shell created')
 
         # 3. import disk
@@ -934,9 +1017,10 @@ def _in_use_refusal(tpl_id, me):
 
 
 def _masked_login(url):
-    """Whether `url` carries the login as the catalog hides it (****@)"""
+    """Whether `url` carries the login or the query as the catalog hides them (****@, ?****)"""
     try:
-        return urlsplit(url.strip()).netloc.rpartition('@')[0] == '****'
+        p = urlsplit(url.strip())
+        return p.netloc.rpartition('@')[0] == '****' or p.query == '****'
     except ValueError:
         return False
 
@@ -968,8 +1052,8 @@ def update_custom_template(tpl_id):
     The id stays, so the blueprints that name the image keep it. A template a cluster built
     from it stays what it is: blueprint deploys there go on cloning it until it is deleted,
     the next build takes the new URL. An image_url sent back as the catalog shows it now (a
-    login in it as ****) keeps the stored one; any other URL with the **** login is a 400
-    code IMAGE_URL_MASKED, the login is not the stars. Only its creator or an admin changes
+    login or query in it as ****) keeps the stored one; any other URL with those stars is
+    a 400 code IMAGE_URL_MASKED, the stars are no login. Only its creator or an admin changes
     it, and a new image_url or sha256 of an image that blueprints of other accounts name only
     an admin (403 code IMAGE_IN_USE with blueprints, the number of them the caller sees); the
     audit entry names those blueprints. A URL or checksum changed by someone else since this
@@ -1004,8 +1088,9 @@ def update_custom_template(tpl_id):
         # MK Dec 2026 - the stars stood for a login only as long as the rest of the URL was
         # the stored one: a path edited in the dialog, or a dialog opened before someone else
         # changed the URL, would store **** as the login (#1220)
-        return jsonify({'error': 'the login of this image URL is hidden as ****: send the URL as the catalog '
-                                 'shows it now to keep the stored login, or the whole URL with its login',
+        return jsonify({'error': 'the login or query of this image URL is hidden as ****: send the URL as the '
+                                 'catalog shows it now to keep the stored one, or the whole URL with its login '
+                                 'and query',
                         'code': 'IMAGE_URL_MASKED', 'field': 'image_url'}), 400
     f, bad = _custom_fields(body)
     if bad:
@@ -1203,6 +1288,13 @@ def deploy(cluster_id):
     if _qerr:
         return _qerr
     _holds = tuple(getattr(g, 'quota_holds', ()))
+    # what the image really is shows on the node after the download: the worker asks the
+    # quota there for what it is beyond disk_gb. Its hold names no VMID either, qm create names
+    # it under the key (_run_deploy)
+    _img_check = image_quota(
+        _caller, f"template deploy of {tpl['name']} (the size of its image)", lambda gb: gb - _t_disk,
+        cluster=getattr(getattr(mgr, 'config', None), 'name', '') or cluster_id,
+        hold={'cluster_id': cluster_id, 'alive': _deploy_alive, 'key': ('template-image', dep_id)})
 
     user = _current_user()
 
@@ -1224,7 +1316,7 @@ def deploy(cluster_id):
     t = threading.Thread(
         target=ha.as_job(_run_deploy, f'template deploy {dep_id}'),
         args=(dep_id, cluster_id, node, template_id, storage, vmid, name, tpl),
-        kwargs={'sender': job_sender(request.session, _caller), 'holds': _holds},
+        kwargs={'sender': job_sender(request.session, _caller), 'holds': _holds, 'image_check': _img_check},
         daemon=True, name=f"ci-deploy-{dep_id}"
     )
     t.start()

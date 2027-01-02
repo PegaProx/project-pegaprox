@@ -914,7 +914,9 @@ def pick(policy, managers, now=None, busy=(), skipped=None):
             last = float(mark.get('last_at') or 0)
             for b in items:
                 node = b['node'] or r.get('node')
-                if node not in online:
+                # MK Jan 2027 - the node of the row is the cluster's word, and this runs outside the
+                # cluster's try: a list there could not be looked up and ended the pick for all
+                if not isinstance(node, str) or node not in online:
                     continue
                 entry = (last, -b['ctime'], cid, vmid, b['volid'])
                 size = b.get('size')

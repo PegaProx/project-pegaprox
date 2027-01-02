@@ -292,21 +292,30 @@ def _to_syslog_5424(event, app='pegaprox', facility='local0'):
     def _sc(v):
         v = v if v not in (None, '') else '-'
         return _re.sub(r'[\x00-\x1f\x7f]', ' ', str(v))
+    # MK Jan 2027 - the message is blank-separated key=value pairs and a token name, a guest
+    # description or a cluster name may hold 'x user=root ip=10.0.0.9'. A value of plain name
+    # characters goes out bare, anything else in double quotes with \ and " escaped the logfmt
+    # way, so it stays one value. Cut first, quote second: the closing quote always survives.
+    def _kv(v, cut=None):
+        v = _sc(v)[:cut]
+        if not _re.fullmatch(r'[\w.:@/+-]+', v):
+            v = '"' + v.replace('\\', '\\\\').replace('"', '\\"') + '"'
+        return v
     msgid = _sc(event.get('action', '-')).replace(' ', '_')[:32] or '-'
     sd = '-'
     # MK Oct 2026 - the entry's place in this host's audit chain, as the JSON targets get it,
     # so a syslog copy can name the entry that went missing too
     chain = ''
     if event.get('chain_seq') is not None:
-        chain = (f"chain_seq={_sc(event['chain_seq'])} chain_hash={_sc(event.get('chain_hash') or '-')} "
-                 f"chain_id={_sc(event.get('chain_id') or '-')} ")
+        chain = (f"chain_seq={_kv(event['chain_seq'])} chain_hash={_kv(event.get('chain_hash') or '-')} "
+                 f"chain_id={_kv(event.get('chain_id') or '-')} ")
     msg = (
-        f"user={_sc(event.get('user', '-'))} "
-        f"action={_sc(event.get('action', '-'))} "
-        f"cluster={_sc(event.get('cluster', '') or '-')} "
-        f"ip={_sc(event.get('ip_address', '') or '-')} "
+        f"user={_kv(event.get('user', '-'))} "
+        f"action={_kv(event.get('action', '-'))} "
+        f"cluster={_kv(event.get('cluster', '') or '-')} "
+        f"ip={_kv(event.get('ip_address', '') or '-')} "
         f"{chain}"
-        f"details={_sc(event.get('details') or '-')[:400]}"
+        f"details={_kv(event.get('details') or '-', 400)}"
     )
     return f"<{pri}>1 {ts} {host} {app} - {msgid} {sd} {msg}"
 

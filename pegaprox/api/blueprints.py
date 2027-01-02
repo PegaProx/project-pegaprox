@@ -1404,6 +1404,8 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
             kw = {'tpl': build['image']} if build.get('image') else {}
             if sender is not None:
                 kw['sender'] = sender
+            if build.get('image_check'):
+                kw['image_check'] = build['image_check']
             templates_lib._run_deploy(build['dep_id'], cluster_id, node, bp_row['template_id'], storage,
                                       build['vmid'], build['name'], **kw)
             done = get_db().conn.execute('SELECT status, error FROM cloud_init_deployments WHERE id = ?',
@@ -1430,6 +1432,10 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
             from pegaprox.utils.rbac import quota_hold_update
             for tok in extra['holds']:
                 quota_hold_update(tok, vmids=[vmid] + ([build['vmid']] if build else []))
+        if build:
+            # and the hold the image check of the build took (deploy_blueprint keyed it)
+            from pegaprox.utils.rbac import quota_hold_as_guests
+            quota_hold_as_guests(('blueprint-image', dep_id), [vmid, build['vmid']])
         upid = res.get('data')
         if upid:
             from pegaprox.api.helpers import register_task_user
@@ -1760,12 +1766,24 @@ def deploy_blueprint(bp_id):
     # guest taking them meanwhile and going again dropped a hold that named them. The hold names
     # none and counts in full until run_deploy's clone was taken (a template it built counts
     # twice from its qm create to the clone, on the safe side)
+    hold = {'cluster_id': cluster_id, 'alive': _alive}
     qerr, qwarn = tenant_quota_gate(caller, f"blueprint deploy of {row['name']}", adds, cluster=cluster_name,
-                                    hold={'cluster_id': cluster_id, 'alive': _alive})
+                                    hold=hold)
     if qerr:
         return qerr
     from flask import g as request_g
     holds = tuple(getattr(request_g, 'quota_holds', ()))
+    if build:
+        # MK Jan 2027 - the template is still to be built, so its disk is the image's and not
+        # known here, and the clone takes at least as much: both were counted by the disk_gb of
+        # the library entry, which its author types. The build asks for the rest once the image
+        # is on the node (templates_lib.image_quota), held as the deploy's own hold is and named
+        # with it once the clone was taken (run_deploy)
+        counted, want = adds['disk_gb'], float(row['disk_gb'] or 0)
+        build['image_check'] = templates_lib.image_quota(
+            caller, f"blueprint deploy of {row['name']} (the size of its image)",
+            lambda gb: gb + max(want, gb) - counted, cluster=cluster_name,
+            hold=dict(hold, key=('blueprint-image', dep_id)))
 
     user = _current_user()
     now = _now_iso()

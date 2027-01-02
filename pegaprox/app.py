@@ -20,6 +20,7 @@ import gc
 import multiprocessing
 import ssl
 import socket
+import weakref
 from greenlet import GreenletExit
 
 from flask import Flask, jsonify, request
@@ -524,6 +525,16 @@ def create_app():
                    'storage_name': 'storage name', 'storage_id': 'storage name',
                    'snapname': 'snapshot name', 'vm_type': 'guest type', 'vmtype': 'guest type'}
 
+    def _caller_known():
+        """Whether an API token or a session that holds comes with the request, looked up
+        where and in the order require_auth looks. A forwarded write and a relayed request
+        carry a session of their own, which holds here as in the route."""
+        from pegaprox.utils.auth import validate_session, validate_api_token
+        bearer = request.headers.get('Authorization', '')
+        if bearer.startswith('Bearer pgx_') and validate_api_token(bearer[7:]):
+            return True
+        return bool(validate_session(request.headers.get('X-Session-ID') or request.cookies.get('session_id')))
+
     def _request_names():
         """The query string, an urlencoded form and a JSON object of the request. A multipart
         body is left out: parsing it here would spool a whole upload before require_auth has
@@ -536,10 +547,17 @@ def create_app():
         if (request.max_content_length or 0) > _default_max and \
                 (request.content_length is None or request.content_length > _default_max):
             return out
-        if request.mimetype == 'application/x-www-form-urlencoded':
+        form = request.mimetype == 'application/x-www-form-urlencoded'
+        # MK Jan 2027 - and no body at all of a caller without a token or a session that
+        # holds: 10 MB of form made five million fields to unquote (17 s of the event loop for
+        # everyone) before require_auth answered 401 without needing them. Every cluster route
+        # that takes a body is behind require_auth; the caller is looked up only for a body
+        if not (form or request.is_json) or not _caller_known():
+            return out
+        if form:
             request.get_data(cache=True)    # parsed from the cached bytes, a standby forwards them
             out.append(request.form)
-        elif request.is_json:
+        else:
             # silent covers a ValueError only: a body nested too deep raised a RecursionError
             # here, a 500 before require_auth had looked at the caller. It is no object then,
             # and the route answers for it as before
@@ -2748,6 +2766,120 @@ _BODY_TIMEOUT = float(os.environ.get('PEGAPROX_BODY_TIMEOUT', '30'))
 # and the answer: how long a client may take none of it (_IdleTimeoutMixin._sendall)
 _SEND_TIMEOUT = float(os.environ.get('PEGAPROX_SEND_TIMEOUT', '60'))
 _SEND_SLICE = 64 * 1024
+# MK Jan 2027 - the longest the reads of all connections together may keep the loop from
+# going round (utils/concurrent.py hub_held): a client that keeps its data waiting (queued
+# requests, a body in one-byte chunks, websocket frames) is read without a wait, and then
+# nobody else is served and no timer fires, the clocks above included. Past it the next
+# read, or the next request of a connection, gives the loop its turn first
+_HUB_HELD = 0.02
+# MK Jan 2027 - and once the pool has no slot left, how long a connection may have waited for
+# its client before its slot is taken back (_ClientWait). The waits of one address split it
+_SLOT_GRACE = float(os.environ.get('PEGAPROX_SLOT_GRACE', '1'))
+
+
+class _ClientWait:
+    """A connection that holds a slot of the main port's request pool and waits for its client.
+
+    Each clock above ends one connection; how many of them wait at once had no bound. `workers`
+    sockets that finished the TLS handshake and said nothing held every slot for the 75 s of
+    the request line, as many more stood in the listen backlog for the slots coming free, and
+    gevent accepted nobody else meanwhile: 64 sockets of a client without an account shut the
+    port. A shorter clock only brings the client back sooner.
+
+    So each wait for the client is registered while it lasts: the first byte, the TLS
+    handshake, a plain-HTTP head, the request line, the headers, a body still on its clock and
+    the close of a websocket. When one begins while no slot is left, or a kept-alive connection
+    wants its slot back, a registered wait is ended with the exception its own clock raises, so
+    the connection leaves the way it has for that, and it does not get to wait again. The
+    address with the most waits goes first and of its waits the oldest; none younger than
+    _SLOT_GRACE divided by the number of waits of its address. A route working on a request and
+    the writing of an answer are no wait and never cut short.
+    """
+    slots = None                     # the main port's pool, set when the server starts
+    _waiting = {}                    # address -> {wait: None}, in the order they began
+    _of = {}                         # greenlet -> the wait it is in now
+    _gave_way = weakref.WeakSet()    # greenlets whose slot was taken back
+    _later = None                    # the timer of the next look, while no wait is old enough
+
+    def __init__(self, address, ends_with, kept=False):
+        self.address = address[0] if isinstance(address, tuple) and address else address
+        self.ends_with = ends_with
+        # kept: a slot held on purpose (an HA or federation peer between its lease calls)
+        self.kept = kept
+        self.greenlet = None
+        self.since = None
+
+    def __enter__(self):
+        import gevent
+        me = gevent.getcurrent()
+        if me in self._gave_way:
+            raise self.ends_with
+        slots = self.slots
+        # a connection of another server, or one waiting outside the pool, holds no slot
+        if self.kept or slots is None or me not in slots:
+            return self
+        self.greenlet, self.since = me, time.monotonic()
+        self._waiting.setdefault(self.address, {})[self] = None
+        self._of[me] = self
+        self.wanted()
+        return self
+
+    def __exit__(self, *exc):
+        mine = self._waiting.get(self.address)
+        if mine and self in mine:
+            del mine[self]
+            if not mine:
+                del self._waiting[self.address]
+        if self.greenlet is not None and self._of.get(self.greenlet) is self:
+            del self._of[self.greenlet]
+
+    @classmethod
+    def over(cls):
+        """End the wait of this greenlet while its block goes on (the TLS handshake is done)."""
+        import gevent
+        wait = cls._of.get(gevent.getcurrent())
+        if wait is not None:
+            wait.__exit__()
+
+    @classmethod
+    def wanted(cls):
+        """A slot is wanted: while the pool is full, one wait gives way. From the loop, as a
+        Timeout fires, when every registered greenlet is parked."""
+        if cls.slots is not None and cls.slots.full():
+            import gevent
+            gevent.get_hub().loop.run_callback(cls._take_a_slot_back)
+
+    @classmethod
+    def _take_a_slot_back(cls):
+        import gevent
+        if cls._later is not None:
+            cls._later.stop()
+            cls._later.close()
+            cls._later = None
+        slots = cls.slots
+        # one slot is enough. The pool lets one go a little after its greenlet ended, so a
+        # dead greenlet in it is a slot on its way
+        while slots is not None and slots.full() and not any(g.dead for g in slots.greenlets):
+            now, due, soonest = time.monotonic(), None, None
+            for its in sorted(cls._waiting.values(), key=len, reverse=True):
+                oldest = next(iter(its))
+                left = _SLOT_GRACE / len(its) - (now - oldest.since)
+                if left <= 0:
+                    due = oldest
+                    break
+                soonest = left if soonest is None else min(soonest, left)
+            if due is None:
+                if soonest is not None:
+                    cls._later = gevent.get_hub().loop.timer(soonest, ref=False)
+                    cls._later.start(cls._take_a_slot_back)
+                return
+            due.__exit__()
+            if due.greenlet.dead:
+                continue
+            cls._gave_way.add(due.greenlet)
+            due.greenlet.throw(due.ends_with)
+
+
 # MK Nov 2026 - and the wait for the next request held a slot all along. A connection is
 # one greenlet of the pool from accept to close, so each browser held the five or so
 # sockets it keeps alive between two polls, and 64 slots were full at about eleven users:
@@ -2775,6 +2907,29 @@ _idle_out = None       # gevent Group of the connections waiting outside the poo
 _IDLE_WITH_DB = 256
 
 
+class _ReadsInTurn:
+    """The socket file a request body is read from, giving the loop its turn when it went
+    _HUB_HELD without one. pywsgi parses a chunked body a byte at a time from here, and a
+    client that keeps one-byte chunks coming was read for as long as it liked."""
+
+    def __init__(self, raw):
+        from pegaprox.utils.concurrent import hub_held, yield_to_hub
+        self._raw, self._held, self._turn = raw, hub_held, yield_to_hub
+
+    def read(self, *args):
+        if self._held() >= _HUB_HELD:
+            self._turn()
+        return self._raw.read(*args)
+
+    def readline(self, *args):
+        if self._held() >= _HUB_HELD:
+            self._turn()
+        return self._raw.readline(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class _BodyTimedOut(TimeoutError):
     """The request body did not arrive in time. An OSError on purpose: werkzeug answers it
     like a client that went away (400), and the HA fast path reads it as a short body."""
@@ -2789,8 +2944,13 @@ class _BodyDeadline:
     the wire, so nothing after it can be read as the next request.
     """
 
-    def __init__(self, body, seconds):
+    def __init__(self, body, seconds, address=None):
         self._body = body
+        self._address = address
+        self._raw = getattr(body, 'rfile', None)
+        if self._raw is not None:
+            # the turns are taken in the reads, where the Timeout of _timed can fire then
+            body.rfile = _ReadsInTurn(self._raw)
         self._until = time.monotonic() + seconds
         self.expired = False
         self._release = None
@@ -2813,7 +2973,7 @@ class _BodyDeadline:
     @property
     def rfile(self):
         # simple-websocket finds the socket through here, as on pywsgi's own Input
-        return self._body.rfile
+        return self._raw if self._raw is not None else self._body.rfile
 
     def _timed(self, read, *args):
         if self._until is None:
@@ -2826,7 +2986,8 @@ class _BodyDeadline:
         t = gevent.Timeout(max(self._until - time.monotonic(), 0.01))
         t.start()
         try:
-            return read(*args)
+            with _ClientWait(self._address, t):
+                return read(*args)
         except gevent.Timeout as ex:
             if ex is not t:
                 raise
@@ -2886,18 +3047,36 @@ def _note_websocket_servers():
         environ[_WS_SERVER_ENVIRON] = self
 
     server.__init__ = _init
+    # MK Jan 2027 - the reader takes what one recv brought (4096 bytes, hundreds of empty
+    # frames) and reads again, which finds more at once while the client keeps sending: no
+    # other greenlet ran, a socket nobody signed in for included. It gives the loop its turn
+    # as the server's reads do (_HUB_HELD)
+    original_events = server._handle_events
+
+    def _handle_events(self):
+        from pegaprox.utils.concurrent import hub_held, yield_to_hub
+        going = original_events(self)
+        if hub_held() >= _HUB_HELD:
+            yield_to_hub()
+        return going
+
+    server._handle_events = _handle_events
     server._pegaprox_noted = True
     return True
 
 
-def _settle_websocket(ws, timeout=_WS_SETTLE_TIMEOUT):
+def _settle_websocket(ws, timeout=_WS_SETTLE_TIMEOUT, address=None):
     """Until simple-websocket's reader is done with the socket. A client that never answers
     our close gets the socket closed by gevent, which hands the waiting reader an error
     before the descriptor goes."""
     reader = getattr(ws, 'thread', None)
     if reader is None:
         return
-    reader.join(timeout=timeout)
+    import gevent
+    # a wait for the client too (_ClientWait): when its slot is wanted the join ends early,
+    # and what follows runs as for a close left unanswered
+    with gevent.Timeout(None, False) as cut, _ClientWait(address, cut):
+        reader.join(timeout=timeout)
     if reader.is_alive():
         try:
             ws.sock.close()
@@ -2923,6 +3102,7 @@ class _IdleTimeoutMixin:
     _body_timeout = _BODY_TIMEOUT
     _send_timeout = _SEND_TIMEOUT
     _max_idle = _MAX_IDLE_CONNECTIONS
+    client_address = None       # the peer, once pywsgi set it: what _ClientWait goes by
 
     def get_environ(self):
         env = super().get_environ()
@@ -2933,7 +3113,7 @@ class _IdleTimeoutMixin:
             # there, off the clock. Neither WebSocket library reads frames from wsgi.input
             # (geventwebsocket uses the handler's rfile, simple-websocket the socket behind
             # clock.rfile), so every request gets the clock.
-            clock = _BodyDeadline(self.wsgi_input, to)
+            clock = _BodyDeadline(self.wsgi_input, to, self.client_address)
             env['wsgi.input'] = clock
             self.wsgi_input = clock
             env[BODY_DEADLINE_ENVIRON] = clock
@@ -2946,7 +3126,7 @@ class _IdleTimeoutMixin:
             ws = (self.environ or {}).get(_WS_SERVER_ENVIRON)
             if ws is not None:
                 self.close_connection = True
-                _settle_websocket(ws)
+                _settle_websocket(ws, address=self.client_address)
 
     def handle_one_response(self):
         try:
@@ -2983,6 +3163,15 @@ class _IdleTimeoutMixin:
                 t.close()
 
     def handle_one_request(self):
+        # MK Jan 2027 - pywsgi waits between two requests only while the next one has not
+        # come: one queued already (pipelining, no login needed) is read from the buffer, a
+        # route like /api/health does no I/O and its answer fits the socket buffer, so a
+        # client that kept requests queued on one connection was served alone until it
+        # stopped. Once the loop went _HUB_HELD without a round, it gets one first; a
+        # connection that waits for each request wakes just after one and pays nothing
+        from pegaprox.utils.concurrent import hub_held, yield_to_hub
+        if hub_held() >= _HUB_HELD:
+            yield_to_hub()
         result = super().handle_one_request()
         if not isinstance(result, tuple):
             return result
@@ -3008,7 +3197,8 @@ class _IdleTimeoutMixin:
         t = gevent.Timeout(to)
         t.start()
         try:
-            return super().read_request(raw_requestline)
+            with _ClientWait(self.client_address, t):
+                return super().read_request(raw_requestline)
         except gevent.Timeout as ex:
             if ex is t:
                 # pywsgi turns a falsy return into a clean 400 and closes the connection
@@ -3020,11 +3210,12 @@ class _IdleTimeoutMixin:
     def _wait_out_of_the_pool(self):
         """Before the next request line of a connection that served one: its slot goes back
         to the pool while the client takes its time, unless _max_idle connections wait
-        outside already. The first request keeps the slot it was accepted with."""
+        outside already. The first request keeps the slot it was accepted with. True for a
+        peer that keeps its slot on purpose."""
         global _idle_out
         if not self.__dict__.get('_kept_alive'):
             self._kept_alive = True
-            return
+            return False
         # an HA member renews its lease on a kept-alive connection many times a second, a
         # federation member asks for its lease votes every ten seconds and waits five for
         # them: those keep their slot as before, so a pool full of slow requests never holds
@@ -3035,7 +3226,7 @@ class _IdleTimeoutMixin:
         if getattr(self, 'code', None) == 200 and (
                 path.startswith('/api/ha/peer/')
                 or path.split('?', 1)[0] == '/api/federation/peer/lease-vote'):
-            return
+            return True
         import gevent
         import gevent.pool
         from pegaprox.utils.realtime import _leave_request_pool
@@ -3060,6 +3251,10 @@ class _IdleTimeoutMixin:
             return
         import gevent
         from pegaprox.utils.realtime import _rejoin_request_pool
+        if pool is _ClientWait.slots and gevent.getcurrent() not in pool:
+            # a connection that served its client waits for a slot now: one waiting only
+            # for its client gives it way
+            _ClientWait.wanted()
         _rejoin_request_pool(pool)
         if _idle_out is not None:
             _idle_out.discard(gevent.getcurrent())
@@ -3067,7 +3262,7 @@ class _IdleTimeoutMixin:
     def read_requestline(self):
         # MK Nov 2026 - out of the request pool while a kept-alive connection waits, see
         # _MAX_IDLE_CONNECTIONS; read_request takes a slot again
-        self._wait_out_of_the_pool()
+        kept = self._wait_out_of_the_pool()
         to = self._idle_timeout
         if not to or to <= 0:
             return super().read_requestline()          # disabled → old unbounded behaviour
@@ -3075,7 +3270,8 @@ class _IdleTimeoutMixin:
         t = gevent.Timeout(to)
         t.start()
         try:
-            return super().read_requestline()
+            with _ClientWait(self.client_address, t, kept=kept):
+                return super().read_requestline()
         except gevent.Timeout as ex:
             if ex is t:
                 return b''    # idle → empty requestline; gevent closes the conn, slot returns
@@ -3285,6 +3481,20 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
 
     # Custom error handler to suppress SSL errors (from bots/scanners/disconnects)
     class QuietWSGIServer(WSGIServer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # MK Jan 2027 - the socket timeout below starts again with every byte, so a
+            # hello sent a byte every 25 s held its slot for days: the handshake in
+            # wrap_socket gets one clock for the whole of it. An OSError, so the way out in
+            # wrap_socket_and_handle closes the socket
+            wrap = getattr(self, 'wrap_socket', None)
+            if self.ssl_args is not None and wrap is not None and _HANDSHAKE_TIMEOUT > 0:
+                def wrap_in_time(sock, **kw):
+                    import gevent
+                    with gevent.Timeout(_HANDSHAKE_TIMEOUT, socket.timeout('TLS handshake timed out')):
+                        return wrap(sock, **kw)
+                self.wrap_socket = wrap_in_time
+
         def wrap_socket_and_handle(self, client_socket, address):
             """Override to catch SSL errors and the shutdown GreenletExit during handshake.
 
@@ -3307,7 +3517,10 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                     pass
             _no_delay(client_socket)
             try:
-                return super().wrap_socket_and_handle(client_socket, address)
+                # a full pool may take this slot back (_ClientWait), the handshake then ends as
+                # on its timeout. The call covers the whole connection: handle() ends the wait
+                with _ClientWait(address, socket.timeout('timed out')):
+                    return super().wrap_socket_and_handle(client_socket, address)
             except (socket.timeout, OSError) as e:
                 if isinstance(e, socket.timeout) or 'timed out' in str(e).lower():
                     try:
@@ -3337,6 +3550,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 sock.settimeout(None)
             except Exception:
                 pass
+            _ClientWait.over()
             return super().handle(sock, address)
 
         def handle_error(self, *args):
@@ -3381,7 +3595,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 _pk = (_HANDSHAKE_TIMEOUT if _HANDSHAKE_TIMEOUT > 0
                        else _KEEPALIVE_IDLE_TIMEOUT if _KEEPALIVE_IDLE_TIMEOUT > 0 else None)
                 try:
-                    with _gv.Timeout(_pk):
+                    with _gv.Timeout(_pk) as _t, _ClientWait(address, _t):
                         first_byte = client_socket.recv(1, socket.MSG_PEEK)
                 except _gv.Timeout:
                     client_socket.close()
@@ -3421,8 +3635,11 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
             if self._consoles_only:
                 _refuse_plain_http(client_socket)
                 return
-            _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
-                               same_port=True)
+            # a plain head that stops halfway holds its slot as a hello that stops does; given
+            # back, it ends as on a socket timeout, which _answer_plain_http takes quietly
+            with _ClientWait(address, socket.timeout('timed out')):
+                _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
+                                   same_port=True)
 
     # Server args - add WebSocket handler if available
     # MK 2026-05-31 — actually wire `workers` into the request-handler pool.
@@ -3447,6 +3664,8 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
     from pegaprox.utils.realtime import register_request_pool
     request_pool = _RequestPool(workers)
     register_request_pool(request_pool)
+    # MK Jan 2027 - the pool whose slots a connection waiting for its client gives way from
+    _ClientWait.slots = request_pool
     server_kwargs = {'log': None, 'spawn': request_pool, 'handler_class': _IdleTimeoutHandler}
 
     is_ipv6_bind = ':' in bind_host

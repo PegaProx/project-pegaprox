@@ -162,6 +162,44 @@ def bound_whole_answers(session):
     return session
 
 
+class _LoopRound:
+    """When the loop of one hub last came back from polling its sockets and timers: a
+    check watcher notes it once a round, whichever greenlets ran in between."""
+
+    def __init__(self, loop):
+        self.at = time.monotonic()
+        self._watcher = loop.check(ref=False)
+        self._watcher.start(self._note)
+
+    def _note(self):
+        self.at = time.monotonic()
+
+
+def hub_held():
+    """Seconds since the loop of this thread's hub last went round: how long all of its
+    greenlets together have kept it, not the caller alone. MK Jan 2027 - for a caller that
+    reads from a client who can keep data waiting (queued requests, a chunked body, the
+    frames of a websocket): a read finds it there and never waits, and no other greenlet
+    runs until the client stops. One clock for all of them, so many such clients cannot
+    add up their shares. 0.0 where the thread has no hub; the first call on a hub starts
+    the watcher.
+
+    Under libev a round is noted before the greenlets it woke run, under libuv after
+    them, so there a first read after a quiet spell looks held: a turn that was not
+    needed, never one skipped that was."""
+    try:
+        from gevent._hub_local import get_hub_if_exists
+    except ImportError:
+        return 0.0
+    hub = get_hub_if_exists()
+    if hub is None:
+        return 0.0
+    noted = getattr(hub, '_pegaprox_round', None)
+    if noted is None:
+        noted = hub._pegaprox_round = _LoopRound(hub.loop)
+    return time.monotonic() - noted.at
+
+
 class HubTurns:
     """yield_to_hub() from a loop at most every `every` seconds: a step costs a clock read,
     a turn a millisecond, so a loop of a thousand quick steps does not pay a second for it

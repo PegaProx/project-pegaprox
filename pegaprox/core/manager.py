@@ -4702,7 +4702,13 @@ class PegaProxManager:
             # NS: success - reset failure counter
             self._consecutive_failures = 0
             
-            resources = resp.json()['data']
+            # MK Jan 2027 - the rows are what the cluster sends, and the passes that go over
+            # every cluster (guest index, event alerts, restore tests) key and look up by them:
+            # a VMID of a superscript digit or Infinity, a type or node that is a list, raised
+            # there and cost the clusters after this one too. A row without an int VMID, or with a
+            # type or node that is no text, is no guest PVE lists
+            resources = [r for r in resp.json()['data'] if isinstance(r, dict) and type(r.get('vmid')) is int
+                         and all(r.get(k) is None or isinstance(r[k], str) for k in ('type', 'node'))]
             resources.sort(key=lambda x: x.get('vmid', 0))  # consistent order
             
             # add percentage values for UI

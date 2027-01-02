@@ -1016,11 +1016,17 @@ def guest_tags(cid, resources):
     out = {}
     for r in resources or ():
         turns.take()
-        raw = r.get('tags')
-        if not raw or not str(r.get('vmid', '')).isdigit():
+        # MK Jan 2027 - the row is the cluster's and this runs outside the try of a rule: a
+        # VMID of a superscript digit passes str.isdigit() and int() raises, which ended the
+        # tick for the rules of every cluster after this one. ASCII digits or an int only
+        vmid = r.get('vmid') if isinstance(r, dict) else None
+        if isinstance(vmid, str) and vmid.isascii() and vmid.isdigit() and len(vmid) <= 9:
+            vmid = int(vmid)
+        raw = r.get('tags') if type(vmid) is int else None
+        if not raw:
             continue
         parts = raw if isinstance(raw, list) else re.split(r'[;,\s]+', str(raw))
-        out.setdefault(int(r['vmid']), set()).update(str(p).strip().lower() for p in parts if str(p).strip())
+        out.setdefault(vmid, set()).update(str(p).strip().lower() for p in parts if str(p).strip())
     try:
         rows = get_db().conn.execute('SELECT vmid, tag_name FROM vm_tags WHERE cluster_id = ?', (cid,)).fetchall()
     except Exception as e:

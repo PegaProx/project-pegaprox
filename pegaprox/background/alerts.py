@@ -670,6 +670,17 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
             logging.info(f"[AlertCheck]   skip {alert_id}: {target_type} '{target_id}' / {metric} → no value")
             continue
+        # MK Jan 2027 - the value is the cluster's (a CPU load times 100): a text repeats
+        # itself there and raised at the comparison, an int no float holds at the format,
+        # and the rules of every cluster after this one went unchecked each round
+        try:
+            if isinstance(current_value, bool) or not isinstance(current_value, (int, float)) \
+                    or not math.isfinite(current_value):
+                raise ValueError
+        except (ValueError, OverflowError):
+            _record_eval(alert_id, reason=f"metric '{metric}' returned no number for {target_type} '{target_id}'",
+                         cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
+            continue
 
         # Check condition
         triggered = _triggers(current_value, operator, threshold)
@@ -973,7 +984,10 @@ def check_node_status_transitions():
             continue
 
         for node, info in statuses.items():
-            status = (info.get('status') or '').lower()
+            # MK Jan 2027 - the state is what the cluster's node list says: a number there
+            # raised outside the try above and the clusters after this one were not watched
+            status = info.get('status') if isinstance(info, dict) else None
+            status = status.lower() if isinstance(status, str) else ''
             if status not in ('online', 'offline'):
                 continue
             key = (cluster_id, node)

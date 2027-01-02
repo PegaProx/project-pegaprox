@@ -190,6 +190,15 @@ def _run_slot(slot, policy):
                 report['results'].append(entry)
                 _write(report)
                 continue
+            # MK Jan 2027 - the time is the ctime the cluster lists for the backup: one past the
+            # year 9999 raised here, outside the steps that fail on their own, and ended the run
+            try:
+                backup_time = datetime.fromtimestamp(p['backup_ts']).isoformat(timespec='seconds')
+            except (ValueError, OverflowError, OSError) as e:
+                entry['cause'] = f'the cluster lists the backup with a time that is none: {e}'[:200]
+                report['results'].append(entry)
+                _write(report)
+                continue
             # the storage the copy's disks go to has the backup's size free, read right before
             # the restore; what cannot be read counts as no room
             short = backup_verify.room_for(mgr, p['node'], p['volid'], recovery.backup_kind(p['volid']) or p['type'],
@@ -201,7 +210,7 @@ def _run_slot(slot, policy):
                 continue
             params = {'cluster_id': cid, 'node': p['node'], 'vmid': vmid, 'vm_name': p['name'],
                       'vm_type': p['type'], 'backup_volid': p['volid'], 'backup_ts': p['backup_ts'],
-                      'backup_time': datetime.fromtimestamp(p['backup_ts']).isoformat(timespec='seconds'),
+                      'backup_time': backup_time,
                       'source': 'schedule', 'plan': plan, 'auto_cleanup': True}
             if not ha.confirm_step(f'the restore test of {vmid}'):
                 report['state'], report['reason'] = 'stopped', 'the lease of this instance could not be confirmed'
