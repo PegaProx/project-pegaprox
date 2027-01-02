@@ -246,8 +246,12 @@ def test_an_ordinary_client_is_served_as_before(server):
 def test_more_clients_of_one_address_than_slots_are_all_served(server):
     """An office behind one NAT address, reconnecting after a restart: three times as many
     connections at once as the pool has slots, each with a round trip of 0.3 s before its
-    hello. They queue for the slots as before, and none is cut."""
+    hello. They queue for the slots as before, and none is cut. One context for all of them,
+    made before they connect: loading the CA store took each client 30 ms of CPU after its
+    round trip, and on a busy runner the last of twelve sent its hello more than a second
+    late, a client that really was slow."""
     results = []
+    ctx = _ctx()
 
     def client():
         raw = socket.socket()
@@ -256,7 +260,7 @@ def test_more_clients_of_one_address_than_slots_are_all_served(server):
         try:
             raw.connect(('127.0.0.1', server))
             gevent.sleep(0.3)
-            s = _ctx().wrap_socket(raw)
+            s = ctx.wrap_socket(raw)
             s.sendall(b'GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
             data = b''
             while True:
