@@ -120,8 +120,8 @@ def run(tmp_path_factory):
     flags = ['--experimental-global-webcrypto'] if major < 20 else []
     cache = {}
 
-    def _run(mode):
-        if mode not in cache:
+    def _run(mode, again=False):
+        if again or mode not in cache:
             p = subprocess.run(['node', *flags, str(harness), SRC, mode], capture_output=True, text=True,
                                timeout=60)
             assert p.returncode == 0, p.stderr
@@ -157,8 +157,14 @@ def test_the_input_arrives_whole_and_in_order(run, mode):
 
 
 def test_one_send_post_at_a_time(run):
-    got = run('network')
-    assert got['maxInflight'] == 1, f"{got['maxInflight']} send POSTs were out at once"
+    # the typing is timed to come while a POST is out. A runner that holds the timers back lets
+    # it all go out in one batch, a run that shows nothing either way: such a run is done again,
+    # and no run may have two POSTs out at once
+    for attempt in range(5):
+        got = run('network', again=attempt > 0)
+        assert got['maxInflight'] == 1, f"{got['maxInflight']} send POSTs were out at once"
+        if len(got['arrived']) >= 3:
+            break
     assert len(got['arrived']) >= 3, 'the run never got past one batch'
 
 
