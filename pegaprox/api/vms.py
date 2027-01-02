@@ -2295,11 +2295,15 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     # MK Oct 2026 - into a new VMID this is a new guest, over the guest it came from it grows
     # that one by what the backup has more of: the tenant quota counts both, as on create
     from pegaprox.core.batch_restore import restore_adds
+    from pegaprox.api.pbs import guest_is_there, _hold_while_the_restore_runs
+    # MK Jan 2027 - the guest a restore makes is listed at once, locked and empty: held until
+    # it has its size and the task is over, as POST /backup-restore holds it
+    _makes = str(target_vmid) != str(vmid) or not guest_is_there(cluster_id, vmid)
     _qerr, _qwarn = tenant_quota_gate(
         _authz_user, f'restore of {volid}',
         lambda: restore_adds(manager, node, volid, vmid, target_vmid, str(target_vmid) == str(vmid)),
         cluster=manager.config.name,
-        hold={'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': str(target_vmid) == str(vmid)})
+        hold={'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': not _makes, 'fill': _makes})
     if _qerr:
         return _qerr
 
@@ -2353,6 +2357,7 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
         
         if response.status_code == 200:
             task = response.json().get('data', '')
+            _hold_while_the_restore_runs(manager, task)
             # the restored config replaces what the search index read under that id
             guest_index.drop(cluster_id, vm_type, target_vmid)
             user = getattr(request, 'session', {}).get('user', 'system')

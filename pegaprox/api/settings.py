@@ -6323,9 +6323,12 @@ def get_updates_overview():
             if pid and (pid not in backup or at > backup[pid][0]):
                 backup[pid] = (at, entry, str(pname), res)
     if backup and has_permission(user, 'pbs.view'):
+        from pegaprox.api.pbs import require_pbs_unconfined
         seen = {e['cluster_id'] for e in clusters}
         for pid, (at, entry, pname, res) in sorted(backup.items(), key=lambda kv: kv[1][2].lower()):
-            if pid not in pbs_managers or not check_pbs_access(pid)[0]:
+            # MK Jan 2027 - its counts, channel and subscription are what /api/pbs/<id>/apt/updates
+            # and /subscription refuse a caller confined on the server: not here either
+            if pid not in pbs_managers or not check_pbs_access(pid)[0] or require_pbs_unconfined(pid):
                 continue
             row = _overview_host(res, 'pbs')
             # #1420 - cluster_id is the cluster whose check read it last, which for a PBS linked to

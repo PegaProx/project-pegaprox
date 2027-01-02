@@ -4879,6 +4879,9 @@ def restore_backup(cluster_id):
     # guest by what the backup has more of: the tenant quota counts it as a create would
     from pegaprox.core.batch_restore import restore_adds
     _src = next((r.search(volid) for r in _SOURCE_RES if r.search(volid)), None)
+    # MK Jan 2027 - one that makes its guest, into a new VMID or over one that is gone, is
+    # listed at once, locked and empty: held until the guest has its size, not until it is listed
+    _makes = mode == 'new' or (mode == 'overwrite' and not guest_is_there(cluster_id, target_vmid))
     _qerr, _qwarn = tenant_quota_gate(
         _caller, f'restore of {volid}',
         lambda: restore_adds(cm, target_node, volid, int(_src.group(1)) if _src else 0, target_vmid,
@@ -4886,7 +4889,7 @@ def restore_backup(cluster_id):
         cluster=cm.config.name,
         # a test restores into a copy with a VMID of its own, target_vmid is the guest tested
         hold={'cluster_id': cluster_id} if mode == 'test' else
-             {'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': mode == 'overwrite'})
+             {'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': not _makes, 'fill': _makes})
     if _qerr:
         return _qerr
 
@@ -4920,6 +4923,7 @@ def restore_backup(cluster_id):
             got.setdefault('identity_warning', _noid)
         _iwarn = {'identity_warning': got['identity_warning']} if got.get('identity_warning') else {}
         if 'upid' in got:
+            _hold_while_the_restore_runs(cm, got['upid'])
             # MK Nov 2026 - over a guest that is there and without the override, PVE 9.3 may
             # refuse it in the task: that comes back as 409 IDENTITY_MISMATCH with PVE's words,
             # which the wizard turns into its hint to tick the box
@@ -4947,6 +4951,33 @@ def restore_backup(cluster_id):
         return upstream_failure(got['status'], got['error'], pve_status=got['status'], **_iwarn)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
+
+
+# how often the quota hold of a restore asks whether its task still runs
+RESTORE_HOLD_READ = 10.0
+
+
+def _hold_while_the_restore_runs(mgr, upid):
+    """MK Jan 2027 - the quota hold of a restore ends with its task, done or failed: a guest
+    that came out smaller than its backup said is not held on for hours, one a failed
+    restore took away again not at all. The task is read at most every RESTORE_HOLD_READ
+    seconds, and one whose state cannot be read keeps the hold (it runs out in the end)."""
+    import time as _time
+    from pegaprox.api.helpers import quota_hold_alive
+    from pegaprox.core.bulk_migrate import task_state
+    seen = {'at': None, 'alive': True}
+
+    def alive():
+        now = _time.monotonic()
+        if seen['alive'] and (seen['at'] is None or now - seen['at'] >= RESTORE_HOLD_READ):
+            seen['at'] = now
+            try:
+                st = task_state(mgr, upid)
+            except Exception:
+                st = None
+            seen['alive'] = st is None or st[0] == 'running'
+        return seen['alive']
+    quota_hold_alive(alive=alive)
 
 
 def guest_is_there(cluster_id, vmid):
@@ -5214,9 +5245,10 @@ def restore_backup_batch(cluster_id):
     # NS Jan 2027 - the hold names no target VMID yet: the rows restore one after another, maybe
     # hours from now, and a guest put on a later row's number meanwhile (and gone again) dropped
     # that share of a hold that named it. Each is named once a node took its restore (_begin)
+    # MK Jan 2027 - fill: a guest under restore is listed locked and empty, it counts with what it shows
     _qerr, _qwarn = tenant_quota_gate(
         user, f'batch restore of {len(rows)} backup(s)', _batch_adds, cluster=cm.config.name,
-        hold={'cluster_id': cluster_id, 'vmids': []})
+        hold={'cluster_id': cluster_id, 'vmids': [], 'fill': True})
     if _qerr:
         return _qerr
     from flask import g as request_g

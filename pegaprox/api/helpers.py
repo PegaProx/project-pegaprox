@@ -1589,8 +1589,8 @@ def tenant_quota_gate(user, what, adds, cluster='', hold=None):
     back what the caller adds to its answer as quota_warning. Open on a failed check, as the
     create routes are: a quota bug must not stop the work. MK Oct 2026
 
-    hold: where the operation lands, {'cluster_id', 'vmid' or 'vmids', 'grow', 'ttl', 'key',
-    'alive'} (rbac.quota_hold). The check and the hold on what it lets through are taken
+    hold: where the operation lands, {'cluster_id', 'vmid' or 'vmids', 'grow', 'fill', 'ttl',
+    'key', 'alive'} (rbac.quota_hold). The check and the hold on what it lets through are taken
     under one lock per tenant, so two operations at once do not both fit into one slot, and
     every check after it counts the hold until the cluster shows the guest or the growth.
     A request that ends in a refusal or an error (400 and up) drops its hold again;
@@ -1652,7 +1652,8 @@ def _hold_quota(rbac, tid, adds, hold, seen):
         except (TypeError, ValueError):
             base = None
     tok = rbac.quota_hold(tid, cid, adds, vmids=vmids, grow=bool(hold.get('grow')), base=base,
-                          ttl=hold.get('ttl'), key=hold.get('key'), alive=hold.get('alive'))
+                          ttl=hold.get('ttl'), key=hold.get('key'), alive=hold.get('alive'),
+                          fill=bool(hold.get('fill')))
     if tok is None:
         return None
     from flask import g, has_request_context, after_this_request

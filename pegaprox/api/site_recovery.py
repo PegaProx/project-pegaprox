@@ -1552,18 +1552,26 @@ def _test_vmid_range(user):
 def _test_clone_adds(plan, tgt_mgr):
     """What a test adds to the tenant on the target: one guest the size of its replica for
     each guest of the plan the worker clones (approved, not failed over, not another plan's,
-    its replica found). None where it clones nothing. MK Jan 2027"""
+    its replica found). On an external plan the provider builds a test guest for each of
+    them, the size of the source guest (its copy is the provider's, not in the guest list).
+    None where it clones nothing. MK Jan 2027"""
     from pegaprox.api.helpers import guest_size
     from pegaprox.background.site_recovery import replica_vmids, taken_by_another_plan
     from pegaprox.core.replication_providers import plan_is_external
-    if plan_is_external(plan):
-        return None
     approved = {str(v) for v in _approved_vmids(plan)}
     vms = [v for v in _get_plan_vms(plan['id']) if str(v.get('vmid')) in approved
            and not v.get('failed_over') and not taken_by_another_plan(plan, v)]
-    replicas = replica_vmids(plan, vms)
+    external = plan_is_external(plan)
+    src_mgr = cluster_managers.get(plan.get('source_cluster')) if external else None
+    replicas = {} if external else replica_vmids(plan, vms)
     adds = {'vms': 0, 'cores': 0, 'memory_gb': 0.0, 'disk_gb': 0.0}
     for vm in vms:
+        if external:
+            size = guest_size(src_mgr, '', vm.get('vm_type') or 'qemu', vm['vmid']) if src_mgr is not None else {}
+            adds['vms'] += 1
+            for dim in ('cores', 'memory_gb', 'disk_gb'):
+                adds[dim] += size.get(dim) or 0
+            continue
         there, why = replicas[int(vm['vmid'])]
         if why:
             continue

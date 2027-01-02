@@ -36,7 +36,10 @@ handles, and it must not contain a credential all the same. The test guest
 is named SR-TEST-<guest> and the handle says so (name): core does not start
 one without it, and cleanup deletes no guest under any other name, nor
 hands back the copy under one renamed since. vm_type is qemu or lxc; core
-uses the one the provider returns, then the plan guest's type.
+uses the one the provider returns, then the plan guest's type. A test started
+by a tenant with a VMID range has it in plan_ctx as vmid_range ([start, end],
+else None): core does not start a test guest outside it, the cleanup still
+gets its handle.
 On failback the vm_ref also carries recovery_vmid, the id core started at
 the recovery site, which can differ from the plan's vmid.
 

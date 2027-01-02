@@ -857,15 +857,18 @@ def _with_restart(err, mgr, vmid, vm_type):
     return f"{err}; VM {vmid} was stopped for it and could not be started again: {why}"
 
 
-def _external_test_guest(provider, plan, tgt_mgr, vm):
+def _external_test_guest(provider, plan, tgt_mgr, vm, vmid_range=None):
     """A test guest built by the provider, then isolated and started by core.
 
     Returns (result, handle). The handle is kept for cleanup even when start fails,
     so a volume copied for the test can still be removed.
+    vmid_range: (start, end) of the tenant that started the test, or None. The provider
+    finds it in the context as vmid_range, and core starts no test guest outside it.
     """
     from pegaprox.core import replication_providers as rp
     ctx = _plan_ctx(plan, 'test', plan.get('source_cluster'), plan.get('target_cluster'),
                     plan.get('network_mappings'), plan.get('storage_mappings'))
+    ctx['vmid_range'] = list(vmid_range) if vmid_range else None
     try:
         handle = rp.call(provider, 'test_prepare', ctx, _vm_ref(vm)) or {}
     except Exception as exc:
@@ -881,6 +884,12 @@ def _external_test_guest(provider, plan, tgt_mgr, vm):
         return {'success': False, 'error': f'unsupported test guest type {vm_type}'}, handle
     if not test_vmid or test_vmid <= 0 or not node:
         return {'success': False, 'error': 'provider did not return a test guest'}, handle
+    # MK Jan 2027 - a test clone core makes takes a VMID of the tenant's range, so does a test
+    # guest it starts; one outside stays stopped, and the cleanup removes it with its copy
+    if vmid_range and not vmid_range[0] <= test_vmid <= vmid_range[1]:
+        return {'success': False, 'test_vmid': test_vmid, 'vm_type': vm_type,
+                'error': f"the test guest {test_vmid} is outside the tenant's VMID range "
+                         f"({vmid_range[0]}-{vmid_range[1]}), not started"}, handle
     # MK Dec 2026 - the cleanup removes a test guest by that name only: one without it would run
     # on after the cleanup, and its provider copy go from under it
     if not str(handle.get('name') or '').startswith('SR-TEST-'):
@@ -2676,7 +2685,7 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
                     'success': False, 'vm_name': vm_name,
                     'error': f"Replication provider '{plan.get('provider_id') or ''}' is not loaded"}
                 continue
-            outcome, handle = _external_test_guest(provider, plan, tgt_mgr, vm)
+            outcome, handle = _external_test_guest(provider, plan, tgt_mgr, vm, vmid_range)
             outcome['vm_name'] = vm_name
             results[str(vmid)] = outcome
             if handle:

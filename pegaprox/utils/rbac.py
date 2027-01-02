@@ -1177,8 +1177,9 @@ def quota_verdict(tenant_id, add_vms=0, add_cores=0, add_mem_gb=0.0, add_disk_gb
 # _DISK_ALLOC_TTL later). Every check that lets an operation through keeps a hold on what
 # it adds, taken under one lock per tenant together with the check, and check_tenant_quota
 # counts a tenant's holds on top of what it reads. A hold goes once the new guest shows on
-# its cluster, once the growth shows on the guest, when the work behind it reports a
-# failure, or when it runs out. Kept in memory: a restart forgets them.
+# its cluster (a fill hold: once it shows its size), once the growth shows on the guest,
+# when the work behind it reports a failure, or when it runs out. Kept in memory: a
+# restart forgets them.
 
 _QUOTA_HOLD_TTL = 6 * 3600
 _quota_holds = {}           # token -> hold
@@ -1203,11 +1204,14 @@ def _holds_quota_lock(tenant_id):
 
 
 def quota_hold(tenant_id, cluster_id, adds, vmids=(), grow=False, base=None, ttl=None,
-               key=None, alive=None):
+               key=None, alive=None, fill=False):
     """Hold what an operation adds to a tenant until the cluster shows it. vmids: where it
     lands (the new guests, or the one guest that grows); grow: base is that guest's
     footprint as counted before. alive: a callable that answers False once the work behind
-    the hold failed. Returns the token, None when it adds nothing."""
+    the hold failed. fill: the new guests are listed before they have their size, as a
+    restore lists its guest at once, locked and empty; one listed counts with what it
+    shows, the hold keeps the rest of its share. Returns the token, None when it adds
+    nothing."""
     a = {d: max(0.0, _num((adds or {}).get(d))) for d in _HOLD_DIMS}
     if grow:
         a['vms'] = 0.0
@@ -1221,7 +1225,7 @@ def quota_hold(tenant_id, cluster_id, adds, vmids=(), grow=False, base=None, ttl
             pass
     tok = uuid.uuid4().hex
     _quota_holds[tok] = {'tenant': tenant_id, 'cluster': cluster_id, 'adds': a, 'vmids': ids,
-                         'total': len(ids), 'grow': bool(grow) and len(ids) == 1,
+                         'total': len(ids), 'grow': bool(grow) and len(ids) == 1, 'fill': bool(fill) and not grow,
                          'base': {d: _num((base or {}).get(d)) for d in _HOLD_DIMS},
                          'until': time.time() + (ttl or _QUOTA_HOLD_TTL), 'key': key, 'alive': alive}
     return tok
@@ -1285,6 +1289,21 @@ def _pending_usage(tenant_id, seen, retire=True):
                 add = {d: max(0.0, h['base'][d] + h['adds'][d] - _num(fp.get(d)))
                        for d in ('cores', 'memory_gb', 'disk_gb')}
                 add['vms'] = 0.0
+            elif h.get('fill'):
+                # MK Jan 2027 - listed is not there yet: a restore lists its guest at once with
+                # Proxmox VE's defaults, and a hold that ended there let a second restore be
+                # weighed against an empty guest
+                share = {d: h['adds'][d] / float(h['total'] or 1) for d in _HOLD_DIMS}
+                # the guests it stands for and names no VMID of yet (a batch restore) in full
+                unnamed = max(0, h['total'] - len(h['vmids']))
+                add = {d: share[d] * unnamed for d in _HOLD_DIMS}
+                for v in h['vmids']:
+                    fp = rows.get(v)
+                    for d in _HOLD_DIMS:
+                        if fp is None:
+                            add[d] += share[d]
+                        elif d != 'vms':
+                            add[d] += max(0.0, share[d] - _num(fp.get(d)))
             else:
                 # a guest it stands for and names no VMID of yet has not shown either
                 shown = sum(1 for v in h['vmids'] if v in rows)
