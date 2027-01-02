@@ -236,3 +236,38 @@ def test_a_token_on_a_narrower_role_moves_between_pools_it_holds_alike(api, esta
     with _as_token(api, 'boss', 'user'):
         ok, err = sf._authorize_pool_assignment(CL, 'pool_dst', VMID, 'qemu')
     assert ok is False and 'exceed' in err[0].get_json()['error']
+
+
+# A denial holds after the move as it does before it, so a denied permission in the target
+# grant hands nothing and two equal grants still move the guest.
+
+@pytest.mark.parametrize('how', ['own', 'tenant'])
+def test_a_denied_permission_in_both_grants_is_not_gained(api, estate, how):
+    grant = ['pool.view', 'vm.config', 'vm.stop']
+    estate.tenant('t_elsewhere', [])
+    if how == 'own':
+        estate.user('carol', role='user', tenant_id='t_elsewhere', permissions=['pool.assign'],
+                    denied=['vm.stop'])
+    else:
+        estate.user('carol', role='user', tenant_id='t_elsewhere', permissions=['pool.assign'],
+                    tenant_permissions={'t_elsewhere': {'denied': ['vm.stop']}})
+    estate.pool(CL, 'pool_src', 'carol', grant)
+    estate.pool(CL, 'pool_dst', 'carol', grant)
+    _seed_membership(CL, {VMID: ('qemu', 'pool_src')})
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is True, err
+
+
+def test_a_denial_does_not_hide_what_else_the_target_grant_adds(api, estate):
+    estate.tenant('t_elsewhere', [])
+    estate.user('carol', role='user', tenant_id='t_elsewhere', permissions=['pool.assign'],
+                denied=['vm.stop', 'pool.admin'])
+    estate.pool(CL, 'pool_src', 'carol', ['pool.view', 'vm.config', 'vm.stop'])
+    estate.pool(CL, 'pool_dst', 'carol', ['pool.view', 'vm.config', 'vm.stop', 'vm.console'])
+    _seed_membership(CL, {VMID: ('qemu', 'pool_src')})
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is False and 'exceed' in err[0].get_json()['error']
+    # pool.admin stands for the guest's permissions, and a denial of its own name takes none
+    estate.pool(CL, 'pool_dst', 'carol', ['pool.admin'])
+    ok, err = _authorize(api, 'carol', pool_id='pool_dst')
+    assert ok is False and 'exceed' in err[0].get_json()['error']
