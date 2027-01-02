@@ -46,7 +46,8 @@ class _Resp:
     def __init__(self, status=200, body=None, content=b'', text=None):
         self.status_code = status
         self._body = body if body is not None else {}
-        self.content = content
+        # the body a text stands for, as a real response streams it (NS Jan 2027)
+        self.content = content or (text or '').encode()
         self.text = text if text is not None else ''
 
     def json(self):
@@ -141,7 +142,8 @@ def pve(api):
                                              'filepath': 'cm9vdC5weGFyLmRpZHgvZXRjL2hvc3RuYW1l'}, hosts]})
             return _Resp(200, {'data': state.listing})
         if url.endswith('/file-restore/download'):
-            return state.dl_resp or _Resp(200, content=state.file)
+            # a requests Response of an error status is falsy
+            return state.dl_resp if state.dl_resp is not None else _Resp(200, content=state.file)
         raise AssertionError(f'unexpected GET {url}')
 
     def post(url, **kw):
@@ -649,3 +651,52 @@ def test_a_guest_type_the_route_does_not_know_is_refused(admin, pve):
 def test_a_body_without_an_absolute_destination_is_refused(admin, pve, body):
     r = admin.post(f'{URL}/qemu/100/backups/file-restore', json=body)
     assert r.status_code == 400 and not pve.session.get.called
+
+
+def test_of_an_error_the_download_answers_only_its_start_is_read(admin, pve):
+    """The download goes out streamed, where the bound of the cluster session does not
+    reach: .text read all of an error body, here 64 KB of gzip that are 64 MiB unpacked.
+    Of it the reason is read, as before. NS Jan 2027"""
+    import gzip
+    import threading
+    import tracemalloc
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import requests
+    body = gzip.compress(b'{"data":null,"message":"unable to open the backup\\n"' + b' ' * (64 << 20) + b'}')
+
+    class Node(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(500)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass    # the route read what it reads and closed
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), Node)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
+    try:
+        pve.dl_resp = requests.get(f'http://127.0.0.1:{srv.server_address[1]}/download', stream=True, timeout=10)
+        tracemalloc.start()
+        try:
+            r = _restore(admin)
+            peak = tracemalloc.get_traced_memory()[1] / (1 << 20)
+        finally:
+            tracemalloc.stop()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r.status_code == 500, r.get_json()
+    assert r.get_json()['error'].startswith('Could not download file from backup: ')
+    assert 'unable to open the backup' in r.get_json()['error']
+    assert peak < 16, f'{peak:.0f} MiB'
+    assert not pve.session.post.called

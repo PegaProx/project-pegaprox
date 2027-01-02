@@ -235,3 +235,32 @@ def test_an_account_change_that_was_not_stored_is_a_500(api, seed, monkeypatch, 
     r = getattr(admin, method)(path, json=body)
     assert r.status_code == 500, (r.status_code, r.get_data(as_text=True)[:300])
     assert not (r.get_json() or {}).get('success')
+
+
+def test_a_bulk_password_expiry_counts_the_accounts_it_stored(api, db, seed, monkeypatch):
+    """One account of three not stored: the answer is a 500 that names it, the count and
+    the audit row are of the two that were, and the one not stored keeps its date."""
+    admin = api.as_user(seed.user('root_adm', role='admin'))
+    for name in ('alice', 'bob', 'carol'):
+        seed.user(name, role='user')
+    kept = authmod.load_users()['bob'].get('password_changed_at')
+    real = type(db).save_user
+
+    def save_user(self, username, data):
+        if username == 'bob':
+            raise sl.dbcrypto.OperationalError('database or disk is full')
+        return real(self, username, data)
+    monkeypatch.setattr(type(db), 'save_user', save_user)
+    r = admin.post('/api/security/password-expiry/reset-all', json={})
+    body = r.get_json()
+    assert r.status_code == 500 and not body.get('success'), body
+    assert (body['reset_count'], body['not_stored']) == (2, ['bob'])
+    rows = authmod.load_users()
+    assert rows['alice']['password_changed_at'] < '2000' and rows['carol']['password_changed_at'] < '2000'
+    assert rows['bob'].get('password_changed_at') == kept
+    audit, = [dict(a) for a in db.query("SELECT details FROM audit_log WHERE action = 'security.password_reset_all'")]
+    assert audit['details'].startswith('Reset password expiry for 2 users') and 'not stored for 1' in audit['details']
+    # counterproof: with every row stored it is done, as before
+    monkeypatch.setattr(type(db), 'save_user', real)
+    r = admin.post('/api/security/password-expiry/reset-all', json={})
+    assert r.status_code == 200 and r.get_json()['reset_count'] == 3, r.get_json()

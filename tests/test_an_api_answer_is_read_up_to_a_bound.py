@@ -11,9 +11,11 @@ counted after decompression, and such a call fails the way any request without a
 answer does. A call with stream=True is not touched: its caller reads the body in pieces.
 
 The answers the polls ask for every minute (the node list, the version, a login) have a
-lower bound of their own, the ESXi REST calls and the reads of an HA peer one that fits
-their answers, a console ticket is read up to 64 KB, a CA answer up to 64 KB, and what a
-webhook endpoint answers is dropped unread.
+lower bound of their own, the content of a storage (Proxmox VE lists every snapshot of a
+PBS datastore there) the higher one of a PBS answer, the ESXi REST calls and the reads of
+an HA peer one that fits their answers, a console ticket is read up to 64 KB, a CA answer
+up to 64 KB, and what a webhook endpoint answers is dropped unread, as is what a node
+answers the probe of site recovery and an ESXi host an upload into a guest.
 
 Real requests: a loopback endpoint answers whatever it is asked with a compressed body of
 the size the test names, over TLS wherever the code under test writes the URL itself.
@@ -22,8 +24,11 @@ NS Jan 2027
 import datetime
 import gzip
 import io
+import ipaddress
 import ssl
 import threading
+import tracemalloc
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -36,6 +41,9 @@ from pegaprox.models.tasks import PegaProxConfig
 from pegaprox.utils.sanitization import AnswerTooLarge, bound_answers
 
 BOUND = 1024 * 1024
+MIB = 1024 * 1024
+# the bounds as they ship, before the fixture `node` narrows them
+SHIPPED_MAX, SHIPPED_PBS = sanitization.MAX_API_ANSWER_BYTES, sanitization.PBS_ANSWER_BYTES
 NODES = b'{"data": [{"node": "pve1", "status": "online"}]'
 PASSWORD = 'pw-of-the-cluster'
 
@@ -314,6 +322,47 @@ def test_a_node_list_has_a_bound_of_its_own(node, db, monkeypatch, path, refused
         assert len(s.get(url).content) == 3 * BOUND
 
 
+# --- the content of a storage ---------------------------------------------------------------
+
+def test_the_content_of_a_storage_is_read_up_to_the_bound_of_a_pbs_answer(node, db, monkeypatch):
+    """Proxmox VE lists every snapshot of a PBS datastore once more as the content of its
+    storage, and a datastore of 10,000 guests holds a few hundred thousand of them: that
+    list has the bound of the PBS answers, every other path keeps its own."""
+    monkeypatch.setattr(sanitization, 'PBS_ANSWER_BYTES', 4 * BOUND)
+    endpoint = node(3 * BOUND, https=True)
+    m = _pve(endpoint.port)
+    storage = f'https://127.0.0.1:{endpoint.port}/api2/json/nodes/pve1/storage'
+    s = m._create_session()
+    for path in ('/pbs-main/content', '/pbs-main/content/', '/pbs%2Fmain/content'):
+        r = s.get(storage + path, params={'content': 'backup'})
+        assert r.status_code == 200 and len(r.content) == 3 * BOUND, path
+    assert len(m._api_get(f'{storage}/pbs-main/content').content) == 3 * BOUND
+    # one volume, another call on the storage, the cluster resources: the bound of any answer
+    for url in (f'{storage}/pbs-main/content/pbs-main:backup%2Fvm%2F100', f'{storage}/pbs-main/status',
+                f'{storage}/pbs-main/contents', f'https://127.0.0.1:{endpoint.port}/api2/json/cluster/resources'):
+        with pytest.raises(AnswerTooLarge):
+            s.get(url)
+    # and the listing itself ends at its own bound
+    past = node(4 * BOUND + 1, https=True)
+    with pytest.raises(AnswerTooLarge):
+        s.get(f'https://127.0.0.1:{past.port}/api2/json/nodes/pve1/storage/pbs-main/content')
+
+
+def test_a_listing_past_the_bound_of_any_answer_is_read_with_the_bounds_as_shipped(node, db, monkeypatch):
+    """Some 100,000 snapshots at 300 to 400 bytes each: past 32 MiB, within 128 MiB."""
+    monkeypatch.setattr(sanitization, 'MAX_API_ANSWER_BYTES', SHIPPED_MAX)
+    monkeypatch.setattr(sanitization, 'PBS_ANSWER_BYTES', SHIPPED_PBS)
+    size = SHIPPED_MAX + 8 * MIB
+    assert size < SHIPPED_PBS
+    endpoint = node(size, https=True)
+    s = _pve(endpoint.port)._create_session()
+    api = f'https://127.0.0.1:{endpoint.port}/api2/json'
+    r = s.get(f'{api}/nodes/pve1/storage/pbs-main/content', params={'content': 'backup'})
+    assert len(r.content) == size and r.json()['data'][0]['node'] == 'pve1'
+    with pytest.raises(AnswerTooLarge):
+        s.get(f'{api}/cluster/resources')
+
+
 # --- ESXi -------------------------------------------------------------------------------------
 
 def _esxi(port):
@@ -333,6 +382,76 @@ def test_an_esxi_answer_is_not_unpacked(node):
 def test_an_esxi_answer_of_a_real_size_is_read(node):
     endpoint = node(BOUND, https=True)
     assert _esxi(endpoint.port).api_get('/api/esx/host')['data'] == {'data': [{'node': 'pve1', 'status': 'online'}]}
+
+
+# --- the calls that read no answer ---------------------------------------------------------
+
+@pytest.fixture
+def trusted(tmp_path, monkeypatch):
+    """A server context with a certificate for 127.0.0.1 that requests trusts: a call with
+    verify on gets through the handshake to the answer."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'pve1')])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]),
+                           critical=False)
+            .sign(key, hashes.SHA256()))
+    (tmp_path / 'node.pem').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / 'node.key').write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                                          serialization.PrivateFormat.PKCS8,
+                                                          serialization.NoEncryption()))
+    monkeypatch.setenv('REQUESTS_CA_BUNDLE', str(tmp_path / 'node.pem'))
+    for var in ('CURL_CA_BUNDLE', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
+        monkeypatch.delenv(var, raising=False)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(tmp_path / 'node.pem'), str(tmp_path / 'node.key'))
+    return ctx
+
+
+def _peak_mib(call):
+    """(what call returns, the most memory Python held meanwhile past the start, in MiB)"""
+    tracemalloc.start()
+    try:
+        got = call()
+        return got, tracemalloc.get_traced_memory()[1] / MIB
+    finally:
+        tracemalloc.stop()
+
+
+def test_the_site_recovery_probe_leaves_what_a_node_answers_unread(node, trusted):
+    """That a host answers is all the fence asks: 64 KB of gzip were 64 MiB read here."""
+    from pegaprox.background import sr_fence
+    endpoint = node(64 * MIB, ctx=trusted)
+    mgr = types.SimpleNamespace(config=types.SimpleNamespace(host='127.0.0.1', fallback_hosts=[]),
+                                api_port=endpoint.port, current_host=None)
+    got, peak = _peak_mib(lambda: sr_fence.answers(mgr, timeout=5))
+    # the certificate passed: the call reached the node, it is no failed handshake
+    assert got is True and endpoint.seen == [('GET', '/api2/json/version')]
+    assert peak < 16, f'{peak:.0f} MiB'
+
+
+def test_what_an_esxi_host_answers_an_upload_into_the_guest_is_dropped_unread(node):
+    from pegaprox.core import esxi_guestops as go
+    endpoint = node(64 * MIB, https=True)
+    s = go.GuestSession(types.SimpleNamespace(ssl_verify=False, host='127.0.0.1'), 'vm-42', 'Administrator', None)
+    s.upload_ticket = lambda path, size: f'https://127.0.0.1:{endpoint.port}/guestFile?id=1&token=t'
+    got, peak = _peak_mib(lambda: s.put('C:\\ProgramData\\go.flag', b'go'))
+    assert got is None and endpoint.seen == [('PUT', '/guestFile')]
+    assert peak < 16, f'{peak:.0f} MiB'
+    # the status still counts
+    refused = node(0, https=True, status=500)
+    s.upload_ticket = lambda path, size: f'https://127.0.0.1:{refused.port}/guestFile?id=1&token=t'
+    with pytest.raises(go.GuestOpsError) as e:
+        s.put('C:\\x', b'1')
+    assert '500' in e.value.msg
 
 
 # --- the console tickets --------------------------------------------------------------------
@@ -421,3 +540,6 @@ def test_a_ca_answer_is_read_up_to_64_kb(node, monkeypatch):
         acme._acme_request('GET', f'http://127.0.0.1:{big.port}/directory')
     small = node(32 * 1024)
     assert len(acme._acme_request('GET', f'http://127.0.0.1:{small.port}/directory').content) == 32 * 1024
+    # the URLs of an order come from the CA's directory: a path of its choosing gets no more
+    with pytest.raises(AnswerTooLarge):
+        acme._acme_request('GET', f'http://127.0.0.1:{big.port}/api2/json/nodes/a/storage/b/content')
