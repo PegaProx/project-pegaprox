@@ -9,10 +9,13 @@ came free. A client without an account shut the port with 64 sockets. And the ha
 was a socket timeout, which starts again with every byte: a hello sent a byte at a time held
 its slot for days.
 
-Now a wait for the client that is in a slot is registered (_ClientWait). When one begins with
-the pool full, the oldest wait of the address with the most of them is ended as its own clock
-would end it, after a grace the waits of one address share. A route at work and an answer on
-its way are no wait. The handshake has one clock for the whole of it.
+Now a wait for the client that is in a slot is registered (_ClientWait), the first message of
+a websocket nobody signed in for among them. When one begins with the pool full, a wait past
+its grace is ended as its own clock would end it: of the address with the most of those, the
+oldest. The grace is each wait's own. Split between the waits of an address, it cut an office
+behind one NAT address: 32 handshakes at 31 ms each, less than a round trip, while nobody else
+waited. A route at work and an answer on its way are no wait. The handshake has one clock for
+the whole of it.
 
 The real server runs in a subprocess with a pool of four and a handshake timeout of two
 seconds. MK Jan 2027
@@ -217,42 +220,147 @@ def test_an_ordinary_client_is_served_as_before(server):
         assert answer.endswith(b'pong') and took < 2, (answer[:120], took)
 
 
+def test_more_clients_of_one_address_than_slots_are_all_served(server):
+    """An office behind one NAT address, reconnecting after a restart: three times as many
+    connections at once as the pool has slots, each with a round trip of 0.3 s before its
+    hello. They queue for the slots as before, and none is cut."""
+    results = []
+
+    def client():
+        raw = socket.socket()
+        raw.bind((OTHER, 0))
+        raw.settimeout(15)
+        try:
+            raw.connect(('127.0.0.1', server))
+            gevent.sleep(0.3)
+            s = _ctx().wrap_socket(raw)
+            s.sendall(b'GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+            data = b''
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            results.append(data.endswith(b'pong') or data[:80])
+        except OSError as e:
+            results.append(repr(e))
+        finally:
+            raw.close()
+    gevent.joinall([gevent.spawn(client) for _ in range(3 * POOL)], timeout=30)
+    assert results.count(True) == 3 * POOL, results
+
+
 # --- which wait gives way ----------------------------------------------------------------------
 
-def test_the_busiest_address_gives_way_first_and_its_oldest_wait(monkeypatch):
+@pytest.fixture
+def waits(monkeypatch):
+    """(pool, wait) on a pool of `size` with a grace of 0.2 s. wait(address, name, hold) waits
+    in the pool as a connection waits for its client; names that gave way are in pool.ended."""
     import gevent.pool
     import pegaprox.app as app_mod
     W = app_mod._ClientWait
-    pool = gevent.pool.Pool(4)
-    monkeypatch.setattr(W, 'slots', pool)
+    monkeypatch.setattr(app_mod, '_SLOT_GRACE', 0.2)
     monkeypatch.setattr(W, '_waiting', {})
     monkeypatch.setattr(W, '_of', {})
-    monkeypatch.setattr(app_mod, '_SLOT_GRACE', 0.2)
-    ended, again = [], []
+    made = []
 
     class _Cut(Exception):
         pass
 
-    def wait(address, name, hold=3.0):
-        cut = _Cut(name)
-        try:
-            with W((address, 1), cut):
-                gevent.sleep(hold)
-        except _Cut:
-            ended.append(name)
-            # a connection that gave way does not get to wait again
+    def make(size):
+        pool = gevent.pool.Pool(size)
+        pool.ended, pool.again = [], []
+        monkeypatch.setattr(W, 'slots', pool)
+        made.append(pool)
+
+        def wait(address, name, hold=3.0):
+            cut = _Cut(name)
             try:
                 with W((address, 1), cut):
-                    again.append(name)
+                    gevent.sleep(hold)
             except _Cut:
-                pass
+                pool.ended.append(name)
+                # a connection that gave way does not get to wait again
+                try:
+                    with W((address, 1), cut):
+                        pool.again.append(name)
+                except _Cut:
+                    pass
+        return pool, wait
+    yield make
+    for pool in made:
+        pool.kill(block=True, timeout=2)
+
+
+def test_the_busiest_address_gives_way_first_and_its_oldest_wait(waits):
+    pool, wait = waits(5)
     pool.spawn(wait, '10.0.0.1', 'user')
-    gevent.sleep(0.3)                       # past the grace of an address with one wait
+    gevent.sleep(0.05)
     pool.spawn(wait, '10.0.0.9', 'flood-1')
     gevent.sleep(0.05)
     pool.spawn(wait, '10.0.0.9', 'flood-2')
     gevent.sleep(0.05)
-    pool.spawn(wait, '10.0.0.9', 'flood-3')   # the pool is full with this one
+    pool.spawn(wait, '10.0.0.9', 'flood-3')
+    gevent.sleep(0.2)                         # all of them past the grace now
+    pool.spawn(wait, '10.0.0.5', 'new')       # the pool is full with this one
+    gevent.sleep(0.1)
+    assert pool.ended == ['flood-1'] and pool.again == [], (pool.ended, pool.again)
+
+
+def test_no_wait_within_the_grace_is_cut_however_many_its_address_has(waits):
+    """Three times as many waits of one address as the pool has slots, each over after
+    0.15 s, within the grace of 0.2 s: they queue for the slots, and none gives way."""
+    pool, wait = waits(8)
+    for i in range(24):
+        pool.spawn(wait, '10.0.0.9', f'office-{i}', 0.15)
+    pool.join(timeout=5)
+    assert pool.ended == [], pool.ended
+
+
+def test_a_wait_of_a_client_spread_over_addresses_goes_before_an_office_with_more(waits):
+    """One wait each from many addresses, past the grace, and an office with two: one past
+    the grace, one not. The oldest of the waits past the grace goes, not the office's."""
+    pool, wait = waits(5)
+    for i in range(3):
+        pool.spawn(wait, f'10.0.1.{i}', f'spread-{i}')
+        gevent.sleep(0.01)
+    gevent.sleep(0.07)
+    pool.spawn(wait, '10.0.0.1', 'office-1')
+    gevent.sleep(0.25)
+    pool.spawn(wait, '10.0.0.1', 'office-2')   # the pool is full with this one
+    gevent.sleep(0.1)
+    assert pool.ended == ['spread-0'], pool.ended
+
+
+def test_a_websocket_waiting_for_its_session_gives_its_slot_back(api, waits):
+    """/api/ws/updates takes the session in its first message and gives the client 3 s for it,
+    in a slot of the pool. When the slot is wanted it gives way, and ends as with no message."""
+    pool, wait = waits(2)
+    route = api.app.view_functions['__flask_sock.ws_live_updates'].__wrapped__
+
+    class _Silent:
+        def __init__(self):
+            self.sent = []
+
+        def receive(self, timeout=None):
+            gevent.sleep(timeout)
+
+        def send(self, msg):
+            self.sent.append(msg)
+    ws, done = _Silent(), []
+
+    def connect():
+        import pegaprox.app as app_mod
+        with api.app.test_request_context('/api/ws/updates', environ_base={'REMOTE_ADDR': '10.0.0.9'}):
+            start = time.monotonic()
+            route(ws)
+            done.append(time.monotonic() - start)
+        # and having given way, it does not get to wait again
+        done.append(app_mod.waiting_for_the_client('10.0.0.9', lambda: gevent.sleep(3) or 'waited'))
+    pool.spawn(connect)
+    gevent.sleep(0.3)
+    pool.spawn(wait, '10.0.0.1', 'user')       # the pool is full with this one
     gevent.sleep(0.2)
-    assert ended == ['flood-1'] and again == [], (ended, again)
-    pool.kill(block=True, timeout=2)
+    assert done and done[0] < 1, f'the websocket held its slot for {done}'
+    assert done[1:] == [None]
+    assert pool.ended == [] and ws.sent == []
