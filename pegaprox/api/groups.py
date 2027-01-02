@@ -54,16 +54,38 @@ def _group_denied_as_missing(group, user):
     tenant-scoped caller may act on their own tenant's groups only, and a global
     (tenant_id NULL) group is admin-only. What changes is what the CALLER is told —
     routes now answer the same 404 either way. The audit entry still records the denial,
-    because that is about what we keep, not about what we disclose.
+    because that is about what we keep, not about what we disclose (_group_refusal).
     """
     _ut = _user_tenant(user)
     if not _ut:
-        return False                      # global admin / default tenant: unscoped
+        return False                      # global admin / default tenant with every cluster: unscoped
     tid = group['tenant_id'] if 'tenant_id' in group.keys() else group.get('tenant_id')
     return tid is None or tid != _ut
 
 
 _GROUP_MISSING = ({'error': 'Group not found'}, 404)
+
+
+def _asked_id(value):
+    """A group id as the request sent it, fit for an audit line."""
+    return _sl(str(value))[:64]
+
+
+def _group_refusal(group, user, usr, action, details, ip=None):
+    """None when this caller may use `group`, else the 404 of a group that is not there.
+
+    MK Jan 2027 - `group` is what the lookup found, None for an id nobody has. The refused
+    caller reads its own rows back (GET /api/audit, and a cluster route files the row in the
+    cluster's trail), and the row of a foreign group named that group while a missing id left
+    none. A tenant-scoped caller now leaves the same row for both, so `details` names the id
+    that was sent and nothing from the row. An unscoped caller is never refused a group, it
+    only misses one, and that is not recorded.
+    """
+    if group and not _group_denied_as_missing(group, user):
+        return None
+    if _user_tenant(user):
+        log_audit(usr, action, details, ip_address=ip)
+    return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
 
 
 def _confined_in_member(group_id, user, also=()):
@@ -171,7 +193,8 @@ def _user_tenant(user: dict):
     key `tenant_id` (never `tenant`), so that was ALWAYS None — every tenant user
     fell into the admin branch and saw every other tenant's groups/metrics.
     Admin + the implicit 'default' tenant stay unscoped (None = see all) so
-    single-tenant installs are unaffected; a real tenant gets scoped.
+    single-tenant installs are unaffected; a real tenant gets scoped. The default
+    tenant only while it reaches every cluster (below).
     """
     # MK Sep 2026 - effective_role, not role. An API token restricted to viewer/user but
     # owned by an administrator carries role='admin' in the stored record, so reading the
@@ -181,7 +204,13 @@ def _user_tenant(user: dict):
     # default-tenant account on another tenant's role acts in that tenant's clusters
     # (get_user_clusters) and read here as unscoped, so it edited every tenant's groups.
     tid = acting_tenant(user)
-    if tid is None or tid == DEFAULT_TENANT_ID:
+    if tid is None:
+        return None
+    # MK Jan 2027 - a default tenant given a cluster list (or a group of its own with a
+    # cluster in it) is held to those clusters by get_user_clusters like any tenant. Read as
+    # unscoped here it changed every tenant's groups, joined a global group and armed its
+    # balancer, which then moved another tenant's guests onto its cluster
+    if tid == DEFAULT_TENANT_ID and get_user_clusters(user, include_pools=False) is None:
         return None
     return tid
 
@@ -294,23 +323,20 @@ def update_cluster_group(group_id):
     db = get_db()
     
     row = db.query_one('SELECT * FROM cluster_groups WHERE id = ?', (group_id,))
-    if not row:
-        return jsonify({'error': 'Group not found'}), 404
-    group = dict(row)
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     user = _authz_caller()
     ip = request.remote_addr
 
     # Check tenant access - non-admins can only edit their tenant's groups
-    if not _is_admin(user):
-        user_tenant = _user_tenant(user)
-        # NS Aug 2026 (Aikido pentest) — a global (tenant_id NULL) group is admin-only for writes;
-        # the old `group['tenant_id'] and ...` let any admin.groups holder edit a global group
-        # (and flip its cross-cluster live-migration settings). NULL now denies non-admins too.
-        if _group_denied_as_missing(group, user):
-            log_audit(usr, 'cluster_group.update_denied', f"Access denied to group '{group['name']}' (ID: {group_id}) - tenant mismatch", ip_address=ip)
-            return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # NS Aug 2026 (Aikido pentest) - a global (tenant_id NULL) group is admin-only for writes;
+    # the old `group['tenant_id'] and ...` let any admin.groups holder edit a global group
+    # (and flip its cross-cluster live-migration settings). NULL now denies non-admins too.
+    refused = _group_refusal(row, user, usr, 'cluster_group.update_denied',
+                             f"Access denied to group (ID: {_asked_id(group_id)}) - no such group for this caller", ip)
+    if refused:
+        return refused
+    group = dict(row)
     # MK Jan 2027 - both dialogs send the balancer fields with every save, a rename too: what
     # counts is whether the row would balance more than it does, and the tuple checked here
     # is the one written below
@@ -378,22 +404,19 @@ def delete_cluster_group(group_id):
     db = get_db()
     
     group = db.query_one('SELECT * FROM cluster_groups WHERE id = ?', (group_id,))
-    if not group:
-        return jsonify({'error': 'Group not found'}), 404
     
     usr = getattr(request, 'session', {}).get('user', 'system')
     user = _authz_caller()
     ip = request.remote_addr
     
     # Check tenant access
-    if not _is_admin(user):
-        user_tenant = _user_tenant(user)
-        # NS Aug 2026 (Aikido pentest) — a global (tenant_id NULL) group is admin-only for
-        # writes; the old `group['tenant_id'] and ...` let any admin.groups holder delete a
-        # global group (which the background balancer acts on across ALL tenants' clusters).
-        if _group_denied_as_missing(group, user):
-            log_audit(usr, 'cluster_group.delete_denied', f"Access denied to delete group '{group['name']}' (ID: {group_id}) - tenant mismatch", ip_address=ip)
-            return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # NS Aug 2026 (Aikido pentest) - a global (tenant_id NULL) group is admin-only for
+    # writes; the old `group['tenant_id'] and ...` let any admin.groups holder delete a
+    # global group (which the background balancer acts on across ALL tenants' clusters).
+    refused = _group_refusal(group, user, usr, 'cluster_group.delete_denied',
+                             f"Access denied to delete group (ID: {_asked_id(group_id)}) - no such group for this caller", ip)
+    if refused:
+        return refused
     # MK Jan 2027 - it ungroups every member at once, what assign_cluster_to_group refuses a
     # confined caller for one of them. Asked while they are still members
     _cerr = _confined_in_member(group_id, user)
@@ -496,25 +519,41 @@ def assign_cluster_to_group(cluster_id):
         log_audit(usr, 'cluster.group_assign_denied', f"Access denied to re-group cluster {cluster_id} — not tenant-owned", ip_address=ip)
         return jsonify({'error': 'Access denied - you do not own this cluster'}), 403
 
+    # MK Jan 2027 - the group the cluster is in now is a grant of that group's tenant
+    # (rbac._role_clusters): taking the cluster out of it, into another group or none, takes
+    # the cluster from that tenant. Only who manages that group does it, and an unscoped
+    # account of the default tenant stays out of a tenant's group on this side too
+    old_group = db.query_one('''
+        SELECT cg.id, cg.name, cg.tenant_id FROM clusters c
+        LEFT JOIN cluster_groups cg ON c.group_id = cg.id
+        WHERE c.id = ?
+    ''', (cluster_id,))
+    if old_group and old_group['id'] and not _is_admin(user) and (
+            _group_denied_as_missing(old_group, user)
+            or (old_group['tenant_id'] and old_group['tenant_id'] != acting_tenant(user))):
+        log_audit(usr, 'cluster.group_assign_denied', f"Access denied to take cluster {cluster_id} out of group (ID: {old_group['id']}) - not a group of this caller", ip_address=ip)
+        return jsonify({'error': 'Access denied - the cluster is in a group you do not manage'}), 403
+
     # Verify group exists and user has access to it
     if group_id:
         group = db.query_one('SELECT name, tenant_id, cross_cluster_lb_enabled, cross_cluster_dry_run '
                              'FROM cluster_groups WHERE id = ?', (group_id,))
-        if not group:
-            return jsonify({'error': 'Group not found'}), 404
-        
+        # NS Oct 2026 - the check below lets a NULL (global) group through, and a global
+        # group is admin-only for a tenant-scoped caller, as in update/delete: a tenant
+        # could put its own cluster into one, where a live cross-cluster balance of that
+        # group moves other tenants' guests onto it (#986)
+        # MK Jan 2027 - the row goes into this cluster's trail, which the caller reads: the id
+        # as sent, cut, and never the name of the group
+        refused = _group_refusal(group, user, usr, 'cluster.group_assign_denied',
+                                 f"Access denied to assign cluster {cluster_id} to group (ID: {_asked_id(group_id)}) - no such group for this caller", ip)
+        if refused:
+            return refused
+
         # Check tenant access to target group
         if not _is_admin(user):
-            # NS Oct 2026 - the check below lets a NULL (global) group through, and a global
-            # group is admin-only for a tenant-scoped caller, as in update/delete: a tenant
-            # could put its own cluster into one, where a live cross-cluster balance of that
-            # group moves other tenants' guests onto it (#986)
-            if _group_denied_as_missing(group, user):
-                log_audit(usr, 'cluster.group_assign_denied', f"Access denied to assign cluster {cluster_id} to group '{group['name']}' - tenant mismatch", ip_address=ip)
-                return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
             user_tenant = _user_tenant(user)
             if group['tenant_id'] and group['tenant_id'] != user_tenant:
-                log_audit(usr, 'cluster.group_assign_denied', f"Access denied to assign cluster {cluster_id} to group '{group['name']}' - tenant mismatch", ip_address=ip)
+                log_audit(usr, 'cluster.group_assign_denied', f"Access denied to assign cluster {cluster_id} to group (ID: {_asked_id(group_id)}) - tenant mismatch", ip_address=ip)
                 return jsonify({'error': 'Access denied - group belongs to different tenant'}), 403
         # MK Jan 2027 - a group that balances for real takes this cluster's guests and sends the
         # other members' guests onto it: no less than arming it. Off or in dry run it moves nothing
@@ -528,12 +567,7 @@ def assign_cluster_to_group(cluster_id):
     else:
         group_name = 'Ungrouped'
     
-    # Get old group for audit
-    old_group = db.query_one('''
-        SELECT cg.name FROM clusters c 
-        LEFT JOIN cluster_groups cg ON c.group_id = cg.id 
-        WHERE c.id = ?
-    ''', (cluster_id,))
+    # old group for audit, read above
     old_group_name = old_group['name'] if old_group and old_group['name'] else 'Ungrouped'
     
     db.execute('''
@@ -739,13 +773,17 @@ def get_cluster_group_lb_history(group_id):
     if _cerr:
         return _cerr
 
-    # a migration of this group says "(group:<id>)", which no other id and no guest name
-    # matches (a bare substring of the id did). Not who ran it nor from where
+    # MK Jan 2027 - a row of this group opens with "[group:<id>] ", written by the server
+    # ahead of any name. "(group:<id>)" anywhere in it was matched before, and group and guest
+    # names stand in that text: a tenant's group named after a global group's id (every
+    # tenant is listed those) had the balancer's rows about it shown as that group's history.
+    # The second pattern is a migration logged before, which closes with the id.
+    # Not who ran it nor from where
     tag = group_id.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     events = db.query(
         "SELECT timestamp, action, details FROM audit_log WHERE action LIKE 'xclb.%' "
-        "AND details LIKE ? ESCAPE '\\' ORDER BY timestamp DESC LIMIT 50",
-        (f'%(group:{tag})%',)
+        "AND (details LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\') ORDER BY timestamp DESC LIMIT 50",
+        (f'[group:{tag}] %', f'Cross-cluster LB: Migrated %(group:{tag})')
     )
 
     return jsonify([dict(e) for e in events] if events else [])
@@ -757,30 +795,26 @@ def trigger_xclb_balance_now(group_id):
     """Manual cross-cluster balance trigger (#149)"""
     db = get_db()
     row = db.query_one('SELECT * FROM cluster_groups WHERE id = ?', (group_id,))
-    if not row:
-        return jsonify({'error': 'Group not found'}), 404
-
-    group = dict(row)
 
     # M-3 (BOLA): this spawns REAL cross-cluster VM migrations — gate it on group
     # ownership, not just the cluster.config perm. A tenant user must not trigger
     # rebalancing on another tenant's group. Admins/default tenant unscoped.
     usr = getattr(request, 'session', {}).get('user', 'system')
-    _ut = _user_tenant(_authz_caller())
     # NS Aug 2026 (Aikido pentest) — a tenant-scoped user (_ut set) must not trigger balancing
     # on a global (tenant_id NULL) group either; treat NULL-tenant as admin-only for this write.
-    if _group_denied_as_missing(group, _authz_caller()):
-        # the denial is still recorded; only what the caller is told changes
-        log_audit(usr, 'xclb.manual_denied',
-                  f"Denied cross-cluster balance on group {_sl(str(group.get('name', group_id)))} (tenant mismatch)")
-        return jsonify(_GROUP_MISSING[0]), _GROUP_MISSING[1]
+    # the denial is still recorded; only what the caller is told changes
+    refused = _group_refusal(row, _authz_caller(), usr, 'xclb.manual_denied',
+                             f"Denied cross-cluster balance on group (ID: {_asked_id(group_id)}) - no such group for this caller")
+    if refused:
+        return refused
+    group = dict(row)
     # MK Jan 2027 - the run spawned below knows no caller and moves whichever guest of the
     # busiest member it picks: a caller confined in a member is stopped as trigger_balance_now
     # stops one for a single cluster, balancer on or off
     _cerr = _confined_in_member(group_id, _authz_caller())
     if _cerr:
         log_audit(usr, 'xclb.manual_denied',
-                  f"Denied cross-cluster balance on group {_sl(str(group.get('name', group_id)))} (confined in a member cluster)")
+                  f"Denied cross-cluster balance on group (ID: {_asked_id(group_id)}) (confined in a member cluster)")
         return _cerr
 
     if not group.get('cross_cluster_lb_enabled'):
@@ -790,7 +824,9 @@ def trigger_xclb_balance_now(group_id):
     import gevent
     gevent.spawn(run_cross_cluster_balance_check, group)
 
-    log_audit(usr, 'xclb.manual', f"Manual cross-cluster balance triggered for group {group.get('name', group_id)}")
+    # lb-history finds the row by the id it opens with, before the name and before what
+    # log_audit adds at the end for a forwarded request
+    log_audit(usr, 'xclb.manual', f"[group:{group_id}] Manual cross-cluster balance triggered for group {group.get('name', group_id)}")
 
     return jsonify({'message': 'Cross-cluster balance check started'})
 

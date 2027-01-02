@@ -183,8 +183,10 @@ def run_cross_cluster_balance_check(group):
     # 4. dry run check
     if dry_run:
         logger.info(f"[XCLB] Dry run - would migrate VM from {hi_cid} to {lo_cid}")
+        # MK Jan 2027 - the id opens the row, ahead of the name a tenant picks: lb-history
+        # tells a group's rows by that and nothing else
         _audit_both('xclb.dry_run',
-                    f"Cross-cluster LB dry run: group '{group_name}' imbalance "
+                    f"[group:{group_id}] Cross-cluster LB dry run: group '{group_name}' imbalance "
                     f"{diff:.1f} > {threshold} ({hi_cid} -> {lo_cid})", (hi_cid, hi_mgr), (lo_cid, lo_mgr))
         return
 
@@ -322,8 +324,8 @@ def run_cross_cluster_balance_check(group):
                 daemon=True
             ).start()
             _audit_both('xclb.migrate',
-                        f"Cross-cluster LB: Migrated {vm_type}/{vmid} ({vm_name}) "
-                        f"from {hi_cid} to {lo_cid} (group:{group_id})", (hi_cid, hi_mgr), (lo_cid, lo_mgr))
+                        f"[group:{group_id}] Cross-cluster LB: Migrated {vm_type}/{vmid} ({vm_name}) "
+                        f"from {hi_cid} to {lo_cid}", (hi_cid, hi_mgr), (lo_cid, lo_mgr))
         else:
             logger.error(f"[XCLB] Migration failed: {result.get('error')}")
             lo_mgr.delete_api_token(token_name)

@@ -35,7 +35,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.api.helpers import (check_cluster_access, require_unconfined, scope_job_rows,
-                                  register_task_user)
+                                  register_task_user, job_sender, job_sender_refusal)
 
 bp = Blueprint('oci_catalog', __name__)
 
@@ -439,6 +439,12 @@ def _pve_error(resp, what):
 
 
 def _start_task(mgr, job, path, data, what):
+    # MK Jan 2027 - the pull and the create both leave through here, after every wait and with
+    # the locks held: nothing goes to the node for a sender the route would turn away by now
+    why = job_sender_refusal(job.get('_sender'), job['cluster_id'],
+                             ('vm.create', 'vm.start' if job['_spec'].get('start') else None))
+    if why:
+        raise _Failed(f'Not sent to the node: {why}')
     resp = mgr._api_post(_base(mgr) + path, data=data)
     if resp.status_code != 200:
         raise _Failed(_pve_error(resp, what))
@@ -706,6 +712,7 @@ def deploy(cluster_id):
         'started_at': _now(), 'finished_at': '',
         '_spec': spec, '_auto_vmid': auto_vmid, '_tenant': tenant, '_ip': get_client_ip(),
         '_cluster_name': getattr(mgr.config, 'name', cluster_id), '_hold': held,
+        '_sender': job_sender(request.session, caller),
     }
     _remember(job)
     # held until the container shows, or the job fails. A picked id is only a guess until

@@ -1715,8 +1715,15 @@ def list_runs():
         for row in c.fetchall():
             run = {k: row[k] for k in row.keys()}
             run.pop('callback_token_hash', None)
+            raw = run.get('system_info') or '{}'
+            if len(raw) > _MAX_SYSTEM_INFO:
+                # MK Jan 2027 - a row stored over the cap (before the key names were
+                # cut) is not decoded; the whole list is built in one go without yielding
+                run['system_info'] = {'truncated': True, 'bytes': len(raw)}
+                runs.append(run)
+                continue
             try:
-                run['system_info'] = json.loads(run.get('system_info') or '{}')
+                run['system_info'] = json.loads(raw)
             except (ValueError, TypeError):
                 run['system_info'] = {}
             runs.append(run)
@@ -1810,7 +1817,10 @@ def _bounded_json(info):
     raw = json.dumps(info)
     if len(raw) <= _MAX_SYSTEM_INFO:
         return raw
-    return json.dumps({'truncated': True, 'bytes': len(raw), 'keys': sorted(info.keys())[:40]})
+    # MK Jan 2027 - the key names are the sender's text too, so each one is cut.
+    # 40 names of 64 chars stay well under the cap even with every char escaped
+    return json.dumps({'truncated': True, 'bytes': len(raw),
+                       'keys': [str(k)[:64] for k in sorted(info)[:40]]})
 
 
 _refusals = {}

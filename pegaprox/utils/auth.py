@@ -39,6 +39,7 @@ from pegaprox.models.permissions import ROLE_ADMIN, ROLE_USER, ROLE_VIEWER, PERM
 # MK: record the real client IP (XFF/X-Real-IP via trusted-proxy) for sessions/tokens,
 # not request.remote_addr which is the reverse-proxy/Docker IP behind a proxy (#583)
 from pegaprox.utils.audit import get_client_ip
+from pegaprox.utils.ratelimit import SlidingWindow
 
 
 def get_session_timeout():
@@ -198,6 +199,14 @@ def dummy_verify_password(password: str) -> None:
     _pw_hash_offload(_dummy_verify_password_sync, (password,))
 
 
+# MK Jan 2027 - the routes that ask a signed-in caller for the account password once
+# more (cluster re-configure, script run, config export and restore) share this budget,
+# per account: five tries in five minutes, like verify-password and change-password.
+# allow() goes before the comparison, reset() after a right password, so a right
+# guess after five wrong ones is refused too, and six script runs in a row are not.
+reauth_attempts = SlidingWindow(limit=5, window=300, max_keys=2048, name='password-reauth')
+
+
 def recheck_account_password(username: str, password: str, user: dict,
                              audit_action: str = None, context: str = '') -> tuple:
     """Is `password` this account's own password? Returns (ok, auth_source).
@@ -205,7 +214,8 @@ def recheck_account_password(username: str, password: str, user: dict,
     For actions a session alone must not unlock. An LDAP account is checked with a bind
     against the directory, every other account against its local hash, so one without
     a local password never passes here. A failure goes into the audit trail as
-    `audit_action` when one is given.
+    `audit_action` when one is given. Tries are not counted in here, the caller does
+    that before it asks (reauth_attempts, or a window of its own).
 
     MK Sep 2026 (#625) - lifted out of the config backup so the backup and the standby
     pairing routes ask this the same way and cannot drift apart.

@@ -1195,6 +1195,12 @@ def _change_password():
         return {'error': 'Password change not allowed'}
 
     username = request.session.get('user', '')
+    # MK Jan 2027 - a token is checked against its owner's password whatever role it
+    # was given, so it does not change that password here (as with the second factor)
+    from pegaprox.api.auth import _refuse_api_token
+    refused = _refuse_api_token('Changing the password')
+    if refused:
+        return refused
     data = request.get_json() or {}
     current = data.get('current_password', '')
     new_pwd = data.get('new_password', '')
@@ -1202,13 +1208,21 @@ def _change_password():
     if not current or not new_pwd:
         return {'error': 'Current and new password required'}
 
+    # the dashboard's change-password budget under its key, so both routes share it.
+    # A wrong password stays a 200 with error: portal.html logs out on a 401
+    from pegaprox.utils.ssh import check_auth_action_rate_limit
+    if not check_auth_action_rate_limit(f'pwd_change:{username}', max_attempts=5, window=300):
+        return {'error': 'Too many password change attempts. Try again in 5 minutes.'}, 429
+
     from pegaprox.utils.auth import verify_password, hash_password, save_single_user, load_single_user
+    from pegaprox.utils.audit import log_audit
     user = _portal_user(username)
 
     if user.get('auth_source', 'local') != 'local':
         return {'error': 'Password managed by external provider'}
 
     if not verify_password(current, user.get('password_salt', ''), user.get('password_hash', '')):
+        log_audit(username, 'user.password_change_failed', 'Incorrect current password (client portal)')
         return {'error': 'Current password incorrect'}
 
     salt, pwd_hash = hash_password(new_pwd)
@@ -1236,7 +1250,6 @@ def _change_password():
     _cur_sid = request.headers.get('X-Session-ID') or request.cookies.get('session_id')
     invalidate_all_user_sessions(username, except_session=_cur_sid)
 
-    from pegaprox.utils.audit import log_audit
     log_audit(username, 'portal.password_changed', 'Password changed via client portal')
 
     return {'success': True}

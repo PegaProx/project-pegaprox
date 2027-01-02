@@ -1441,24 +1441,32 @@ def reconfigure_cluster(cluster_id):
             data.pop(key, None)
 
     # Re-auth: user must verify their own password
-    from pegaprox.utils.auth import verify_password
+    from pegaprox.utils.auth import verify_password, reauth_attempts
     current_password = data.pop('current_password', '')
     username = request.session['user']
+    # MK Jan 2027 - counted before the comparison, in the budget of the other password
+    # prompts. A token tests its owner's password here, whatever role it was given
+    if not reauth_attempts.allow(username):
+        return jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429
     users = load_users()
     user = users.get(username, {})
 
     auth_source = user.get('auth_source', 'local')
+    _cname = cluster_managers[cluster_id].config.name
     if auth_source == 'local':
         if not current_password or not user.get('password_hash') or not verify_password(current_password, user.get('password_salt', ''), user['password_hash']):
+            log_audit(username, 'cluster.reconfigure_denied', 'Failed password verification for cluster re-configuration', cluster=_cname, cluster_id=cluster_id)
             return jsonify({'error': 'Invalid password'}), 401
     elif auth_source == 'ldap':
         # LDAP user: verify against LDAP server
         from pegaprox.utils.ldap import ldap_authenticate
         ldap_result = ldap_authenticate(username, current_password) if current_password else {}
         if not current_password or not ldap_result.get('success'):
+            log_audit(username, 'cluster.reconfigure_denied', 'Failed LDAP password verification for cluster re-configuration', cluster=_cname, cluster_id=cluster_id)
             return jsonify({'error': 'Invalid LDAP password'}), 401
     else:
         return jsonify({'error': 'Re-authentication not supported for this account type. Use a local admin account.'}), 400
+    reauth_attempts.reset(username)
 
     # MK Dec 2026 - the type stays what it is between Incus and the others: an Incus cluster
     # names its guests by uuid, its ACLs and schedules would point at nothing elsewhere

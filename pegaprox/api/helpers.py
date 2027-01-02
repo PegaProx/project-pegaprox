@@ -884,6 +884,57 @@ def caller_is_scoped(user, cluster_id):
     return False
 
 
+def job_sender(session, caller):
+    """Who a job that runs on after its request acts for, as the route judged it. The job
+    asks job_sender_refusal with it before it sends its next call."""
+    from pegaprox.utils.rbac import quota_tenant
+    session = session or {}
+    token = bool(session.get('api_token'))
+    return {'user': session.get('user', ''), 'api_token': token,
+            'role': session.get('role') if token else None,
+            'token_id': session.get('token_id') if token else None,
+            'created_at': (caller or {}).get('created_at') or '',
+            'tenant': quota_tenant(caller or {})}
+
+
+def job_sender_refusal(sender, cluster_id, perms):
+    """Why the route would turn the sender of a job away now, or None.
+
+    MK Jan 2027 - a deploy is judged once, when it is asked for, and its job posts with the
+    cluster's own credentials minutes or an hour later, after a pull, a download or a clone.
+    By then the account may be deleted (or made again under its name), disabled, kept to the
+    Client Portal, in another tenant, confined to some guests, without the cluster or a
+    permission, or its API token revoked. Read by the account's own row; one that cannot be
+    read sends nothing. A token relayed by another site has no id here and is held to its
+    role alone, as schedules._creator holds it."""
+    from pegaprox.utils.auth import resolve_authz_user, api_token_alive
+    from pegaprox.utils.rbac import has_permission, portal_only_holds, quota_tenant
+    name = (sender or {}).get('user') or ''
+    if not name:
+        return 'no account sent it'
+    if sender.get('api_token') and sender.get('token_id') is not None \
+            and api_token_alive(sender['token_id']) is not True:
+        return f'the API token {name} sent it with is revoked or expired'
+    auth = {'user': name}
+    if sender.get('api_token'):
+        auth.update(api_token=True, role=sender.get('role'))
+    user = resolve_authz_user(auth)
+    if not user or (user.get('created_at') or '') != (sender.get('created_at') or ''):
+        return f'{name} is not the account that sent it any more'
+    if not user.get('enabled', True):
+        return f'{name} is disabled'
+    if portal_only_holds(user):
+        return f'{name} may only use the Client Portal'
+    for perm in perms:
+        if perm and not has_permission(user, perm):
+            return f'{name} no longer holds {perm}'
+    if caller_is_scoped(user, cluster_id):
+        return f'{name} no longer reaches this cluster as a whole'
+    if quota_tenant(user) != sender.get('tenant'):
+        return f'{name} acts in another tenant now'
+    return None
+
+
 def clusters_seen_whole(user):
     """The clusters `user` is confined in none of (caller_is_scoped), or None when nothing
     confines them anywhere: every cluster, and what belongs to none.

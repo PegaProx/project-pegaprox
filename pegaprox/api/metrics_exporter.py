@@ -827,8 +827,10 @@ def _auth_ok():
 def _token_ok():
     """(b) or (c) of _auth_ok: the bearer token of the request may scrape."""
     auth = request.headers.get('Authorization', '')
-    if auth.startswith('Bearer '):
-        token = auth[7:].strip()
+    # MK Jan 2027 - read as require_auth and the portal_only hook read it (_request_accounts):
+    # "Bearer  pgx_..." went past the hook as no token at all and was validated here
+    if auth.startswith('Bearer pgx_'):
+        token = auth[7:]
         try:
             info = validate_api_token(token)
             # sec (audit): this route has no @require_auth, so it never ran the decorator's
@@ -846,6 +848,12 @@ def _token_ok():
                 if not (owner and owner.get('enabled', True)) or mirror_switched_off(owner):
                     _say_refused(info, f"[metrics] rejected token for '{info.get('user')}' - "
                                        "account is gone or disabled")
+                    return False
+                # the next check of require_auth, not left to the hook in front of this route
+                from pegaprox.utils.rbac import portal_only_holds
+                if portal_only_holds(owner):
+                    _say_refused(info, f"[metrics] rejected token for '{info.get('user')}' - "
+                                       "account is kept to the Client Portal")
                     return False
                 if info.get('role') == ROLE_ADMIN:
                     # an owner a tenant override lowers is not an admin here either (#1028)

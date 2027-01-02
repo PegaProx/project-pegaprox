@@ -19,7 +19,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117
 from pegaprox.utils.sanitization import task_ref_ok, mask_url_logins
 from pegaprox.core.db import get_db
 
-from pegaprox.utils.auth import require_auth, load_users, verify_password
+from pegaprox.utils.auth import require_auth, load_users, verify_password, reauth_attempts
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_rows, caller_is_scoped, require_unconfined,
@@ -3354,6 +3354,11 @@ def run_custom_script(cluster_id, script_id):
     if not user_data:
         return jsonify({'error': 'User not found'}), 401
     
+    # MK Jan 2027 - the tries count into the budget of the other password prompts
+    # (utils.auth.reauth_attempts), before the comparison
+    if not reauth_attempts.allow(usr):
+        return jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429
+
     # Check password
     stored_salt = user_data.get('password_salt', '')
     stored_hash = user_data.get('password_hash', '')
@@ -3361,6 +3366,7 @@ def run_custom_script(cluster_id, script_id):
         cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
         log_audit(usr, 'script.run_denied', f"Failed password verification for script execution (ID: {script_id})", cluster=cluster_name)
         return jsonify({'error': 'Invalid password'}), 401
+    reauth_attempts.reset(usr)
     
     db = get_db()
     script = db.query_one('SELECT * FROM custom_scripts WHERE id = ? AND cluster_id = ? AND deleted_at IS NULL', (script_id, cluster_id))

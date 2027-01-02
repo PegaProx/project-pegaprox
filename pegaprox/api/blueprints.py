@@ -43,7 +43,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth, build_authz_user, load_users
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.sanitization import validate_ssh_user
-from pegaprox.api.helpers import check_cluster_access, scope_job_rows
+from pegaprox.api.helpers import check_cluster_access, scope_job_rows, job_sender, job_sender_refusal
 from pegaprox.core.db import get_db
 from pegaprox.api import templates_lib
 
@@ -1369,10 +1369,20 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
     """The deploy job: the template (built first where needed), the full clone, the
     blueprint's settings, the disk size, the pool and the accounts the VM is handed to, HA,
     the start. extra: {ha, pool, access, cluster_name, changed, grant}, what the route
-    checked (grant: what the account's grant is weighed against again, see grant_refused)."""
+    checked (grant: what the account's grant is weighed against again, see grant_refused;
+    sender: who asked, helpers.job_sender)."""
     extra = extra or {}
     ha, pool, access = extra.get('ha'), extra.get('pool') or '', extra.get('access')
     changed = extra.get('changed') or ()
+    sender = extra.get('sender')
+    # MK Jan 2027 - what the route asked of the sender, asked again before the clone and once
+    # it is done: a template build and the clone take up to an hour each
+    perms = ('vm.create', 'vm.start' if start else None, 'ha.config' if ha else None)
+
+    def _still_may(what):
+        why = sender is not None and job_sender_refusal(sender, cluster_id, perms)
+        if why:
+            raise RuntimeError(f"{what} refused: {why}")
     mgr = cluster_managers.get(cluster_id)
     if mgr is None:
         _update(dep_id, status='failed', error='cluster not found', finished_at=_now_iso())
@@ -1390,9 +1400,11 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         if build:
             _update(dep_id, step='template', build_dep_id=build['dep_id'], template_vmid=build['vmid'],
                     log=f"no template of this image on {node} yet: building one as VMID {build['vmid']}")
+            kw = {'tpl': build['image']} if build.get('image') else {}
+            if sender is not None:
+                kw['sender'] = sender
             templates_lib._run_deploy(build['dep_id'], cluster_id, node, bp_row['template_id'], storage,
-                                      build['vmid'], build['name'],
-                                      **({'tpl': build['image']} if build.get('image') else {}))
+                                      build['vmid'], build['name'], **kw)
             done = get_db().conn.execute('SELECT status, error FROM cloud_init_deployments WHERE id = ?',
                                          (build['dep_id'],)).fetchone()
             if not done or done['status'] != 'completed':
@@ -1404,6 +1416,7 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
                     log=f"cloning template {template['vmid']} on {template['node']}")
 
         _update(dep_id, step='clone', progress=50)
+        _still_may('the clone')
         res = mgr.clone_vm(node=template['node'], vmid=template['vmid'], vm_type='qemu', newid=vmid,
                            name=name, full=True,
                            target_node=node if template['node'] != node else None,
@@ -1419,6 +1432,7 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         _update(dep_id, progress=75, log=f"VM {vmid} cloned onto {node}")
 
         _update(dep_id, step='configure')
+        _still_may('configuring the VM')
         want = int(bp_row['disk_gb'] or 0)
         raw = {}
         if want or json.loads(bp_row['nics'] or '[]') or 'ip_mode' in changed:
@@ -1788,7 +1802,7 @@ def deploy_blueprint(bp_id):
         args=(dep_id, cluster_id, row, node, storage, vmid, name, template, build,
               ipconfig0, cipassword, start, user,
               {'ha': ha, 'pool': pool, 'access': access, 'cluster_name': cluster_name, 'changed': changed,
-               'grant': basis}),
+               'grant': basis, 'sender': job_sender(request.session, caller)}),
         daemon=True, name=f"bp-deploy-{dep_id}",
     ).start()
 

@@ -3482,13 +3482,19 @@ def backup_config():
         # password" when creating a config backup. Branch on auth_source.
         # MK Sep 2026 (#625) - that branch lives in recheck_account_password now, shared
         # with the standby pairing routes; it audits the failure the same way.
-        from pegaprox.utils.auth import recheck_account_password
+        # MK Jan 2027 - recheck_account_password counts nothing, the tries go into the
+        # shared budget of the password prompts first
+        from pegaprox.utils.auth import recheck_account_password, reauth_attempts
+        if not reauth_attempts.allow(username):
+            logging.warning(f"[Backup] Too many password attempts for {username}")
+            return jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429
         password_ok, auth_source = recheck_account_password(
             username, user_password, user, audit_action='config.backup_failed')
 
         if not password_ok:
             logging.warning(f"[Backup] Password verification failed for {username} (auth_source={auth_source})")
             return jsonify({'error': 'Incorrect password'}), 401
+        reauth_attempts.reset(username)
 
         logging.debug(f"[Backup] Password verified for {username} via {auth_source}")
         
@@ -3817,6 +3823,12 @@ def restore_config():
             logging.error(f"[Restore] User data is string, not dict: {user[:50]}...")
             return jsonify({'error': 'User data format error - please re-login'}), 500
         
+        # same budget as the export, counted before the comparison
+        from pegaprox.utils.auth import reauth_attempts
+        if not reauth_attempts.allow(username):
+            logging.warning(f"[Restore] Too many password attempts for {username}")
+            return jsonify({'error': 'Too many attempts. Try again in 5 minutes.'}), 429
+
         # Verify password (mirror of #355 fix in backup endpoint — LDAP users
         # have no local hash, so re-bind to the IdP for them).
         auth_source = (user.get('auth_source') if isinstance(user, dict) else None) or 'local'
@@ -3838,6 +3850,7 @@ def restore_config():
             log_audit(username, 'config.restore_failed', f'Password verification failed (auth_source={auth_source})')
             logging.warning(f"[Restore] Password verification failed for {username} (auth_source={auth_source})")
             return jsonify({'error': 'Incorrect password'}), 401
+        reauth_attempts.reset(username)
 
         logging.debug(f"[Restore] Password verified for {username} via {auth_source}")
         

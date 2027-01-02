@@ -35,7 +35,8 @@ from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.auth import require_auth
-from pegaprox.api.helpers import check_cluster_access, scope_vm_rows, scope_job_rows
+from pegaprox.api.helpers import (check_cluster_access, scope_vm_rows, scope_job_rows, job_sender,
+                                  job_sender_refusal)
 from pegaprox.core.db import get_db
 from pegaprox.utils.ssh import read_capped as _read_capped
 from pegaprox.utils.audit import log_audit
@@ -471,10 +472,11 @@ def _image_format(head):
     raise RuntimeError('the download is neither a qcow2 nor a raw disk image - refusing')
 
 
-def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None):
+def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None, sender=None):
     """Background worker: SSH into node, run the qm pipeline. tpl: the image as the route
     read it, whose cores, memory and disk the quota counted (MK Dec 2026: an image can be
-    edited in place now, so the job does not read it again)."""
+    edited in place now, so the job does not read it again). sender: who asked for it
+    (helpers.job_sender), asked again once the image is down."""
     mgr = cluster_managers.get(cluster_id)
     tpl = tpl or _lookup_template(template_id)
     if not mgr or not tpl:
@@ -629,6 +631,12 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, t
         if _fill:
             run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
             raise RuntimeError(_fill)
+        # MK Jan 2027 - and the account that asked for it, as the route would weigh it now: the
+        # download can take an hour, and the VM is made with the node's root login
+        _why = sender is not None and job_sender_refusal(sender, cluster_id, ('vm.create',))
+        if _why:
+            run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
+            raise RuntimeError(f"no VM made: {_why}")
 
         # qm create skeleton
         cores = int(tpl.get('cores', 2))
@@ -1205,6 +1213,7 @@ def deploy(cluster_id):
     t = threading.Thread(
         target=ha.as_job(_run_deploy, f'template deploy {dep_id}'),
         args=(dep_id, cluster_id, node, template_id, storage, vmid, name, tpl),
+        kwargs={'sender': job_sender(request.session, _caller)},
         daemon=True, name=f"ci-deploy-{dep_id}"
     )
     t.start()
