@@ -27,6 +27,11 @@ from pegaprox.globals import vmware_managers
 # long and no more: requests counts its timeout per read, and a host that let a byte out
 # every few seconds held the live VM lists of every ESXi server behind it, and the login
 from pegaprox.utils.concurrent import whole_answer, HubTurns
+from pegaprox.utils.sanitization import answer_bound
+
+# NS Jan 2027 - the REST calls have no session to hang a bound on: each takes this. A list of
+# 4000 guests is 0.28 MB, and 8 MB of JSON already costs the loop half a second to parse
+_ANSWER_HOOKS = {'response': [answer_bound(8 * 1024 * 1024)]}
 
 
 # MK Dec 2026 - the socket layer refuses a timeout past about 9.2e9 s (it counts in
@@ -249,7 +254,9 @@ class VMwareManager:
         self.username = config.get('username', 'administrator@vsphere.local')
         self.password = config.get('password', '')
         self.server_type = config.get('server_type', 'vcenter')  # 'vcenter' or 'esxi'
-        self.ssl_verify = config.get('ssl_verify', False)
+        # NS Jan 2027 - True or False only: requests reads a string given as verify= as a CA
+        # bundle file on this host and opens it
+        self.ssl_verify = bool(config.get('ssl_verify', False))
         self.enabled = config.get('enabled', True)
         self.linked_clusters = config.get('linked_clusters', [])
         self.notes = config.get('notes', '')
@@ -300,7 +307,7 @@ class VMwareManager:
                     headers={'Content-Type': 'application/json'},
                     verify=self.ssl_verify,
                     timeout=15,
-                    allow_redirects=False
+                    allow_redirects=False, hooks=_ANSWER_HOOKS
                 )
             
             if resp.status_code == 201:
@@ -326,7 +333,7 @@ class VMwareManager:
                                     headers=headers,
                                     verify=self.ssl_verify,
                                     timeout=15,
-                                    allow_redirects=False
+                                    allow_redirects=False, hooks=_ANSWER_HOOKS
                                 )
                         else:
                             with whole_answer(self._base_url, timeout=15):
@@ -336,7 +343,7 @@ class VMwareManager:
                                     headers=headers,
                                     verify=self.ssl_verify,
                                     timeout=15,
-                                    allow_redirects=False
+                                    allow_redirects=False, hooks=_ANSWER_HOOKS
                                 )
                         if resp.status_code in (200, 201):
                             try:
@@ -357,7 +364,7 @@ class VMwareManager:
                         # ESXi sends / on to /ui/, any answer below 500 is enough here
                         with whole_answer(self._base_url, timeout=10):
                             check = requests.get(f"{self._base_url}/", verify=self.ssl_verify, timeout=10,
-                                                 allow_redirects=False)
+                                                 allow_redirects=False, hooks=_ANSWER_HOOKS)
                         reachable = check.status_code < 500 or check.status_code == 503
                     except:
                         pass
@@ -402,7 +409,7 @@ class VMwareManager:
                             test_resp = requests.get(
                                 f"{self._base_url}{test_path}",
                                 headers=self._headers(),
-                                verify=self.ssl_verify, timeout=10, allow_redirects=False)
+                                verify=self.ssl_verify, timeout=10, allow_redirects=False, hooks=_ANSWER_HOOKS)
                         if test_resp.status_code == 200:
                             validation_ok = True
                             break
@@ -649,14 +656,14 @@ class VMwareManager:
                     params=params,
                     verify=self.ssl_verify,
                     timeout=30,
-                    allow_redirects=False
+                    allow_redirects=False, hooks=_ANSWER_HOOKS
                 )
             if resp.status_code == 401:
                 # Session expired, try reconnect
                 if self.connect():
                     with whole_answer(url, timeout=30):
                         resp = requests.get(url, headers=self._headers(), params=params,
-                                            verify=self.ssl_verify, timeout=30, allow_redirects=False)
+                                            verify=self.ssl_verify, timeout=30, allow_redirects=False, hooks=_ANSWER_HOOKS)
             if resp.status_code == 200:
                 try:
                     self._consecutive_400s = 0  # Reset on success
@@ -686,7 +693,7 @@ class VMwareManager:
                     json=data,
                     verify=self.ssl_verify,
                     timeout=60,
-                    allow_redirects=False
+                    allow_redirects=False, hooks=_ANSWER_HOOKS
                 )
             if resp.status_code == 401:
                 if self.connect():
@@ -695,7 +702,7 @@ class VMwareManager:
                         resp = ha_transport.http('POST', url, again=True,
                                                  headers={**self._headers(), 'Content-Type': 'application/json'},
                                                  json=data, verify=self.ssl_verify, timeout=60,
-                                                 allow_redirects=False)
+                                                 allow_redirects=False, hooks=_ANSWER_HOOKS)
             if resp.status_code in (200, 201, 204):
                 try:
                     return {'data': resp.json()}
@@ -720,7 +727,7 @@ class VMwareManager:
                     headers=self._headers(),
                     verify=self.ssl_verify,
                     timeout=30,
-                    allow_redirects=False
+                    allow_redirects=False, hooks=_ANSWER_HOOKS
                 )
             if resp.status_code in (200, 204):
                 return {'data': 'ok'}
@@ -2028,7 +2035,7 @@ class VMwareManager:
                         headers=self._headers(),
                         verify=self.ssl_verify,
                         timeout=8,
-                        allow_redirects=False,
+                        allow_redirects=False, hooks=_ANSWER_HOOKS,
                     )
                 self._last_ping = now
                 if resp.status_code in (200, 201):
@@ -2469,7 +2476,7 @@ def save_vmware_server(vmware_id: str, config: dict):
         config.get('username', 'administrator@vsphere.local'),
         pass_encrypted or (cursor.execute("SELECT pass_encrypted FROM vmware_servers WHERE id = ?", (vmware_id,)).fetchone() or [''])[0],
         config.get('server_type', 'vcenter'),
-        int(config.get('ssl_verify', False)),
+        int(bool(config.get('ssl_verify', False))),  # as VMwareManager reads it
         int(config.get('enabled', True)), linked_json,
         config.get('notes', ''),
         vmware_id, datetime.now().isoformat(), datetime.now().isoformat(),

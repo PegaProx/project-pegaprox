@@ -4,8 +4,11 @@ PegaProx Input Sanitization - Layer 2
 """
 
 import logging
+import os
 import re
 import html
+
+import requests
 
 # NS: split from monolith - these were scattered all over the place before
 
@@ -59,6 +62,17 @@ def sanitize_int(value, default: int = 0, min_val: int = None, max_val: int = No
         return result
     except (ValueError, TypeError):
         return default
+
+
+def node_figure(value, top=1 << 63):
+    """value where it is a finite number from 0 to below top, else 0. NS Jan 2027 - for the
+    figures a node answers (cpu, maxcpu, mem, maxmem) before they are multiplied or summed:
+    json reads a number of 4300 digits, 1e999 as inf and NaN as such, and a sum of two of
+    those 4300 digits has no text form json writes, which took the whole answer or the whole
+    history snapshot with it. 2**63 is what the history stores a memory size in."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return value if 0 <= value < top else 0
 
 
 def sanitize_bool(value, default: bool = False) -> bool:
@@ -165,6 +179,94 @@ def refuse_climbing_paths(session):
     session.request = checked
     session._paths_checked = True
     return session
+
+
+def _answer_max():
+    # a value that is no whole number means the default, not a server that does not start
+    try:
+        return int(os.environ.get('PEGAPROX_MAX_API_ANSWER_BYTES', '').strip() or 32 * 1024 * 1024)
+    except ValueError:
+        return 32 * 1024 * 1024
+
+
+# NS Jan 2027 - how much of one answer of a Proxmox VE node or a PBS a session of ours takes
+# into memory, counted after decompression. /cluster/metrics/export of 10,000 guests is the
+# largest we know of and has to fit; parsing this much JSON alone holds the loop about a
+# second. The answers the background polls ask for every minute without anybody signed in
+# (the node list, the version, the cluster status, a login) are small on any cluster, a node
+# list of 200 nodes about 100 KB, and have a bound of their own
+MAX_API_ANSWER_BYTES = _answer_max()
+SMALL_ANSWER_BYTES = 4 * 1024 * 1024
+# a PBS lists every snapshot of a datastore in one answer, some hundred bytes each, and a
+# datastore of 10,000 guests holds a few hundred thousand of them
+PBS_ANSWER_BYTES = max(MAX_API_ANSWER_BYTES, 128 * 1024 * 1024)
+SMALL_ANSWER_PATHS = frozenset(('/api2/json/nodes', '/api2/json/version', '/api2/json/cluster/status',
+                                '/api2/json/access/ticket'))
+
+
+class AnswerTooLarge(requests.exceptions.RequestException):
+    """An answer longer than PegaProx reads into memory (answer_bound)."""
+
+
+def answer_bound(limit, small_paths=()):
+    """A requests response hook that reads the body itself, at most `limit` bytes after
+    decompression (SMALL_ANSWER_BYTES for a URL path of small_paths), and raises
+    AnswerTooLarge past it. NS Jan 2027 - the length of an answer is the far end's choice,
+    and requests reads all of it before a caller sees the status: a megabyte of gzip is a
+    gigabyte in memory, two kilobytes of brotli as well, on the loop every user shares. A
+    streamed call is left alone, its caller reads the body in pieces."""
+    def read_bounded(response, stream=False, **_kwargs):
+        # called with the headers in and the body unread; nothing to do for a streamed
+        # call, a response without a socket, or a body read already
+        if stream or response.raw is None or getattr(response, '_content', None) is not False:
+            return
+        from urllib.parse import urlsplit
+        most = limit
+        if small_paths and urlsplit(response.url or '').path in small_paths:
+            most = min(limit, SMALL_ANSWER_BYTES)
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=65536):
+            size += len(chunk)
+            if size > most:
+                response.close()
+                raise AnswerTooLarge(f'{urlsplit(response.url or "").hostname} answered with more '
+                                     f'than {most} bytes, which PegaProx does not read', response=response)
+            chunks.append(chunk)
+        # consumed now: left where Response.content would have put it
+        response._content = b''.join(chunks)
+    return read_bounded
+
+
+def bound_answers(session, limit=None, small_paths=SMALL_ANSWER_PATHS):
+    """No answer `session` reads into memory is longer than `limit` (MAX_API_ANSWER_BYTES),
+    counted decompressed (answer_bound). Returns the session."""
+    hooks = getattr(session, 'hooks', None)
+    # like refuse_climbing_paths: a stand-in without hooks gets no answer through them
+    if not isinstance(hooks, dict) or getattr(session, '_answers_bounded', False):
+        return session
+    hooks.setdefault('response', []).append(answer_bound(limit or MAX_API_ANSWER_BYTES, small_paths))
+    session._answers_bounded = True
+    return session
+
+
+def drop_answer(response, **_kwargs):
+    """A requests response hook for a call whose answer nobody reads (a webhook): at most
+    1 MiB of it is taken off the wire, not unpacked, and dropped. requests reads the body
+    of a redirect even with stream=True and allow_redirects=False, and of anything else
+    without stream=True."""
+    try:
+        left = 1024 * 1024
+        raw = getattr(response, 'raw', None)
+        while raw is not None and left > 0:
+            block = raw.read(min(65536, left), decode_content=False)
+            if not block:
+                break
+            left -= len(block)
+    except Exception:
+        pass
+    finally:
+        response._content = b''
+        response.close()
 
 
 # MK Nov 2026 - the WSGI server decodes the request path once, so a route argument can

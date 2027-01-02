@@ -153,7 +153,9 @@ class PBSManager:
         self.api_token_id = config.get('api_token_id', '')  # user@realm!tokenname
         self.api_token_secret = config.get('api_token_secret', '')
         self.fingerprint = config.get('fingerprint', '')
-        self.ssl_verify = config.get('ssl_verify', False)
+        # NS Jan 2027 - True or False only: requests reads a string given as verify= as a CA
+        # bundle file on this host and opens it
+        self.ssl_verify = bool(config.get('ssl_verify', False))
         self.linked_clusters = config.get('linked_clusters', [])
         self.enabled = config.get('enabled', True)
         self.notes = config.get('notes', '')
@@ -182,13 +184,15 @@ class PBSManager:
             logging.info(f"[PBS] {self.name}: pinning the server certificate to its "
                          f"configured fingerprint")
         # MK Oct 2026 - no path from a request is folded into another endpoint (as for PVE)
-        from pegaprox.utils.sanitization import refuse_climbing_paths
+        from pegaprox.utils.sanitization import refuse_climbing_paths, bound_answers, PBS_ANSWER_BYTES
         # MK Jan 2027 - and a PBS that drips its answer holds no caller past connect plus
         # read timeout, the start that loads every PBS among them (as for PVE)
         from pegaprox.utils.concurrent import bound_whole_answers
         bound_whole_answers(self._session)
         refuse_climbing_paths(self._session)
         _refuse_redirects(self._session)
+        # NS Jan 2027 - and no answer goes into memory past its bound (a download streams)
+        bound_answers(self._session, PBS_ANSWER_BYTES)
         # an automatic leader that lost its lease changes nothing on the PBS (#625)
         from pegaprox.core import ha_transport
         ha_transport.guard_session(self._session)
@@ -1478,7 +1482,7 @@ def save_pbs_server(pbs_id: str, config: dict):
         pass_encrypted or old_pass,
         config.get('api_token_id', ''),
         api_token_secret_encrypted or old_token,
-        config.get('fingerprint', ''), int(config.get('ssl_verify', False)),
+        config.get('fingerprint', ''), int(bool(config.get('ssl_verify', False))),  # as PBSManager reads it
         int(config.get('enabled', True)), linked_json,
         config.get('notes', ''),
         config.get('ssh_user', '') or '',

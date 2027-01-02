@@ -24,6 +24,7 @@ from pegaprox.api.helpers import (get_connected_manager, safe_error, check_clust
                                   caller_guest_nodes)
 from pegaprox.background import guest_index
 from pegaprox.utils import search_query
+from pegaprox.utils.sanitization import node_figure
 
 bp = Blueprint('search', __name__)
 
@@ -505,12 +506,15 @@ def global_summary():
                     if node_data.get('status') == 'online':
                         summary['nodes']['online'] += 1
                         # Aggregate resources from online nodes
-                        summary['resources']['cpu_total'] += node_data.get('maxcpu', 0) or 0
-                        cpu_val = node_data.get('cpu', 0) or 0
-                        maxcpu_val = node_data.get('maxcpu', 0) or 0
+                        # NS Jan 2027 - only figures that are finite numbers in range: the sum
+                        # of two 4300-digit ones from a node has no JSON form, and the whole
+                        # summary was a 500 for everybody who sees that cluster
+                        cpu_val = node_figure(node_data.get('cpu'), 1 << 32)
+                        maxcpu_val = node_figure(node_data.get('maxcpu'), 1 << 32)
+                        summary['resources']['cpu_total'] += maxcpu_val
                         summary['resources']['cpu_used'] += cpu_val * maxcpu_val
-                        summary['resources']['mem_total'] += node_data.get('maxmem', 0) or 0
-                        summary['resources']['mem_used'] += node_data.get('mem', 0) or 0
+                        summary['resources']['mem_total'] += node_figure(node_data.get('maxmem'))
+                        summary['resources']['mem_used'] += node_figure(node_data.get('mem'))
                     else:
                         summary['nodes']['offline'] += 1
                 

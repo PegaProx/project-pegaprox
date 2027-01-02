@@ -662,7 +662,8 @@ def admin_disable_2fa(username):
     user.pop('totp_secret', None)
     user.pop('totp_pending_secret', None)
     # MK Jan 2027 - the account checked, not the table it was read with
-    save_single_user(username, user)
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     logging.info(f"Admin '{_sl(request.session['user'])}' disabled 2FA for user '{_sl(username)}'")
     log_audit(request.session['user'], '2fa.admin_disabled', f"Admin disabled 2FA for user: {username}")
@@ -788,7 +789,9 @@ def admin_change_password(username):
         user['is_default'] = False
         mark_admin_initialized()
     
-    save_single_user(username, user)
+    # NS Jan 2027 - a password that was not stored is no reset (the old one still works)
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     # Invalidate ALL sessions for this user (security: force re-login)
     sessions_removed = invalidate_all_user_sessions(username)
@@ -1415,7 +1418,8 @@ def create_user():
         'portal_only': data.get('portal_only', False) if role != ROLE_ADMIN else False,
     }
 
-    save_single_user(username, users_db[username])
+    if not save_single_user(username, users_db[username]):
+        return jsonify({'error': 'The account was not stored'}), 500
 
     logging.info(f"Admin '{request.session['user']}' created user '{username}' with role '{role}'")
     log_audit(request.session['user'], 'user.created', f"Created user: {username} (role: {role}, tenant: {tenant_id})")
@@ -1584,7 +1588,10 @@ def update_user(username):
         user['password_changed_at'] = datetime.now().isoformat()  # LW: reset expiry
         _password_changed = True
 
-    save_single_user(username, user)
+    # NS Jan 2027 - on a full volume a disabled account went on signing in while the
+    # answer said it was done: a change that is not stored is answered as not made
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
 
     # NS Jul 2026 (CodeAnt session handling) — an admin password reset must invalidate the
     # target user's live sessions (mirrors admin_change_password); otherwise a stolen/old

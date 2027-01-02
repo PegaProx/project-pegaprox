@@ -35,7 +35,6 @@ import math
 import os
 import threading
 import time
-import zlib
 from datetime import datetime
 from urllib.parse import quote
 
@@ -437,7 +436,7 @@ def _busy_hosts(cur, sid, cid, names):
         busy = set()
         if body[:4] == ms._DYN_MAGIC:
             raw = cur.execute('SELECT body FROM metrics_roster WHERE id = ?', (rid,)).fetchone()
-            r = ms.decode_roster(zlib.decompress(raw[0]))
+            r = ms.decode_roster(ms.unpack_roster(raw[0]))
             dfl, _cpu, _mem = ms._dyn(body, r.n)
             for pos in range(r.n):
                 if dfl[pos] & ms.D_RUN and r.sfl[pos] & ms.S_HAS_N and r.names[r.ncode[pos]] in names:

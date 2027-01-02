@@ -348,8 +348,10 @@ def probe_host(mgr, host, authed, node_fps=None):
         res['tls'] = 'match' if res['fingerprint'] in node_fps else 'mismatch'
 
     from pegaprox.core.manager import RedirectRefused, _refuse_redirects
-    # like the manager's own session, the bare one stops at a redirect as well
-    sess = mgr._create_session() if authed else _refuse_redirects(requests.Session())
+    from pegaprox.utils.sanitization import bound_answers
+    # like the manager's own session, the bare one stops at a redirect as well, and at an
+    # answer longer than any version answer
+    sess = mgr._create_session() if authed else bound_answers(_refuse_redirects(requests.Session()))
     url = f"https://{mgr._bracket_ipv6(host.strip('[]'))}:{port}/api2/json/version"
     try:
         if authed:

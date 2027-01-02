@@ -734,7 +734,8 @@ def set_user_perms(username):
                   f"Changed permissions for: {username}")
     
     # the account the checks were about, not every row the read above left
-    save_single_user(username, users_db[username])
+    if not save_single_user(username, users_db[username]):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     return jsonify({
         'success': True,
@@ -775,7 +776,8 @@ def remove_user_tenant_perms(username, tenant_id):
     tp = users_db[username].get('tenant_permissions', {})
     if tenant_id in tp:
         del tp[tenant_id]
-        save_single_user(username, users_db[username])
+        if not save_single_user(username, users_db[username]):
+            return jsonify({'error': 'The account was not stored'}), 500
         log_audit(request.session['user'], 'user.tenant_perms_removed', 
                   f"Removed tenant permissions for {username} in {tenant_id}")
     

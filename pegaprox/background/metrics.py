@@ -20,6 +20,20 @@ from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.utils.concurrent import run_per_node  # #601: SSH-aware bounded fan-out for per-node temp reads
 from pegaprox.background import metrics_store, metrics_gaps
+from pegaprox.utils.sanitization import node_figure
+
+# NS Jan 2027 - a snapshot is keyed by the names the cluster answered with, and a new row of
+# it stays for the whole retention. A name is taken only as a non-empty str no longer than
+# any real one (a host name has 63 characters, a storage id 100, PVE's storage/<node>/<id>
+# form of the two 172); the entry with another one is left out. Checked for type and length
+# only, so the free-text labels of the other cluster types pass
+_NAME_MAX = 255
+# and no cluster has more storages than this: past it the rest are left out
+_STORAGES_MAX = 1024
+
+
+def _name(value):
+    return isinstance(value, str) and 0 < len(value) <= _NAME_MAX
 
 
 def _no_sensor_read(mgr):
@@ -559,7 +573,7 @@ def _nonpve_storage_totals(mgr, out):
     got, labels = {}, {}
     for s in mgr.get_storages() or []:
         sid = s.get('storage') if isinstance(s, dict) else None
-        if not sid or not isinstance(sid, str):
+        if not _name(sid):
             continue
         total, used = int(s.get('total') or 0), int(s.get('used') or 0)
         if total <= 0:
@@ -634,20 +648,27 @@ def collect_metrics_snapshot():
             
             # Collect node metrics
             for node_name, node_data in (mgr.nodes or {}).items():
-                if node_data.get('status') != 'online':
+                if node_data.get('status') != 'online' or not _name(node_name):
                     continue
-                
+                # NS Jan 2027 - the figures as the node answered them: json reads a number of
+                # 4300 digits, and the sum of two such did not encode, which cost the snapshot
+                # of every cluster. A figure that is no finite number in range counts as 0
+                cpu = node_figure(node_data.get('cpu'), 1 << 32)
+                maxcpu = node_figure(node_data.get('maxcpu'), 1 << 32)
+                mem = node_figure(node_data.get('mem'))
+                maxmem = node_figure(node_data.get('maxmem'))
+
                 cluster_data['nodes'][node_name] = {
-                    'cpu': round(node_data.get('cpu', 0) * 100, 1),
-                    'mem_percent': round(node_data.get('mem', 0) / max(node_data.get('maxmem', 1), 1) * 100, 1),
-                    'maxcpu': node_data.get('maxcpu', 0),
-                    'maxmem': node_data.get('maxmem', 0)
+                    'cpu': round(cpu * 100, 1),
+                    'mem_percent': round(mem / max(maxmem, 1) * 100, 1),
+                    'maxcpu': maxcpu,
+                    'maxmem': maxmem
                 }
                 
-                cluster_data['totals']['cpu_total'] += node_data.get('maxcpu', 0)
-                cluster_data['totals']['cpu_used'] += node_data.get('cpu', 0) * node_data.get('maxcpu', 0)
-                cluster_data['totals']['mem_total'] += node_data.get('maxmem', 0)
-                cluster_data['totals']['mem_used'] += node_data.get('mem', 0)
+                cluster_data['totals']['cpu_total'] += maxcpu
+                cluster_data['totals']['cpu_used'] += cpu * maxcpu
+                cluster_data['totals']['mem_total'] += maxmem
+                cluster_data['totals']['mem_used'] += mem
 
             # #601 — per-node hottest temperature (°C) for the history chart + the
             # temperature alert metric. lm-sensors is SSH-side, so fan out over ALL
@@ -771,7 +792,7 @@ def collect_metrics_snapshot():
                         if running: cluster_data['totals']['cts_running'] += 1
                         else: cluster_data['totals']['cts_stopped'] += 1
                     vmid = str(r.get('vmid', ''))
-                    if not vmid:
+                    if not _name(vmid):
                         continue
                     maxmem = int(r.get('maxmem', 0) or 0)
                     maxcpu = int(r.get('maxcpu', 0) or 0)
@@ -781,7 +802,7 @@ def collect_metrics_snapshot():
                         't': rtype, 'r': running, 'cpu': cpu_pct, 'mem': mem_pct,
                         'maxmem': maxmem, 'maxcpu': maxcpu,
                         # #965 - the host it ran on, so power history follows a migration
-                        'n': r.get('node') or '',
+                        'n': r.get('node') if _name(r.get('node')) else '',
                     }
             except Exception:
                 unread = True
@@ -812,7 +833,9 @@ def collect_metrics_snapshot():
                     seen = set()
                     for s in sresp.json().get('data') or []:
                         sid = s.get('storage') or s.get('id', '')
-                        if not sid or sid in seen: continue
+                        if not _name(sid) or sid in seen: continue
+                        if len(seen) >= _STORAGES_MAX:
+                            break
                         seen.add(sid)
                         total = int(s.get('maxdisk', 0) or 0)
                         used = int(s.get('disk', 0) or 0)

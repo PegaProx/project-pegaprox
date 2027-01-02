@@ -6272,6 +6272,7 @@ _HUB_HELD = 0.02
 _ANSWER_WITHIN = 2
 _ANSWER_MOST = 8 * 1024 * 1024
 _ANSWERS_UNBOUNDED = ('/api/ha/peer/snapshot', FORWARD_PATH)
+_peer_answer_hooks = []
 
 
 def _turn_if_held():
@@ -6768,6 +6769,9 @@ def _peer_call(method, base_url, fingerprint, path, json_body=None, auth=None,
     bytes sent here. `keep_alive` sends it on the member's kept session (F9) instead
     of one of its own."""
     import requests
+    from pegaprox.utils.sanitization import AnswerTooLarge, answer_bound
+    if not _peer_answer_hooks:
+        _peer_answer_hooks.append({'response': [answer_bound(_ANSWER_MOST, ())]})
     url = base_url.rstrip('/') + path
     ok, why = _peer_url_ok(url, keep_alive)
     if not ok:
@@ -6800,10 +6804,15 @@ def _peer_call(method, base_url, fingerprint, path, json_body=None, auth=None,
             and body else None
         if resp is None:
             _quiet_insecure_warning()
+            # NS Jan 2027 - _AnswerReads counts what comes off the wire, and 58 KB of gzip
+            # were 20 million empty lists once unpacked: the unpacked answer has a bound too
+            hooks = None if path in _ANSWERS_UNBOUNDED else _peer_answer_hooks[0]
             resp = sess.request(method, url, data=data, headers=h, verify=verify,
-                                timeout=timeout, allow_redirects=False)
+                                timeout=timeout, allow_redirects=False, hooks=hooks)
         answered = True
         return resp
+    except AnswerTooLarge:
+        raise PeerNoAnswer(f'The peer answered with more than {_ANSWER_MOST} bytes')
     except PeerUnreachable as e:
         # from the link (_LeaseLink.post), which closed the socket that failed. One it
         # took and did not answer (PeerNoAnswer) drops the session below

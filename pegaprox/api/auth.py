@@ -2078,7 +2078,9 @@ def auth_change_password():
         user['is_default'] = False
         mark_admin_initialized()
 
-    save_single_user(username, user)
+    # NS Jan 2027 - a new password that was not stored leaves the old one working
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     # NS 2026-04-24 — security audit finding #1: invalidate ALL sessions including the
     # caller's current one. If a stolen cookie is the one changing the password, we don't
@@ -2173,7 +2175,8 @@ def setup_2fa():
     if checked_hash is not None and user.get('password_hash', '') != checked_hash:
         return jsonify({'error': 'Invalid password'}), 401
     user['totp_pending_secret'] = secret
-    save_single_user(username, user)
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     logging.info(f"2FA setup: saved pending secret for user {username}")  # MK: Debug
     
     # Generate provisioning URI
@@ -2249,7 +2252,8 @@ def verify_2fa_setup():
     user['totp_secret'] = pending_secret
     user['totp_enabled'] = True
     del user['totp_pending_secret']
-    save_single_user(username, user)
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     logging.info(f"User '{username}' enabled 2FA")
     log_audit(username, '2fa.enabled', "User enabled 2FA")
@@ -2312,7 +2316,8 @@ def disable_2fa():
     user['totp_enabled'] = False
     user.pop('totp_secret', None)
     user.pop('totp_pending_secret', None)
-    save_single_user(username, user)
+    if not save_single_user(username, user):
+        return jsonify({'error': 'The account was not stored'}), 500
     
     logging.info(f"User '{username}' disabled 2FA")
     log_audit(username, '2fa.disabled', "User disabled 2FA")

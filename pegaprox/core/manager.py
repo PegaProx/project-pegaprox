@@ -162,10 +162,11 @@ def _password_login(mgr, usr, pwd, what):
             s.verify = False
             s.mount('https://', _NoHostnameCheckAdapter(**_pool_kw))
         # MK Nov 2026 - the same path check as the cached session, this one is a password login
-        from pegaprox.utils.sanitization import refuse_climbing_paths
+        from pegaprox.utils.sanitization import refuse_climbing_paths, bound_answers
         bound_whole_answers(s)
         refuse_climbing_paths(s)
         _refuse_redirects(s)
+        bound_answers(s)
         ha_transport.guard_session(s, cluster_id=getattr(mgr, 'id', None))
         # mgr.host is already IPv6-bracketed by the property, use it directly.
         login_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/access/ticket"
@@ -556,14 +557,53 @@ def guest_left(cluster_id, vm_type, vmid, logger=None):
         logger.warning(f"Failed to cleanup balancing exclusion for VM {vmid}: {cleanup_err}")
 
 
+# NS Jan 2027 - a login or a console ticket is a few KB. A node answered the termproxy login
+# with 400 MB of JSON, read and parsed whole on the loop every user shares
+PVE_TICKET_ANSWER_MAX = 64 * 1024
+
+
+class _TicketSizedAnswers(urllib.request.BaseHandler):
+    """Reads the answer of a console login or ticket itself, at most PVE_TICKET_ANSWER_MAX
+    bytes and within the timeout of the call as a whole (the timeout of urlopen counts per
+    read: a node that sends a byte every few seconds never ran it out)."""
+
+    def https_response(self, req, resp):
+        import io
+        import urllib.response
+        timeout = req.timeout if isinstance(getattr(req, 'timeout', None), (int, float)) else None
+        started = time.monotonic()
+        chunks, size = [], 0
+        try:
+            while True:
+                chunk = resp.read1(PVE_TICKET_ANSWER_MAX + 1 - size)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > PVE_TICKET_ANSWER_MAX:
+                    raise urllib.error.URLError('Proxmox VE answered with more than a ticket is')
+                if timeout is not None and time.monotonic() - started > timeout:
+                    raise urllib.error.URLError('Proxmox VE did not answer in time')
+                chunks.append(chunk)
+        finally:
+            resp.close()
+        answer = urllib.response.addinfourl(io.BytesIO(b''.join(chunks)), resp.headers, req.full_url,
+                                            resp.status)
+        answer.msg = resp.reason
+        return answer
+
+    http_response = https_response
+
+
 def pve_opener(context=None):
     """A urllib opener for the console logins and tickets that stops at a redirect.
 
     urlopen() follows one by itself: a 302 to the vncproxy or termproxy POST went on as a
     GET to the Location, plain http included, with the Cookie and CSRF headers copied.
-    Here it is an HTTPError instead.
+    Here it is an HTTPError instead. An answer longer than a ticket is, or slower than the
+    timeout of the call, is an URLError (_TicketSizedAnswers).
     """
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirectHandler)
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirectHandler,
+                                       _TicketSizedAnswers)
 
 from pegaprox.constants import (SSH_MAX_CONCURRENT, LOG_DIR, CONFIG_DIR, PLUGINS_DIR,
                                HA_MIGRATE_SETTLE_SECONDS, HA_MIGRATE_SETTLE_POLL)
@@ -3067,9 +3107,12 @@ class PegaProxManager:
         session.request = _request_with_default_timeout
         # MK Oct 2026 - a node, a task id or a volume from a request goes into these paths;
         # one with a '..' segment would be folded into another endpoint by requests
-        from pegaprox.utils.sanitization import refuse_climbing_paths
+        from pegaprox.utils.sanitization import refuse_climbing_paths, bound_answers
         refuse_climbing_paths(session)
         _refuse_redirects(session)
+        # NS Jan 2027 - how long an answer is lies with the node, and gzip makes a gigabyte of
+        # a megabyte on the wire: nothing past the bound is read into memory
+        bound_answers(session)
         # an automatic leader that lost its lease sends no change from here (#625), nor
         # does an instance without the federation's lease on this cluster
         ha_transport.guard_session(session, cluster_id=getattr(self, 'id', None))
@@ -3728,6 +3771,8 @@ class PegaProxManager:
                     # the login has one deadline for its answer too, as the cached session
                     bound_whole_answers(session)
                     _refuse_redirects(session)
+                    from pegaprox.utils.sanitization import bound_answers
+                    bound_answers(session)
                     # the login passes in every role, the token it may mint needs the lease
                     ha_transport.guard_session(session, cluster_id=getattr(self, 'id', None))
 

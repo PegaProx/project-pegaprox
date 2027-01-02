@@ -5953,17 +5953,24 @@ class PegaProxDB:
         if not rows:
             return
         cursor = self.conn.cursor()
-        cursor.executemany(
-            'INSERT INTO node_state_history (cluster_id, node, state, previous, at, detail) '
-            'VALUES (?, ?, ?, ?, ?, ?)',
-            [(cluster_id, node or '', state, previous or '', at, (detail or '')[:300])
-             for node, state, previous, at, detail in rows])
-        cursor.execute('''
-            DELETE FROM node_state_history WHERE cluster_id = ? AND id <= (
-                SELECT id FROM node_state_history WHERE cluster_id = ?
-                ORDER BY id DESC LIMIT 1 OFFSET ?)
-        ''', (cluster_id, cluster_id, self.NODE_STATE_KEEP))
-        self.conn.commit()
+        # NS Jan 2027 - a row that does not bind (a node named "\ud800") raised after the first
+        # insert, and the cluster's loop slept with the write lock held: every other writer
+        # waited its 30 s, the hub with it
+        try:
+            cursor.executemany(
+                'INSERT INTO node_state_history (cluster_id, node, state, previous, at, detail) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                [(cluster_id, node or '', state, previous or '', at, (detail or '')[:300])
+                 for node, state, previous, at, detail in rows])
+            cursor.execute('''
+                DELETE FROM node_state_history WHERE cluster_id = ? AND id <= (
+                    SELECT id FROM node_state_history WHERE cluster_id = ?
+                    ORDER BY id DESC LIMIT 1 OFFSET ?)
+            ''', (cluster_id, cluster_id, self.NODE_STATE_KEEP))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def last_node_states(self, cluster_id, states):
         """{node: newest of `states`} of one cluster: where each node stood when this
@@ -9625,3 +9632,20 @@ def get_db() -> PegaProxDB:
     if _db is None:
         _db = PegaProxDB()
     return _db
+
+
+def end_open_transaction() -> bool:
+    """Roll back what the connection of this thread still has open, True where there was
+    something. NS Jan 2027 - a connection belongs to a thread, under gevent a greenlet, and
+    one greenlet serves every request a client sends over one socket. A write that raised
+    after its BEGIN (a value with no form a statement can bind, a constraint, a lock) and
+    that nobody rolled back left that socket on the database of that moment: accounts,
+    roles and grants as they were, no audit row stored, or the write lock held for every
+    other writer. The app calls this at the end of each request (app.py
+    end_a_transaction_left_open), a background loop after each round. A thread without a
+    connection does not get one opened here."""
+    conn = getattr(_db._local, 'conn', None) if _db is not None else None
+    if conn is None or not conn.in_transaction:
+        return False
+    conn.rollback()
+    return True

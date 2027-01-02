@@ -15,7 +15,7 @@ from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.sanitization import bounded_list
 from pegaprox.api.helpers import safe_error, check_pbs_access, check_cluster_access, scope_vm_rows, require_unconfined, bounded_limit, acts_as_admin, caller_acts_as_admin
-from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped
+from pegaprox.api.helpers import upstream_failure, tenant_quota_gate, caller_is_scoped, ssl_verify_refusal
 from pegaprox.utils.sanitization import valid_pbs_upid
 from pegaprox.core.pbs import (PBSManager, load_pbs_servers, save_pbs_server, pbs_config_from_row,
                                 pbs_target_refusal, _url_host, reconnect_soon)
@@ -191,7 +191,7 @@ def add_pbs_server():
                           'Access denied: only a global admin may add a PBS server linked to no cluster')
     if _lerr:
         return _lerr
-    _why = _target_refusal(data.get('host'))
+    _why = _target_refusal(data.get('host')) or ssl_verify_refusal(data)
     if _why:
         return jsonify({'error': _why}), 400
 
@@ -266,6 +266,9 @@ def update_pbs_server(pbs_id):
     # were saved all the same
     if data.get('host') is not None and not isinstance(data['host'], str):
         return jsonify({'error': 'Invalid PBS host'}), 400
+    _why = ssl_verify_refusal(data)
+    if _why:
+        return jsonify({'error': _why}), 400
 
     # NS Aug 2026 (CodeAnt) — a non-numeric submitted port must not blow up change-detection with an
     # unhandled ValueError (500). Reject it up front; everything below assumes a parseable port.
@@ -381,7 +384,7 @@ def test_pbs_new_connection():
     data = request.json or {}
     if not data.get('host'):
         return jsonify({'error': 'Host is required'}), 400
-    _why = _target_refusal(data.get('host'))
+    _why = _target_refusal(data.get('host')) or ssl_verify_refusal(data)
     if _why:
         return jsonify({'success': False, 'error': _why}), 400
 
@@ -409,7 +412,7 @@ def test_pbs_connection(pbs_id):
     data = request.json or {}
     
     if data.get('host'):
-        _why = _target_refusal(data.get('host'))
+        _why = _target_refusal(data.get('host')) or ssl_verify_refusal(data)
         if _why:
             return jsonify({'success': False, 'error': _why}), 400
         # MK Oct 2026 (#805) - the edit dialog shows stored secrets as '********', and its Test
@@ -4378,6 +4381,8 @@ def storage_preflight(cluster_id):
             s.mount('https://', _PinnedFingerprintAdapter(given_fp))
         # the check above saw this host only: a redirect would carry the login elsewhere
         _refuse_redirects(s)
+        from pegaprox.utils.sanitization import bound_answers, PBS_ANSWER_BYTES
+        bound_answers(s, PBS_ANSWER_BYTES)
         ar = s.post(f'https://{_url_host(server)}:{port}/api2/json/access/ticket',
                     data={'username': username, 'password': password}, timeout=8)
         if ar.status_code != 200:

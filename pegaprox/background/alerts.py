@@ -1315,21 +1315,28 @@ def _upsert_active_alert(alert_key, alert_id, alert_data, current_value, thresho
         (alert_key,)).fetchone()
     sev = alert_data.get('severity', 'warning')
     msg = alert_data.get('message', '')
-    if existing:
-        cur.execute(
-            "UPDATE active_alerts SET last_fired_at=?, severity=?, message=?, current_value=?, threshold=?, operator=? WHERE id=?",
-            (now, sev, msg, current_value, threshold, operator, existing[0]))
-    else:
-        cur.execute(
-            """INSERT INTO active_alerts
-               (id, alert_key, alert_id, cluster_id, metric, target_type, target_id, target_name,
-                severity, message, current_value, threshold, operator, triggered_at, last_fired_at, escalation_step)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
-            (str(_uuid.uuid4())[:12], alert_key, alert_id, alert_data.get('cluster_id'),
-             alert_data.get('metric'), alert_data.get('target_type'),
-             ('' if target_id is None else str(target_id)), alert_data.get('target_name'),
-             sev, msg, current_value, threshold, operator, now, now))
-    db.conn.commit()
+    # NS Jan 2027 - a value that does not bind (a threshold past 64 bits, a guest name with
+    # half a surrogate pair) raised after the BEGIN: the loop's connection, which lives as
+    # long as its thread, then read every tenant's rules, mutes and recipients as they were
+    try:
+        if existing:
+            cur.execute(
+                "UPDATE active_alerts SET last_fired_at=?, severity=?, message=?, current_value=?, threshold=?, operator=? WHERE id=?",
+                (now, sev, msg, current_value, threshold, operator, existing[0]))
+        else:
+            cur.execute(
+                """INSERT INTO active_alerts
+                   (id, alert_key, alert_id, cluster_id, metric, target_type, target_id, target_name,
+                    severity, message, current_value, threshold, operator, triggered_at, last_fired_at, escalation_step)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+                (str(_uuid.uuid4())[:12], alert_key, alert_id, alert_data.get('cluster_id'),
+                 alert_data.get('metric'), alert_data.get('target_type'),
+                 ('' if target_id is None else str(target_id)), alert_data.get('target_name'),
+                 sev, msg, current_value, threshold, operator, now, now))
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
 
 
 def process_alert_lifecycle():
@@ -1522,6 +1529,14 @@ def alert_check_loop():
             _periodic_audit_checkpoint()
         except Exception as e:
             logging.debug(f"audit checkpoint tick error: {e}")
+        # NS Jan 2027 - no round ends with a transaction open on the loop's connection: a write
+        # that raised and was not rolled back held the lock or an old snapshot into the next
+        try:
+            from pegaprox.core.db import end_open_transaction
+            if end_open_transaction():
+                logging.warning("[alerts] a check left a transaction open - rolled back")
+        except Exception as e:
+            logging.error(f"[alerts] the transaction left open was not rolled back: {e}")
 
         # Check every 60 seconds
         time.sleep(60)

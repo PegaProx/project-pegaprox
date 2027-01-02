@@ -299,6 +299,19 @@ def get_change(pid):
 
 # --- writes ----------------------------------------------------------------------------
 
+def _not_stored():
+    """The answer to a write that raised, once its transaction is rolled back. NS Jan 2027 -
+    the failed statement had begun one, and this greenlet's connection serves every request
+    the client sends over the same socket: left open, they all saw the database of that
+    moment (the caller's own role and grants with it) and stored no audit row."""
+    logging.exception('[changes] plan not stored')
+    try:
+        get_db().conn.rollback()
+    except Exception:
+        logging.exception('[changes] rollback failed')
+    return _json_error('internal error', 500)
+
+
 def _text(body, key, limit, required=False):
     """(value, error) of a text field of the body."""
     v = body.get(key, '')
@@ -311,6 +324,11 @@ def _text(body, key, limit, required=False):
         return None, f'{key} is required'
     if len(v) > limit:
         return None, f'{key} is at most {limit} characters'
+    try:
+        v.encode('utf-8')
+    except UnicodeEncodeError:
+        # half a surrogate pair (JSON allows "\ud800"): no statement can bind it
+        return None, f'{key} is not valid text'
     return v, None
 
 
@@ -375,8 +393,7 @@ def create_change():
             ':status, :requested_by, :requester_tenant, :created_at, :updated_at)', row)
         db.conn.commit()
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     plan = _load(row['id'])
     _audit('change.create', plan, f"scope {scope['kind']}")
     return jsonify(_view(plan, user, plans.now_utc())), 201
@@ -467,8 +484,7 @@ def edit_change(pid):
                               + " WHERE id = ? AND status = 'draft'", tuple(sets.values()) + (pid,))
         db.conn.commit()
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     if cur.rowcount != 1:
         return _json_error('the plan changed meanwhile', 409, code='INVALID_TRANSITION')
     plan = _load(pid)
@@ -498,8 +514,7 @@ def submit_change(pid):
         # above is not submitted with them unchecked (an edited scope was judged by the edit)
         moved = _move(p, 'submit', {}, keep=('window_start', 'window_end'))
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     if not moved:
         return _json_error('the plan changed meanwhile', 409, code='INVALID_TRANSITION')
     plan = _load(pid)
@@ -533,8 +548,7 @@ def approve_change(pid):
     try:
         moved = _move(p, 'approve', {'approved_by': _me(), 'approved_at': now})
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     if not moved:
         return _json_error('the plan changed meanwhile', 409, code='INVALID_TRANSITION')
     plan = _load(pid)
@@ -557,8 +571,7 @@ def reject_change(pid):
     try:
         moved = _move(p, 'reject', {'rejected_by': _me(), 'rejected_at': _stamp(), 'reject_reason': reason})
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     if not moved:
         return _json_error('the plan changed meanwhile', 409, code='INVALID_TRANSITION')
     plan = _load(pid)
@@ -580,8 +593,7 @@ def _close(pid, action):
     try:
         moved = _move(p, action, {})
     except Exception:
-        logging.exception('[changes] plan not stored')
-        return _json_error('internal error', 500)
+        return _not_stored()
     if not moved:
         return _json_error('the plan changed meanwhile', 409, code='INVALID_TRANSITION')
     plan = _load(pid)

@@ -238,6 +238,18 @@ class Roster:
     __slots__ = ('n', 'names', 'vids', 'sfl', 'maxcpu', 'maxmem', 'ncode', 'perm')
 
 
+def unpack_roster(body):
+    """The uncompressed body of a stored roster. NS Jan 2027 - ValueError where it is longer
+    than a writer keeps (CLUSTER_MAX): a roster stored before that bound, of a cluster that
+    named a host with millions of characters, was unpacked whole into every chart that read
+    it, some GB for one request. The readers leave out a row that raises."""
+    z = zlib.decompressobj()
+    raw = z.decompress(body, CLUSTER_MAX + 1)
+    if len(raw) > CLUSTER_MAX or not z.eof:
+        raise ValueError('roster body is too long or cut off')
+    return raw
+
+
 def decode_roster(raw):
     """Roster of an uncompressed roster body."""
     magic, flags, n, nl = _ROSTER.unpack_from(raw, 0)
@@ -483,7 +495,7 @@ def plan_snapshot(stored, check=False, ref=None):
     ({'clusters': {...}}), or None where it does not fit the parts: anything next to
     'clusters', clusters that is no dict, a cluster id that is no str (or none UTF-8 can
     hold). ref: the parsed row itself (the backfill), held against what the parts read
-    back as."""
+    back as. A cluster that does not encode is left out and logged; with ref it raises."""
     clusters = stored.get('clusters') if isinstance(stored, dict) else None
     if list(stored) != ['clusters'] or not isinstance(clusters, dict) \
             or not all(map(_text_id, clusters)):
@@ -491,9 +503,42 @@ def plan_snapshot(stored, check=False, ref=None):
     out = []
     for i, (cid, cd) in enumerate(clusters.items()):
         cref = ref['clusters'][cid] if ref is not None else None
-        for part, raw, body in encode_cluster(cd, check, cref, cid):
+        try:
+            parts = encode_cluster(cd, check, cref, cid)
+        except Exception as e:
+            if ref is not None:
+                # the backfill swaps a stored row for its parts: all of the row or none of it
+                raise
+            # NS Jan 2027 - a figure one cluster sent that json cannot write (the sum of two
+            # 4300-digit ones) cost every cluster its sample, round after round. That
+            # cluster is left out of this snapshot now, as one that was not collected
+            logging.error(f"[metrics] {cid}: left out of the snapshot, it does not encode: {e}")
+            continue
+        for part, raw, body in parts:
             out.append((cid, i, part, raw, body))
     return out
+
+
+# NS Jan 2027 - the most one cluster may add to one snapshot, encoded parts and uncompressed
+# roster together. What is in it is what the cluster answered, and a new row of it is kept
+# every five minutes for the retention: one storage named with 30 MB of text (29 KB of gzip on
+# the wire) grew the database by 8.8 GB a day, on the volume the accounts and the audit log
+# are on. 10,000 guests come to 0.25 MB in columns and 1.1 MB where they stay JSON
+CLUSTER_MAX = 2 << 20
+
+
+def _fitting(plan):
+    """The plan where each cluster is within CLUSTER_MAX, else a copy without the parts of
+    the clusters over it, each logged. Such a cluster is missing from the snapshot as one
+    that was not connected is."""
+    size = {}
+    for cid, _ord, _part, raw, body in plan:
+        size[cid] = size.get(cid, 0) + len(body) + len(raw or b'')
+    over = {cid: n for cid, n in size.items() if n > CLUSTER_MAX}
+    for cid, n in over.items():
+        logging.warning(f"[metrics] {cid}: its snapshot is not kept - {n} bytes, and "
+                        f"{CLUSTER_MAX} are what one cluster may take")
+    return [p for p in plan if p[0] not in over] if over else plan
 
 
 # --- writing ----------------------------------------------------------------------------------
@@ -612,7 +657,8 @@ def save_many(snapshots, cutoff=None):
         for timestamp, snapshot in snapshots:
             stored = {k: v for k, v in snapshot.items() if k != 'timestamp'}
             # the encoding happens here, in the worker thread
-            planned.append((timestamp, stored, plan_snapshot(stored, check)))
+            plan = plan_snapshot(stored, check)
+            planned.append((timestamp, stored, plan if plan is None else _fitting(plan)))
         cur = conn.cursor()
         for timestamp, stored, plan in planned:
             ids.append(_write_one(cur, db_path, timestamp, stored, plan, learned))
@@ -678,7 +724,10 @@ def part_statements(ids_sql, params, parts, cluster_id=None):
 
 
 class SnapParts:
-    """The parts one read fetched, by snapshot, and the rosters they use (each decoded once)."""
+    """The parts one read fetched, by snapshot, and the rosters they use: the last one of
+    each cluster is kept decoded (the rows of a range come in order and share a roster
+    until the guests change). NS Jan 2027 - it kept every roster of the range, and 200
+    rosters of a cluster that changed its host names every five minutes were GBs."""
 
     def __init__(self, part_rows, roster_rows=()):
         self._by_snap = {}
@@ -690,16 +739,18 @@ class SnapParts:
         self._raw = {r['id']: r['body'] for r in roster_rows}
         self._rosters = {}
 
-    def roster(self, rid):
-        r = self._rosters.get(rid)
-        if r is None:
-            r = self._rosters[rid] = decode_roster(zlib.decompress(self._raw[rid]))
+    def roster(self, rid, cid=None):
+        held = self._rosters.get(cid)
+        if held is not None and held[0] == rid:
+            return held[1]
+        r = decode_roster(unpack_roster(self._raw[rid]))
+        self._rosters[cid] = (rid, r)
         return r
 
-    def guests(self, rid, body, lazy=False):
+    def guests(self, rid, body, lazy=False, cid=None):
         if body[:4] != _DYN_MAGIC:
             return json.loads(body)
-        r = self.roster(rid)
+        r = self.roster(rid, cid)
         return GuestMap(r, body) if lazy else guest_map(r, body)
 
     def clusters(self, sid, lazy_guests=False):
@@ -717,7 +768,7 @@ class SnapParts:
                 if not isinstance(cd, dict):
                     continue
                 key = _KEY_OF[part]
-                cd[key] = self.guests(rid, body, lazy_guests) if part == P_GUESTS else json.loads(body)
+                cd[key] = self.guests(rid, body, lazy_guests, cid) if part == P_GUESTS else json.loads(body)
         return out
 
 
@@ -843,9 +894,9 @@ def _decoded_parts(results, ids):
     for sid in ids:
         got = {}
         try:
-            for _ord, part, _cid, rid, body in parts._by_snap.get(sid, ()):
+            for _ord, part, cid, rid, body in parts._by_snap.get(sid, ()):
                 if part in _KEY_OF:
-                    got[part] = parts.guests(rid, body) if part == P_GUESTS else json.loads(body)
+                    got[part] = parts.guests(rid, body, cid=cid) if part == P_GUESTS else json.loads(body)
         except Exception:
             bad.append(sid)
             continue
@@ -964,7 +1015,7 @@ def _columns(results, rows, hosts):
             return None
         r = dec.get(rid)
         if r is None:
-            r = dec[rid] = decode_roster(zlib.decompress(raw[rid]))
+            r = dec[rid] = decode_roster(unpack_roster(raw[rid]))
         magic, mode, count = _DYN.unpack_from(body, 0)
         if mode != 0 or count != r.n or len(body) != _DYN.size + 5 * r.n:
             raise ValueError('dyn body does not fit its roster')

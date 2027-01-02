@@ -18,7 +18,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.sanitization import sanitize_log_message as _sl  # MK #338693885 (Aikido CWE-117): plan name is request-body-controlled → strip CR/LF before any log/audit/SSE line
-from pegaprox.utils.sanitization import redact_url
+from pegaprox.utils.sanitization import redact_url, drop_answer
 
 logger = logging.getLogger('pegaprox.site_recovery')
 
@@ -190,7 +190,9 @@ def _fire_webhook(url):
         # headers, then close.
         _wh = requests.post(url, json={'event': 'site_recovery',
                                        'timestamp': datetime.utcnow().isoformat()},
-                            timeout=30, allow_redirects=False, stream=True)
+                            timeout=30, allow_redirects=False, stream=True,
+                            # NS Jan 2027 - the body of a redirect is read even so
+                            hooks={'response': [drop_answer]})
         _wh.close()
     except Exception as e:
         # MK Sep 2026 - a Slack or Teams webhook URL has no userinfo: the secret IS the

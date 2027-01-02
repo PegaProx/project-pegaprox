@@ -559,11 +559,17 @@ def save_single_user(username: str, data: dict):
     save silently reverts the first: a password change can undo a role change, a 2FA enrolment
     can undo an account creation. Under gevent the password hashing in between is a generous
     window. Handlers that touch a single account use this instead.
+
+    NS Jan 2027 - True once it is stored, False when not. A route that changes an account
+    answers a False as the failure it is: on a full volume the disabling of an account, a
+    new password and a new account were answered as done, and none of them was stored.
     """
     try:
         get_db().save_user(username, data)
+        return True
     except Exception as e:
         logging.error(f"save failed for '{username}': {e}")
+        return False
 
 
 def load_single_user(username: str):
@@ -585,13 +591,15 @@ def load_single_user(username: str):
 
 
 def save_users(users: dict):
-    """save users to db"""
+    """save users to db. True once stored, False when not (save_single_user)"""
     try:
         db = get_db()
         db.save_all_users(users)
         # logging.debug(f"saved {len(users)} users")
+        return True
     except Exception as e:
         logging.error(f"save failed: {e}")
+        return False
 
 def claim_admin_initialization() -> bool:
     """Create the marker atomically. True only for the caller that created it.

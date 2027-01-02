@@ -342,7 +342,9 @@ class PegaProxConfig:
         self.host = cluster_data['host']
         self.user = cluster_data['user']
         self.pass_ = cluster_data.get('pass', '')
-        self.ssl_verification = cluster_data.get('ssl_verification', False)
+        # NS Jan 2027 - True or False only: it goes to requests as verify=, which reads a
+        # string as a CA bundle file on this host and opens it
+        self.ssl_verification = bool(cluster_data.get('ssl_verification', False))
         self.migration_threshold = cluster_data.get('migration_threshold', 20)
         self.migration_tolerance = cluster_data.get('migration_tolerance', 10)
         self.migration_cooldown = balancer_cooldown(

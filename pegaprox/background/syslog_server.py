@@ -6,6 +6,7 @@ NS: Apr 2026 — rewritten for gevent compatibility (no asyncio, no multiprocess
 Original PR by gyptazy, adapted to fit PegaProx architecture.
 """
 import os
+import shutil
 import sys
 import time
 import logging
@@ -111,15 +112,120 @@ def _release_queue_bytes(entries):
         _QUEUE_BYTES = max(0, _QUEUE_BYTES - _freed)
 
 
+_INSERT_LOG = ("INSERT INTO logs (timestamp, source_ip, hostname, facility, severity, severity_text, message, protocol) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+
+# NS Jan 2027 - syslog_max_db_mb is a number (2 GB where nobody set one), and the volume of
+# config/ can have less than that to give, or be taken up by something else. The main
+# database and the master key are on that volume too, so syslog.db is not grown into its
+# last _MIN_FREE_BYTES: down there a batch goes into pages the file has free or it is not
+# stored, and the size cap is nine tenths of the file as it is (_size_cap_bytes), so new lines
+# take the place of the oldest. Below _STOP_FREE_BYTES nothing is written, a batch passes
+# through the WAL as well. A prune needs that room too, its deletes go through the WAL
+_MIN_FREE_BYTES = 512 * 1024 * 1024
+_STOP_FREE_BYTES = _MIN_FREE_BYTES // 2
+_no_room_warned = [0.0]
+_unstored_warned = [0.0]
+
+
+def _volume_free():
+    """Free bytes on the volume syslog.db is on, None where that does not read."""
+    try:
+        return shutil.disk_usage(os.path.dirname(DB_FILE) or '.').free
+    except OSError:
+        return None
+
+
+def _no_room(free, batch):
+    # at most once every five minutes: the sender decides how often this is reached
+    now = time.monotonic()
+    if not _no_room_warned[0] or now - _no_room_warned[0] > 300:
+        _no_room_warned[0] = now
+        logging.warning(f"[Syslog] {free // (1024*1024)}MB free on the volume of {DB_FILE}: "
+                        f"syslog.db is not grown into the last {_MIN_FREE_BYTES // (1024*1024)}MB "
+                        f"- dropped {len(batch)} messages, and more until there is room")
+
+
+def _size_cap_bytes(cur):
+    """The bytes the data may take, 0 for no limit: syslog_max_db_mb, and once the volume is
+    down to _MIN_FREE_BYTES nine tenths of the file at its size now. The one reading of the
+    cap for the flush and the prune."""
+    try:
+        from pegaprox.api.helpers import load_server_settings as _lss
+        _max_mb = int(_lss().get('syslog_max_db_mb', 2048) or 2048)
+    except Exception:
+        _max_mb = 2048
+    limit = max(0, _max_mb) * 1024 * 1024
+    free = _volume_free()
+    if free is not None and free < _MIN_FREE_BYTES:
+        # never lower: without a VACUUM the file keeps its size, more deleted rows give
+        # the volume nothing back
+        held = (int(cur.execute("PRAGMA page_count").fetchone()[0])
+                * int(cur.execute("PRAGMA page_size").fetchone()[0])) * 9 // 10
+        limit = min(limit, held) if limit > 0 else held
+    return limit
+
+
+def _over_cap(cur):
+    limit = _size_cap_bytes(cur)
+    return limit > 0 and _bytes_in_use(cur) > limit
+
+
+def _insert_rows(conn, batch):
+    """The batch in one statement, and where a row of it cannot be bound (a number SQLite's
+    INTEGER does not hold, a text with no UTF-8 form) row by row, without that row. MK Jan
+    2027 - one such row cost every line of the batch, up to 1000 of other senders. A full
+    volume or a lock is no row's fault and goes to the caller."""
+    try:
+        conn.executemany(_INSERT_LOG, batch)
+        return
+    except dbcrypto.OperationalError:
+        raise
+    except Exception as e:
+        conn.rollback()
+        first = e
+    skipped = 0
+    for row in batch:
+        try:
+            conn.execute(_INSERT_LOG, row)
+        except dbcrypto.OperationalError:
+            raise
+        except Exception:
+            skipped += 1
+    now = time.monotonic()
+    if not _unstored_warned[0] or now - _unstored_warned[0] > 300:
+        _unstored_warned[0] = now
+        logging.warning(f"[Syslog] {skipped} of {len(batch)} messages could not be stored and were "
+                        f"skipped, the others are kept: {type(first).__name__}: {first}")
+
+
 def _flush_batch(batch):
     """Write a batch on a fresh syslog.db connection. Runs inside the gevent
-    threadpool (see _drain_loop) so the encrypt+insert stays off the hub."""
+    threadpool (see _drain_loop) so the encrypt+insert stays off the hub.
+
+    NS Jan 2027 - True where the data is over the size cap once the batch is in: this is the
+    one place the file grows, and _drain_loop starts the prune then, not at the next hour.
+    One TCP connection stored 30 MB a second, far past the cap within the hour, until the
+    volume of config/ was full. A batch the volume has no room for is dropped
+    (_MIN_FREE_BYTES)."""
+    free = _volume_free()
+    if free is not None and free < _STOP_FREE_BYTES:
+        _no_room(free, batch)
+        return False
     conn = _open_db(timeout=30)
     try:
-        conn.executemany(
-            "INSERT INTO logs (timestamp, source_ip, hostname, facility, severity, severity_text, message, protocol) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", batch)
+        cur = conn.cursor()
+        if free is not None and free < _MIN_FREE_BYTES:
+            # the file keeps its size, so the batch has to fit into its free pages; three
+            # times the text covers what the indexes and the FTS index add to it
+            room = (int(cur.execute("PRAGMA freelist_count").fetchone()[0])
+                    * int(cur.execute("PRAGMA page_size").fetchone()[0]))
+            if 3 * sum(_entry_bytes(e) for e in batch) > room:
+                _no_room(free, batch)
+                return _over_cap(cur)
+        _insert_rows(conn, batch)
         conn.commit()
+        return _over_cap(cur)
     finally:
         try:
             conn.close()
@@ -221,13 +327,10 @@ def _prune_old_logs():
             # another 70% of the table for nothing. Measure the pages in use instead. With
             # FTS5 those only come back after a merge (a delete is a marker in a new index
             # segment), so fold the deletes into the index before measuring again.
-            try:
-                from pegaprox.api.helpers import load_server_settings as _lss
-                _max_mb = int(_lss().get('syslog_max_db_mb', 2048) or 2048)
-            except Exception:
-                _max_mb = 2048
-            if _max_mb > 0:
-                _limit = _max_mb * 1024 * 1024
+            # NS Jan 2027 - the cap as the flush reads it (_size_cap_bytes), below the reserve
+            # of the volume nine tenths of the file
+            _limit = _size_cap_bytes(cur)
+            if _limit > 0:
                 _fts = cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                    "AND name = 'logs_fts'").fetchone() is not None
                 # the rows the retention delete took are still in the FTS index: fold them in
@@ -250,7 +353,7 @@ def _prune_old_logs():
                     _gone = _delete_in_slices(conn, "SELECT id FROM logs ORDER BY id", most=_drop)
                     logging.warning(
                         f"[Syslog] size cap: {_used // (1024*1024)}MB in use exceeds "
-                        f"{_max_mb}MB, dropped the {_gone} oldest rows")
+                        f"{_limit // (1024*1024)}MB, dropped the {_gone} oldest rows")
                     if not _gone:
                         break
                     if _fts and not _fold_fts_deletes(conn):
@@ -296,9 +399,8 @@ def _drain_loop():
 
     def _offhub(fn, args=()):
         if get_hub is not None:
-            get_hub().threadpool.apply(fn, args)
-        else:
-            fn(*args)
+            return get_hub().threadpool.apply(fn, args)
+        return fn(*args)
 
     # MK Dec 2026 - None: prune shortly after start, then hourly. It was 0.0, measured against
     # the monotonic clock, which counts from the boot: on a host up for less than an hour the
@@ -316,6 +418,7 @@ def _drain_loop():
 
     while not _stop_event.is_set():
         batch = []
+        over_cap = False
         try:
             try:
                 batch = [_LOG_QUEUE.get(timeout=1.0)]   # timed so we can notice _stop_event
@@ -331,8 +434,15 @@ def _drain_loop():
                 # NOT after the write. The write runs off-hub and can be slow or fail;
                 # tying the budget to it would let one stuck flush stall ingestion.
                 _release_queue_bytes(batch)
-                _offhub(_flush_batch, (batch,))
-            if (last_prune is None or time.monotonic() - last_prune > 3600) and _claim_prune():
+                over_cap = _offhub(_flush_batch, (batch,)) is True
+        except Exception as e:
+            # NS Jan 2027 - a batch that is lost is worth a line at the default level
+            logging.warning(f"[Syslog] drain error, the batch is lost: {e}")
+            time.sleep(0.5)
+        # NS Jan 2027 - hourly, and at once after a flush that left the data over the size cap.
+        # In a try of its own: a flush that raises (a full volume) does not take it along
+        try:
+            if (over_cap or last_prune is None or time.monotonic() - last_prune > 3600) and _claim_prune():
                 try:
                     threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
                 except Exception:
@@ -340,7 +450,7 @@ def _drain_loop():
                     raise
                 last_prune = time.monotonic()
         except Exception as e:
-            logging.debug(f"[Syslog] drain error: {e}")
+            logging.warning(f"[Syslog] the prune did not start: {e}")
             time.sleep(0.5)
         if batch:
             time.sleep(0.5)                              # coalesce under load → ~2 writes/sec
@@ -484,6 +594,11 @@ def parse_syslog(message):
         if message.startswith("<"):
             pri_end = message.find(">")
             pri = int(message[1:pri_end])
+            # NS Jan 2027 - RFC 5424 knows a PRI of 0..191 only, and int() reads any number:
+            # from 2**66 the facility is more than SQLite's INTEGER holds. The line is kept
+            # as it came, without facility and severity, like one of <abc>
+            if not 0 <= pri <= 191:
+                raise ValueError(f"PRI out of range: {pri}")
             facility = pri // 8
             severity = pri % 8
             severity_text = SEVERITY_MAP.get(severity, "unknown")
@@ -498,6 +613,50 @@ def parse_syslog(message):
         pass
 
     return hostname, facility, severity, severity_text, msg
+
+
+# NS Jan 2027 - a gevent socket hands the hub back in recv() / recvfrom() only when there is
+# nothing to read. A peer that keeps the socket full kept its listener running for as long
+# as it sent: one TCP connection of one-character lines (about 400 KB/s, no account) held
+# the web server, the API and every background job, and a flood of small datagrams did the
+# same over UDP. What a listener does with data it has just read is done in a _ListenerTurn
+# now. All listeners together work _TURN_SLICE (plus the chunk in hand), then the receiver
+# keeps off the hub for as long as that work took: at most half of it, however many peers
+# send. One lock and one account for every listener, as a budget of each connection would
+# let the 1024 the cap allows add up to the same stall; the lock is held through the pause,
+# so no listener works while it lasts
+_TURN_SLICE = 0.01
+_turn_lock = threading.Lock()    # gevent's once monkey-patched: waiting on it yields the hub
+_turn_worked = [0.0]             # seconds of listener work since the last pause
+
+
+class _ListenerTurn:
+    """`with _ListenerTurn():` around what a listener does with data it has just read."""
+    __slots__ = ('started',)
+
+    def __enter__(self):
+        _turn_lock.acquire()
+        self.started = time.monotonic()
+        return self
+
+    def __exit__(self, *exc):
+        _turn_worked[0] += time.monotonic() - self.started
+        if _turn_worked[0] < _TURN_SLICE:
+            _turn_lock.release()
+            return False
+        pause, _turn_worked[0] = _turn_worked[0], 0.0
+        try:
+            # the loop's clock is as old as the work: a timer set from it ends that much early
+            from pegaprox.utils.concurrent import clock_now
+            clock_now()
+            time.sleep(pause)
+        finally:
+            _turn_lock.release()
+        # a released lock goes to whoever asks next, and a listener whose socket still has
+        # data asks again at once: the flooding peer would be the only one read. One sleep(0)
+        # lets the one that waited longest take it
+        time.sleep(0)
+        return False
 
 
 def _udp_listener(host, port):
@@ -518,15 +677,16 @@ def _udp_listener(host, port):
     while not _stop_event.is_set():
         try:
             data, addr = sock.recvfrom(8192)
-            message = data.decode(errors="ignore").strip()
-            if not message:
-                continue
-            hostname, facility, severity, severity_text, msg = parse_syslog(message)
-            entry = (
-                datetime.now().isoformat(),
-                addr[0], hostname, facility, severity, severity_text, msg, "UDP"
-            )
-            _enqueue_log(entry)
+            with _ListenerTurn():
+                message = data.decode(errors="ignore").strip()
+                if not message:
+                    continue
+                hostname, facility, severity, severity_text, msg = parse_syslog(message)
+                entry = (
+                    datetime.now().isoformat(),
+                    addr[0], hostname, facility, severity, severity_text, msg, "UDP"
+                )
+                _enqueue_log(entry)
         except Exception as e:
             if _stop_event.is_set():
                 break  # socket closed by stop_syslog_server
@@ -564,30 +724,31 @@ def _tcp_listener(host, port):
                 data = client_sock.recv(4096)
                 if not data:
                     break
-                buf += data
-                if len(buf) > _MAX_LINE and b"\n" not in buf:
-                    logging.warning(f"[Syslog] {addr[0]} sent {len(buf)} bytes with no line "
-                                    f"terminator — dropping the connection")
-                    break
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    # MK Sep 2026 - the guard above only fires while no terminator has
-                    # arrived, so a peer could still frame one oversized line and have it
-                    # parsed and queued. The queue's byte budget bounds the damage either
-                    # way, but a 64 KB "syslog line" is not syslog; drop it here too so
-                    # the cap means the same thing on both paths.
-                    if len(line) > _MAX_LINE:
-                        logging.warning(f"[Syslog] {addr[0]} sent a {len(line)}-byte line - "
-                                        f"over the {_MAX_LINE}-byte cap, dropping it")
-                        continue
-                    message = line.decode(errors="ignore").strip()
-                    if message:
-                        hostname, facility, severity, severity_text, msg = parse_syslog(message)
-                        entry = (
-                            datetime.now().isoformat(),
-                            addr[0], hostname, facility, severity, severity_text, msg, "TCP"
-                        )
-                        _enqueue_log(entry)
+                with _ListenerTurn():
+                    buf += data
+                    if len(buf) > _MAX_LINE and b"\n" not in buf:
+                        logging.warning(f"[Syslog] {addr[0]} sent {len(buf)} bytes with no line "
+                                        f"terminator - dropping the connection")
+                        break
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        # MK Sep 2026 - the guard above only fires while no terminator has
+                        # arrived, so a peer could still frame one oversized line and have it
+                        # parsed and queued. The queue's byte budget bounds the damage either
+                        # way, but a 64 KB "syslog line" is not syslog; drop it here too so
+                        # the cap means the same thing on both paths.
+                        if len(line) > _MAX_LINE:
+                            logging.warning(f"[Syslog] {addr[0]} sent a {len(line)}-byte line - "
+                                            f"over the {_MAX_LINE}-byte cap, dropping it")
+                            continue
+                        message = line.decode(errors="ignore").strip()
+                        if message:
+                            hostname, facility, severity, severity_text, msg = parse_syslog(message)
+                            entry = (
+                                datetime.now().isoformat(),
+                                addr[0], hostname, facility, severity, severity_text, msg, "TCP"
+                            )
+                            _enqueue_log(entry)
         except Exception:
             pass
         finally:

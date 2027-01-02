@@ -175,6 +175,12 @@ def _build_teams(alert):
     }
 
 
+# NS Jan 2027 - nobody reads what an endpoint answers, yet requests took all of it into
+# memory and unpacked it: 1 MB of gzip was 2 GB. Only the status counts (drop_answer)
+from pegaprox.utils.sanitization import drop_answer as _drop_answer
+_DROPPED_ANSWER = {'response': [_drop_answer]}
+
+
 def _delivered(r):
     """(success, detail) for the answer of a webhook endpoint.
 
@@ -211,7 +217,7 @@ def _post_ntfy(channel, alert):
     try:
         with whole_answer(url, timeout=_SEND_TIMEOUT):
             r = requests.post(url, data=body.encode('utf-8'), headers=headers, timeout=_SEND_TIMEOUT,
-                              allow_redirects=False)
+                              allow_redirects=False, hooks=_DROPPED_ANSWER)
         return _delivered(r)
     except Exception as e:
         return False, _redact_webhook_url(str(e))
@@ -248,7 +254,7 @@ def send_to_channel(channel, alert):
 
     try:
         with whole_answer(url, timeout=_SEND_TIMEOUT):
-            r = requests.post(url, json=body, timeout=_SEND_TIMEOUT, allow_redirects=False)
+            r = requests.post(url, json=body, timeout=_SEND_TIMEOUT, allow_redirects=False, hooks=_DROPPED_ANSWER)
         return _delivered(r)
     except Exception as e:
         return False, _redact_webhook_url(str(e))

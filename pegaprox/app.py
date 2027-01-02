@@ -918,6 +918,18 @@ def create_app():
         from pegaprox.api.federation import lease_refusal
         return lease_refusal(e.cluster_id)
 
+    # NS Jan 2027 - a request does not end with a transaction open on its connection, which
+    # belongs to the greenlet that serves every later request of the same socket
+    # (core/db.py end_open_transaction)
+    @app.teardown_request
+    def end_a_transaction_left_open(exc=None):
+        try:
+            from pegaprox.core.db import end_open_transaction
+            if end_open_transaction():
+                logging.warning(f"[DB] {request.method} {request.path} left a transaction open - rolled back")
+        except Exception as e:
+            logging.error(f"[DB] the transaction {request.path} left open was not rolled back: {e}")
+
     # the lease calls of automatic failover, answered before Flask where Flask would
     # answer them with 200 anyway (_LeaseFastPath). It takes the hooks as they are now,
     # before any plugin is loaded: one that hooks into requests turns it off
@@ -955,12 +967,15 @@ _LENGTH_RE = re.compile(r'[0-9]{1,9}')
 # count_around_a_read and tell_the_members_about_a_write look at other methods and paths,
 # say_no_lease_after_a_refused_write at a refusal of an exit, and these send through none;
 # hold_portal_only_accounts holds an account, and a call carrying one goes to Flask below;
-# refuse_odd_route_arguments looks at the cluster and PBS routes only)
+# refuse_odd_route_arguments looks at the cluster and PBS routes only;
+# end_a_transaction_left_open rolls back what a route left open on the database, and the
+# lease state these two change is kept in a file)
 _STOOD_IN_FOR = {
     'before': ('validate_request', 'check_ip_whitelist', 'hold_portal_only_accounts',
                'refuse_odd_route_arguments', 'refuse_writes_on_standby', 'count_around_a_read'),
     'after': ('compress_response', 'add_security_headers', 'tell_the_members_about_a_write',
               'say_no_lease_after_a_refused_write', '_say_we_hold_the_key'),
+    'teardown': ('end_a_transaction_left_open',),
 }
 
 
@@ -980,7 +995,7 @@ def _hooks_known(app):
     befores, afters = names(app.before_request_funcs), names(app.after_request_funcs)
     return (befores == sorted(_STOOD_IN_FOR['before'])
             and afters == sorted(_STOOD_IN_FOR['after'])
-            and not any(app.teardown_request_funcs.get(k) for k in (None, 'ha'))
+            and names(app.teardown_request_funcs) == sorted(_STOOD_IN_FOR['teardown'])
             and not any(app.url_value_preprocessors.get(k) for k in (None, 'ha')))
 
 

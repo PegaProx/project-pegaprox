@@ -22,7 +22,7 @@ from pegaprox.utils.rbac import user_can_access_vmware_vm, vmware_vm_access, act
 from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.api.helpers import (check_cluster_access, check_vmware_access, caller_is_scoped,
                                   acting_user, vmware_server_reach, upstream_failure,
-                                  UPSTREAM_AUTH_STATUSES, caller_acts_as_admin)
+                                  UPSTREAM_AUTH_STATUSES, caller_acts_as_admin, ssl_verify_refusal)
 from pegaprox.core.vmware import VMwareManager, load_vmware_servers, save_vmware_server, esxi_target_refusal
 from pegaprox.core.v2p import V2PMigrationTask, _run_v2p_migration, DISK_CACHE_MODES, DIRECT_CACHE_MODES
 from pegaprox.core import v2p as _v2p
@@ -333,7 +333,7 @@ def add_vmware_server():
     _bad_port = _port_refusal(data)
     if _bad_port:
         return _bad_port
-    _why = _target_refusal(data.get('host'))
+    _why = _target_refusal(data.get('host')) or ssl_verify_refusal(data)
     if _why:
         return jsonify({'error': _why}), 400
     _links = _link_refusal(data.get('linked_clusters'), new=True)
@@ -382,6 +382,9 @@ def update_vmware_server(vmware_id):
     # guard below and were saved all the same, past the target check
     if data.get('host') is not None and not isinstance(data['host'], str):
         return jsonify({'error': 'Invalid ESXi host'}), 400
+    _why = ssl_verify_refusal(data)
+    if _why:
+        return jsonify({'error': _why}), 400
 
     if vmware_id not in vmware_managers:
         db = get_db()
@@ -539,7 +542,7 @@ def test_vmware_connection():
     _bad_port = _port_refusal(data)
     if _bad_port:
         return _bad_port
-    _why = _target_refusal(data.get('host'))
+    _why = _target_refusal(data.get('host')) or ssl_verify_refusal(data)
     if _why:
         return jsonify({'error': _why}), 400
     

@@ -61,6 +61,10 @@ def _acme_request(method, url, **kwargs):
     _guard_acme_url(url)
     with requests.Session() as session:
         session.mount('https://', _AcmeTrustAdapter())
+        # NS Jan 2027 - a directory, an order or a chain is a few KB: nothing past 64 KB is
+        # read, and a chain that long is more than OpenSSL takes from a server anyway
+        from pegaprox.utils.sanitization import bound_answers
+        bound_answers(session, 64 * 1024, small_paths=())
         return session.request(method, url, **kwargs)
 
 

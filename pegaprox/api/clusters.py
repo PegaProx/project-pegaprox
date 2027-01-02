@@ -4108,7 +4108,9 @@ ALLOWED_CONFIG_FIELDS = {
 # These persist as INTEGER (db.py save_cluster) and reload through bool(), so a
 # truthy string like "false" would round-trip back to True and silently flip an
 # opt-in on. Only a real bool is accepted for them, no bool() coercion.
-BOOLEAN_CONFIG_FIELDS = {'proxlb_pins_auto_migrate', 'proxlb_pins_strict'}
+# NS Jan 2027 - ssl_verification too: an edit sets it on the live config, and requests reads a
+# string given as verify= as a CA bundle file on this host
+BOOLEAN_CONFIG_FIELDS = {'proxlb_pins_auto_migrate', 'proxlb_pins_strict', 'ssl_verification'}
 
 # MK Dec 2026 - what an edit may set on an Incus cluster (#542). No balancer, HA or PVE
 # setting: phase 1 has none of them. A host or fallback host may move without the

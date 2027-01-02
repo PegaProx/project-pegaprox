@@ -361,6 +361,24 @@ def _checkbox(value):
     return None
 
 
+def ssl_verify_refusal(data):
+    """Reads ssl_verify of an ESXi or PBS server in a request body, in place: True or False
+    afterwards, or no ssl_verify at all where it came as null or '' (the stored setting then
+    stays, off where none is stored). Why the request is refused where it is neither, else
+    None. NS Jan 2027 - the managers hand it to requests as verify=, where a string names a
+    CA bundle file on this host: the error of a connection test told which files exist, and
+    with /dev/ptmx as the file the read never came back and the whole process stood still."""
+    value = data.get('ssl_verify')
+    if value is None or value == '':
+        data.pop('ssl_verify', None)
+        return None
+    flag = _checkbox(value)
+    if flag is None:
+        return 'ssl_verify is true or false'
+    data['ssl_verify'] = flag
+    return None
+
+
 def apply_ui_lock(source, settings):
     """Check the lock keys a server settings save carries (the JSON body or request.form)
     and write them into settings. Returns (audit line or '', error or None); on an error
