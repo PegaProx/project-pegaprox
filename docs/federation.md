@@ -183,7 +183,13 @@ receiving site maps what it names.
   viewer). A custom role needs a mapping onto a role here; custom roles themselves do not
   travel.
 - Per-tenant overrides of the account need their tenants and roles mapped as well; an
-  override is never dropped to make an account fit.
+  override is never dropped to make an account fit. Where you map two tenants of the same
+  site onto one tenant here, an override the account holds for the other of the two would
+  become the role of its own tenant: such an account stays quarantined until its home
+  gives it the same override for both.
+- Its **extra permissions** do not travel, and neither do the extra permissions of a
+  per-tenant override: here the account holds what the role it is mapped onto holds. What
+  its home denies it stays denied here.
 - A mirrored API token comes along only when its role is a built-in one or a mapped one,
   and only when it acts in its owner's tenant at its home: a token an administrator drew
   with a custom role of another tenant stays at its home.
@@ -391,8 +397,9 @@ up at your home, or the clocks of the two sites are more than two minutes apart.
 **Live updates.** A cluster of another site you have open or expanded streams its updates
 (tasks, metrics, guests, node states) live, as one of this site's does: that site registers
 the stream like a browser of its own, for your account there, so its filters per guest and
-node apply and it checks the account every half minute. The site you work at checks every
-half minute as well that you may still work on other sites' clusters from there (signed in,
+node apply and it checks the account every half minute, together with its IP lists for the
+address you work from: it opens a stream, and keeps one open, only for an address whose
+calls it would answer. The site you work at checks every half minute as well that you may still work on other sites' clusters from there (signed in,
 or the assertion of your home still good) and stops their streams once you may not. Every
 frame is signed and numbered;
 a frame that is not as signed or out of order closes the stream, which opens again after a
@@ -823,6 +830,7 @@ control call never passes as a relayed one, nor the other way round.
 | `FED_RELAY_TOKEN` | an API token with a custom role works at its own site only |
 | `FED_RELAY_NO_SPACE`, `FED_RELAY_LENGTH` | an upload to another site's datastore: not enough free disk at one of the two sites, or a body without its length |
 | `FED_STREAM_SCOPE` | none of the clusters a live stream asked for streams to the account at that site |
+| `FED_STREAM_ADDRESS` | the IP lists of the site that leads the cluster refuse the address you work from; they hold a live stream as they hold any other call |
 | `FED_MIGRATE` | a migration between two sites was refused; the answer says by which site and why |
 | `FED_MIGRATE_VMID` | the VMID the guest would get is taken on the target cluster, or held by another migration's token there; choose another one |
 | `PVE_TUNNEL_TOO_OLD` | the source node runs the migration tunnel of Proxmox VE 9.3 (qemu-server 9.2.21, pve-container 6.1.25 or newer) and the target node an older one, which Proxmox VE refuses; upgrade the target cluster first. Answered with 409 by `POST /api/federation/migrate`, by `POST /api/cross-cluster-migrate` (a dry run and `POST /api/cross-cluster-migrate/preflight` list the reason `tunnel_too_old` instead) and by a guest's `remote-migrate` route when the call carries the target node's version, as a move between sites does. Cross-cluster replication, Site Recovery and the cross-cluster balancer report the same text without a code: in the job's last error, in the guest's result of the run, in the log |
